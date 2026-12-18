@@ -32,8 +32,8 @@ Graft 的核心策略：**所有现有 Agent 与工具继续讲标准 Git（Prot
 ./scripts/run-git-suite.sh --mode httpd
 ./scripts/run-git-suite.sh --mode all --jobs 64
 
-# 方式 A：单机一体模式（CP + DP 同进程，代码与接口仍严格按双面契约解耦）
-graftd --role all-in-one --listen 127.0.0.1:8420 --data-dir /data01/graft-data
+# 方式 A：单机一体模式（CP + DP 同进程，代码与接口仍严格按双面契约解耦；systemd 常驻模板见 deploy/systemd/graftd.service）
+graftd --role all-in-one --listen 127.0.0.1:8420 --data-dir /data01/graft/data --shadow-interval 2m --shadow-depth 200 --shadow-max-prs 40
 
 # 方式 B：控制面 / 数据面分离部署（如 gcp-edge 跑控制面，N252 跑数据面）
 graftd --role control-plane --listen 127.0.0.1:8420 --data-dir /data01/graft-cp --dp-url http://127.0.0.1:8421 --internal-token "$TOKEN"

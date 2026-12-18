@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/graft/internal/model"
@@ -36,6 +37,8 @@ type ControlPlane struct {
 	HTTPClient    *http.Client
 	GitHandler    http.Handler // Optional in-process mount for all-in-one mode only.
 	mux           *http.ServeMux
+	shadowMu      sync.Mutex
+	shadowLocks   map[string]*sync.Mutex
 }
 
 var _ wire.ControlPlaneClient = (*ControlPlane)(nil)
@@ -48,9 +51,22 @@ func New(st *store.Store, dp wire.DataPlaneClient, internalToken string, gitHand
 		HTTPClient:    &http.Client{Timeout: 30 * time.Second},
 		GitHandler:    gitHandler,
 		mux:           http.NewServeMux(),
+		shadowLocks:   make(map[string]*sync.Mutex),
 	}
 	cp.registerRoutes()
 	return cp
+}
+
+func (cp *ControlPlane) repoShadowLock(owner, name string) *sync.Mutex {
+	key := owner + "/" + name
+	cp.shadowMu.Lock()
+	defer cp.shadowMu.Unlock()
+	mu := cp.shadowLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		cp.shadowLocks[key] = mu
+	}
+	return mu
 }
 
 func (cp *ControlPlane) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -719,6 +735,10 @@ type githubPR struct {
 
 // ShadowSync coordinates GitHub PR metadata lookup (CP) + filtered Git object fetch (DP) + Radar & Train evaluation.
 func (cp *ControlPlane) ShadowSync(ctx context.Context, owner, name string, opts ShadowSyncOptions) (model.ShadowStatus, error) {
+	mu := cp.repoShadowLock(owner, name)
+	mu.Lock()
+	defer mu.Unlock()
+
 	cfg, err := cp.Store.GetRepo(owner, name)
 	if err != nil {
 		return model.ShadowStatus{}, err

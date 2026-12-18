@@ -36,6 +36,7 @@ func main() {
 	cpURL := flag.String("cp-url", "", "remote Control Plane base URL (required for --role data-plane)")
 	internalToken := flag.String("internal-token", os.Getenv("GRAFT_INTERNAL_TOKEN"), "shared secret for CP <-> DP RPC")
 	shadowInterval := flag.Duration("shadow-interval", 0, "optional background shadow sync interval (CP / all-in-one)")
+	shadowOnStart := flag.Bool("shadow-sync-on-start", true, "run initial background shadow sync immediately on startup when --shadow-interval > 0")
 	shadowDepth := flag.Int("shadow-depth", 300, "shallow fetch depth for background shadow sync (0 = full)")
 	shadowMaxPRs := flag.Int("shadow-max-prs", 30, "max open PRs to shadow-evaluate per repo")
 	flag.Parse()
@@ -106,7 +107,7 @@ func main() {
 	defer stop()
 
 	if cp != nil && *shadowInterval > 0 {
-		go runShadowLoop(ctx, cp, *shadowInterval, controlplane.ShadowSyncOptions{
+		go runShadowLoop(ctx, cp, *shadowInterval, *shadowOnStart, controlplane.ShadowSyncOptions{
 			ShallowDepth: *shadowDepth,
 			MaxPRs:       *shadowMaxPRs,
 		})
@@ -126,7 +127,30 @@ func main() {
 	}
 }
 
-func runShadowLoop(ctx context.Context, cp *controlplane.ControlPlane, interval time.Duration, opts controlplane.ShadowSyncOptions) {
+func runShadowLoop(ctx context.Context, cp *controlplane.ControlPlane, interval time.Duration, runOnStart bool, opts controlplane.ShadowSyncOptions) {
+	runOnce := func() {
+		for _, cfg := range cp.Store.ListRepos() {
+			if ctx.Err() != nil {
+				return
+			}
+			if cfg.Mode == model.ModePrimary || cfg.UpstreamURL == "" {
+				continue
+			}
+			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			st, err := cp.ShadowSync(syncCtx, cfg.Owner, cfg.Name, opts)
+			cancel()
+			if err != nil {
+				log.Printf("shadow sync %s failed: %v", cfg.FullName(), err)
+			} else {
+				log.Printf("shadow sync %s ok: refs=%d (hidden=%d) prs=%d clean=%d conflict=%d overlaps=%d train_clean=%d/%d",
+					cfg.FullName(), st.UpstreamRefCount, st.HiddenRefCount, st.OpenPRCount,
+					st.CleanPRCount, st.ConflictPRCount, st.OverlapPairCount, st.TrainCleanCount, st.TrainCleanCount+st.TrainBlockedCount)
+			}
+		}
+	}
+	if runOnStart {
+		runOnce()
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -134,21 +158,7 @@ func runShadowLoop(ctx context.Context, cp *controlplane.ControlPlane, interval 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, cfg := range cp.Store.ListRepos() {
-				if cfg.Mode == model.ModePrimary || cfg.UpstreamURL == "" {
-					continue
-				}
-				syncCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-				st, err := cp.ShadowSync(syncCtx, cfg.Owner, cfg.Name, opts)
-				cancel()
-				if err != nil {
-					log.Printf("shadow sync %s failed: %v", cfg.FullName(), err)
-				} else {
-					log.Printf("shadow sync %s ok: refs=%d (hidden=%d) prs=%d clean=%d conflict=%d overlaps=%d train_clean=%d/%d",
-						cfg.FullName(), st.UpstreamRefCount, st.HiddenRefCount, st.OpenPRCount,
-						st.CleanPRCount, st.ConflictPRCount, st.OverlapPairCount, st.TrainCleanCount, st.TrainCleanCount+st.TrainBlockedCount)
-				}
-			}
+			runOnce()
 		}
 	}
 }

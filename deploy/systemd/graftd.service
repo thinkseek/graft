@@ -1,0 +1,18 @@
+[Unit]
+Description=Graft AI-Native Code Platform (all-in-one Shadow Daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/data01/graft/bin/graftd --role all-in-one --listen 127.0.0.1:8420 --data-dir /data01/graft/data --shadow-interval 2m --shadow-depth 200 --shadow-max-prs 40
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+Environment=TMPDIR=/data01/graft/tmp
+StandardOutput=append:/data01/graft/logs/graftd.log
+StandardError=append:/data01/graft/logs/graftd.log
+
+[Install]
+WantedBy=default.target
