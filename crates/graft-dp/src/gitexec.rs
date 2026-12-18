@@ -1380,11 +1380,57 @@ pub fn clean_stale_locks(git_dir: &str, max_age: std::time::Duration) -> Vec<Str
     removed
 }
 
+/// Drop any OID lines in `$GIT_DIR/shallow` that no longer exist in the local ODB.
+///
+/// `git gc` pruning closed PR refs can leave dangling shallow boundary OIDs that
+/// cause subsequent `git fetch --depth=...` calls to fail with
+/// `fatal: error in object: unshallow <oid>`.
+pub fn prune_dangling_shallow_entries(git_dir: &str) -> usize {
+    let shallow_path = Path::new(git_dir).join("shallow");
+    let Ok(raw) = fs::read_to_string(&shallow_path) else {
+        return 0;
+    };
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    for line in raw.lines() {
+        let oid = line.trim();
+        if oid.is_empty() {
+            continue;
+        }
+        let exists = run(
+            git_dir,
+            &[],
+            &["cat-file".into(), "-e".into(), format!("{oid}^{{commit}}")],
+        )
+        .is_ok_and(|o| o.code == 0);
+        if exists {
+            kept.push(oid.to_string());
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped == 0 {
+        return 0;
+    }
+    if kept.is_empty() {
+        let _ = fs::remove_file(&shallow_path);
+    } else {
+        let tmp = Path::new(git_dir).join(format!(".shallow.prune.{}", std::process::id()));
+        let mut body = kept.join("\n");
+        body.push('\n');
+        if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, &shallow_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    dropped
+}
+
 fn is_systemic_git_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     [
         "unable to create '",
         ".lock': file exists",
+        "error in object: unshallow",
         "could not resolve host",
         "authentication failed",
         "could not read from remote repository",
@@ -1650,6 +1696,33 @@ mod tests {
                 .unwrap()
                 .1
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_dangling_shallow_entries_removes_missing_oid_and_keeps_live_commit() {
+        let dir = mk_tmp("shallow-prune");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let tree = write_blob_tree(bare.to_str().unwrap());
+        let live = commit_tree(
+            bare.to_str().unwrap(),
+            &tree,
+            "",
+            "t",
+            "t@example.com",
+            "init",
+            &[],
+        )
+        .unwrap();
+        let missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let shallow = bare.join("shallow");
+        fs::write(&shallow, format!("{live}\n{missing}\n")).unwrap();
+
+        let dropped = prune_dangling_shallow_entries(bare.to_str().unwrap());
+        assert_eq!(dropped, 1);
+        assert_eq!(fs::read_to_string(&shallow).unwrap(), format!("{live}\n"));
+        assert_eq!(prune_dangling_shallow_entries(bare.to_str().unwrap()), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

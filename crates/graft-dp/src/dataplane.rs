@@ -716,6 +716,13 @@ impl DataPlaneClient for DataPlane {
                 req.owner, req.name, recovered_locks
             );
         }
+        let pruned_shallow = gitexec::prune_dangling_shallow_entries(&git_dir);
+        if pruned_shallow > 0 {
+            eprintln!(
+                "graft-dp: pruned {pruned_shallow} dangling shallow boundary OID(s) in {}/{}",
+                req.owner, req.name
+            );
+        }
 
         let remote_heads = gitexec::ls_remote_heads(&req.upstream_url).map_err(internal_err)?;
         let mut hidden_counts: BTreeMap<String, i64> = BTreeMap::new();
@@ -834,6 +841,13 @@ impl DataPlaneClient for DataPlane {
             eprintln!(
                 "graft-dp: cleaned stale lockfiles in {}/{}: {:?}",
                 req.owner, req.name, recovered_locks
+            );
+        }
+        let pruned_shallow = gitexec::prune_dangling_shallow_entries(&git_dir);
+        if pruned_shallow > 0 {
+            eprintln!(
+                "graft-dp: pruned {pruned_shallow} dangling shallow boundary OID(s) in {}/{}",
+                req.owner, req.name
             );
         }
         if !git_dir_path.join("HEAD").exists() {
