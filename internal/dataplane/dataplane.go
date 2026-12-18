@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -110,6 +112,49 @@ func (dp *DataPlane) GitDir(owner, name string) string {
 
 func (dp *DataPlane) hooksDir(owner, name string) string {
 	return filepath.Join(dp.repoDir(owner, name), "hooks")
+}
+
+func (dp *DataPlane) bundlesDir(owner, name string) string {
+	return filepath.Join(dp.repoDir(owner, name), "bundles")
+}
+
+func (dp *DataPlane) defaultBundleURI(owner, name string) string {
+	if _, err := os.Stat(filepath.Join(dp.bundlesDir(owner, name), "base.bundle")); err != nil {
+		return ""
+	}
+	dp.mu.RLock()
+	base := dp.baseURL
+	dp.mu.RUnlock()
+	if base == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s/%s/bundles/list", base, owner, name)
+}
+
+func (dp *DataPlane) refreshStaticBundle(ctx context.Context, owner, name, branch string) (int64, string, error) {
+	if branch == "" {
+		branch = "main"
+	}
+	bDir := dp.bundlesDir(owner, name)
+	bundlePath := filepath.Join(bDir, "base.bundle")
+	size, err := gitexec.CreateBundle(ctx, dp.GitDir(owner, name), branch, bundlePath)
+	if err != nil {
+		return 0, "", err
+	}
+	dp.mu.RLock()
+	base := dp.baseURL
+	dp.mu.RUnlock()
+	bundleURL := fmt.Sprintf("%s/%s/%s/bundles/base.bundle", base, owner, name)
+	listContent := fmt.Sprintf("[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n[bundle \"base\"]\n\turi = %s\n\tcreationToken = %d\n",
+		bundleURL, time.Now().UTC().Unix())
+	listTmp := filepath.Join(bDir, "list.tmp")
+	if err := os.WriteFile(listTmp, []byte(listContent), 0o644); err != nil {
+		return size, "", err
+	}
+	if err := os.Rename(listTmp, filepath.Join(bDir, "list")); err != nil {
+		return size, "", err
+	}
+	return size, dp.defaultBundleURI(owner, name), nil
 }
 
 func (dp *DataPlane) checkEpoch(owner, name string, epoch uint64) error {
@@ -285,19 +330,33 @@ func (dp *DataPlane) ShadowFetch(ctx context.Context, req wire.ShadowFetchReques
 	baseOID, _, _ := gitexec.ResolveRef(ctx, gitDir, nil, "refs/heads/"+req.DefaultBranch)
 
 	prHeads := map[int]string{}
+	activePRs := make(map[int]bool, len(req.PRNumbers))
+	var prWarnings []string
 	if len(req.PRNumbers) > 0 {
-		prFetch := []string{"fetch", "--no-tags"}
-		if req.ShallowDepth > 0 {
-			prFetch = append(prFetch, fmt.Sprintf("--depth=%d", req.ShallowDepth))
-		}
-		prFetch = append(prFetch, req.UpstreamURL)
 		for _, n := range req.PRNumbers {
-			prFetch = append(prFetch, fmt.Sprintf("+refs/pull/%d/head:refs/graft/upstream-pr/%d", n, n))
+			activePRs[n] = true
 		}
-		_, _, _, _ = gitexec.Run(ctx, gitDir, nil, prFetch...)
+		prWarnings = fetchPRRefsBisect(ctx, gitDir, req.UpstreamURL, req.ShallowDepth, req.PRNumbers)
 		for _, n := range req.PRNumbers {
 			if oid, ok, _ := gitexec.ResolveRef(ctx, gitDir, nil, fmt.Sprintf("refs/graft/upstream-pr/%d", n)); ok {
 				prHeads[n] = oid
+			}
+		}
+	}
+
+	// Prune stale refs/graft/upstream-pr/* belonging to PRs no longer open.
+	pruned := 0
+	if existingRefs, err := gitexec.ListRefs(ctx, gitDir); err == nil {
+		for _, r := range existingRefs {
+			rest, ok := strings.CutPrefix(r.Name, "refs/graft/upstream-pr/")
+			if !ok {
+				continue
+			}
+			num, convErr := strconv.Atoi(rest)
+			if convErr != nil || !activePRs[num] {
+				if delErr := gitexec.DeleteRef(ctx, gitDir, r.Name); delErr == nil {
+					pruned++
+				}
 			}
 		}
 	}
@@ -313,7 +372,66 @@ func (dp *DataPlane) ShadowFetch(ctx context.Context, req wire.ShadowFetchReques
 		HiddenPrefixCounts: hiddenCounts,
 		KeptRefs:           keptRefs,
 		PRHeads:            prHeads,
+		PrunedPRRefs:       pruned,
+		PRFetchWarnings:    prWarnings,
 		RepoDiskBytes:      gitexec.DirDiskBytes(gitDir),
+	}, nil
+}
+
+// Maintain runs non-blocking ODB geometric repack, reftable compaction, commit-graph refresh, and optional CAS artifact GC.
+func (dp *DataPlane) Maintain(ctx context.Context, req wire.MaintainRequest) (wire.MaintainResponse, error) {
+	start := time.Now()
+	gitDir := dp.GitDir(req.Owner, req.Name)
+	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+		return wire.MaintainResponse{}, fmt.Errorf("repo %s/%s not initialized: %w", req.Owner, req.Name, err)
+	}
+	before := gitexec.DirDiskBytes(gitDir)
+	packsBefore, packsAfter, cgOK, err := gitexec.MaintainODB(ctx, gitDir)
+	if err != nil {
+		return wire.MaintainResponse{}, err
+	}
+	after := gitexec.DirDiskBytes(gitDir)
+
+	var bundleBytes int64
+	var bundleURI string
+	if req.RefreshBundle {
+		if bSize, bURI, bErr := dp.refreshStaticBundle(ctx, req.Owner, req.Name, req.DefaultBranch); bErr == nil {
+			bundleBytes = bSize
+			bundleURI = bURI
+		}
+	}
+
+	swept, sweptBytes := 0, int64(0)
+	if req.ArtifactMaxAgeSeconds > 0 {
+		cutoff := time.Now().Add(-time.Duration(req.ArtifactMaxAgeSeconds) * time.Second)
+		artRoot := filepath.Join(dp.repoDir(req.Owner, req.Name), "artifacts")
+		_ = filepath.WalkDir(artRoot, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil || d.IsDir() || strings.HasSuffix(p, ".meta.json") {
+				return nil
+			}
+			info, sErr := d.Info()
+			if sErr != nil || !info.ModTime().Before(cutoff) {
+				return nil
+			}
+			if os.Remove(p) == nil {
+				swept++
+				sweptBytes += info.Size()
+				_ = os.Remove(p + ".meta.json")
+			}
+			return nil
+		})
+	}
+	return wire.MaintainResponse{
+		DiskBytesBefore:     before,
+		DiskBytesAfter:      after,
+		PacksBefore:         packsBefore,
+		PacksAfter:          packsAfter,
+		ArtifactsSwept:      swept,
+		ArtifactsBytesSwept: sweptBytes,
+		CommitGraphWritten:  cgOK,
+		BundleBytes:         bundleBytes,
+		BundleURI:           bundleURI,
+		DurationMS:          time.Since(start).Milliseconds(),
 	}, nil
 }
 
@@ -374,4 +492,30 @@ func matchedPrefix(ref string, prefixes []string) string {
 		}
 	}
 	return ""
+}
+
+// fetchPRRefsBisect fetches PR heads in a single batch, bisecting only on failure to isolate bad refs in O(k log N).
+func fetchPRRefsBisect(ctx context.Context, gitDir, upstreamURL string, depth int, nums []int) []string {
+	if len(nums) == 0 {
+		return nil
+	}
+	args := []string{"fetch", "--no-tags"}
+	if depth > 0 {
+		args = append(args, fmt.Sprintf("--depth=%d", depth))
+	}
+	args = append(args, upstreamURL)
+	for _, n := range nums {
+		args = append(args, fmt.Sprintf("+refs/pull/%d/head:refs/graft/upstream-pr/%d", n, n))
+	}
+	_, stderr, code, err := gitexec.Run(ctx, gitDir, nil, args...)
+	if err == nil && code == 0 {
+		return nil
+	}
+	if len(nums) == 1 {
+		return []string{fmt.Sprintf("PR #%d fetch failed: %s", nums[0], strings.TrimSpace(stderr))}
+	}
+	mid := len(nums) / 2
+	left := fetchPRRefsBisect(ctx, gitDir, upstreamURL, depth, nums[:mid])
+	right := fetchPRRefsBisect(ctx, gitDir, upstreamURL, depth, nums[mid:])
+	return append(left, right...)
 }

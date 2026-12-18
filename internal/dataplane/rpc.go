@@ -28,6 +28,7 @@ func (dp *DataPlane) registerRoutes() {
 	dp.mux.HandleFunc("POST /{owner}/{repo}/git-receive-pack", dp.handleGitRPC("git-receive-pack", false))
 	dp.mux.HandleFunc("GET /all/{owner}/{repo}/info/refs", dp.handleGitInfoRefs(true))
 	dp.mux.HandleFunc("POST /all/{owner}/{repo}/git-upload-pack", dp.handleGitRPC("git-upload-pack", true))
+	dp.mux.HandleFunc("GET /{owner}/{repo}/bundles/{file}", dp.handleStaticBundle)
 
 	// Local hook bridge invoked by git-receive-pack child processes.
 	dp.mux.HandleFunc("POST /internal/dp/hook-bridge", dp.handleHookBridge)
@@ -44,6 +45,7 @@ func (dp *DataPlane) registerRoutes() {
 	dp.mux.HandleFunc("POST /internal/dp/git/update-ref", dp.requireInternal(dp.rpcUpdateRef))
 	dp.mux.HandleFunc("POST /internal/dp/git/land", dp.requireInternal(dp.rpcLand))
 	dp.mux.HandleFunc("POST /internal/dp/shadow/fetch", dp.requireInternal(dp.rpcShadowFetch))
+	dp.mux.HandleFunc("POST /internal/dp/maintenance", dp.requireInternal(dp.rpcMaintain))
 	dp.mux.HandleFunc("PUT /internal/dp/artifacts/{owner}/{repo}", dp.requireInternal(dp.rpcPutArtifact))
 	dp.mux.HandleFunc("GET /internal/dp/artifacts/{owner}/{repo}/{digest}", dp.requireInternal(dp.rpcGetArtifact))
 }
@@ -214,6 +216,42 @@ func (dp *DataPlane) rpcShadowFetch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (dp *DataPlane) rpcMaintain(w http.ResponseWriter, r *http.Request) {
+	var req wire.MaintainRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := dp.Maintain(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (dp *DataPlane) handleStaticBundle(w http.ResponseWriter, r *http.Request) {
+	owner, repo, ok := splitRepoGit(r.PathValue("owner"), r.PathValue("repo"))
+	file := r.PathValue("file")
+	if !ok || (file != "list" && file != "base.bundle") {
+		http.NotFound(w, r)
+		return
+	}
+	actor := actorFromRequest(r)
+	auth, err := dp.authorize(r, owner, repo, "git-upload-pack", actor, "default")
+	if err != nil || !auth.Allowed {
+		http.NotFound(w, r)
+		return
+	}
+	p := dp.bundlesDir(owner, repo) + "/" + file
+	if file == "list" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "application/x-git-bundle")
+	}
+	http.ServeFile(w, r, p)
+}
+
 func (dp *DataPlane) rpcPutArtifact(w http.ResponseWriter, r *http.Request) {
 	owner, repo := r.PathValue("owner"), r.PathValue("repo")
 	data, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
@@ -354,6 +392,11 @@ func (c *RemoteClient) Land(ctx context.Context, req wire.LandRequest) (wire.Lan
 func (c *RemoteClient) ShadowFetch(ctx context.Context, req wire.ShadowFetchRequest) (wire.ShadowFetchResponse, error) {
 	var out wire.ShadowFetchResponse
 	return out, c.post(ctx, "/internal/dp/shadow/fetch", req, &out)
+}
+
+func (c *RemoteClient) Maintain(ctx context.Context, req wire.MaintainRequest) (wire.MaintainResponse, error) {
+	var out wire.MaintainResponse
+	return out, c.post(ctx, "/internal/dp/maintenance", req, &out)
 }
 
 func (c *RemoteClient) PutArtifact(ctx context.Context, owner, name, filename, contentType string, changeNum int, data []byte) (model.ArtifactMeta, error) {

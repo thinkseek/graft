@@ -462,9 +462,13 @@ func (dp *DataPlane) handleGitInfoRefs(forceAll bool) http.HandlerFunc {
 			return
 		}
 		hide := append([]string{"refs/graft/"}, auth.HideRefPrefixes...)
+		bundleURI := auth.BundleURI
+		if bundleURI == "" {
+			bundleURI = dp.defaultBundleURI(owner, repo)
+		}
 		ServeSmartGitInfoRefs(w, r, dp.GitDir(owner, repo), SmartGitOptions{
 			HideRefPrefixes: hide,
-			BundleURI:       auth.BundleURI,
+			BundleURI:       bundleURI,
 			ShowAll:         view == "all",
 			ExtraEnv:        dp.dpHookEnv(owner, repo, actor),
 		})
@@ -493,9 +497,13 @@ func (dp *DataPlane) handleGitRPC(service string, forceAll bool) http.HandlerFun
 			return
 		}
 		hide := append([]string{"refs/graft/"}, auth.HideRefPrefixes...)
+		bundleURI := auth.BundleURI
+		if bundleURI == "" {
+			bundleURI = dp.defaultBundleURI(owner, repo)
+		}
 		ServeSmartGitRPC(w, r, dp.GitDir(owner, repo), service, SmartGitOptions{
 			HideRefPrefixes: hide,
-			BundleURI:       auth.BundleURI,
+			BundleURI:       bundleURI,
 			ShowAll:         view == "all",
 			ExtraEnv:        dp.dpHookEnv(owner, repo, actor),
 		})

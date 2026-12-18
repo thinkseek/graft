@@ -123,6 +123,11 @@ func UpdateRef(ctx context.Context, gitDir, ref, newOID, oldOID string) error {
 	return err
 }
 
+func DeleteRef(ctx context.Context, gitDir, ref string) error {
+	_, err := MustRun(ctx, gitDir, nil, "update-ref", "-d", ref)
+	return err
+}
+
 func ListRefs(ctx context.Context, gitDir string) ([]wire.Ref, error) {
 	out, err := MustRun(ctx, gitDir, nil, "for-each-ref", "--format=%(objectname) %(refname)")
 	if err != nil {
@@ -377,8 +382,70 @@ func CommitMessagesInRange(ctx context.Context, gitDir string, extraEnv []string
 }
 
 // WriteCommitGraph accelerates merge-base and diff-tree queries on large monorepos (git/git odb.h).
-func WriteCommitGraph(ctx context.Context, gitDir string) {
-	_, _, _, _ = Run(ctx, gitDir, nil, "commit-graph", "write", "--reachable", "--changed-paths")
+func WriteCommitGraph(ctx context.Context, gitDir string) bool {
+	_, _, code, err := Run(ctx, gitDir, nil, "commit-graph", "write", "--reachable", "--changed-paths")
+	return err == nil && code == 0
+}
+
+func CountPackFiles(gitDir string) int {
+	entries, err := os.ReadDir(filepath.Join(gitDir, "objects", "pack"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".pack") {
+			n++
+		}
+	}
+	return n
+}
+
+// MaintainODB compacts loose packs via geometric repack + MIDX, compacts refs/reftable, and refreshes commit-graph.
+func MaintainODB(ctx context.Context, gitDir string) (packsBefore, packsAfter int, commitGraphOK bool, err error) {
+	packsBefore = CountPackFiles(gitDir)
+	_, shallowErr := os.Stat(filepath.Join(gitDir, "shallow"))
+	isShallow := shallowErr == nil
+
+	repackArgs := []string{"repack", "--geometric=2", "-d", "--write-midx"}
+	if !isShallow {
+		repackArgs = append(repackArgs, "--write-bitmap-index")
+	}
+	if _, rErr := MustRun(ctx, gitDir, nil, repackArgs...); rErr != nil {
+		// Fallback to non-MIDX repack if an older git or single-pack shallow repo rejects --write-midx.
+		if _, fbErr := MustRun(ctx, gitDir, nil, "repack", "-a", "-d"); fbErr != nil {
+			return packsBefore, CountPackFiles(gitDir), false, rErr
+		}
+	}
+	_, _, _, _ = Run(ctx, gitDir, nil, "pack-refs", "--auto")
+	commitGraphOK = WriteCommitGraph(ctx, gitDir)
+	packsAfter = CountPackFiles(gitDir)
+	return packsBefore, packsAfter, commitGraphOK, nil
+}
+
+// CreateBundle writes a self-contained static Git bundle for defaultBranch atomically to outPath (#11).
+func CreateBundle(ctx context.Context, gitDir, branch, outPath string) (int64, error) {
+	if branch == "" {
+		branch = "main"
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return 0, err
+	}
+	tmpPath := outPath + ".tmp"
+	_ = os.Remove(tmpPath)
+	if _, err := MustRun(ctx, gitDir, nil, "bundle", "create", tmpPath, "refs/heads/"+branch); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		return 0, err
+	}
+	return fi.Size(), nil
 }
 
 func DirDiskBytes(root string) int64 {

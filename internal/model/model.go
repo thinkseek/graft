@@ -347,7 +347,55 @@ type ShadowStatus struct {
 	HotspotContention  int            `json:"hotspot_contention"`
 	TrainCleanCount    int            `json:"train_clean_count"`
 	TrainBlockedCount  int            `json:"train_blocked_count"`
+	PrunedPRRefs       int            `json:"pruned_pr_refs,omitempty"`
+	ETagHit            bool           `json:"etag_hit,omitempty"`
+	SyncDurationMS     int64          `json:"sync_duration_ms,omitempty"`
+	Warnings           []string       `json:"warnings,omitempty"`
 	DriftAlerts        []string       `json:"drift_alerts,omitempty"`
+}
+
+// ShadowSnapshot records one compact point-in-time observation for Phase 0 telemetry & drift hit-rate tracking (#37).
+type ShadowSnapshot struct {
+	SyncedAt          time.Time `json:"synced_at"`
+	BaseOID           string    `json:"base_oid"`
+	RepoDiskBytes     int64     `json:"repo_disk_bytes"`
+	HiddenRefCount    int       `json:"hidden_ref_count"`
+	OpenPRCount       int       `json:"open_pr_count"`
+	ConflictPRCount   int       `json:"conflict_pr_count"`
+	OverlapPairCount  int       `json:"overlap_pair_count"`
+	HotspotContention int       `json:"hotspot_contention"`
+	TrainCleanCount   int       `json:"train_clean_count"`
+	TrainBlockedCount int       `json:"train_blocked_count"`
+	ETagHit           bool      `json:"etag_hit,omitempty"`
+	PrunedPRRefs      int       `json:"pruned_pr_refs,omitempty"`
+	SyncDurationMS    int64     `json:"sync_duration_ms,omitempty"`
+	AlertedPRs        []int     `json:"alerted_prs,omitempty"`
+}
+
+// DriftHitRecord tracks observed follow-ups on PRs that Graft previously flagged with conflict/hotspot alerts (#37).
+type DriftHitRecord struct {
+	ObservedAt     time.Time `json:"observed_at"`
+	PRNumber       int       `json:"pr_number"`
+	BaseOID        string    `json:"base_oid"`
+	PreviousAlerts []string  `json:"previous_alerts"`
+	Outcome        string    `json:"outcome"` // closed_or_merged_after_alert | conflict_resolved
+}
+
+// ShadowReport summarizes rolling Phase 0 telemetry & drift-prediction evidence for a shadowed repository (#37).
+type ShadowReport struct {
+	Repo               string           `json:"repo"`
+	SamplesCount       int              `json:"samples_count"`
+	WindowStart        time.Time        `json:"window_start,omitempty"`
+	WindowEnd          time.Time        `json:"window_end,omitempty"`
+	AvgSyncDurationMS  int64            `json:"avg_sync_duration_ms"`
+	ETagHitCount       int              `json:"etag_hit_count"`
+	ETagHitRate        float64          `json:"etag_hit_rate"`
+	LatestDiskBytes    int64            `json:"latest_disk_bytes"`
+	HiddenRefCount     int              `json:"hidden_ref_count"`
+	TotalAlertedPRs    int              `json:"total_alerted_prs"`
+	ConfirmedFollowups int              `json:"confirmed_followups"`
+	RecentSnapshots    []ShadowSnapshot `json:"recent_snapshots,omitempty"`
+	DriftLedger        []DriftHitRecord `json:"drift_ledger,omitempty"`
 }
 
 type ArtifactMeta struct {

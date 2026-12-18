@@ -1,6 +1,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,23 +23,33 @@ import (
 const zeroOID = "0000000000000000000000000000000000000000"
 
 type ShadowSyncOptions struct {
-	ShallowDepth  int  `json:"shallow_depth"`
-	MaxPRs        int  `json:"max_prs"`
-	FetchAllKept  bool `json:"fetch_all_kept"`
-	SkipGitHubAPI bool `json:"skip_github_api"`
+	ShallowDepth  int    `json:"shallow_depth"`
+	MaxPRs        int    `json:"max_prs"`
+	FetchAllKept  bool   `json:"fetch_all_kept"`
+	SkipGitHubAPI bool   `json:"skip_github_api"`
+	GitHubRepo    string `json:"github_repo,omitempty"` // Optional owner/repo override for GitHub PR API lookup.
+}
+
+type cachedGitHubPRs struct {
+	etag  string
+	limit int
+	prs   []githubPR
 }
 
 // ControlPlane owns coordination truth (Repos, RefEpochs, Changes, Leases, Attestations, Radar, Train,
 // Shadow orchestration, and Events). It NEVER imports gitexec or touches .git directories directly.
 type ControlPlane struct {
-	Store         *store.Store
-	DP            wire.DataPlaneClient
-	InternalToken string
-	HTTPClient    *http.Client
-	GitHandler    http.Handler // Optional in-process mount for all-in-one mode only.
-	mux           *http.ServeMux
-	shadowMu      sync.Mutex
-	shadowLocks   map[string]*sync.Mutex
+	Store            *store.Store
+	DP               wire.DataPlaneClient
+	InternalToken    string
+	HTTPClient       *http.Client
+	GitHandler       http.Handler // Optional in-process mount for all-in-one mode only.
+	GitHubAPIBaseURL string       // Optional override (default https://api.github.com).
+	mux              *http.ServeMux
+	shadowMu         sync.Mutex
+	shadowLocks      map[string]*sync.Mutex
+	prCacheMu        sync.Mutex
+	prCache          map[string]cachedGitHubPRs
 }
 
 var _ wire.ControlPlaneClient = (*ControlPlane)(nil)
@@ -52,6 +63,7 @@ func New(st *store.Store, dp wire.DataPlaneClient, internalToken string, gitHand
 		GitHandler:    gitHandler,
 		mux:           http.NewServeMux(),
 		shadowLocks:   make(map[string]*sync.Mutex),
+		prCache:       make(map[string]cachedGitHubPRs),
 	}
 	cp.registerRoutes()
 	return cp
@@ -735,6 +747,7 @@ type githubPR struct {
 
 // ShadowSync coordinates GitHub PR metadata lookup (CP) + filtered Git object fetch (DP) + Radar & Train evaluation.
 func (cp *ControlPlane) ShadowSync(ctx context.Context, owner, name string, opts ShadowSyncOptions) (model.ShadowStatus, error) {
+	syncStart := time.Now()
 	mu := cp.repoShadowLock(owner, name)
 	mu.Lock()
 	defer mu.Unlock()
@@ -751,10 +764,16 @@ func (cp *ControlPlane) ShadowSync(ctx context.Context, owner, name string, opts
 	}
 
 	ghOwner, ghRepo, isGitHub := parseGitHubRepo(cfg.UpstreamURL)
+	if !isGitHub && opts.GitHubRepo != "" {
+		if o, r, ok := strings.Cut(opts.GitHubRepo, "/"); ok && o != "" && r != "" {
+			ghOwner, ghRepo, isGitHub = o, r, true
+		}
+	}
 	var prs []githubPR
 	var prNums []int
+	etagHit := false
 	if isGitHub && !opts.SkipGitHubAPI {
-		prs, err = cp.fetchGitHubOpenPRs(ctx, ghOwner, ghRepo, opts.MaxPRs)
+		prs, etagHit, err = cp.fetchGitHubOpenPRs(ctx, ghOwner, ghRepo, opts.MaxPRs)
 		if err != nil {
 			return cp.recordShadowErr(owner, name, cfg, fmt.Errorf("fetch github PRs: %w", err))
 		}
@@ -832,6 +851,11 @@ func (cp *ControlPlane) ShadowSync(ctx context.Context, owner, name string, opts
 
 	cleanCount, conflictCount := 0, 0
 	var alerts []string
+	alertedMap := map[int][]string{}
+	addAlert := func(pr int, msg string) {
+		alerts = append(alerts, msg)
+		alertedMap[pr] = append(alertedMap[pr], msg)
+	}
 	for _, c := range openChanges {
 		switch c.Mergeability.Kind {
 		case model.MergeClean:
@@ -842,33 +866,85 @@ func (cp *ControlPlane) ShadowSync(ctx context.Context, owner, name string, opts
 			if c.Mergeability.MechanicalOnly {
 				tag = "mechanical"
 			}
-			alerts = append(alerts, fmt.Sprintf("PR #%d conflicts with %s (%s): %s",
+			addAlert(c.Number, fmt.Sprintf("PR #%d conflicts with %s (%s): %s",
 				c.Number, cfg.DefaultBranch, tag, strings.Join(c.Mergeability.ConflictPaths, ", ")))
 		}
 	}
 	for _, p := range radar.PairOverlaps {
 		if p.MergeConflict {
-			alerts = append(alerts, fmt.Sprintf("PR #%d <-> PR #%d pairwise conflict: %s",
-				p.ChangeA, p.ChangeB, strings.Join(p.ConflictPaths, ", ")))
+			msg := fmt.Sprintf("PR #%d <-> PR #%d pairwise conflict: %s",
+				p.ChangeA, p.ChangeB, strings.Join(p.ConflictPaths, ", "))
+			alerts = append(alerts, msg)
+			alertedMap[p.ChangeA] = append(alertedMap[p.ChangeA], msg)
+			alertedMap[p.ChangeB] = append(alertedMap[p.ChangeB], msg)
 		}
 	}
 	for _, hc := range radar.HotspotContention {
-		alerts = append(alerts, fmt.Sprintf("Hotspot contention on %s across PRs %v", hc.Hotspot, hc.Changes))
+		msg := fmt.Sprintf("Hotspot contention on %s across PRs %v", hc.Hotspot, hc.Changes)
+		alerts = append(alerts, msg)
+		for _, pr := range hc.Changes {
+			alertedMap[pr] = append(alertedMap[pr], msg)
+		}
 	}
 	sort.Strings(alerts)
+	alertedPRs := make([]int, 0, len(alertedMap))
+	for pr := range alertedMap {
+		alertedPRs = append(alertedPRs, pr)
+	}
+	sort.Ints(alertedPRs)
 
+	now := time.Now().UTC()
+	durMS := time.Since(syncStart).Milliseconds()
 	status := model.ShadowStatus{
 		Repo: cfg.FullName(), UpstreamURL: cfg.UpstreamURL, Mode: cfg.Mode,
-		LastSyncAt: time.Now().UTC(), BaseBranch: cfg.DefaultBranch, BaseOID: fetched.BaseOID,
+		LastSyncAt: now, BaseBranch: cfg.DefaultBranch, BaseOID: fetched.BaseOID,
 		UpstreamRefCount: fetched.UpstreamRefCount, KeptRefCount: fetched.KeptRefCount,
 		HiddenRefCount: fetched.HiddenRefCount, HiddenPrefixCounts: fetched.HiddenPrefixCounts,
 		RepoDiskBytes: fetched.RepoDiskBytes, OpenPRCount: len(openChanges),
 		CleanPRCount: cleanCount, ConflictPRCount: conflictCount,
 		OverlapPairCount: len(radar.PairOverlaps), HotspotContention: len(radar.HotspotContention),
-		TrainCleanCount: train.CleanCount, TrainBlockedCount: train.BlockedCount, DriftAlerts: alerts,
+		TrainCleanCount: train.CleanCount, TrainBlockedCount: train.BlockedCount,
+		PrunedPRRefs: fetched.PrunedPRRefs, ETagHit: etagHit, SyncDurationMS: durMS,
+		Warnings: fetched.PRFetchWarnings, DriftAlerts: alerts,
+	}
+	if len(fetched.PRFetchWarnings) > 0 {
+		status.LastError = strings.Join(fetched.PRFetchWarnings, "; ")
 	}
 	_ = cp.Store.SetShadowStatus(owner, name, status)
+	_ = cp.Store.AppendShadowSample(owner, name, model.ShadowSnapshot{
+		SyncedAt:          now,
+		BaseOID:           fetched.BaseOID,
+		RepoDiskBytes:     fetched.RepoDiskBytes,
+		HiddenRefCount:    fetched.HiddenRefCount,
+		OpenPRCount:       len(openChanges),
+		ConflictPRCount:   conflictCount,
+		OverlapPairCount:  len(radar.PairOverlaps),
+		HotspotContention: len(radar.HotspotContention),
+		TrainCleanCount:   train.CleanCount,
+		TrainBlockedCount: train.BlockedCount,
+		ETagHit:           etagHit,
+		PrunedPRRefs:      fetched.PrunedPRRefs,
+		SyncDurationMS:    durMS,
+		AlertedPRs:        alertedPRs,
+	}, alertedMap)
 	return status, nil
+}
+
+func (cp *ControlPlane) MaintainRepo(ctx context.Context, owner, name string, artifactMaxAgeSec int64, refreshBundle bool) (wire.MaintainResponse, error) {
+	cfg, err := cp.Store.GetRepo(owner, name)
+	if err != nil {
+		return wire.MaintainResponse{}, err
+	}
+	mu := cp.repoShadowLock(owner, name)
+	mu.Lock()
+	defer mu.Unlock()
+	return cp.DP.Maintain(ctx, wire.MaintainRequest{
+		Owner:                 owner,
+		Name:                  name,
+		DefaultBranch:         cfg.DefaultBranch,
+		ArtifactMaxAgeSeconds: artifactMaxAgeSec,
+		RefreshBundle:         refreshBundle,
+	})
 }
 
 func (cp *ControlPlane) recordShadowErr(owner, name string, cfg model.RepoConfig, err error) (model.ShadowStatus, error) {
@@ -881,41 +957,191 @@ func (cp *ControlPlane) recordShadowErr(owner, name string, cfg model.RepoConfig
 	return prev, err
 }
 
-func (cp *ControlPlane) fetchGitHubOpenPRs(ctx context.Context, owner, repo string, limit int) ([]githubPR, error) {
-	if limit > 100 {
-		limit = 100
+func (cp *ControlPlane) fetchGitHubOpenPRs(ctx context.Context, owner, repo string, limit int) ([]githubPR, bool, error) {
+	if limit <= 0 {
+		limit = 25
 	}
-	endpoint := fmt.Sprintf("repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d", owner, repo, limit)
-	if _, err := exec.LookPath("gh"); err == nil {
-		if out, err := exec.CommandContext(ctx, "gh", "api", endpoint).Output(); err == nil {
-			var prs []githubPR
-			if json.Unmarshal(out, &prs) == nil {
-				return prs, nil
-			}
+	cacheKey := owner + "/" + repo
+	cp.prCacheMu.Lock()
+	cached, hasCached := cp.prCache[cacheKey]
+	cp.prCacheMu.Unlock()
+
+	perPage := limit
+	if perPage > 100 {
+		perPage = 100
+	}
+	baseURL := strings.TrimRight(cp.GitHubAPIBaseURL, "/")
+	useGH := baseURL == ""
+	if useGH {
+		if _, err := exec.LookPath("gh"); err != nil {
+			useGH = false
+			baseURL = "https://api.github.com"
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/"+endpoint, nil)
+
+	nextPath := fmt.Sprintf("repos/%s/%s/pulls?state=open&sort=updated&direction=desc&per_page=%d", owner, repo, perPage)
+	var all []githubPR
+	var page1ETag string
+
+	for page := 1; nextPath != "" && len(all) < limit; page++ {
+		ifNoneMatch := ""
+		if page == 1 && hasCached && cached.etag != "" && cached.limit == limit {
+			ifNoneMatch = cached.etag
+		}
+		var (
+			status int
+			etag   string
+			link   string
+			body   []byte
+			err    error
+		)
+		if useGH {
+			status, etag, link, body, err = fetchGitHubPageViaGH(ctx, nextPath, ifNoneMatch)
+		} else {
+			reqURL := nextPath
+			if !strings.HasPrefix(reqURL, "http://") && !strings.HasPrefix(reqURL, "https://") {
+				reqURL = baseURL + "/" + strings.TrimPrefix(reqURL, "/")
+			}
+			status, etag, link, body, err = cp.fetchGitHubPageViaHTTP(ctx, reqURL, ifNoneMatch)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if status == http.StatusNotModified && page == 1 && hasCached {
+			out := make([]githubPR, len(cached.prs))
+			copy(out, cached.prs)
+			return out, true, nil
+		}
+		if status != http.StatusOK {
+			return nil, false, fmt.Errorf("github api HTTP %d: %s", status, strings.TrimSpace(string(body)))
+		}
+		if page == 1 && etag != "" {
+			page1ETag = etag
+		}
+		var pagePRs []githubPR
+		if err := json.Unmarshal(body, &pagePRs); err != nil {
+			return nil, false, fmt.Errorf("decode github pulls page %d: %w", page, err)
+		}
+		all = append(all, pagePRs...)
+		if len(pagePRs) < perPage || len(all) >= limit {
+			break
+		}
+		nextPath = parseNextLink(link)
+	}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	if page1ETag != "" {
+		cp.prCacheMu.Lock()
+		cp.prCache[cacheKey] = cachedGitHubPRs{etag: page1ETag, limit: limit, prs: append([]githubPR(nil), all...)}
+		cp.prCacheMu.Unlock()
+	}
+	return all, false, nil
+}
+
+func (cp *ControlPlane) fetchGitHubPageViaHTTP(ctx context.Context, reqURL, ifNoneMatch string) (int, string, string, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, err
+		return 0, "", "", nil, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
 	if tok := firstNonEmpty(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN")); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := cp.HTTPClient.Do(req)
 	if err != nil {
-		return nil, err
+		return 0, "", "", nil, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return 0, "", "", nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github api HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	return resp.StatusCode, resp.Header.Get("ETag"), resp.Header.Get("Link"), body, nil
+}
+
+func fetchGitHubPageViaGH(ctx context.Context, endpoint, ifNoneMatch string) (int, string, string, []byte, error) {
+	args := []string{"api", "-i"}
+	if ifNoneMatch != "" {
+		args = append(args, "-H", "If-None-Match: "+ifNoneMatch)
 	}
-	var prs []githubPR
-	return prs, json.Unmarshal(body, &prs)
+	args = append(args, endpoint)
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	out, err := cmd.CombinedOutput()
+	status, etag, link, body, ok := parseRawHTTPResponse(out)
+	if ok && (status == http.StatusOK || status == http.StatusNotModified) {
+		return status, etag, link, body, nil
+	}
+	if ok && status >= 400 {
+		return status, etag, link, body, nil
+	}
+	if err != nil {
+		return 0, "", "", nil, fmt.Errorf("gh api %s: %w (%s)", endpoint, err, strings.TrimSpace(string(out)))
+	}
+	return 0, "", "", nil, fmt.Errorf("gh api %s: unparseable HTTP response", endpoint)
+}
+
+func parseRawHTTPResponse(raw []byte) (status int, etag, link string, body []byte, ok bool) {
+	// Skip any leading gh hint lines before the HTTP status line.
+	idx := bytes.Index(raw, []byte("HTTP/"))
+	if idx < 0 {
+		return 0, "", "", nil, false
+	}
+	raw = raw[idx:]
+	sep := []byte("\r\n\r\n")
+	split := bytes.Index(raw, sep)
+	if split < 0 {
+		sep = []byte("\n\n")
+		split = bytes.Index(raw, sep)
+	}
+	hdrRaw := raw
+	if split >= 0 {
+		hdrRaw = raw[:split]
+		body = raw[split+len(sep):]
+	}
+	lines := strings.Split(strings.ReplaceAll(string(hdrRaw), "\r\n", "\n"), "\n")
+	if len(lines) == 0 {
+		return 0, "", "", nil, false
+	}
+	fields := strings.Fields(lines[0])
+	if len(fields) < 2 {
+		return 0, "", "", nil, false
+	}
+	var err error
+	if _, err = fmt.Sscanf(fields[1], "%d", &status); err != nil {
+		return 0, "", "", nil, false
+	}
+	for _, line := range lines[1:] {
+		k, v, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "etag":
+			etag = strings.TrimSpace(v)
+		case "link":
+			link = strings.TrimSpace(v)
+		}
+	}
+	return status, etag, link, body, true
+}
+
+func parseNextLink(linkHeader string) string {
+	for _, part := range strings.Split(linkHeader, ",") {
+		part = strings.TrimSpace(part)
+		if !strings.Contains(part, `rel="next"`) {
+			continue
+		}
+		if start := strings.IndexByte(part, '<'); start >= 0 {
+			if end := strings.IndexByte(part[start+1:], '>'); end >= 0 {
+				return part[start+1 : start+1+end]
+			}
+		}
+	}
+	return ""
 }
 
 func (cp *ControlPlane) activeChanges(owner, name string) ([]model.Change, error) {
