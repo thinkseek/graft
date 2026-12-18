@@ -524,6 +524,23 @@ impl Store {
             .collect())
     }
 
+    /// Fetch a lease by id regardless of expiry. The caller (hook enforcement)
+    /// distinguishes missing / expired / holder-mismatch itself so each reject
+    /// carries a precise reason.
+    pub fn get_lease(&self, owner: &str, name: &str, lease_id: &str) -> CpResult<Lease> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        st.leases
+            .iter()
+            .find(|l| l.id == lease_id)
+            .cloned()
+            .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))
+    }
+
     /// Release a lease by id.
     pub fn release_lease(&self, owner: &str, name: &str, lease_id: &str) -> CpResult<()> {
         let key = repo_key(owner, name);
@@ -1086,7 +1103,7 @@ fn scopes_overlap(k1: LeaseScopeKind, v1: &str, k2: LeaseScopeKind, v2: &str) ->
     v1.starts_with(v2) || v2.starts_with(v1)
 }
 
-fn same_holder(a: &Principal, b: &Principal) -> bool {
+pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {
     if a.login != b.login {
         return false;
     }

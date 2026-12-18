@@ -587,7 +587,8 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 )
                 .with_auth_mode(cfg.auth_mode)
                 .with_tokens(tokens)
-                .with_node_registry(nodes),
+                .with_node_registry(nodes)
+                .with_dp_http_base(cfg.dp_url.clone()),
             );
             let srv = serve(Arc::clone(&cp), &cfg.listen, None)?;
             let _shadow = start_loops_if_enabled(&cfg, &cp);

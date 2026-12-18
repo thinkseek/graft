@@ -18,6 +18,133 @@ pub const INTERNAL_TOKEN_HEADER: &str = "X-Graft-Internal-Token";
 pub const IDEMPOTENCY_KEY_HEADER: &str = "X-Graft-Idempotency-Key";
 
 // ---------------------------------------------------------------------------
+// Canonical closed Push Option ADT (#13, ADR-015 Link 1)
+// ---------------------------------------------------------------------------
+
+/// The single canonical vocabulary of Graft `git push -o <key>=<value>`
+/// options shared at compile time by `graft-git` (the drop-in wrapper) and
+/// `graft-cp` (the enforcing Control Plane).
+///
+/// Before Link 1 the wrapper emitted a legacy `graft.lease=` key while the
+/// Control Plane read `lease`/`claim`/`strict-lease` from a free-form map, so
+/// the lease fence could silently never fire. This closed ADT is the one
+/// source of truth for the wire spelling; both sides must parse/emit through
+/// [`PushOption::parse_wire`] / [`PushOption::to_wire`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushOption {
+    /// `lease=<id>` — fencing lease id acquired through the CP API.
+    Lease(String),
+    /// `claim=<paths-or-issue>` — issue/path claim carried with the push.
+    Claim(String),
+    /// `agent=<id>` — originating agent identity label.
+    Agent(String),
+    /// `session=<id>` — originating agent session id.
+    Session(String),
+    /// `change-id=<id>` — explicit Change-Id for `refs/for/` pushes.
+    ChangeId(String),
+    /// `title=<text>` — change title override.
+    Title(String),
+    /// `strict-lease=true|false` — hard-reject lease contention instead of warn.
+    StrictLease(bool),
+}
+
+impl PushOption {
+    /// Canonical wire key for this option (without the `=` value).
+    #[must_use]
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Lease(_) => "lease",
+            Self::Claim(_) => "claim",
+            Self::Agent(_) => "agent",
+            Self::Session(_) => "session",
+            Self::ChangeId(_) => "change-id",
+            Self::Title(_) => "title",
+            Self::StrictLease(_) => "strict-lease",
+        }
+    }
+
+    /// Render the exact `-o` value, e.g. `lease=lease-123` or
+    /// `strict-lease=true`.
+    #[must_use]
+    pub fn to_wire(&self) -> String {
+        match self {
+            Self::StrictLease(value) => format!("{}={value}", self.key()),
+            Self::Lease(value)
+            | Self::Claim(value)
+            | Self::Agent(value)
+            | Self::Session(value)
+            | Self::ChangeId(value)
+            | Self::Title(value) => format!("{}={value}", self.key()),
+        }
+    }
+
+    /// Parse one raw `git push -o` token into the closed ADT. Returns `None`
+    /// for unknown keys or a malformed `strict-lease` boolean. A bare
+    /// `strict-lease` token (no `=`) means `true`, mirroring Git's boolean
+    /// push-option convention.
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let (key, value) = match raw.split_once('=') {
+            Some((key, value)) => (key.trim(), value.trim()),
+            None => (raw, ""),
+        };
+        match key {
+            "lease" => Some(Self::Lease(value.to_string())),
+            "claim" => Some(Self::Claim(value.to_string())),
+            "agent" => Some(Self::Agent(value.to_string())),
+            "session" => Some(Self::Session(value.to_string())),
+            "change-id" => Some(Self::ChangeId(value.to_string())),
+            "title" => Some(Self::Title(value.to_string())),
+            "strict-lease" => {
+                let flag = if value.is_empty() {
+                    true
+                } else {
+                    parse_strict_bool(value)?
+                };
+                Some(Self::StrictLease(flag))
+            }
+            _ => None,
+        }
+    }
+
+    /// True when this option is the lease fence carrying a non-empty id.
+    #[must_use]
+    pub fn is_lease(&self) -> bool {
+        matches!(self, Self::Lease(id) if !id.is_empty())
+    }
+}
+
+fn parse_strict_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Extract the first non-empty canonical `lease=<id>` from raw push options.
+#[must_use]
+pub fn lease_id_from_push_options(raw_options: &[String]) -> Option<String> {
+    raw_options.iter().find_map(|raw| {
+        PushOption::parse_wire(raw).and_then(|opt| match opt {
+            PushOption::Lease(id) if !id.is_empty() => Some(id),
+            _ => None,
+        })
+    })
+}
+
+/// True when any raw push option is canonical `strict-lease` enabled.
+#[must_use]
+pub fn strict_lease_enabled(raw_options: &[String]) -> bool {
+    raw_options.iter().any(|raw| {
+        matches!(
+            PushOption::parse_wire(raw),
+            Some(PushOption::StrictLease(true))
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
 // base64 adapter for Go `[]byte` JSON semantics
 // ---------------------------------------------------------------------------
 
@@ -711,5 +838,61 @@ mod tests {
     #[test]
     fn internal_token_header_constant() {
         assert_eq!(INTERNAL_TOKEN_HEADER, "X-Graft-Internal-Token");
+    }
+
+    #[test]
+    fn push_option_keys_are_canonical_and_closed() {
+        assert_eq!(PushOption::Lease("l".into()).key(), "lease");
+        assert_eq!(PushOption::Claim("c".into()).key(), "claim");
+        assert_eq!(PushOption::Agent("a".into()).key(), "agent");
+        assert_eq!(PushOption::Session("s".into()).key(), "session");
+        assert_eq!(PushOption::ChangeId("c".into()).key(), "change-id");
+        assert_eq!(PushOption::Title("t".into()).key(), "title");
+        assert_eq!(PushOption::StrictLease(true).key(), "strict-lease");
+    }
+
+    #[test]
+    fn push_option_wire_roundtrips() {
+        for opt in [
+            PushOption::Lease("lease-1".into()),
+            PushOption::Claim("src/foo".into()),
+            PushOption::Agent("agent-a".into()),
+            PushOption::Session("sess-9".into()),
+            PushOption::ChangeId("I0123456789".into()),
+            PushOption::Title("fix: thing".into()),
+            PushOption::StrictLease(true),
+            PushOption::StrictLease(false),
+        ] {
+            let wire = opt.to_wire();
+            let back = PushOption::parse_wire(&wire).expect("known canonical option parses");
+            assert_eq!(opt, back, "roundtrip failed for {wire}");
+        }
+        assert_eq!(
+            PushOption::parse_wire("strict-lease"),
+            Some(PushOption::StrictLease(true))
+        );
+        assert_eq!(
+            PushOption::parse_wire("strict-lease=false"),
+            Some(PushOption::StrictLease(false))
+        );
+        // Legacy / unknown keys are outside the closed ADT.
+        assert_eq!(PushOption::parse_wire("graft.lease=lease-1"), None);
+        assert_eq!(PushOption::parse_wire("approval=tok"), None);
+        assert_eq!(PushOption::parse_wire("strict-lease=maybe"), None);
+    }
+
+    #[test]
+    fn lease_id_extracted_from_mixed_push_options() {
+        let raw = vec![
+            "agent=agent-a".to_string(),
+            "lease=lease-42".to_string(),
+            "strict-lease=true".to_string(),
+        ];
+        assert_eq!(
+            lease_id_from_push_options(&raw),
+            Some("lease-42".to_string())
+        );
+        assert_eq!(lease_id_from_push_options(&[]), None);
+        assert_eq!(lease_id_from_push_options(&["lease=".to_string()]), None);
     }
 }

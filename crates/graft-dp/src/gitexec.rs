@@ -195,6 +195,9 @@ pub fn init_bare(
     let mut configs: Vec<(String, String)> = vec![
         ("http.receivepack".into(), "true".into()),
         ("http.uploadpack".into(), "true".into()),
+        // #9: serve `git archive --remote=http://...` out of the box. The
+        // smart layer additionally gates on this key via service_enabled.
+        ("http.uploadarchive".into(), "true".into()),
         ("uploadpack.allowFilter".into(), "true".into()),
         ("uploadpack.allowAnySHA1InWant".into(), "true".into()),
         ("uploadpack.allowTipSHA1InWant".into(), "true".into()),
