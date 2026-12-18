@@ -105,9 +105,9 @@ func cmdShadow(args []string) {
 			})
 		}
 		out := doJSON(http.MethodPost, fmt.Sprintf("%s/api/v1/repos/%s/%s/shadow/sync", base, owner, name), map[string]any{
-			"ShallowDepth": *depth,
-			"MaxPRs":       *maxPRs,
-			"FetchAllKept": *fetchAll,
+			"shallow_depth":  *depth,
+			"max_prs":        *maxPRs,
+			"fetch_all_kept": *fetchAll,
 		})
 		mustPrintJSON(out)
 	case "status":

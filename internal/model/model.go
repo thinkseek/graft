@@ -6,6 +6,19 @@ import (
 	"time"
 )
 
+// NodeRole is a closed sum type for graftd process roles.
+type NodeRole string
+
+const (
+	RoleAllInOne     NodeRole = "all-in-one"
+	RoleControlPlane NodeRole = "control-plane"
+	RoleDataPlane    NodeRole = "data-plane"
+)
+
+func (r NodeRole) Valid() bool {
+	return r == RoleAllInOne || r == RoleControlPlane || r == RoleDataPlane
+}
+
 // RepoModeKind is a closed sum type for repository authority mode.
 type RepoModeKind string
 
@@ -57,6 +70,7 @@ type RepoConfig struct {
 	Mode            RepoModeKind `json:"mode"`
 	UpstreamURL     string       `json:"upstream_url,omitempty"`
 	MirrorURL       string       `json:"mirror_url,omitempty"`
+	BundleURI       string       `json:"bundle_uri,omitempty"` // Optional Git Protocol v2 bundle-uri (CDN/R2/LAN bootstrap).
 	HideRefPrefixes []string     `json:"hide_ref_prefixes"`
 	ProtectedPaths  []string     `json:"protected_paths"`
 	HotspotPaths    []string     `json:"hotspot_paths"`

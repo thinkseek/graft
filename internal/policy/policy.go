@@ -1,7 +1,6 @@
 package policy
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +9,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/nwverse/graft/internal/gitexec"
 	"github.com/nwverse/graft/internal/model"
 )
 
@@ -29,7 +27,8 @@ var defaultSecretRules = []SecretRule{
 
 var aiTrailerPattern = regexp.MustCompile(`(?im)^\s*(?:Co-Authored-By:\s*.*(?:claude|anthropic|openai|codex|gemini|copilot|cursor|antigravity)|Generated with\b)`)
 
-// TrustedPolicy is always loaded from the trusted base tree (never the untrusted incoming PR head).
+// TrustedPolicy is constructed exclusively from RepoConfig + blobs read from the trusted base tree.
+// Pure data & logic: zero IO and zero gitexec dependency.
 type TrustedPolicy struct {
 	CorePaths       []string
 	ProtectedPaths  []string
@@ -47,8 +46,7 @@ type repoPolicyOverlay struct {
 	PrivacyLiterals []string `json:"privacy_literals,omitempty"`
 }
 
-// LoadFromBase constructs the trusted policy exclusively from RepoConfig + baseOID tree objects.
-func LoadFromBase(ctx context.Context, gitDir string, extraEnv []string, cfg model.RepoConfig, baseOID string) TrustedPolicy {
+func BuildTrustedPolicy(cfg model.RepoConfig, corePathsRaw, gitAttrsRaw, overlayRaw string) TrustedPolicy {
 	tp := TrustedPolicy{
 		ProtectedPaths:  append([]string(nil), cfg.ProtectedPaths...),
 		HotspotPaths:    append([]string(nil), cfg.HotspotPaths...),
@@ -63,21 +61,19 @@ func LoadFromBase(ctx context.Context, gitDir string, extraEnv []string, cfg mod
 			"*_baseline.json",
 		},
 	}
-	if baseOID != "" && baseOID != gitexec.ZeroOID {
-		if raw, ok, _ := gitexec.ReadBlob(ctx, gitDir, extraEnv, baseOID, "schema/core-paths.txt"); ok {
-			tp.CorePaths = parseLineList(raw)
-		}
-		if raw, ok, _ := gitexec.ReadBlob(ctx, gitDir, extraEnv, baseOID, ".gitattributes"); ok {
-			tp.GeneratedGlobs = append(tp.GeneratedGlobs, parseGeneratedAttrs(raw)...)
-		}
-		if raw, ok, _ := gitexec.ReadBlob(ctx, gitDir, extraEnv, baseOID, ".graft/policy.json"); ok {
-			var ov repoPolicyOverlay
-			if json.Unmarshal([]byte(raw), &ov) == nil {
-				tp.ProtectedPaths = append(tp.ProtectedPaths, ov.ProtectedPaths...)
-				tp.HotspotPaths = append(tp.HotspotPaths, ov.HotspotPaths...)
-				tp.GeneratedGlobs = append(tp.GeneratedGlobs, ov.GeneratedGlobs...)
-				tp.PrivacyLiterals = append(tp.PrivacyLiterals, ov.PrivacyLiterals...)
-			}
+	if corePathsRaw != "" {
+		tp.CorePaths = parseLineList(corePathsRaw)
+	}
+	if gitAttrsRaw != "" {
+		tp.GeneratedGlobs = append(tp.GeneratedGlobs, parseGeneratedAttrs(gitAttrsRaw)...)
+	}
+	if overlayRaw != "" {
+		var ov repoPolicyOverlay
+		if json.Unmarshal([]byte(overlayRaw), &ov) == nil {
+			tp.ProtectedPaths = append(tp.ProtectedPaths, ov.ProtectedPaths...)
+			tp.HotspotPaths = append(tp.HotspotPaths, ov.HotspotPaths...)
+			tp.GeneratedGlobs = append(tp.GeneratedGlobs, ov.GeneratedGlobs...)
+			tp.PrivacyLiterals = append(tp.PrivacyLiterals, ov.PrivacyLiterals...)
 		}
 	}
 	tp.CorePaths = dedupSort(tp.CorePaths)
@@ -132,26 +128,9 @@ func IsMechanicalOnly(tp TrustedPolicy, paths []string) bool {
 	return true
 }
 
-// CheckPush scans incoming diff lines, commit messages, and protected paths inside the Git quarantine.
-func CheckPush(
-	ctx context.Context,
-	gitDir string,
-	extraEnv []string,
-	tp TrustedPolicy,
-	baseOID, headOID string,
-	touchedPaths []string,
-	allowProtected bool,
-) model.PolicyVerdict {
+// EvaluatePathPolicy checks protected-path guardrails and computes blast/warning metadata in Control Plane.
+func EvaluatePathPolicy(tp TrustedPolicy, touchedPaths []string, allowProtected bool) model.PolicyVerdict {
 	blast := AnalyzeBlast(tp, touchedPaths)
-	verdict := model.PolicyVerdict{
-		Kind:         model.PolicyAllow,
-		CorePaths:    blast.CorePaths,
-		BlastModules: blast.Modules,
-		HotspotHits:  blast.HotspotHits,
-		PolicyHash:   tp.PolicyHash,
-	}
-
-	// 1. Protected gate/constitution path guard (enforced against trusted base policy).
 	if len(blast.ProtectedPaths) > 0 && !allowProtected {
 		return model.PolicyVerdict{
 			Kind:       model.PolicyReject,
@@ -162,60 +141,70 @@ func CheckPush(
 			PolicyHash: tp.PolicyHash,
 		}
 	}
-
-	// 2. Scan commit messages for leaked secrets and optional AI attribution trailers.
-	if msgs, err := gitexec.CommitMessagesInRange(ctx, gitDir, extraEnv, baseOID, headOID); err == nil {
-		if ruleID := matchSecret(msgs, tp.PrivacyLiterals); ruleID != "" {
-			return model.PolicyVerdict{
-				Kind:       model.PolicyReject,
-				Code:       "privacy_violation",
-				RuleID:     ruleID,
-				Summary:    "commit message matched secret/privacy rule: " + ruleID,
-				PolicyHash: tp.PolicyHash,
-			}
-		}
-		if tp.RejectAITrailer && aiTrailerPattern.MatchString(msgs) {
-			return model.PolicyVerdict{
-				Kind:       model.PolicyReject,
-				Code:       "ai_trailer",
-				RuleID:     "zero-co-author-trailer",
-				Summary:    "commit message contains forbidden AI attribution / Co-Authored-By trailer",
-				PolicyHash: tp.PolicyHash,
-			}
-		}
+	v := model.PolicyVerdict{
+		Kind:         model.PolicyAllow,
+		CorePaths:    blast.CorePaths,
+		BlastModules: blast.Modules,
+		HotspotHits:  blast.HotspotHits,
+		PolicyHash:   tp.PolicyHash,
 	}
-
-	// 3. Scan added diff lines for secrets/private literals before objects enter the repository.
-	if diff, err := gitexec.AddedLines(ctx, gitDir, extraEnv, baseOID, headOID); err == nil {
-		curFile := ""
-		for _, line := range strings.Split(diff, "\n") {
-			if strings.HasPrefix(line, "+++ b/") {
-				curFile = strings.TrimPrefix(line, "+++ b/")
-				continue
-			}
-			if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
-				continue
-			}
-			if ruleID := matchSecret(line[1:], tp.PrivacyLiterals); ruleID != "" {
-				return model.PolicyVerdict{
-					Kind:       model.PolicyReject,
-					Code:       "privacy_violation",
-					RuleID:     ruleID,
-					Summary:    "added content matched secret/privacy rule " + ruleID + " in " + curFile,
-					Paths:      []string{curFile},
-					PolicyHash: tp.PolicyHash,
-				}
-			}
-		}
-	}
-
 	if len(blast.CorePaths) > 0 {
-		verdict.Warnings = append(verdict.Warnings, "core-paths touched ("+strings.Join(blast.CorePaths, ", ")+"): strict core review required")
+		v.Warnings = append(v.Warnings, "core-paths touched ("+strings.Join(blast.CorePaths, ", ")+"): strict core review required")
 	}
 	if len(blast.HotspotHits) > 0 {
-		verdict.Warnings = append(verdict.Warnings, "shared budget/ratchet hotspots touched: "+strings.Join(blast.HotspotHits, ", "))
+		v.Warnings = append(v.Warnings, "shared budget/ratchet hotspots touched: "+strings.Join(blast.HotspotHits, ", "))
 	}
-	return verdict
+	return v
+}
+
+type ContentFinding struct {
+	Allowed bool
+	Code    string
+	RuleID  string
+	Summary string
+	Paths   []string
+}
+
+// ScanContent executes inside Data Plane against quarantined commit messages and added diff lines.
+func ScanContent(commitMsgs, unifiedDiff string, privacyLiterals []string, rejectAITrailer bool) ContentFinding {
+	if commitMsgs != "" {
+		if ruleID := matchSecret(commitMsgs, privacyLiterals); ruleID != "" {
+			return ContentFinding{
+				Allowed: false,
+				Code:    "privacy_violation",
+				RuleID:  ruleID,
+				Summary: "commit message matched secret/privacy rule: " + ruleID,
+			}
+		}
+		if rejectAITrailer && aiTrailerPattern.MatchString(commitMsgs) {
+			return ContentFinding{
+				Allowed: false,
+				Code:    "ai_trailer",
+				RuleID:  "zero-co-author-trailer",
+				Summary: "commit message contains forbidden AI attribution / Co-Authored-By trailer",
+			}
+		}
+	}
+	curFile := ""
+	for _, line := range strings.Split(unifiedDiff, "\n") {
+		if strings.HasPrefix(line, "+++ b/") {
+			curFile = strings.TrimPrefix(line, "+++ b/")
+			continue
+		}
+		if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		if ruleID := matchSecret(line[1:], privacyLiterals); ruleID != "" {
+			return ContentFinding{
+				Allowed: false,
+				Code:    "privacy_violation",
+				RuleID:  ruleID,
+				Summary: "added content matched secret/privacy rule " + ruleID + " in " + curFile,
+				Paths:   []string{curFile},
+			}
+		}
+	}
+	return ContentFinding{Allowed: true}
 }
 
 func matchSecret(text string, literals []string) string {
@@ -239,8 +228,7 @@ func parseLineList(raw string) []string {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) > 0 {
+		if fields := strings.Fields(line); len(fields) > 0 {
 			out = append(out, fields[0])
 		}
 	}
@@ -255,8 +243,7 @@ func parseGeneratedAttrs(raw string) []string {
 			continue
 		}
 		if strings.Contains(line, "linguist-generated=true") || strings.Contains(line, "linguist-generated ") {
-			fields := strings.Fields(line)
-			if len(fields) > 0 {
+			if fields := strings.Fields(line); len(fields) > 0 {
 				out = append(out, fields[0])
 			}
 		}

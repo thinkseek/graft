@@ -22,8 +22,10 @@ var (
 	ErrLeaseConflict = errors.New("lease conflict")
 )
 
+// RepoState is pure Control Plane coordination state (zero .git objects, zero binary artifact blobs).
 type RepoState struct {
 	Config           model.RepoConfig     `json:"config"`
+	RefEpoch         uint64               `json:"ref_epoch"`
 	NextChangeNumber int                  `json:"next_change_number"`
 	Changes          []model.Change       `json:"changes,omitempty"`
 	Leases           []model.Lease        `json:"leases,omitempty"`
@@ -42,7 +44,7 @@ type Store struct {
 }
 
 func Open(dataDir string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(dataDir, "repos"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dataDir, "cp-state"), 0o755); err != nil {
 		return nil, err
 	}
 	s := &Store{
@@ -57,25 +59,13 @@ func Open(dataDir string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) RepoDir(owner, name string) string {
-	return filepath.Join(s.root, "repos", owner, name)
-}
-
-func (s *Store) GitDir(owner, name string) string {
-	return filepath.Join(s.RepoDir(owner, name), "repo.git")
-}
-
-func (s *Store) HooksDir(owner, name string) string {
-	return filepath.Join(s.RepoDir(owner, name), "hooks")
-}
-
 func (s *Store) statePath(owner, name string) string {
-	return filepath.Join(s.RepoDir(owner, name), "state.json")
+	return filepath.Join(s.root, "cp-state", owner, name+".json")
 }
 
 func (s *Store) loadAll() error {
-	reposRoot := filepath.Join(s.root, "repos")
-	owners, err := os.ReadDir(reposRoot)
+	base := filepath.Join(s.root, "cp-state")
+	owners, err := os.ReadDir(base)
 	if err != nil {
 		return err
 	}
@@ -83,15 +73,15 @@ func (s *Store) loadAll() error {
 		if !ownerEntry.IsDir() {
 			continue
 		}
-		names, err := os.ReadDir(filepath.Join(reposRoot, ownerEntry.Name()))
+		files, err := os.ReadDir(filepath.Join(base, ownerEntry.Name()))
 		if err != nil {
 			continue
 		}
-		for _, nameEntry := range names {
-			if !nameEntry.IsDir() {
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
 				continue
 			}
-			sp := s.statePath(ownerEntry.Name(), nameEntry.Name())
+			sp := filepath.Join(base, ownerEntry.Name(), f.Name())
 			raw, err := os.ReadFile(sp)
 			if err != nil {
 				continue
@@ -110,15 +100,15 @@ func (s *Store) loadAll() error {
 }
 
 func (s *Store) persistLocked(st *RepoState) error {
-	dir := s.RepoDir(st.Config.Owner, st.Config.Name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	sp := s.statePath(st.Config.Owner, st.Config.Name)
+	if err := os.MkdirAll(filepath.Dir(sp), 0o755); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, "state-*.json.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(sp), "state-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -132,7 +122,7 @@ func (s *Store) persistLocked(st *RepoState) error {
 		os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, s.statePath(st.Config.Owner, st.Config.Name))
+	return os.Rename(tmpName, sp)
 }
 
 func (s *Store) CreateRepo(cfg model.RepoConfig) (model.RepoConfig, error) {
@@ -147,6 +137,7 @@ func (s *Store) CreateRepo(cfg model.RepoConfig) (model.RepoConfig, error) {
 	}
 	st := &RepoState{
 		Config:           cfg,
+		RefEpoch:         1,
 		NextChangeNumber: 1,
 	}
 	if err := s.persistLocked(st); err != nil {
@@ -176,6 +167,21 @@ func (s *Store) ListRepos() []model.RepoConfig {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].FullName() < out[j].FullName() })
 	return out
+}
+
+// NextRefEpoch mints a monotonically increasing fencing epoch for every Control Plane -> Data Plane write.
+func (s *Store) NextRefEpoch(owner, name string) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.repos[owner+"/"+name]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	st.RefEpoch++
+	if err := s.persistLocked(st); err != nil {
+		return 0, err
+	}
+	return st.RefEpoch, nil
 }
 
 func (s *Store) UpsertChange(owner, name string, c model.Change) (model.Change, error) {
@@ -264,7 +270,6 @@ func (s *Store) GetChange(owner, name string, number int) (model.Change, error) 
 	return model.Change{}, ErrNotFound
 }
 
-// AcquireLease enforces atomic, TTL-bounded ownership on an issue or path prefix (replaces manual Claim: comments).
 func (s *Store) AcquireLease(owner, name string, req model.Lease, ttl time.Duration) (model.Lease, *model.Lease, error) {
 	if !req.ScopeKind.Valid() || strings.TrimSpace(req.ScopeValue) == "" {
 		return model.Lease{}, nil, fmt.Errorf("invalid lease scope")
@@ -355,7 +360,6 @@ func (s *Store) ReleaseLease(owner, name, leaseID string) error {
 	return ErrNotFound
 }
 
-// CheckLeaseContention checks whether an incoming push conflicts with any active lease held by another actor.
 func (s *Store) CheckLeaseContention(owner, name, claimIssue string, paths []string, holder model.Principal) ([]model.Lease, error) {
 	leases, err := s.ListActiveLeases(owner, name)
 	if err != nil {
@@ -382,8 +386,6 @@ func (s *Store) CheckLeaseContention(owner, name, claimIssue string, paths []str
 	return conflicts, nil
 }
 
-// RecordAttestation binds verification proof strictly to (base_oid, head_oid, check_id, policy_hash)
-// and automatically computes BaseAlsoFailed via O(1) lookup against base_oid attestations.
 func (s *Store) RecordAttestation(owner, name string, att model.Attestation) (model.Attestation, error) {
 	if !att.Verdict.Valid() || att.CheckID == "" || att.HeadOID == "" {
 		return model.Attestation{}, fmt.Errorf("invalid attestation")
@@ -402,7 +404,6 @@ func (s *Store) RecordAttestation(owner, name string, att model.Attestation) (mo
 		sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%s|%d", att.CheckID, att.BaseOID, att.HeadOID, att.PolicyHash, att.RecordedAt.UnixNano())))
 		att.ID = "att-" + hex.EncodeToString(sum[:8])
 	}
-	// Clean-main blame attribution: did the exact same check already fail on base_oid itself?
 	if att.Verdict == model.VerdictFail && att.BaseOID != "" && att.BaseOID != att.HeadOID {
 		if latestBase, ok := latestAttestationLocked(st.Attestations, att.BaseOID, att.CheckID); ok && latestBase.Verdict == model.VerdictFail {
 			att.BaseAlsoFailed = true
@@ -416,7 +417,6 @@ func (s *Store) RecordAttestation(owner, name string, att model.Attestation) (mo
 	return att, nil
 }
 
-// LatestAttestations returns the newest attestation per check_id for a head OID (fixing #34709 check-run superseding).
 func (s *Store) LatestAttestations(owner, name, headOID, baseOID string) ([]model.Attestation, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -445,71 +445,20 @@ func (s *Store) LatestAttestations(owner, name, headOID, baseOID string) ([]mode
 	return out, nil
 }
 
-// PutArtifact stores review screenshots/logs in content-addressed storage outside Git packfiles.
-func (s *Store) PutArtifact(owner, name, filename, contentType string, changeNum int, data []byte) (model.ArtifactMeta, error) {
+func (s *Store) RecordArtifactMeta(owner, name string, meta model.ArtifactMeta) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := owner + "/" + name
 	st, ok := s.repos[key]
 	if !ok {
-		return model.ArtifactMeta{}, ErrNotFound
-	}
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
-	artDir := filepath.Join(s.RepoDir(owner, name), "artifacts", digest[:2])
-	if err := os.MkdirAll(artDir, 0o755); err != nil {
-		return model.ArtifactMeta{}, err
-	}
-	artPath := filepath.Join(artDir, digest)
-	if _, err := os.Stat(artPath); err != nil {
-		if err := os.WriteFile(artPath, data, 0o644); err != nil {
-			return model.ArtifactMeta{}, err
-		}
-	}
-	meta := model.ArtifactMeta{
-		Digest:       digest,
-		Filename:     filename,
-		ContentType:  contentType,
-		SizeBytes:    int64(len(data)),
-		ChangeNumber: changeNum,
-		CreatedAt:    time.Now().UTC(),
+		return ErrNotFound
 	}
 	st.Artifacts = append(st.Artifacts, meta)
 	if err := s.persistLocked(st); err != nil {
-		return model.ArtifactMeta{}, err
+		return err
 	}
 	s.publishLocked(key, "artifact.stored", meta)
-	return meta, nil
-}
-
-func (s *Store) GetArtifact(owner, name, digest string) ([]byte, model.ArtifactMeta, error) {
-	if len(digest) != 64 {
-		return nil, model.ArtifactMeta{}, ErrNotFound
-	}
-	s.mu.RLock()
-	st, ok := s.repos[owner+"/"+name]
-	if !ok {
-		s.mu.RUnlock()
-		return nil, model.ArtifactMeta{}, ErrNotFound
-	}
-	var meta model.ArtifactMeta
-	found := false
-	for _, a := range st.Artifacts {
-		if a.Digest == digest {
-			meta = a
-			found = true
-			break
-		}
-	}
-	s.mu.RUnlock()
-	if !found {
-		return nil, model.ArtifactMeta{}, ErrNotFound
-	}
-	data, err := os.ReadFile(filepath.Join(s.RepoDir(owner, name), "artifacts", digest[:2], digest))
-	if err != nil {
-		return nil, model.ArtifactMeta{}, err
-	}
-	return data, meta, nil
+	return nil
 }
 
 func (s *Store) SetShadowStatus(owner, name string, status model.ShadowStatus) error {
@@ -547,7 +496,6 @@ func (s *Store) GetShadowStatus(owner, name string) (model.ShadowStatus, error) 
 	return *st.Shadow, nil
 }
 
-// Subscribe returns a channel receiving live repo events for SSE consumers (replaces polling).
 func (s *Store) Subscribe(owner, name string) (<-chan model.Event, func()) {
 	key := owner + "/" + name
 	ch := make(chan model.Event, 32)

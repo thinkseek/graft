@@ -10,37 +10,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/graft/internal/wire"
 )
 
 const ZeroOID = "0000000000000000000000000000000000000000"
-
-type Ref struct {
-	Name string `json:"name"`
-	OID  string `json:"oid"`
-}
-
-type CommitMeta struct {
-	OID         string   `json:"oid"`
-	TreeOID     string   `json:"tree_oid"`
-	Parents     []string `json:"parents"`
-	AuthorName  string   `json:"author_name"`
-	AuthorEmail string   `json:"author_email"`
-	AuthorDate  string   `json:"author_date"`
-	Subject     string   `json:"subject"`
-	Body        string   `json:"body"`
-}
 
 type DiffSummary struct {
 	Added    []string
 	Modified []string
 	Deleted  []string
 	All      []string
-}
-
-type MergeResult struct {
-	Clean         bool
-	TreeOID       string
-	ConflictPaths []string
 }
 
 // Run executes git with a fixed --git-dir and clean non-interactive environment.
@@ -77,14 +57,18 @@ func MustRun(ctx context.Context, gitDir string, extraEnv []string, args ...stri
 	return out, nil
 }
 
-// InitBare creates a bare repository configured for Smart HTTP v2, partial clone, push options, and proc-receive.
-func InitBare(ctx context.Context, gitDir, defaultBranch, hooksDir string) error {
+// InitBare creates a bare repository using Git's modern reftable backend (fallback to files on older git)
+// and configures Protocol v2 capabilities derived directly from upstream git/git serve.c & receive-pack.c.
+func InitBare(ctx context.Context, gitDir, defaultBranch, hooksDir, bundleURI string) error {
 	if err := os.MkdirAll(filepath.Dir(gitDir), 0o755); err != nil {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
-		if _, err := MustRun(ctx, "", nil, "init", "--bare", "--initial-branch", defaultBranch, gitDir); err != nil {
-			return err
+		if _, err := MustRun(ctx, "", nil, "init", "--bare", "--initial-branch", defaultBranch, "--ref-format=reftable", gitDir); err != nil {
+			// Fallback for pre-2.45 git binaries lacking reftable.
+			if _, err2 := MustRun(ctx, "", nil, "init", "--bare", "--initial-branch", defaultBranch, gitDir); err2 != nil {
+				return err2
+			}
 		}
 	}
 	configs := [][2]string{
@@ -93,9 +77,20 @@ func InitBare(ctx context.Context, gitDir, defaultBranch, hooksDir string) error
 		{"uploadpack.allowFilter", "true"},
 		{"uploadpack.allowAnySHA1InWant", "true"},
 		{"uploadpack.allowTipSHA1InWant", "true"},
+		// Keep allowRefInWant off for Git 2.52 compatibility: 2.52 emits wanted-refs before shallow-info on --depth fetches.
+		{"uploadpack.allowRefInWant", "false"},
+		{"transfer.advertiseSID", "true"},
 		{"receive.advertisePushOptions", "true"},
 		{"receive.procReceiveRefs", "refs/for/"},
 		{"gc.auto", "0"},
+	}
+	if bundleURI != "" {
+		configs = append(configs,
+			[2]string{"uploadpack.advertiseBundleURIs", "true"},
+			[2]string{"bundle.version", "1"},
+			[2]string{"bundle.mode", "any"},
+			[2]string{"bundle.default.uri", bundleURI},
+		)
 	}
 	if hooksDir != "" {
 		configs = append(configs, [2]string{"core.hooksPath", hooksDir})
@@ -128,57 +123,57 @@ func UpdateRef(ctx context.Context, gitDir, ref, newOID, oldOID string) error {
 	return err
 }
 
-func ListRefs(ctx context.Context, gitDir string) ([]Ref, error) {
+func ListRefs(ctx context.Context, gitDir string) ([]wire.Ref, error) {
 	out, err := MustRun(ctx, gitDir, nil, "for-each-ref", "--format=%(objectname) %(refname)")
 	if err != nil {
 		return nil, err
 	}
-	var refs []Ref
+	var refs []wire.Ref
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
 		}
 		oid, name, ok := strings.Cut(line, " ")
 		if ok {
-			refs = append(refs, Ref{Name: name, OID: oid})
+			refs = append(refs, wire.Ref{Name: name, OID: oid})
 		}
 	}
 	return refs, nil
 }
 
-func LsRemoteHeads(ctx context.Context, upstreamURL string) ([]Ref, error) {
+func LsRemoteHeads(ctx context.Context, upstreamURL string) ([]wire.Ref, error) {
 	out, err := MustRun(ctx, "", nil, "ls-remote", "--heads", upstreamURL)
 	if err != nil {
 		return nil, err
 	}
-	var refs []Ref
+	var refs []wire.Ref
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
 		}
 		oid, name, ok := strings.Cut(line, "\t")
 		if ok {
-			refs = append(refs, Ref{Name: name, OID: oid})
+			refs = append(refs, wire.Ref{Name: name, OID: oid})
 		}
 	}
 	return refs, nil
 }
 
-func CommitInfo(ctx context.Context, gitDir string, extraEnv []string, rev string) (CommitMeta, error) {
+func CommitInfo(ctx context.Context, gitDir string, extraEnv []string, rev string) (wire.CommitMeta, error) {
 	out, err := MustRun(ctx, gitDir, extraEnv, "show", "-s",
 		"--format=%H%x1f%T%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b", rev)
 	if err != nil {
-		return CommitMeta{}, err
+		return wire.CommitMeta{}, err
 	}
 	parts := strings.Split(out, "\x1f")
 	if len(parts) < 8 {
-		return CommitMeta{}, fmt.Errorf("unexpected commit format for %s", rev)
+		return wire.CommitMeta{}, fmt.Errorf("unexpected commit format for %s", rev)
 	}
 	var parents []string
 	if p := strings.TrimSpace(parts[2]); p != "" {
 		parents = strings.Fields(p)
 	}
-	return CommitMeta{
+	return wire.CommitMeta{
 		OID:         strings.TrimSpace(parts[0]),
 		TreeOID:     strings.TrimSpace(parts[1]),
 		Parents:     parents,
@@ -201,8 +196,6 @@ func MergeBase(ctx context.Context, gitDir string, extraEnv []string, a, b strin
 	return strings.TrimSpace(out), true, nil
 }
 
-// DiffPaths returns added, modified, and deleted paths between base and head.
-// When base is empty or ZeroOID, diffs against the empty tree.
 func DiffPaths(ctx context.Context, gitDir string, extraEnv []string, base, head string) (DiffSummary, error) {
 	var args []string
 	if base == "" || base == ZeroOID {
@@ -242,27 +235,65 @@ func DiffPaths(ctx context.Context, gitDir string, extraEnv []string, base, head
 	return ds, nil
 }
 
-// MergeTree performs an in-memory ORT 3-way merge with zero worktrees.
-// If mergeBase is set, treeA and treeB may be raw tree OIDs or commits.
-func MergeTree(ctx context.Context, gitDir string, extraEnv []string, mergeBase, treeA, treeB string) (MergeResult, error) {
-	args := []string{"merge-tree", "--write-tree", "--name-only", "--no-messages"}
-	if mergeBase != "" {
-		args = append(args, "--merge-base="+mergeBase)
+// BatchMergeTree runs 1..N zero-worktree ORT merges in a single `git merge-tree --stdin` invocation
+// (exact wire format from upstream git/git builtin/merge-tree.c:503-658).
+func BatchMergeTree(ctx context.Context, gitDir string, extraEnv []string, jobs []wire.MergeTreeJob) ([]wire.MergeTreeResult, error) {
+	if len(jobs) == 0 {
+		return nil, nil
 	}
-	args = append(args, treeA, treeB)
+	var stdin bytes.Buffer
+	for _, j := range jobs {
+		if j.MergeBase != "" {
+			fmt.Fprintf(&stdin, "%s -- %s %s\n", j.MergeBase, j.TreeA, j.TreeB)
+		} else {
+			fmt.Fprintf(&stdin, "%s %s\n", j.TreeA, j.TreeB)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", gitDir,
+		"merge-tree", "--write-tree", "--name-only", "--no-messages", "--stdin")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Env = append(cmd.Env, extraEnv...)
+	cmd.Stdin = &stdin
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		// Fallback to isolated per-job merge-tree if one malformed/unrelated pair aborted the batch.
+		if len(jobs) > 1 {
+			out := make([]wire.MergeTreeResult, len(jobs))
+			for i, j := range jobs {
+				single, sErr := MergeTreeSingle(ctx, gitDir, extraEnv, j)
+				if sErr != nil {
+					out[i] = wire.MergeTreeResult{Error: sErr.Error()}
+				} else {
+					out[i] = single
+				}
+			}
+			return out, nil
+		}
+		return nil, fmt.Errorf("git merge-tree --stdin failed: %s", strings.TrimSpace(errBuf.String()))
+	}
+	return parseMergeTreeBatchOutput(outBuf.Bytes(), len(jobs))
+}
+
+func MergeTreeSingle(ctx context.Context, gitDir string, extraEnv []string, j wire.MergeTreeJob) (wire.MergeTreeResult, error) {
+	args := []string{"merge-tree", "--write-tree", "--name-only", "--no-messages"}
+	if j.MergeBase != "" {
+		args = append(args, "--merge-base="+j.MergeBase)
+	}
+	args = append(args, j.TreeA, j.TreeB)
 	out, stderr, code, err := Run(ctx, gitDir, extraEnv, args...)
 	if code != 0 && code != 1 {
-		return MergeResult{}, fmt.Errorf("git merge-tree failed (exit %d): %s", code, strings.TrimSpace(stderr))
+		return wire.MergeTreeResult{}, fmt.Errorf("git merge-tree failed (exit %d): %s", code, strings.TrimSpace(stderr))
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) == 0 || lines[0] == "" {
-		return MergeResult{}, fmt.Errorf("git merge-tree returned empty output: %v", err)
+		return wire.MergeTreeResult{}, fmt.Errorf("git merge-tree empty output: %v", err)
 	}
-	res := MergeResult{Clean: code == 0, TreeOID: strings.TrimSpace(lines[0])}
+	res := wire.MergeTreeResult{Clean: code == 0, TreeOID: strings.TrimSpace(lines[0])}
 	if code == 1 {
 		for _, l := range lines[1:] {
-			l = strings.TrimSpace(l)
-			if l != "" {
+			if l = strings.TrimSpace(l); l != "" {
 				res.ConflictPaths = append(res.ConflictPaths, l)
 			}
 		}
@@ -270,7 +301,36 @@ func MergeTree(ctx context.Context, gitDir string, extraEnv []string, mergeBase,
 	return res, nil
 }
 
-// CommitTree creates a commit directly in the object store without a worktree.
+// parseMergeTreeBatchOutput parses NUL-delimited records terminated by "\x00\x00":
+// "<0|1>\x00<tree-oid>\x00[conflict-path\x00...]\x00".
+func parseMergeTreeBatchOutput(raw []byte, expected int) ([]wire.MergeTreeResult, error) {
+	records := bytes.Split(raw, []byte{0, 0})
+	out := make([]wire.MergeTreeResult, 0, expected)
+	for _, rec := range records {
+		if len(rec) == 0 {
+			continue
+		}
+		fields := bytes.Split(rec, []byte{0})
+		if len(fields) < 2 {
+			continue
+		}
+		res := wire.MergeTreeResult{
+			Clean:   string(fields[0]) == "1",
+			TreeOID: string(fields[1]),
+		}
+		for _, f := range fields[2:] {
+			if len(f) > 0 {
+				res.ConflictPaths = append(res.ConflictPaths, string(f))
+			}
+		}
+		out = append(out, res)
+	}
+	if len(out) != expected {
+		return nil, fmt.Errorf("merge-tree batch count mismatch: got %d want %d", len(out), expected)
+	}
+	return out, nil
+}
+
 func CommitTree(ctx context.Context, gitDir, treeOID, parentOID, authorName, authorEmail, message string) (string, error) {
 	args := []string{"commit-tree", treeOID}
 	if parentOID != "" && parentOID != ZeroOID {
@@ -290,7 +350,6 @@ func CommitTree(ctx context.Context, gitDir, treeOID, parentOID, authorName, aut
 	return strings.TrimSpace(out), nil
 }
 
-// ReadBlob reads a file from a specific revision (e.g. trusted base commit) without checking out.
 func ReadBlob(ctx context.Context, gitDir string, extraEnv []string, rev, path string) (string, bool, error) {
 	out, _, code, err := Run(ctx, gitDir, extraEnv, "cat-file", "-p", rev+":"+path)
 	if err != nil {
@@ -302,7 +361,6 @@ func ReadBlob(ctx context.Context, gitDir string, extraEnv []string, rev, path s
 	return out, true, nil
 }
 
-// AddedLines returns unified-0 diff output (added lines + file headers) for privacy/secret scanning.
 func AddedLines(ctx context.Context, gitDir string, extraEnv []string, base, head string) (string, error) {
 	if base == "" || base == ZeroOID {
 		return MustRun(ctx, gitDir, extraEnv, "diff-tree", "-p", "-U0", "--no-color", "--root", head)
@@ -310,7 +368,6 @@ func AddedLines(ctx context.Context, gitDir string, extraEnv []string, base, hea
 	return MustRun(ctx, gitDir, extraEnv, "diff", "-U0", "--no-color", base, head)
 }
 
-// CommitMessagesInRange lists commit messages introduced in base..head (or just head when base is empty).
 func CommitMessagesInRange(ctx context.Context, gitDir string, extraEnv []string, base, head string) (string, error) {
 	spec := head
 	if base != "" && base != ZeroOID {
@@ -319,7 +376,11 @@ func CommitMessagesInRange(ctx context.Context, gitDir string, extraEnv []string
 	return MustRun(ctx, gitDir, extraEnv, "log", "--format=%B%x1e", "-n", "100", spec)
 }
 
-// DirDiskBytes measures total regular file bytes inside a directory.
+// WriteCommitGraph accelerates merge-base and diff-tree queries on large monorepos (git/git odb.h).
+func WriteCommitGraph(ctx context.Context, gitDir string) {
+	_, _, _, _ = Run(ctx, gitDir, nil, "commit-graph", "write", "--reachable", "--changed-paths")
+}
+
 func DirDiskBytes(root string) int64 {
 	var total int64
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
