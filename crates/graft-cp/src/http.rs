@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use graft_core::model::{ChangeStateKind, Principal, Role};
+use graft_core::model::{
+    ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, Principal, Role, Timestamp,
+};
 use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
 
 use crate::auth::HttpAuth;
@@ -496,6 +498,16 @@ fn dispatch(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> 
         return true;
     }
 
+    // -- multi-DP node registry administration (#17) ------------------------
+    if segs.len() >= 4
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "admin"
+        && segs[3] == "nodes"
+    {
+        return handle_admin_nodes(cp, stream, req, &segs[4..]);
+    }
+
     // -- auth token administration (#16) ----------------------------------
     if segs == ["api", "v1", "auth", "tokens"] {
         return dispatch_auth_tokens(cp, stream, req, m, &auth);
@@ -577,6 +589,16 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     if segs == ["api", "v1", "auth", "tokens"] {
         return Some(Role::Admin);
     }
+    // Multi-DP node administration (#17): every /api/v1/admin/nodes* route
+    // requires Admin in Strict mode.
+    if segs.len() >= 4
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "admin"
+        && segs[3] == "nodes"
+    {
+        return Some(Role::Admin);
+    }
     // POST .../repos/{o}/{r}/approvals -> Maintainer.
     if segs.len() == 6
         && segs[0] == "api"
@@ -621,6 +643,88 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     }
 }
 
+/// Handle `/api/v1/admin/nodes[/{id}/{action}]` (#17). RBAC (Admin) is enforced
+/// by the shared auth gate before this is reached.
+fn handle_admin_nodes(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    tail: &[String],
+) -> bool {
+    let m = req.method.as_str();
+    // Collection: GET list / POST register-or-update.
+    if tail.is_empty() {
+        match m {
+            "GET" => {
+                send_json(stream, 200, &cp.list_nodes());
+                return true;
+            }
+            "POST" => {
+                let v = body_value(req);
+                let id = v["id"].as_str().unwrap_or("").trim().to_string();
+                let url = v["url"].as_str().unwrap_or("").trim().to_string();
+                if id.is_empty() || url.is_empty() {
+                    send_error(stream, 400, "node id and url are required");
+                    return true;
+                }
+                let status = match v["status"].as_str() {
+                    Some(raw) => match DataPlaneNodeStatus::parse(raw) {
+                        Some(s) => s,
+                        None => {
+                            send_error(stream, 400, &format!("invalid node status {raw:?}"));
+                            return true;
+                        }
+                    },
+                    None => DataPlaneNodeStatus::Active {},
+                };
+                let now = Timestamp::now_utc();
+                let node = DataPlaneNode {
+                    id,
+                    url,
+                    status,
+                    registered_at: now.clone(),
+                    last_heartbeat: now,
+                };
+                match cp.register_node(node) {
+                    Ok(saved) => send_json(stream, 201, &saved),
+                    Err(e) => send_cp_error(stream, &e),
+                }
+                return true;
+            }
+            _ => {
+                send_error(stream, 405, "method not allowed");
+                return true;
+            }
+        }
+    }
+
+    // /{id}/heartbeat | /{id}/drain
+    if tail.len() == 2 {
+        let id = &tail[0];
+        let action = tail[1].as_str();
+        if m != "POST" {
+            send_error(stream, 405, "method not allowed");
+            return true;
+        }
+        let result = match action {
+            "heartbeat" => cp.heartbeat_node(id),
+            "drain" => cp.drain_node(id),
+            _ => {
+                send_error(stream, 404, "unknown node action");
+                return true;
+            }
+        };
+        match result {
+            Ok(node) => send_json(stream, 200, &node),
+            Err(e) => send_cp_error(stream, &e),
+        }
+        return true;
+    }
+
+    send_error(stream, 404, "not found");
+    true
+}
+
 /// Borrowed `owner/name` identity for one repo route.
 #[derive(Clone, Copy)]
 struct RepoRef<'a> {
@@ -656,6 +760,16 @@ fn dispatch_repo(
             _ => send_error(stream, 405, "method not allowed"),
         }
         return true;
+    }
+
+    // Repo-relative federation alias: /api/v1/repos/{o}/{r}/federation/...
+    // (the canonical surface is /api/v1/federation/repos/{o}/{r}/...).
+    if tail.first().is_some_and(|t| t == "federation") {
+        return dispatch_federation(cp, stream, req, owner, repo, &tail[1..]);
+    }
+    // Repo-relative spawn alias: /api/v1/repos/{o}/{r}/spawn/...
+    if tail.first().is_some_and(|t| t == "spawn") {
+        return dispatch_spawn(cp, stream, req, owner, repo, &tail[1..]);
     }
 
     // refs / git refs
@@ -947,6 +1061,15 @@ fn dispatch_federation(
         match cp.sync_peer_federation(owner, repo, peer) {
             Ok(res) => send_json(stream, 200, &res),
             Err(e) => send_error(stream, 502, &e.to_string()),
+        }
+        return true;
+    }
+    if tail.len() == 1 && tail[0] == "reconstruct" && m == "POST" {
+        // Zero-JSON disaster recovery: rebuild projections purely from the
+        // signed COBs reachable in the local Git ODB (#44).
+        match cp.reconstruct_from_cobs(owner, repo) {
+            Ok(res) => send_json(stream, 200, &res),
+            Err(e) => send_cp_error(stream, &e),
         }
         return true;
     }
@@ -1568,6 +1691,28 @@ fn handle_create_attestation(
             return;
         }
     };
+    // Immediate policy-hash rotation gate (#44): an attestation bound to an
+    // older policy hash is rejected at ingestion with 412 rather than waiting
+    // for the land/train gate. Empty hash preserves legacy callers.
+    if !att.policy_hash.is_empty()
+        && let Ok((_, tp)) = cp.live_policy(owner, repo)
+        && !tp.policy_hash.is_empty()
+        && att.policy_hash != tp.policy_hash
+    {
+        send_json_value(
+            stream,
+            412,
+            serde_json::json!({
+                "error": format!(
+                    "policy_hash mismatch: attestation binds {} but live policy is {} (re-attest against the current policy)",
+                    att.policy_hash, tp.policy_hash
+                ),
+                "expected_policy_hash": tp.policy_hash,
+                "reported_policy_hash": att.policy_hash,
+            }),
+        );
+        return;
+    }
     match cp.store.add_attestation(owner, repo, att) {
         Ok(saved) => send_json(stream, 201, &saved),
         Err(e) => send_store_error(stream, &e),

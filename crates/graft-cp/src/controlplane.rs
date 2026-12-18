@@ -12,10 +12,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use graft_core::model::{
-    Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, HotspotContention,
-    Mergeability, MergeabilityKind, OverlapConflict, OverlapPair, Principal, PrincipalKind,
-    ProtectedApproval, RadarReport, RepoConfig, Role, ShadowSnapshot, ShadowStatus, Timestamp,
-    TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
+    Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, DataPlaneNode,
+    HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair, Principal,
+    PrincipalKind, ProtectedApproval, RadarReport, RepoConfig, Role, ShadowSnapshot, ShadowStatus,
+    Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
@@ -34,6 +34,7 @@ use crate::auth::{
 };
 use crate::error::{CpError, CpResult};
 use crate::github::{self, GithubPR, RawHttpResponse};
+use crate::nodes::NodeRegistry;
 use crate::store::Store;
 use crate::timex;
 
@@ -102,6 +103,8 @@ pub struct ApprovalSpec<'a> {
 pub struct ControlPlane {
     pub store: Arc<Store>,
     pub dp: Arc<dyn DataPlaneClient>,
+    /// Multi-Data-Plane node registry (#17).
+    pub nodes: Arc<NodeRegistry>,
     pub internal_token: String,
     pub role: String,
     /// Optional override for the GitHub API base (local fake servers). Empty
@@ -115,6 +118,9 @@ pub struct ControlPlane {
     pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
     shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Serializes (epoch assignment + DP apply) per repo so monotonic fencing
+    /// epochs reach the DP in order even under concurrent pushes (#44).
+    epoch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl ControlPlane {
@@ -127,8 +133,9 @@ impl ControlPlane {
         role: impl Into<String>,
     ) -> Self {
         Self {
-            store,
+            store: Arc::clone(&store),
             dp,
+            nodes: Arc::new(NodeRegistry::load(store.data_dir())),
             internal_token: internal_token.into(),
             role: role.into(),
             github_api_base: String::new(),
@@ -136,7 +143,17 @@ impl ControlPlane {
             tokens: Arc::new(TokenRegistry::new()),
             pr_cache: Mutex::new(HashMap::new()),
             shadow_locks: Mutex::new(HashMap::new()),
+            epoch_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Attach a shared node registry (builder style). The daemon wires the
+    /// registry that also owns the DP client factory/cache so routing and the
+    /// admin API observe one table.
+    #[must_use]
+    pub fn with_node_registry(mut self, nodes: Arc<NodeRegistry>) -> Self {
+        self.nodes = nodes;
+        self
     }
 
     /// Override the auth mode (builder style).
@@ -214,10 +231,25 @@ impl ControlPlane {
             .clone()
     }
 
+    /// Per-repo lock ordering fencing-epoch assignment with its DP apply.
+    fn repo_epoch_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.epoch_locks.lock().expect("epoch lock map poisoned");
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     // -- repos -------------------------------------------------------------
 
     /// Create CP state and ensure the Data Plane repository exists.
     pub fn create_repo(&self, cfg: RepoConfig) -> CpResult<RepoConfig> {
+        // Multi-DP placement gate (#17): a pinned node must exist and accept
+        // new repositories. Repos already on a draining/unhealthy node keep
+        // serving because routing never checks status on the read path.
+        if !cfg.data_plane_node_id.is_empty() {
+            self.nodes.check_creatable(&cfg.data_plane_node_id)?;
+        }
         let created = self.store.create_repo(cfg)?;
         self.dp.ensure_repo(EnsureRepoRequest {
             owner: created.owner.clone(),
@@ -226,6 +258,29 @@ impl ControlPlane {
             bundle_uri: created.bundle_uri.clone(),
         })?;
         Ok(created)
+    }
+
+    // -- multi-DP node registry admin (#17) --------------------------------
+
+    /// Register or update a Data Plane node.
+    pub fn register_node(&self, node: DataPlaneNode) -> CpResult<DataPlaneNode> {
+        self.nodes.register(node)
+    }
+
+    /// List registered nodes sorted by id.
+    #[must_use]
+    pub fn list_nodes(&self) -> Vec<DataPlaneNode> {
+        self.nodes.list()
+    }
+
+    /// Refresh a node heartbeat (and recover it to active unless draining).
+    pub fn heartbeat_node(&self, id: &str) -> CpResult<DataPlaneNode> {
+        self.nodes.heartbeat(id)
+    }
+
+    /// Drain a node: existing repos keep serving, new pins are rejected.
+    pub fn drain_node(&self, id: &str) -> CpResult<DataPlaneNode> {
+        self.nodes.drain(id)
     }
 
     pub(crate) fn load_trusted_policy(
@@ -1890,15 +1945,23 @@ impl ControlPlane {
             if let Ok(s) = self.store.upsert_change(owner, name, saved.clone()) {
                 saved = s;
             }
-            let epoch = self.store.next_ref_epoch(owner, name).unwrap_or(0);
-            if let Err(e) = self.dp.update_ref(UpdateRefRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                r#ref: actual_ref.clone(),
-                new_oid: u.new_oid.clone(),
-                expected_old_oid: String::new(),
-                fencing_epoch: epoch,
-            }) {
+            // Serialize epoch assignment + DP apply per repo so concurrent
+            // pushes cannot apply monotonic epochs out of order and trip the
+            // DP stale-epoch fence (#44 24-way storm).
+            let apply_result: Result<(), RpcError> = {
+                let epoch_lock = self.repo_epoch_lock(&format!("{owner}/{name}"));
+                let _epoch_guard = epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let epoch = self.store.next_ref_epoch(owner, name).unwrap_or(0);
+                self.dp.update_ref(UpdateRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    r#ref: actual_ref.clone(),
+                    new_oid: u.new_oid.clone(),
+                    expected_old_oid: String::new(),
+                    fencing_epoch: epoch,
+                })
+            };
+            if let Err(e) = apply_result {
                 results.push(HookRefResult {
                     ref_name: u.ref_name.clone(),
                     ok: false,

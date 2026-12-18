@@ -678,23 +678,17 @@ pub fn ai_trailer_present(text: &str) -> bool {
 }
 
 fn ai_trailer_matches(text: &str) -> bool {
-    const VENDORS: &[&str] = &[
-        "claude",
-        "anthropic",
-        "openai",
-        "codex",
-        "gemini",
-        "copilot",
-        "cursor",
-        "antigravity",
-    ];
     for raw_line in text.split('\n') {
         let line = raw_line.trim_start();
         let lower = line.to_lowercase();
-        if let Some(rest) = lower.strip_prefix("co-authored-by:")
-            && VENDORS.iter().any(|v| rest.contains(v))
-        {
-            return true;
+        if let Some(rest) = lower.strip_prefix("co-authored-by:") {
+            // The gate is the "zero-co-author-trailer" policy: once
+            // `reject_ai_trailer` is enabled, ANY non-empty attribution
+            // trailer is forbidden (known AI vendors and arbitrary bots such
+            // as EvilBot alike).
+            if !rest.trim().is_empty() {
+                return true;
+            }
         }
         if let Some(after) = lower.strip_prefix("generated with")
             && after.bytes().next().is_none_or(|b| !is_word_byte(b))
@@ -920,6 +914,7 @@ mod tests {
         RepoConfig {
             owner: "nwverse".into(),
             name: "graft".into(),
+            data_plane_node_id: String::new(),
             default_branch: "main".into(),
             mode: RepoModeKind::Primary,
             upstream_url: String::new(),
