@@ -121,6 +121,10 @@ pub struct ControlPlane {
     /// HTTP server's in-process fallback handles Git paths directly. The CP
     /// never links `graft-dp` and never spawns git; this is only a TCP forward.
     pub dp_http_base: String,
+    /// When true, honor `X-Forwarded-Proto` / `X-Forwarded-Host` from a trusted
+    /// reverse proxy when constructing absolute canonical URLs. Defaults to
+    /// false (direct clients only; forwarded headers are ignored).
+    pub trust_proxy: bool,
     /// Token registry (records hold only SHA-256 digests).
     pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
@@ -149,6 +153,7 @@ impl ControlPlane {
             auth_mode: AuthMode::DevOpen {},
             tokens: Arc::new(TokenRegistry::new()),
             dp_http_base: String::new(),
+            trust_proxy: false,
             pr_cache: Mutex::new(HashMap::new()),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
@@ -168,6 +173,13 @@ impl ControlPlane {
     #[must_use]
     pub fn with_auth_mode(mut self, mode: AuthMode) -> Self {
         self.auth_mode = mode;
+        self
+    }
+
+    /// Enable/disable honoring `X-Forwarded-*` from a trusted reverse proxy.
+    #[must_use]
+    pub fn with_proxy_trust(mut self, trust: bool) -> Self {
+        self.trust_proxy = trust;
         self
     }
 

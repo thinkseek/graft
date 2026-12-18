@@ -12,6 +12,8 @@ sha2.workspace = true
 base64.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 
 [lints]
 workspace = true

@@ -26,6 +26,8 @@ base64 = "0.22"
 thiserror = "2"
 zeroize = "1"
 flate2 = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

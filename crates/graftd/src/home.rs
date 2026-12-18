@@ -49,6 +49,12 @@ pub(crate) struct GraftdFileConfig {
     pub(crate) maintenance_interval: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) artifact_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tls_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tls_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_proxy: Option<bool>,
 }
 
 pub(crate) fn load_home_config(home: &Path) -> Result<Option<GraftdFileConfig>, String> {

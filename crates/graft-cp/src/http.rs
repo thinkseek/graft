@@ -18,6 +18,7 @@ use serde::Serialize;
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, Principal, Role, Timestamp,
 };
+use graft_core::tls::TransportStream;
 use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
 
 use crate::auth::HttpAuth;
@@ -36,7 +37,8 @@ pub struct RawHttpRequest {
 
 /// Callback for routes the Control Plane does not own (Data Plane Git HTTP,
 /// bundles, `/internal/dp/*`, ...). Returns `true` when it wrote a response.
-pub type FallbackHandler = Arc<dyn Fn(&mut TcpStream, &RawHttpRequest) -> bool + Send + Sync>;
+/// The stream is the unified plain/TLS transport so fallback works over HTTPS.
+pub type FallbackHandler = Arc<dyn Fn(&mut TransportStream, &RawHttpRequest) -> bool + Send + Sync>;
 
 /// A running server bound to a concrete socket address.
 pub struct BoundServer {
@@ -78,6 +80,19 @@ pub fn serve(
     addr: &str,
     fallback: Option<FallbackHandler>,
 ) -> Result<BoundServer, String> {
+    serve_with_tls(cp, addr, None, fallback)
+}
+
+/// Bind and serve the Control Plane, optionally over native Rustls TLS.
+///
+/// `addr` may be `127.0.0.1:0` to request an ephemeral port; the returned
+/// [`BoundServer::addr`] is the concrete address.
+pub fn serve_with_tls(
+    cp: Arc<ControlPlane>,
+    addr: &str,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+    fallback: Option<FallbackHandler>,
+) -> Result<BoundServer, String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let bound = listener
         .local_addr()
@@ -92,8 +107,9 @@ pub fn serve(
             let Ok(stream) = stream else { continue };
             let cp = cp.clone();
             let fallback = fallback.clone();
+            let tls = tls.clone();
             std::thread::spawn(move || {
-                let _ = handle_connection(cp, fallback, stream);
+                let _ = handle_connection(cp, fallback, stream, tls);
             });
         }
     });
@@ -108,8 +124,14 @@ fn handle_connection(
     cp: Arc<ControlPlane>,
     fallback: Option<FallbackHandler>,
     stream: TcpStream,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
 ) -> Result<(), ()> {
-    let (req, mut stream) = read_request(stream).map_err(|_| ())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let transport = match tls {
+        Some(cfg) => graft_core::tls::accept_tls(stream, cfg).map_err(|_| ())?,
+        None => TransportStream::Plain(stream),
+    };
+    let (req, mut stream) = read_request(transport).map_err(|_| ())?;
     let handled = dispatch(&cp, &mut stream, &req);
     if !handled {
         if let Some(fb) = &fallback
@@ -151,7 +173,11 @@ pub fn is_git_smart_http_path(path: &str) -> bool {
 /// Returns `true` when the target was a Git path and a response (or a 502)
 /// was written. Returns `false` when this CP has no DP base (all-in-one uses
 /// its in-process fallback) or the target is not a Git Smart HTTP path.
-fn proxy_git_smart_http(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> bool {
+fn proxy_git_smart_http(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+) -> bool {
     if cp.dp_http_base.is_empty() {
         return false;
     }
@@ -237,7 +263,7 @@ fn forward_http_to_dp(base: &str, req: &RawHttpRequest) -> Result<Vec<u8>, Strin
 
 const MAX_BODY: usize = 64 << 20;
 
-fn read_request(stream: TcpStream) -> Result<(RawHttpRequest, TcpStream), String> {
+fn read_request(stream: TransportStream) -> Result<(RawHttpRequest, TransportStream), String> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader
@@ -375,7 +401,7 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 fn send_bytes(
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     status: u16,
     content_type: &str,
     extra_headers: &[(String, String)],
@@ -395,29 +421,29 @@ fn send_bytes(
     let _ = stream.flush();
 }
 
-fn send_json<T: Serialize>(stream: &mut TcpStream, status: u16, value: &T) {
+fn send_json<T: Serialize>(stream: &mut TransportStream, status: u16, value: &T) {
     match serde_json::to_vec(value) {
         Ok(body) => send_bytes(stream, status, "application/json", &[], &body),
         Err(e) => send_error(stream, 500, &e.to_string()),
     }
 }
 
-fn send_json_value(stream: &mut TcpStream, status: u16, value: serde_json::Value) {
+fn send_json_value(stream: &mut TransportStream, status: u16, value: serde_json::Value) {
     match serde_json::to_vec(&value) {
         Ok(body) => send_bytes(stream, status, "application/json", &[], &body),
         Err(e) => send_error(stream, 500, &e.to_string()),
     }
 }
 
-fn send_error(stream: &mut TcpStream, status: u16, msg: &str) {
+fn send_error(stream: &mut TransportStream, status: u16, msg: &str) {
     send_json_value(stream, status, serde_json::json!({"error": msg}));
 }
 
-fn send_cp_error(stream: &mut TcpStream, err: &CpError) {
+fn send_cp_error(stream: &mut TransportStream, err: &CpError) {
     send_error(stream, err.http_status(), &err.to_string());
 }
 
-fn send_store_error(stream: &mut TcpStream, err: &CpError) {
+fn send_store_error(stream: &mut TransportStream, err: &CpError) {
     match err {
         CpError::NotFound(_) => send_error(stream, 404, "not found"),
         CpError::AlreadyExists(_) => send_error(stream, 409, "already exists"),
@@ -432,6 +458,51 @@ fn header<'a>(req: &'a RawHttpRequest, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// Resolve the canonical `(scheme, host)` for absolute links.
+///
+/// Direct clients keep the historical `https` + `Host` behavior. Only when the
+/// Control Plane is configured to trust a reverse proxy do we honor the first
+/// `X-Forwarded-Proto` / `X-Forwarded-Host` value (comma lists take the first
+/// hop).
+fn effective_origin(
+    trust_proxy: bool,
+    forwarded_proto: Option<&str>,
+    forwarded_host: Option<&str>,
+    host: &str,
+) -> (String, String) {
+    if !trust_proxy {
+        return ("https".to_string(), host.to_string());
+    }
+    let scheme = forwarded_proto
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.eq_ignore_ascii_case("http") {
+                "http"
+            } else {
+                "https"
+            }
+        })
+        .unwrap_or("https");
+    let eff_host = forwarded_host
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host);
+    (scheme.to_string(), eff_host.to_string())
+}
+
+fn request_origin(cp: &ControlPlane, req: &RawHttpRequest) -> (String, String) {
+    let host = header(req, "Host").unwrap_or("localhost");
+    effective_origin(
+        cp.trust_proxy,
+        header(req, "X-Forwarded-Proto"),
+        header(req, "X-Forwarded-Host"),
+        host,
+    )
 }
 
 fn body_value(req: &RawHttpRequest) -> serde_json::Value {
@@ -489,7 +560,7 @@ fn parse_i64(s: Option<&String>) -> Option<i64> {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-fn dispatch(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> bool {
+fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpRequest) -> bool {
     let (path, query) = split_target(&req.target);
     let segs = path_segments(path);
     let q = query_map(query);
@@ -689,7 +760,7 @@ fn internal_authorized(cp: &ControlPlane, req: &RawHttpRequest) -> bool {
     header(req, INTERNAL_TOKEN_HEADER).is_some_and(|v| v == cp.internal_token)
 }
 
-fn send_auth_error(stream: &mut TcpStream, status: u16, msg: &str) {
+fn send_auth_error(stream: &mut TransportStream, status: u16, msg: &str) {
     let body = serde_json::json!({"error": msg});
     let raw = serde_json::to_vec(&body).unwrap_or_default();
     send_bytes(
@@ -768,7 +839,7 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
 /// by the shared auth gate before this is reached.
 fn handle_admin_nodes(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     tail: &[String],
 ) -> bool {
@@ -855,7 +926,7 @@ struct RepoRef<'a> {
 
 fn dispatch_repo(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     repo_ref: RepoRef<'_>,
     tail: &[String],
@@ -1106,7 +1177,7 @@ fn dispatch_repo(
 
 fn dispatch_persona(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1116,14 +1187,14 @@ fn dispatch_persona(
     let m = req.method.as_str();
     // /persona/repos/{o}/{r}/pulls (collection)
     if tail.len() == 1 && tail[0] == "pulls" && m == "GET" {
-        let host = header(req, "Host").unwrap_or("localhost");
+        let (scheme, host) = request_origin(cp, req);
         match cp.store.list_changes(owner, repo, None) {
             Ok(changes) => {
                 let statuses: Vec<PersonaPRStatus> = changes
                     .iter()
                     .map(|c| {
                         let gate = cp.persona_gate(owner, repo, c).unwrap_or_default();
-                        persona_status(c, host, owner, repo, &gate)
+                        persona_status(c, &scheme, &host, owner, repo, &gate)
                     })
                     .collect();
                 send_json(stream, 200, &statuses);
@@ -1134,7 +1205,7 @@ fn dispatch_persona(
     }
     // /persona/repos/{o}/{r}/pulls/{number}
     if tail.len() == 2 && tail[0] == "pulls" && m == "GET" {
-        let host = header(req, "Host").unwrap_or("localhost");
+        let (scheme, host) = request_origin(cp, req);
         let Ok(number) = tail[1].parse::<i64>() else {
             send_error(stream, 400, "invalid change number");
             return true;
@@ -1142,7 +1213,11 @@ fn dispatch_persona(
         match cp.store.get_change(owner, repo, number) {
             Ok(c) => {
                 let gate = cp.persona_gate(owner, repo, &c).unwrap_or_default();
-                send_json(stream, 200, &persona_status(&c, host, owner, repo, &gate));
+                send_json(
+                    stream,
+                    200,
+                    &persona_status(&c, &scheme, &host, owner, repo, &gate),
+                );
             }
             Err(e) => send_store_error(stream, &e),
         }
@@ -1154,7 +1229,7 @@ fn dispatch_persona(
 
 fn dispatch_federation(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1233,7 +1308,7 @@ fn dispatch_federation(
 
 fn dispatch_spawn(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1281,7 +1356,7 @@ fn dispatch_spawn(
     false
 }
 
-fn send_federation_error(stream: &mut TcpStream, err: &CpError) {
+fn send_federation_error(stream: &mut TransportStream, err: &CpError) {
     if err.is_forbidden() {
         send_error(stream, 403, &err.to_string());
     } else {
@@ -1295,7 +1370,7 @@ fn send_federation_error(stream: &mut TcpStream, err: &CpError) {
 
 fn handle_refs(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     q: &HashMap<String, String>,
@@ -1324,7 +1399,7 @@ fn handle_refs(
 
 fn handle_git_commit(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     sha: &str,
@@ -1344,7 +1419,13 @@ fn handle_git_commit(
     }
 }
 
-fn handle_compare(cp: &ControlPlane, stream: &mut TcpStream, owner: &str, repo: &str, spec: &str) {
+fn handle_compare(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    spec: &str,
+) {
     let cfg = match cp.store.get_repo(owner, repo) {
         Ok(c) => c,
         Err(e) => {
@@ -1466,7 +1547,7 @@ fn handle_compare(cp: &ControlPlane, stream: &mut TcpStream, owner: &str, repo: 
 
 fn handle_list_changes(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     q: &HashMap<String, String>,
@@ -1488,7 +1569,7 @@ fn handle_list_changes(
 
 fn handle_create_change(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1540,7 +1621,7 @@ fn handle_create_change(
 
 fn handle_get_change(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     number: &str,
@@ -1569,7 +1650,7 @@ fn handle_get_change(
 
 fn handle_land(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     number: &str,
@@ -1589,7 +1670,7 @@ fn handle_land(
 /// `POST /api/v1/repos/{o}/{r}/approvals` (#29).
 fn handle_create_approval(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1681,7 +1762,7 @@ fn handle_create_approval(
 /// plaintext tokens.
 fn dispatch_auth_tokens(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     method: &str,
     auth: &HttpAuth,
@@ -1752,7 +1833,7 @@ fn dispatch_auth_tokens(
 
 fn handle_list_check_runs(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     sha: &str,
@@ -1771,7 +1852,7 @@ fn handle_list_check_runs(
 
 fn handle_create_check_run(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1793,7 +1874,7 @@ fn handle_create_check_run(
 
 fn handle_list_attestations(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     q: &HashMap<String, String>,
@@ -1825,7 +1906,7 @@ fn handle_list_attestations(
 
 fn handle_create_attestation(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1865,7 +1946,7 @@ fn handle_create_attestation(
     }
 }
 
-fn handle_list_leases(cp: &ControlPlane, stream: &mut TcpStream, owner: &str, repo: &str) {
+fn handle_list_leases(cp: &ControlPlane, stream: &mut TransportStream, owner: &str, repo: &str) {
     match cp.store.list_leases(owner, repo) {
         Ok(l) => send_json(stream, 200, &l),
         Err(e) => send_store_error(stream, &e),
@@ -1874,7 +1955,7 @@ fn handle_list_leases(cp: &ControlPlane, stream: &mut TcpStream, owner: &str, re
 
 fn handle_acquire_lease(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1919,7 +2000,7 @@ fn handle_acquire_lease(
 
 fn handle_renew_lease(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1944,7 +2025,7 @@ fn handle_renew_lease(
 
 fn handle_shadow_sync(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -1986,7 +2067,7 @@ fn handle_shadow_sync(
 
 fn handle_maintenance(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -2002,7 +2083,7 @@ fn handle_maintenance(
 
 fn handle_put_artifact(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
@@ -2032,7 +2113,7 @@ fn handle_put_artifact(
 
 fn handle_get_artifact(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     digest: &str,
@@ -2055,6 +2136,7 @@ fn handle_get_artifact(
 
 fn persona_status(
     c: &graft_core::model::Change,
+    scheme: &str,
     host: &str,
     owner: &str,
     repo: &str,
@@ -2066,7 +2148,7 @@ fn persona_status(
         c.state.as_str()
     };
     let canonical = if c.upstream_url.is_empty() {
-        format!("https://{host}/{owner}/{repo}/pull/{}", c.number)
+        format!("{scheme}://{host}/{owner}/{repo}/pull/{}", c.number)
     } else {
         c.upstream_url.clone()
     };
@@ -2099,7 +2181,7 @@ fn persona_status(
 
 fn handle_events_sse(
     cp: &ControlPlane,
-    stream: &mut TcpStream,
+    stream: &mut TransportStream,
     owner: &str,
     repo: &str,
     q: &HashMap<String, String>,
@@ -2160,7 +2242,10 @@ fn handle_events_sse(
     cp.store.unsubscribe(owner, repo, sub_id);
 }
 
-fn write_sse_event(stream: &mut TcpStream, ev: &graft_core::model::Event) -> std::io::Result<()> {
+fn write_sse_event(
+    stream: &mut TransportStream,
+    ev: &graft_core::model::Event,
+) -> std::io::Result<()> {
     let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
     stream.write_all(format!("id: {}\nevent: {}\ndata: {data}\n\n", ev.seq, ev.kind).as_bytes())?;
     stream.flush()
@@ -2168,6 +2253,7 @@ fn write_sse_event(stream: &mut TcpStream, ev: &graft_core::model::Event) -> std
 
 #[cfg(test)]
 mod link1_route_tests {
+    use super::effective_origin;
     use super::is_git_smart_http_path;
 
     #[test]
@@ -2193,5 +2279,29 @@ mod link1_route_tests {
         assert!(!is_git_smart_http_path("/acme/widgets/info"));
         assert!(!is_git_smart_http_path("/acme/widgets/git-foo"));
         assert!(!is_git_smart_http_path("/all/acme/widgets"));
+    }
+
+    #[test]
+    fn forwarded_origin_honors_proxy_only_when_trusted() {
+        // Untrusted: historical https + Host, forwarded headers ignored.
+        let (scheme, host) =
+            effective_origin(false, Some("http"), Some("proxy.example"), "127.0.0.1:8420");
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "127.0.0.1:8420");
+
+        // Trusted: first hop of each comma list wins.
+        let (scheme, host) = effective_origin(
+            true,
+            Some("http, https"),
+            Some("edge.example, internal"),
+            "127.0.0.1:8420",
+        );
+        assert_eq!(scheme, "http");
+        assert_eq!(host, "edge.example");
+
+        // Trusted but missing forwarded headers falls back to Host/https.
+        let (scheme, host) = effective_origin(true, None, None, "loop:1");
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "loop:1");
     }
 }

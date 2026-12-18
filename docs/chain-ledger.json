@@ -3,12 +3,12 @@
   "title": "Graft Minimal-Verifiable Chain",
   "spec": "docs/CHAIN-SPEC.tree.md",
   "ledger_version": 1,
-  "updated_at": "2026-12-18T17:30:00Z",
+  "updated_at": "2026-12-18T18:10:00Z",
   "chain_definition": "Link := (Base, Scope, ADT/ETT Invariants, Check) -> Outcome",
   "toolchain": {
     "rust": "1.95.0-x86_64-unknown-linux-gnu",
     "git": "2.52.0",
-    "cargo_target_dir": "/data01/cargo-target-graft-link2",
+    "cargo_target_dir": "/data01/cargo-target-graft-link3",
     "host": "n252"
   },
   "anchors": {
@@ -177,10 +177,11 @@
       "id": "Link 2",
       "name": "SSH Git Transport (#10) & Path-Lease Boundary/Enforcement/Auto-Release (#31, Epic #5)",
       "issues": [10, 31, 5],
-      "status": "verified-working-tree-pending-parent-commit",
+      "status": "verified-merged",
       "base_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
-      "head_sha": null,
-      "head_sha_note": "Implementation sub-agent leaves clean verified working-tree edits on main; no commit/push. head_sha/pr are backfilled by parent review/proof-recording/merge.",
+      "head_sha": "8ae1e5c87e9e7614277db02c9b1b916bc7681f30",
+      "pr": 60,
+      "head_sha_note": "Merged as PR #60 (commit 8ae1e5c, 'feat(git-protocol,policy): add graftd ssh-serve and path-lease boundary enforcement/renew/auto-release (#10, #31) (#60)'). Link 3 base is this exact SHA.",
       "scope": [
         "crates/graft-core/src/model.rs",
         "crates/graft-core/src/policy.rs",
@@ -358,11 +359,168 @@
     },
     {
       "id": "Link 3",
-      "name": "Native Rust TLS (#54), httpd-compat -DSSL/h2 + allowRefInWant (#12, Epic #1) & AI Drop-In E2E",
+      "name": "Native Rust TLS (#54), httpd-compat -DSSL/h2 + dynamic allowRefInWant (#12, Epic #1) & AI Drop-In E2E",
       "issues": [12, 54, 1],
-      "status": "planned",
-      "base_sha": null,
-      "head_sha": null
+      "status": "verified-working-tree-pending-parent-commit",
+      "base_sha": "8ae1e5c87e9e7614277db02c9b1b916bc7681f30",
+      "head_sha": null,
+      "head_sha_note": "Implementation sub-agent leaves clean, verified, uncommitted working-tree edits on main @ 8ae1e5c; no commit/push. head_sha/pr are backfilled by parent review/proof-recording/merge.",
+      "scope": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/graft-core/Cargo.toml",
+        "crates/graft-core/src/lib.rs",
+        "crates/graft-core/src/tls.rs",
+        "crates/graft-dp/src/httpmod.rs",
+        "crates/graft-dp/src/gitexec.rs",
+        "crates/graft-dp/src/rpc.rs",
+        "crates/graft-dp/src/httpdcompat.rs",
+        "crates/graft-dp/src/httpdcompat/state.rs",
+        "crates/graft-dp/src/httpdcompat/server.rs",
+        "crates/graft-dp/src/httpdcompat/h2.rs",
+        "crates/graft-dp/src/httpdcompat/hpack.rs",
+        "crates/graft-dp/src/httpdcompat/huffman_table.rs",
+        "crates/graft-cp/src/http.rs",
+        "crates/graftd/src/main.rs",
+        "crates/graftd/src/home.rs",
+        "crates/graft/src/main.rs",
+        "crates/graftd/tests/tls_and_ai_dropin_e2e.rs",
+        "ref/git-testsuite/graft-httpd",
+        "docs/GIT-CONFORMANCE.tree.md",
+        "docs/chain-ledger.json"
+      ],
+      "contract": {
+        "shared_tls_layer": {
+          "module": "graft_core::tls",
+          "load_server_config": "load_server_config(cert_path, key_path, alpn_protocols) -> Result<Arc<rustls::ServerConfig>, String>; ring provider explicitly; CertificateDer::pem_file_iter + PrivateKeyDer::from_pem_file; works for combined httpd.pem (cert+key) and separate cert/key",
+          "transport_stream": "closed enum TransportStream { Plain(TcpStream), Tls(Box<StreamOwned<ServerConnection,TcpStream>>) } implementing Read/Write + peer_addr/set_read_timeout/set_write_timeout/alpn_protocol/plain_tcp(_mut)",
+          "accept_tls": "completes handshake via ServerConnection::complete_io; immediate-EOF readiness probes return Err and the accept loop drops them silently (no panic)"
+        },
+        "issue12_http2": {
+          "feature_adt": "CompatFeature::Http2 {} added to the closed BTreeSet feature enum; -DHTTP2 parsed and forwarded by spawn_compat_daemon",
+          "alpn": "-DSSL loads $root/httpd.pem with ALPN [h2, http/1.1] when -DHTTP2 else [http/1.1]; plain-HTTP TLS stub removed",
+          "h2_handler": "httpdcompat/h2.rs validates the 24-byte preface, exchanges SETTINGS/ACK, handles SETTINGS/HEADERS(+CONTINUATION)/DATA/WINDOW_UPDATE/PING(ACK)/PRIORITY/RST_STREAM/GOAWAY; per-stream receive WINDOW_UPDATE for large bodies; sends HEADERS(:status + lowercase literal headers) and <=16384-byte DATA frames with END_STREAM and send flow-control windows",
+          "hpack": "httpdcompat/hpack.rs: 61-entry static table, dynamic FIFO table with size updates/eviction, integer coding, literal strings, canonical RFC7541 Huffman decode (generated huffman_table.rs from the standard 256-symbol codes); responses encoded literal-without-indexing plain strings",
+          "single_dispatch": "h2 builds crate::httpmod::Request{proto:\"HTTP/2.0\"} and calls the existing dispatch::dispatch; Buf/ Raw (HTTP/1.1 status+headers+body, hop-by-hop stripped, chunked de-chunked) converted to h2; append_access_log recorded"
+        },
+        "allow_ref_in_want": {
+          "adt": "graft_dp::gitexec::RefInWantPolicy { DisabledForBuggyGit {}, Enabled {} } with as_git_bool() -> \"false\"|\"true\"",
+          "pure_parser": "ref_in_want_policy_for_git_version(&str): 2.52.0 -> DisabledForBuggyGit (upstream shallow wanted-refs ordering bug); >=2.52.1 and >=2.53.0 -> Enabled; >=2.22.0 except exact 2.52.0 -> Enabled; unparseable/<2.22.0 -> DisabledForBuggyGit (fail closed)",
+          "probe": "OnceLock<RefInWantPolicy> probes host `git --version` once; init_bare uses current_ref_in_want_policy().as_git_bool() instead of hardcoded false"
+        },
+        "issue54_native_ingress": {
+          "config": "GraftdFileConfig gains tls_cert/tls_key/trust_proxy; CLI --tls-cert/--tls-key/--trust-proxy[=<bool>]; env GRAFT_TLS_CERT/GRAFT_TLS_KEY/GRAFT_TRUST_PROXY; precedence CLI > env > graftd.json > defaults; relative TLS paths resolved under GRAFT_HOME",
+          "closed_adt": "DaemonConfig.tls: TlsConfig { Plain {}, NativeTls { cert_path, key_path } }; DaemonConfig.proxy_trust: ProxyTrust { Untrusted {}, TrustedReverseProxy {} }",
+          "fail_closed_validation_exit2": [
+            "--tls-cert without --tls-key (or vice versa) -> Err",
+            "is_loopback_listen true only for 127.0.0.0/8, [::1], localhost; false for 0.0.0.0/[::]/:port/LAN/public",
+            "non-loopback + auth_mode != Strict {} -> refuse (requires --auth-mode strict)",
+            "non-loopback + Plain TLS + Untrusted proxy -> refuse (requires --tls-cert/--tls-key or explicit --trust-proxy)"
+          ],
+          "serving": "graft-cp serve_with_tls generalizes FallbackHandler over &mut TransportStream (serve delegates with None); chunked body decode and SSE flush work over Plain/Tls; graft-dp rpc::serve_listener_with_tls supports --role data-plane TLS; all-in-one and control-plane use serve_with_tls",
+          "all_in_one_hook_bridge": "all-in-one + NativeTls binds an internal 127.0.0.1:0 plain HTTP server on the SAME Arc<ControlPlane> + fallback and passes that loopback URL to dp.set_base_url, so `git push https://... HEAD:refs/for/main` hooks (pre-receive/proc-receive/post-receive) call back over plain loopback even with a self-signed external cert; empty internal_token keeps identical auth behavior"
+        },
+        "ai_dropin": {
+          "overlay": "tls_and_ai_dropin_e2e builds git-overlay/git symlink -> compiled graft-git and prepends to PATH (GRAFT_REAL_GIT pinned), exercises init/clone/status/add/commit/diff/log/branch/switch/checkout/worktree add+remove/stash push+pop/merge/rebase/cherry-pick/tag/fetch/pull/ls-remote/rev-parse/show-ref/bundle create+verify/archive --remote/push HEAD:refs/for/main with GRAFT_SERVER+GRAFT_LEASE_ID auto-injected and `git -C sub graft radar`",
+          "graft_cli_inference": "graft binary infers owner/name from `git remote get-url origin` when a repo-scoped command (radar) omits --repo, so the literal `git -C <subdir> graft radar` works inside a cloned repo; pure parser unit tests unchanged"
+        },
+        "harness_cert_shim": "ref/git-testsuite/graft-httpd upgrades the upstream ssl.cnf v1 self-signed httpd.pem to a v3 SAN cert (preserving key) only for the test fixture under -DSSL; production TLS verification stays strict"
+      },
+      "invariants": {
+        "unsafe": 0,
+        "allow_attributes": 0,
+        "tagged_unit_variant": 0,
+        "bool_cartesian_struct": 0,
+        "dead_or_unused": 0,
+        "too_many_lines": 0,
+        "too_many_arguments": 0,
+        "cp_depends_on_dp": false,
+        "cp_spawns_git": false,
+        "new_external_crates": "only the explicitly authorized rustls 0.23 (ring,std,tls12, default-features=false) + rustls-pki-types 1 (std), both already in the offline cache; ZERO internet downloads (cargo build --offline ok)",
+        "rm_rf_used": false,
+        "co_authored_by": false,
+        "offline_build": "cargo build --workspace --offline exits 0"
+      },
+      "checks": [
+        {
+          "name": "offline_workspace_build",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 cargo build --workspace --offline",
+          "exit_code": 0,
+          "metrics": {"result": "Finished dev profile; 100% offline, no crate downloads"}
+        },
+        {
+          "name": "scripts/check.sh",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/check.sh",
+          "exit_code": 0,
+          "metrics": {
+            "fmt": "cargo fmt --all -- --check clean",
+            "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
+            "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
+            "cp_no_dp": true,
+            "cp_no_git": true,
+            "cargo_test_workspace": "all test binaries pass (163 passing assertions summed across `test result: ok` lines in the final check3 run; 0 FAILED); includes 11 new Link3 tests (2 ref-in-want, 4 HPACK, 1 origin inference, 1 forwarded-origin, 3 E2E)",
+            "release_build": "cargo build --release --workspace ok",
+            "hygiene": "no Co-Authored-By/Generated-with trailer guard passed; zero #[allow] in crates/*/src",
+            "log": "/data01/tmp/link3-check3.log (final authoritative run; /data01/tmp/link3-check2.log is the prior green run)"
+          }
+        },
+        {
+          "name": "tls_and_ai_dropin_e2e",
+          "command": "cargo test -p graftd --test tls_and_ai_dropin_e2e",
+          "exit_code": 0,
+          "metrics": {
+            "tests": 3,
+            "passed": 3,
+            "failed": 0,
+            "test_names": [
+              "test_issue12_allow_ref_in_want_gating_and_http2_conformance",
+              "test_issue54_native_tls_and_fail_closed_non_loopback_auth",
+              "test_ai_agent_seamless_dropin_git_workflow"
+            ]
+          }
+        },
+        {
+          "name": "upstream_httpd_conformance",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode httpd",
+          "exit_code": 0,
+          "metrics": {"Files": 30, "Tests": 1718, "Passed": 1718, "Failed": 0, "wallclock_seconds": 22, "Result": "PASS", "report": "/data01/tmp/link3-httpd.log"}
+        },
+        {
+          "name": "t5559_custom_no_hang",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode custom -- t5559-http-fetch-smart-http2.sh",
+          "exit_code": 1,
+          "note": "Exit 1 solely because the host curl-8.16 lacks nghttp2 fails the client-side HTTP/2 trace assertion; the run completes in 9s with ZERO hang (the Link2/S_0 plain-SSL stub hung). Honest counts recorded.",
+          "metrics": {"Files": 1, "Tests": 56, "Passed": 55, "Failed": 1, "failing_subtest": "not ok 5 - clone http repository", "wallclock_seconds": 9, "hang": false, "report": "/data01/tmp/link3-t5559c.log"}
+        },
+        {
+          "name": "upstream_mode_all_j64",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode all --jobs 64",
+          "exit_code": 1,
+          "note": "Same single host-curl t5559 client-capability delta as the S_0 scoreboard; no new failures and no hang.",
+          "metrics": {"Files": 1025, "Tests": 32968, "OK_files": 896, "Failed_subtests": 1, "failed_file": "t5559-http-fetch-smart-http2.sh (Failed 1/56)", "wallclock_seconds": 46, "Result": "FAIL only on t5559.5", "report": "/data01/tmp/link3-all.log"}
+        },
+        {
+          "name": "upstream_mode_reftable_j64",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode reftable --jobs 64",
+          "exit_code": 1,
+          "note": "Same single host-curl t5559 delta; reftable ref backend otherwise green.",
+          "metrics": {"Files": 1025, "Tests": 32881, "OK_files": 893, "Failed_subtests": 1, "failed_file": "t5559-http-fetch-smart-http2.sh (Failed 1/56)", "wallclock_seconds": 46, "Result": "FAIL only on t5559.5", "report": "/data01/tmp/link3-reftable.log"}
+        },
+        {
+          "name": "real_h2_alpn_independent_proof",
+          "command": "/usr/bin/curl -k --http2 -i https://127.0.0.1:<port>/smart/repo.git/info/refs?service=git-upload-pack",
+          "exit_code": 0,
+          "metrics": {"curl": "7.64.0 with nghttp2/1.36.0", "observed": ["ALPN server accepted to use h2", "HTTP/2 200", "# service=git-upload-pack", "advertised commit OID"]}
+        },
+        {
+          "name": "process_cleanup",
+          "result": "no stray link3 graftd / httpd-compat / prove processes after gates; E2E DaemonGuard/CompatGuard and runner trap remove children; pre-existing production /data01/graft graftd (pid 3118780) untouched and still running; /data01/cargo-target-graft-link3 retained for parent fast re-verification"
+        }
+      ],
+      "known_deltas": [
+        "t5559 subtest 5 asserts the git client negotiates HTTP/2; N252 git-remote-https links curl-8.16.0 built without libnghttp2 (trace 'using HTTP/1.x'), so it fails on the host even though the Rust server negotiates real h2 (proven by /usr/bin/curl 7.64+nghttp2 and the Link3 E2E). On an nghttp2-enabled git-remote-https host the same server path yields HTTP/2 end to end.",
+        "Upstream lib-httpd/ssl.cnf emits an X.509 v1 fixture cert that strict rustls/webpki rejects; graft-httpd normalizes only that test fixture to v3/SAN. Production graftd keeps strict certificate parsing."
+      ]
     },
     {
       "id": "Link 4",
