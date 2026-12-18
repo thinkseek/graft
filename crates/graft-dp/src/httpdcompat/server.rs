@@ -1,25 +1,35 @@
-//! Thread-per-connection HTTP/1.1 server built on std::net. Every request is
-//! answered with `Connection: close` and the socket closed; this matches the
-//! hijacked wire responses the Go reference emits for all smart/CGI paths and
-//! keeps framing simple and deterministic.
+//! Thread-per-connection HTTP/1.1 server built on `graft-core::tls::TransportStream`.
+//! Every HTTP/1.1 request is answered with `Connection: close` and the socket
+//! closed; this matches the hijacked wire responses the Go reference emits for
+//! all smart/CGI paths and keeps framing simple and deterministic. TLS
+//! connections that negotiate ALPN `h2` are handed to the RFC 9113 handler.
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
+use graft_core::rustls::ServerConfig;
+use graft_core::tls::{self, TransportStream};
+
 use crate::httpdcompat::dispatch;
+use crate::httpdcompat::h2;
 use crate::httpdcompat::state::State;
 use crate::httpmod::{ConnReader, read_request, write_response};
 use crate::reply::Kind;
 
-pub fn serve(listener: TcpListener, state: Arc<State>) -> std::io::Result<()> {
+pub fn serve(
+    listener: TcpListener,
+    state: Arc<State>,
+    tls: Option<Arc<ServerConfig>>,
+) -> std::io::Result<()> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let state = Arc::clone(&state);
+                let tls = tls.clone();
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, state);
+                    let _ = handle_connection(stream, state, tls);
                 });
             }
             Err(_) => continue,
@@ -28,27 +38,51 @@ pub fn serve(listener: TcpListener, state: Arc<State>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn peer_label(stream: &TcpStream) -> String {
+fn peer_label(stream: &TransportStream) -> String {
     stream
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "127.0.0.1:0".to_string())
 }
 
-fn handle_connection(stream: TcpStream, state: Arc<State>) -> std::io::Result<()> {
+fn handle_connection(
+    stream: TcpStream,
+    state: Arc<State>,
+    tls: Option<Arc<ServerConfig>>,
+) -> std::io::Result<()> {
     // Bound header/body reads like Go's ReadHeaderTimeout.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_nodelay(true);
-    let peer = peer_label(&stream);
 
-    let mut reader = ConnReader::new(stream);
+    let transport = match tls {
+        Some(cfg) => match tls::accept_tls(stream, cfg) {
+            Ok(t) => t,
+            // Readiness probes / immediate EOF / aborted handshakes are normal;
+            // never panic or spam the accept loop.
+            Err(_) => return Ok(()),
+        },
+        None => TransportStream::Plain(stream),
+    };
+
+    // HTTP/2 is selected exclusively via ALPN.
+    if transport.alpn_protocol() == Some(b"h2") {
+        return h2::serve(transport, state);
+    }
+
+    handle_http1(transport, state)
+}
+
+fn handle_http1(transport: TransportStream, state: Arc<State>) -> std::io::Result<()> {
+    let peer = peer_label(&transport);
+    let mut reader = ConnReader::new(transport);
     let req = match read_request(&mut reader, &peer) {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()), // readiness probe / clean EOF
         Err(_) => return Ok(()),   // malformed or client gone
     };
 
-    // CONNECT tunnelling (proxy mode). Needs the raw socket, so handle here.
+    // CONNECT tunnelling (proxy mode) only runs over the plain transport.
     if req.method.eq_ignore_ascii_case("CONNECT") {
         return handle_connect(&mut reader, &req, &state);
     }
@@ -59,8 +93,9 @@ fn handle_connection(stream: TcpStream, state: Arc<State>) -> std::io::Result<()
 
     match reply.kind {
         Kind::Raw(bytes) => {
-            let _ = reader.stream_mut().write_all(&bytes);
-            let _ = reader.stream_mut().flush();
+            let out = reader.stream_mut();
+            let _ = out.write_all(&bytes);
+            let _ = out.flush();
         }
         Kind::Buf(b) => {
             let _ = write_response(
@@ -78,7 +113,7 @@ fn handle_connection(stream: TcpStream, state: Arc<State>) -> std::io::Result<()
 }
 
 fn handle_connect(
-    reader: &mut ConnReader,
+    reader: &mut ConnReader<TransportStream>,
     req: &crate::httpmod::Request,
     state: &Arc<State>,
 ) -> std::io::Result<()> {
@@ -97,79 +132,58 @@ fn handle_connect(
         return Ok(());
     }
 
+    // CONNECT tunnelling is defined on the plain TCP transport only.
+    if reader.stream_mut().plain_tcp().is_none() {
+        let _ = write_response(
+            reader.stream_mut(),
+            405,
+            Some("Method Not Allowed"),
+            &[(
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            )],
+            b"CONNECT over TLS is not supported\n",
+        );
+        state.append_access_log(req, 405, 35);
+        return Ok(());
+    }
+
     // req.target is host:port (possibly a hostname).
     let host_port = req.target.clone();
     let addr = match host_port.to_socket_addrs() {
         Ok(mut it) => match it.next() {
             Some(a) => a,
             None => {
-                let _ = write_response(
-                    reader.stream_mut(),
-                    502,
-                    Some("Bad Gateway"),
-                    &[(
-                        "Content-Type".to_string(),
-                        "text/plain; charset=utf-8".to_string(),
-                    )],
-                    b"Bad Gateway\n",
-                );
-                state.append_access_log(req, 502, 12);
-                return Ok(());
+                return tunnel_bad_gateway(reader, req, state, b"Bad Gateway\n", 12);
             }
         },
         Err(_) => {
-            let _ = write_response(
-                reader.stream_mut(),
-                502,
-                Some("Bad Gateway"),
-                &[(
-                    "Content-Type".to_string(),
-                    "text/plain; charset=utf-8".to_string(),
-                )],
-                b"Bad Gateway\n",
-            );
-            state.append_access_log(req, 502, 12);
-            return Ok(());
+            return tunnel_bad_gateway(reader, req, state, b"Bad Gateway\n", 12);
         }
     };
     let dest = match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
         Ok(s) => s,
         Err(_) => {
-            let body = b"Bad Gateway\n";
-            let _ = write_response(
-                reader.stream_mut(),
-                502,
-                Some("Bad Gateway"),
-                &[
-                    (
-                        "Content-Type".to_string(),
-                        "text/plain; charset=utf-8".to_string(),
-                    ),
-                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
-                ],
-                body,
-            );
-            state.append_access_log(req, 502, body.len());
-            return Ok(());
+            return tunnel_bad_gateway(reader, req, state, b"Bad Gateway\n", 12);
         }
     };
 
     // Hand off any bytes the header reader already buffered (e.g. pipelined
     // tunnel payload) to the destination.
     let prebuffered = reader.drain_remaining();
-    let out = reader.stream_mut();
-    let _ = out.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-    let _ = out.flush();
-    let _ = out.set_read_timeout(None);
+    let tcp = reader.stream_mut().plain_tcp_mut().expect("plain checked");
+    let _ = tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    let _ = tcp.flush();
+    let _ = tcp.set_read_timeout(None);
 
     let mut dest = dest;
     let _ = dest.write_all(&prebuffered);
     let _ = dest.flush();
 
     // Two independent directions over cloned fds.
-    let client_c2d = reader.clone_stream()?;
+    let client_c2d = tcp.try_clone()?;
     let dest_c2d = dest.try_clone()?;
-    let mut client_d2c = reader.clone_stream()?;
+    let mut client_d2c = tcp.try_clone()?;
     let mut dest_d2c = dest;
 
     let t = std::thread::spawn(move || {
@@ -183,5 +197,29 @@ fn handle_connect(
     let _ = t.join();
 
     state.append_access_log(req, 200, 0);
+    Ok(())
+}
+
+fn tunnel_bad_gateway(
+    reader: &mut ConnReader<TransportStream>,
+    req: &crate::httpmod::Request,
+    state: &Arc<State>,
+    body: &[u8],
+    log_bytes: usize,
+) -> std::io::Result<()> {
+    let _ = write_response(
+        reader.stream_mut(),
+        502,
+        Some("Bad Gateway"),
+        &[
+            (
+                "Content-Type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+        ],
+        body,
+    );
+    state.append_access_log(req, 502, log_bytes);
     Ok(())
 }

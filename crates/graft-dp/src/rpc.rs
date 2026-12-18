@@ -379,12 +379,22 @@ pub fn serve_http(addr: &str, dp: Arc<DataPlane>) -> Result<(), String> {
 
 /// Serve on an already-bound listener (useful for tests with an ephemeral port).
 pub fn serve_listener(listener: TcpListener, dp: Arc<DataPlane>) -> Result<(), String> {
+    serve_listener_with_tls(listener, dp, None)
+}
+
+/// Serve the Data Plane front door, optionally over native Rustls TLS.
+pub fn serve_listener_with_tls(
+    listener: TcpListener,
+    dp: Arc<DataPlane>,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+) -> Result<(), String> {
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let dp = Arc::clone(&dp);
+                let tls = tls.clone();
                 std::thread::spawn(move || {
-                    let _ = handle_connection(stream, dp);
+                    let _ = handle_connection(stream, dp, tls);
                 });
             }
             Err(_) => continue,
@@ -393,14 +403,26 @@ pub fn serve_listener(listener: TcpListener, dp: Arc<DataPlane>) -> Result<(), S
     Ok(())
 }
 
-fn handle_connection(stream: TcpStream, dp: Arc<DataPlane>) -> std::io::Result<()> {
+fn handle_connection(
+    stream: TcpStream,
+    dp: Arc<DataPlane>,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_nodelay(true);
-    let peer = stream
+    let transport = match tls {
+        Some(cfg) => match graft_core::tls::accept_tls(stream, cfg) {
+            Ok(t) => t,
+            Err(_) => return Ok(()),
+        },
+        None => graft_core::tls::TransportStream::Plain(stream),
+    };
+    let peer = transport
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "127.0.0.1:0".to_string());
-    let mut reader = ConnReader::new(stream);
+    let mut reader = ConnReader::new(transport);
     let req = match read_request(&mut reader, &peer) {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
@@ -410,7 +432,7 @@ fn handle_connection(stream: TcpStream, dp: Arc<DataPlane>) -> std::io::Result<(
     Ok(())
 }
 
-fn write_reply(stream: &mut TcpStream, reply: Reply) {
+fn write_reply<W: Write>(stream: &mut W, reply: Reply) {
     match reply.kind {
         Kind::Raw(bytes) => {
             let _ = stream.write_all(&bytes);
@@ -532,7 +554,7 @@ fn classify_git_path(path: &str) -> Option<GitPath> {
 impl DataPlane {
     /// Handle one parsed HTTP request, writing the full response to `stream`.
     /// Returns `true` when a response was produced.
-    pub fn handle_raw_request(&self, stream: &mut TcpStream, req: &HttpRequest) -> bool {
+    pub fn handle_raw_request<W: Write>(&self, stream: &mut W, req: &HttpRequest) -> bool {
         let reply = self.dispatch_request(req);
         write_reply(stream, reply);
         true

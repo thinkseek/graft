@@ -7,7 +7,7 @@ mod home;
 mod sshserve;
 
 use std::env;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
@@ -20,17 +20,38 @@ use graft_cp::auth::TokenRegistry;
 use graft_cp::controlplane::{
     ControlPlane, ShadowSyncOptions, start_maintenance_loop, start_shadow_loop,
 };
-use graft_cp::http::{FallbackHandler, RawHttpRequest, serve};
+use graft_cp::http::{FallbackHandler, RawHttpRequest, serve, serve_with_tls};
 use graft_cp::nodes::{DataPlaneRouter, NodeRegistry};
 use graft_cp::store::Store;
 use graft_dp::dataplane::DataPlane;
 use graft_dp::httpmod::{Request as DpRequest, percent_decode, split_target};
-use graft_dp::rpc::{RemoteControlPlaneClient, RemoteDataPlaneClient, serve_listener};
+use graft_dp::rpc::{RemoteControlPlaneClient, RemoteDataPlaneClient, serve_listener_with_tls};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShadowStartPolicy {
     OnStart {},
     WaitInterval {},
+}
+
+/// Native ingress transport. Closed ADT (no bool-Cartesian TLS flags).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TlsConfig {
+    /// Plain HTTP.
+    Plain {},
+    /// Native Rustls HTTPS with an explicit cert/key pair.
+    NativeTls {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    },
+}
+
+/// Whether the listener trusts `X-Forwarded-*` headers from a reverse proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyTrust {
+    /// Do not trust forwarded headers (direct clients only).
+    Untrusted {},
+    /// Behind a trusted reverse proxy; honor X-Forwarded-Proto/Host.
+    TrustedReverseProxy {},
 }
 
 struct DaemonConfig {
@@ -49,6 +70,34 @@ struct DaemonConfig {
     shadow_max_prs: i64,
     maint_interval: Duration,
     artifact_ttl_secs: i64,
+    tls: TlsConfig,
+    proxy_trust: ProxyTrust,
+    home_dir: Option<PathBuf>,
+}
+
+/// True only for loopback listen hosts: `127.0.0.0/8`, `::1`, or `localhost`.
+/// `0.0.0.0`, `[::]`, `:port`, LAN and public addresses all return false.
+fn is_loopback_listen(listen: &str) -> bool {
+    let host = listen_host(listen);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.octets()[0] == 127,
+            std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+        };
+    }
+    false
+}
+
+/// Extract the host portion of a `host:port` / `[ipv6]:port` listen string.
+fn listen_host(listen: &str) -> &str {
+    let trimmed = listen.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    trimmed.rsplit_once(':').map(|(h, _)| h).unwrap_or(trimmed)
 }
 
 fn main() {
@@ -136,6 +185,9 @@ struct CliOverrides {
     shadow_max_prs: Option<i64>,
     maint_interval: Option<Duration>,
     artifact_ttl_secs: Option<i64>,
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+    trust_proxy: Option<ProxyTrust>,
 }
 
 fn parse_cli_overrides(args: &[String]) -> Result<CliOverrides, String> {
@@ -214,6 +266,25 @@ fn parse_cli_overrides(args: &[String]) -> Result<CliOverrides, String> {
                 let d = parse_go_duration(&next_val(&mut i)?)?;
                 ov.artifact_ttl_secs = Some(i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
             }
+            "tls-cert" => ov.tls_cert = Some(next_val(&mut i)?),
+            "tls-key" => ov.tls_key = Some(next_val(&mut i)?),
+            "trust-proxy" => {
+                let b = match inline_val {
+                    Some(v) => parse_bool(v)?,
+                    None => match args.get(i + 1).map(String::as_str) {
+                        Some(v) if !v.starts_with('-') => {
+                            i += 1;
+                            parse_bool(v)?
+                        }
+                        _ => true,
+                    },
+                };
+                ov.trust_proxy = Some(if b {
+                    ProxyTrust::TrustedReverseProxy {}
+                } else {
+                    ProxyTrust::Untrusted {}
+                });
+            }
             other => return Err(format!("unknown flag: --{other}")),
         }
         i += 1;
@@ -230,6 +301,9 @@ fn apply_home_file(
     file: home::GraftdFileConfig,
     role_raw: &mut String,
     cfg: &mut DaemonConfig,
+    tls_cert: &mut Option<String>,
+    tls_key: &mut Option<String>,
+    trust_proxy: &mut Option<ProxyTrust>,
 ) -> Result<(), String> {
     if let Some(r) = file.role {
         *role_raw = r;
@@ -277,6 +351,19 @@ fn apply_home_file(
         let d = parse_go_duration(&s)?;
         cfg.artifact_ttl_secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
     }
+    if let Some(c) = file.tls_cert {
+        *tls_cert = Some(c);
+    }
+    if let Some(k) = file.tls_key {
+        *tls_key = Some(k);
+    }
+    if let Some(b) = file.trust_proxy {
+        *trust_proxy = Some(if b {
+            ProxyTrust::TrustedReverseProxy {}
+        } else {
+            ProxyTrust::Untrusted {}
+        });
+    }
     Ok(())
 }
 
@@ -288,6 +375,10 @@ fn parse_args_with(
     let env_nonempty = |k: &str| env_get(k).filter(|s| !s.trim().is_empty());
 
     let mut role_raw = "all-in-one".to_string();
+    let mut tls_cert: Option<String> = None;
+    let mut tls_key: Option<String> = None;
+    let mut trust_proxy: Option<ProxyTrust> = None;
+    let mut home_dir: Option<PathBuf> = None;
     let mut cfg = DaemonConfig {
         role: NodeRole::AllInOne,
         listen: "127.0.0.1:8420".to_string(),
@@ -306,17 +397,29 @@ fn parse_args_with(
         shadow_max_prs: 30,
         maint_interval: Duration::from_secs(30 * 60),
         artifact_ttl_secs: 7 * 24 * 3600,
+        tls: TlsConfig::Plain {},
+        proxy_trust: ProxyTrust::Untrusted {},
+        home_dir: None,
     };
 
     if let Some(home_raw) = ov.home.or_else(|| env_nonempty(home::GRAFT_HOME_ENV)) {
-        let home_dir = PathBuf::from(home_raw);
-        cfg.data_dir = home_dir.join("data");
-        let default_tokens = home_dir.join("config").join("tokens.json");
+        let home = PathBuf::from(home_raw);
+        home_dir = Some(home.clone());
+        cfg.data_dir = home.join("data");
+        let default_tokens = home.join("config").join("tokens.json");
         if default_tokens.is_file() {
             cfg.tokens_file = Some(default_tokens.display().to_string());
         }
-        if let Some(file_cfg) = home::load_home_config(&home_dir)? {
-            apply_home_file(&home_dir, file_cfg, &mut role_raw, &mut cfg)?;
+        if let Some(file_cfg) = home::load_home_config(&home)? {
+            apply_home_file(
+                &home,
+                file_cfg,
+                &mut role_raw,
+                &mut cfg,
+                &mut tls_cert,
+                &mut tls_key,
+                &mut trust_proxy,
+            )?;
         }
     }
 
@@ -330,6 +433,19 @@ fn parse_args_with(
     }
     if let Some(tf) = env_nonempty("GRAFT_TOKENS_FILE") {
         cfg.tokens_file = Some(tf);
+    }
+    if let Some(c) = env_nonempty("GRAFT_TLS_CERT") {
+        tls_cert = Some(c);
+    }
+    if let Some(k) = env_nonempty("GRAFT_TLS_KEY") {
+        tls_key = Some(k);
+    }
+    if let Some(raw) = env_nonempty("GRAFT_TRUST_PROXY") {
+        trust_proxy = Some(if parse_bool(&raw)? {
+            ProxyTrust::TrustedReverseProxy {}
+        } else {
+            ProxyTrust::Untrusted {}
+        });
     }
 
     if let Some(r) = ov.role {
@@ -374,6 +490,65 @@ fn parse_args_with(
     if let Some(ttl) = ov.artifact_ttl_secs {
         cfg.artifact_ttl_secs = ttl;
     }
+    if let Some(c) = ov.tls_cert {
+        tls_cert = Some(c);
+    }
+    if let Some(k) = ov.tls_key {
+        tls_key = Some(k);
+    }
+    if let Some(t) = ov.trust_proxy {
+        trust_proxy = Some(t);
+    }
+
+    // Resolve relative TLS paths against GRAFT_HOME when a home is configured.
+    let resolve_tls_path = |raw: String| -> PathBuf {
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() {
+            p
+        } else if let Some(home) = &home_dir {
+            home.join(p)
+        } else {
+            p
+        }
+    };
+    let cert_path = tls_cert.map(resolve_tls_path);
+    let key_path = tls_key.map(resolve_tls_path);
+    cfg.proxy_trust = trust_proxy.unwrap_or(ProxyTrust::Untrusted {});
+    match (cert_path, key_path) {
+        (Some(cert), Some(key)) => {
+            cfg.tls = TlsConfig::NativeTls {
+                cert_path: cert,
+                key_path: key,
+            }
+        }
+        (None, None) => cfg.tls = TlsConfig::Plain {},
+        (Some(_), None) => {
+            return Err("--tls-cert requires --tls-key (both must be provided)".to_string());
+        }
+        (None, Some(_)) => {
+            return Err("--tls-key requires --tls-cert (both must be provided)".to_string());
+        }
+    }
+
+    // Fail-closed non-loopback policy (#54).
+    let loopback = is_loopback_listen(&cfg.listen);
+    if !loopback {
+        if !matches!(cfg.auth_mode, AuthMode::Strict {}) {
+            return Err(
+                "non-loopback --listen requires --auth-mode strict (dev-open is refused)"
+                    .to_string(),
+            );
+        }
+        if matches!(cfg.tls, TlsConfig::Plain {})
+            && matches!(cfg.proxy_trust, ProxyTrust::Untrusted {})
+        {
+            return Err(
+                "non-loopback --listen requires --tls-cert/--tls-key or explicit --trust-proxy"
+                    .to_string(),
+            );
+        }
+    }
+    cfg.home_dir = home_dir;
 
     cfg.role = match role_raw.as_str() {
         "all-in-one" => NodeRole::AllInOne,
@@ -458,26 +633,41 @@ fn parse_go_duration(raw: &str) -> Result<Duration, String> {
 }
 
 fn dp_fallback_handler(dp: Arc<DataPlane>) -> FallbackHandler {
-    Arc::new(move |stream: &mut TcpStream, raw: &RawHttpRequest| {
-        let (raw_path, raw_query) = split_target(&raw.target);
-        let path = percent_decode(&raw_path);
-        let remote = stream
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| "127.0.0.1:0".to_string());
-        let dp_req = DpRequest {
-            method: raw.method.clone(),
-            target: raw.target.clone(),
-            raw_path,
-            path,
-            raw_query,
-            proto: "HTTP/1.1".to_string(),
-            headers: raw.headers.clone(),
-            body: raw.body.clone(),
-            remote,
-        };
-        dp.handle_raw_request(stream, &dp_req)
-    })
+    Arc::new(
+        move |stream: &mut graft_core::tls::TransportStream, raw: &RawHttpRequest| {
+            let (raw_path, raw_query) = split_target(&raw.target);
+            let path = percent_decode(&raw_path);
+            let remote = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "127.0.0.1:0".to_string());
+            let dp_req = DpRequest {
+                method: raw.method.clone(),
+                target: raw.target.clone(),
+                raw_path,
+                path,
+                raw_query,
+                proto: "HTTP/1.1".to_string(),
+                headers: raw.headers.clone(),
+                body: raw.body.clone(),
+                remote,
+            };
+            dp.handle_raw_request(stream, &dp_req)
+        },
+    )
+}
+
+/// Build the shared Rustls server config from `cfg.tls` (None for plain).
+fn build_tls_config(
+    cfg: &DaemonConfig,
+) -> Result<Option<Arc<graft_core::rustls::ServerConfig>>, String> {
+    match &cfg.tls {
+        TlsConfig::Plain {} => Ok(None),
+        TlsConfig::NativeTls {
+            cert_path,
+            key_path,
+        } => graft_core::tls::load_server_config(cert_path, key_path, &[b"http/1.1"]).map(Some),
+    }
 }
 
 fn build_token_registry(cfg: &DaemonConfig) -> Result<Arc<TokenRegistry>, String> {
@@ -537,17 +727,46 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                     "all-in-one",
                 )
                 .with_auth_mode(cfg.auth_mode)
+                .with_proxy_trust(matches!(
+                    cfg.proxy_trust,
+                    ProxyTrust::TrustedReverseProxy {}
+                ))
                 .with_tokens(tokens)
                 .with_node_registry(nodes),
             );
             dp.set_cp(cp.clone());
-            let srv = serve(
+            let tls_config = build_tls_config(&cfg)?;
+            let fallback = dp_fallback_handler(Arc::clone(&dp));
+
+            // In TLS all-in-one mode, git hook subprocesses call back to
+            // dp.base_url over plain HTTP. Bind an internal loopback-only plain
+            // hook bridge on the SAME CP + fallback and point dp.base_url at it,
+            // so hooks work even with a self-signed external certificate.
+            let _hook_bridge = if tls_config.is_some() {
+                let bridge = serve(Arc::clone(&cp), "127.0.0.1:0", Some(fallback.clone()))?;
+                let bridge_url = format!("http://{}", bridge.addr);
+                dp.set_base_url(bridge_url.clone());
+                eprintln!("graftd: internal loopback hook bridge at {bridge_url}");
+                Some(bridge)
+            } else {
+                None
+            };
+
+            let srv = serve_with_tls(
                 Arc::clone(&cp),
                 &cfg.listen,
-                Some(dp_fallback_handler(Arc::clone(&dp))),
+                tls_config.clone(),
+                Some(fallback),
             )?;
-            let self_url = format!("http://{}", srv.addr);
-            dp.set_base_url(self_url.clone());
+            let scheme = if tls_config.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            let self_url = format!("{scheme}://{}", srv.addr);
+            if tls_config.is_none() {
+                dp.set_base_url(self_url.clone());
+            }
             for repo in store.list_repos() {
                 let _ = cp.dp.ensure_repo(EnsureRepoRequest {
                     owner: repo.owner,
@@ -594,14 +813,24 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                     "control-plane",
                 )
                 .with_auth_mode(cfg.auth_mode)
+                .with_proxy_trust(matches!(
+                    cfg.proxy_trust,
+                    ProxyTrust::TrustedReverseProxy {}
+                ))
                 .with_tokens(tokens)
                 .with_node_registry(nodes)
                 .with_dp_http_base(cfg.dp_url.clone()),
             );
-            let srv = serve(Arc::clone(&cp), &cfg.listen, None)?;
+            let tls_config = build_tls_config(&cfg)?;
+            let srv = serve_with_tls(Arc::clone(&cp), &cfg.listen, tls_config.clone(), None)?;
             let _shadow = start_loops_if_enabled(&cfg, &cp);
+            let scheme = if tls_config.is_some() {
+                "https"
+            } else {
+                "http"
+            };
             eprintln!(
-                "graftd (control-plane) listening on http://{} (data={})",
+                "graftd (control-plane) listening on {scheme}://{} (data={})",
                 srv.addr,
                 cfg.data_dir.display()
             );
@@ -609,12 +838,18 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             Ok(())
         }
         NodeRole::DataPlane => {
+            let tls_config = build_tls_config(&cfg)?;
             let listener =
                 TcpListener::bind(&cfg.listen).map_err(|e| format!("bind {}: {e}", cfg.listen))?;
             let addr = listener
                 .local_addr()
                 .map_err(|e| format!("local_addr: {e}"))?;
-            let self_url = format!("http://{addr}");
+            let scheme = if tls_config.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            let self_url = format!("{scheme}://{addr}");
             let cp_client = Arc::new(RemoteControlPlaneClient::new(
                 cfg.cp_url,
                 cfg.internal_token.clone(),
@@ -630,7 +865,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 "graftd (data-plane) listening on {self_url} (data={})",
                 cfg.data_dir.display()
             );
-            serve_listener(listener, dp)
+            serve_listener_with_tls(listener, dp, tls_config)
         }
     }
 }

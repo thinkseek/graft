@@ -4,7 +4,6 @@
 //! proven Go reference byte-for-byte.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A parsed HTTP request.
@@ -170,16 +169,18 @@ pub fn split_target(target: &str) -> (String, String) {
 }
 
 /// A buffered reader that retains the underlying stream for hijacking and
-/// implements `Read` so buffered prefix bytes are not lost.
-pub struct ConnReader {
-    stream: TcpStream,
+/// implements `Read` so buffered prefix bytes are not lost. It is generic over
+/// the transport so the same HTTP/1.1 parser runs over plain TCP and Rustls
+/// [`TransportStream`](graft_core::tls::TransportStream).
+pub struct ConnReader<S> {
+    stream: S,
     buf: [u8; 16384],
     pos: usize,
     len: usize,
 }
 
-impl ConnReader {
-    pub fn new(stream: TcpStream) -> Self {
+impl<S: Read> ConnReader<S> {
+    pub fn new(stream: S) -> Self {
         ConnReader {
             stream,
             buf: [0u8; 16384],
@@ -310,12 +311,8 @@ impl ConnReader {
         Ok(())
     }
 
-    /// Clone the underlying stream (for bidirectional tunnelling).
-    pub fn clone_stream(&self) -> io::Result<TcpStream> {
-        self.stream.try_clone()
-    }
-
-    pub fn stream_mut(&mut self) -> &mut TcpStream {
+    /// Access the underlying transport (for writes / hijacking).
+    pub fn stream_mut(&mut self) -> &mut S {
         &mut self.stream
     }
 
@@ -331,7 +328,7 @@ impl ConnReader {
     }
 }
 
-impl Read for ConnReader {
+impl<S: Read> Read for ConnReader<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.len {
             let n = self.fill()?;
@@ -417,8 +414,8 @@ fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32, usize) {
 
 /// Write a complete buffered response (status line + headers + body) with
 /// Content-Length and Connection: close. `headers` are emitted in order.
-pub fn write_response(
-    stream: &mut TcpStream,
+pub fn write_response<W: Write>(
+    stream: &mut W,
     status: u16,
     reason: Option<&str>,
     headers: &[(String, String)],
@@ -444,7 +441,10 @@ pub fn write_response(
 
 /// Read one HTTP request from the connection. Returns None on clean EOF before
 /// the request line (e.g. the spawn readiness dial).
-pub fn read_request(reader: &mut ConnReader, peer: &str) -> io::Result<Option<Request>> {
+pub fn read_request<S: Read + Write>(
+    reader: &mut ConnReader<S>,
+    peer: &str,
+) -> io::Result<Option<Request>> {
     let line = match reader.read_line()? {
         Some(l) => l,
         None => return Ok(None),

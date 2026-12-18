@@ -16,8 +16,13 @@ pub mod federation;
 pub mod model;
 pub mod pattern;
 pub mod policy;
+pub mod tls;
 pub mod traits;
 pub mod wire;
+
+/// Re-exported Rustls so downstream crates name `ServerConfig` without
+/// declaring a second TLS dependency (single dependency closure).
+pub use rustls;
 
 pub use federation::{
     DelegatesConfig, FedError, FencingToken, FencingVerdict, KeyPair, QuorumCert, SignedCOB,

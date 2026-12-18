@@ -194,6 +194,90 @@ pub fn service_config_args(
     args
 }
 
+/// Closed gating policy for `uploadpack.allowRefInWant`.
+///
+/// Upstream Git 2.52.0 ships a shallow `wanted-refs` ordering bug that corrupts
+/// ref-in-want fetches; that exact release is therefore disabled. Every other
+/// version at or above 2.22.0 (when the feature is available) is enabled,
+/// including the fixed 2.52.1+ / 2.53.x line. Unparseable or pre-2.22 hosts
+/// fail closed to `DisabledForBuggyGit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefInWantPolicy {
+    /// Emit `uploadpack.allowRefInWant=false` (buggy/unknown/old git).
+    DisabledForBuggyGit {},
+    /// Emit `uploadpack.allowRefInWant=true` (fixed modern git).
+    Enabled {},
+}
+
+impl RefInWantPolicy {
+    /// The exact git-config boolean value for this policy.
+    #[must_use]
+    pub fn as_git_bool(self) -> &'static str {
+        match self {
+            RefInWantPolicy::DisabledForBuggyGit {} => "false",
+            RefInWantPolicy::Enabled {} => "true",
+        }
+    }
+}
+
+/// Parse `git version MAJOR.MINOR.PATCH...` into a `(major, minor, patch)`
+/// triple. Returns `None` for any unparseable input.
+fn parse_git_version(version_output: &str) -> Option<(u64, u64, u64)> {
+    let token = version_output
+        .split_whitespace()
+        .nth(2)
+        .or_else(|| version_output.split_whitespace().next())?;
+    let mut segments = token.split('.');
+    let major = leading_number(segments.next()?)?;
+    let minor = leading_number(segments.next().unwrap_or("0"))?;
+    let patch = leading_number(segments.next().unwrap_or("0")).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Parse the leading ASCII-digit run of a version segment (e.g. `3rc0` -> 3).
+fn leading_number(segment: &str) -> Option<u64> {
+    let digits: String = segment.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+/// Pure version-to-policy decision used by unit tests and the host probe.
+#[must_use]
+pub fn ref_in_want_policy_for_git_version(version_output: &str) -> RefInWantPolicy {
+    let Some((major, minor, patch)) = parse_git_version(version_output) else {
+        return RefInWantPolicy::DisabledForBuggyGit {};
+    };
+    let version = (major, minor, patch);
+    // 2.52.0 is the known-buggy release; its fix landed in 2.52.1.
+    if version == (2, 52, 0) {
+        return RefInWantPolicy::DisabledForBuggyGit {};
+    }
+    // Feature is available from 2.22.0 onward; everything newer except the
+    // exact buggy 2.52.0 is considered fixed/safe.
+    if version >= (2, 22, 0) {
+        RefInWantPolicy::Enabled {}
+    } else {
+        RefInWantPolicy::DisabledForBuggyGit {}
+    }
+}
+
+static REF_IN_WANT_POLICY: std::sync::OnceLock<RefInWantPolicy> = std::sync::OnceLock::new();
+
+/// Probe the host `git --version` once and cache the policy for the process.
+pub fn current_ref_in_want_policy() -> RefInWantPolicy {
+    *REF_IN_WANT_POLICY.get_or_init(|| {
+        let output = Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        ref_in_want_policy_for_git_version(&output)
+    })
+}
+
 /// Create a bare repository (reftable when supported, files fallback) and apply
 /// the Smart HTTP / bundle / hook configuration.
 pub fn init_bare(
@@ -242,8 +326,13 @@ pub fn init_bare(
         ("uploadpack.allowFilter".into(), "true".into()),
         ("uploadpack.allowAnySHA1InWant".into(), "true".into()),
         ("uploadpack.allowTipSHA1InWant".into(), "true".into()),
-        // Keep allowRefInWant off for Git 2.52 compatibility.
-        ("uploadpack.allowRefInWant".into(), "false".into()),
+        // Dynamic gating: disable ref-in-want only for the buggy 2.52.0
+        // shallow ordering regression (and unknown/old hosts); enable on
+        // fixed modern Git (see RefInWantPolicy).
+        (
+            "uploadpack.allowRefInWant".into(),
+            current_ref_in_want_policy().as_git_bool().into(),
+        ),
         ("transfer.advertiseSID".into(), "true".into()),
         ("receive.advertisePushOptions".into(), "true".into()),
         ("receive.procReceiveRefs".into(), "refs/for/".into()),
@@ -1645,6 +1734,54 @@ pub fn shell_quote(path: &OsStr) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn ref_in_want_policy_matches_issue_12_version_matrix() {
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.52.0"),
+            RefInWantPolicy::DisabledForBuggyGit {}
+        );
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.52.1"),
+            RefInWantPolicy::Enabled {}
+        );
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.53.0"),
+            RefInWantPolicy::Enabled {}
+        );
+        assert_eq!(
+            ref_in_want_policy_for_git_version("invalid"),
+            RefInWantPolicy::DisabledForBuggyGit {}
+        );
+    }
+
+    #[test]
+    fn ref_in_want_policy_boundaries_and_bool_strings() {
+        // Pre-feature / too old fails closed.
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.21.9"),
+            RefInWantPolicy::DisabledForBuggyGit {}
+        );
+        // Feature-era non-buggy releases are enabled.
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.22.0"),
+            RefInWantPolicy::Enabled {}
+        );
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.50.2"),
+            RefInWantPolicy::Enabled {}
+        );
+        // Release candidates and extra suffixes still parse.
+        assert_eq!(
+            ref_in_want_policy_for_git_version("git version 2.52.0-rc0"),
+            RefInWantPolicy::DisabledForBuggyGit {}
+        );
+        assert_eq!(
+            RefInWantPolicy::DisabledForBuggyGit {}.as_git_bool(),
+            "false"
+        );
+        assert_eq!(RefInWantPolicy::Enabled {}.as_git_bool(), "true");
+    }
 
     fn mk_tmp(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

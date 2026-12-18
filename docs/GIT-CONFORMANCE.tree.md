@@ -13,35 +13,50 @@ nwverse/graft :: GIT-CONFORMANCE [VERIFIED @ 2026-12-18]
 ├── 1_Harness_Architecture (零魔改上游测试 · 真实双向接线)
 │   ├── Server_Side (`graftd httpd-compat`)
 │   │   ├── Entry   ──> `ref/git-testsuite/graft-httpd` 经 `LIB_HTTPD_PATH` 直接替代 Apache `httpd`
-│   │   ├── Engine  ──> 所有 Smart/Dumb HTTP 路由直达 Graft 数据面核心 `ServeSmartGitInfoRefs` / `ServeSmartGitRPC` (`internal/dataplane/githttp.go`)
-│   │   └── Compat  ──> `internal/dataplane/httpdcompat.go` 提供 `-d`/`-c Listen`/`-k start|stop`/`-DSSL`/`-DPROXY`/`-DDAV`、
-│   │                   Basic/Proxy Auth、NPH/CGI 故障注入执行器、RFC 4918 最小 WebDAV 与 Common Log Format `access.log`
-│   └── Client_Side (`cmd/graft-git`)
+│   │   ├── Engine  ──> 所有 Smart/Dumb HTTP 路由直达 Rust 数据面 `crates/graft-dp/src/httpdcompat/smart.rs`
+│   │   │               (`serve_info_refs` / `serve_rpc`) 与 `crates/graft-dp/src/httpdcompat/dispatch.rs`
+│   │   ├── Compat  ──> `crates/graft-dp/src/httpdcompat.rs` + `httpdcompat/{server,state,dispatch,cgi,dav,staticfile,h2,hpack}.rs`
+│   │   │               提供 `-d`/`-c Listen`/`-k start|stop`/`-DSSL`/`-DHTTP2`/`-DPROXY`/`-DDAV`、
+│   │   │               原生 Rustls TLS（`crates/graft-core/src/tls.rs`，ALPN `h2`+`http/1.1`）、
+│   │   │               RFC 9113 HTTP/2 + RFC 7541 HPACK（`h2.rs`/`hpack.rs`）、
+│   │   │               Basic/Proxy Auth、NPH/CGI 故障注入执行器、RFC 4918 最小 WebDAV 与 Common Log Format `access.log`
+│   │   └── TLS     ──> `-DSSL` 加载 `$root/httpd.pem`（证书+私钥合一）；`-DHTTP2`  advertise/协商 `h2`
+│   └── Client_Side (`graft-git`)
 │       ├── Entry   ──> `ref/git-testsuite/run.sh` 构建 `git-overlay/git -> graft-git` 并设置 `GIT_TEST_INSTALLED`
-│       └── Effect  ──> 全部 1,024 个上游测试脚本每次调用 `git` 均经 `graft-git` 零漂移透传至底层 Git（并支持 `git graft ...` 与租约 Push Option 自动注入）
+│       └── Effect  ──> 全部 1,024 个上游测试脚本每次调用 `git` 均经 `crates/graft-git/` 零漂移透传至底层 Git（并支持 `git graft ...` 与租约 Push Option 自动注入）
 │
-├── 2_Verified_Scoreboard [N252 · git 2.52.0 · 2026-12-18]
-│   ├── Profile_HTTPD (`--mode httpd`, `-j16`)
-│   │   └── Result  ──> **30 / 30 suites PASS, 1,718 / 1,718 subtests PASS (100%)** · 19–31s · 0 fail · 0 skip
+├── 2_Verified_Scoreboard [N252 · git 2.52.0 · Link3 Rust rustls+h2 · 2026-12-18]
+│   ├── Profile_HTTPD (`--mode httpd`, `-j16`, CARGO_TARGET_DIR=/data01/cargo-target-graft-link3)
+│   │   └── Result  ──> **30 / 30 suites PASS, 1,718 / 1,718 subtests PASS (100%)** · 22s · 0 fail
 │   │                   涵盖 Smart HTTP v0/v1/v2 (`t5551`/`t5541`/`t5700`/`t5702`/`t5703`)、Dumb HTTP (`t5550`)、
 │   │                   WebDAV Push (`t5540`)、Reftable HTTP (`t0611`)、`proc-receive` (`t5411`)、`bundle-uri` (`t5558`)、
 │   │                   Partial Clone & Backfill (`t0410`/`t5616`/`t5620`)、Push Options (`t5545`)、Auth/Proxy/Archive/Backend (`t5561`/`t5563`/`t5564`/`t5581`/`t5003`)
 │   ├── Profile_All_Files (`--mode all`, `-j64`, default `files` ref backend)
-│   │   └── Result  ──> **1,025 files / 32,968 subtests** · 45s
-│   │                   - `896 OK`（含 C `unit-tests` 216/216 PASS）
-│   │                   - `128 env-prereq skipped`（69 SVN / 37 Perforce / 9 CVS / 3 Windows / 3 `gitweb` / 1 `sudo` / 1 JGit / 1 writable `/` / 1 HFS+ UTF-8 / 1 2GB clone / 1 case-insensitive FS / 1 `fsmonitor--daemon`）
-│   │                   - `1 failed`：仅 `t5559.5`（**32,967 / 32,968 = 99.997% PASS**）
+│   │   └── Result  ──> **1,025 files / 32,968 subtests** · 46s · ZERO hang
+│   │                   - `896 OK`（含 C `unit-tests`）
+│   │                   - 其余为 env-prereq skipped（SVN/Perforce/CVS/Windows/gitweb/sudo/JGit 等）
+│   │                   - `1 failed`：仅 `t5559` 的 `not ok 5 - clone http repository`（**32,967 / 32,968 PASS**），根因见 §3（宿主 curl 无 nghttp2），非服务端缺陷
 │   └── Profile_All_Reftable (`--mode reftable`, `-j64`, Graft 原生 `reftable` ref backend)
-│       └── Result  ──> **1,025 files / 32,881 subtests** · 47s
-│                       - `893 OK` + `131 env-prereq skipped`（同上 128 + 3 个上游显式限定 `REFFILES` 后端的旧测试，含 `t1409`/`t5540`）
-│                       - `1 failed`：仅 `t5559.5`（**32,880 / 32,881 = 99.997% PASS**）
+│       └── Result  ──> **1,025 files / 32,881 subtests** · 46s · ZERO hang
+│                       - `893 OK` + env-prereq skipped（含 3 个上游显式限定 `REFFILES` 后端的旧测试，含 `t1409`/`t5540`）
+│                       - `1 failed`：仅 `t5559` 的 `not ok 5`（**32,880 / 32,881 PASS**），同一宿主 curl 根因
 │
 └── 3_Known_Host_Env_Delta (实证根因 · 不造假跳过)
-    └── `t5559-http-fetch-smart-http2.sh` (#5)
-        ├── Fact    ──> 其余 54/55 已执行子用例（TLS 克隆/fetch/auth/v2 等）全部通过；仅 #5 断言客户端走 `HTTP/2` ALPN
+    └── `t5559-http-fetch-smart-http2.sh` (#12) — Link3 已消除挂起，剩 1 个宿主客户端能力断言
+        ├── Fact    ──> Link3 前 Rust `-DSSL` 为明文占位桩，t5559 在 TLS 握手处挂起；Link3 接入真实 rustls 后
+        │               `--mode custom -- t5559` **9s 跑完 56 个子用例、零挂起**，55 pass / 1 fail
+        │               （TLS 克隆/fetch/auth/v2/chunked 等全部通过）；唯一失败 `not ok 5 - clone http repository`
         ├── Cause   ──> 宿主 N252 的 `/data00/spawn-toolchain/opt/git-2.52.0/libexec/git-core/git-remote-https` 链接的
-        │               `curl-8.16.0` 编译期未启用 `libnghttp2`（`curl --version` 无 `HTTP2` 特性），客户端主动退回 `HTTP/1.1`
-        └── Server  ──> `graftd httpd-compat` 通过 Go `http.Server.ServeTLS` 原生支持 TLS + `h2` ALPN；在带 `nghttp2` 的 `git-remote-https` 宿主上可直接协商 `HTTP/2`
+        │               `curl-8.16.0` 编译期未启用 `libnghttp2`（`curl 8.16.0 ... Features:` 无 `HTTP2`），
+        │               `GIT_TRACE_CURL` 实证 `== Info: using HTTP/1.x`，客户端按 `http.version HTTP/2` 配置仍退回 `HTTP/1.1`，
+        │               故断言 trace 含 `HTTP/2` 的用例失败
+        ├── Server  ──> `graftd httpd-compat` 现由纯 Rust `rustls` + 自研 RFC 9113/HPACK 提供真实 TLS 与 `h2` ALPN
+        │               （`crates/graft-core/src/tls.rs` + `crates/graft-dp/src/httpdcompat/{h2,hpack}.rs`）；
+        │               `/usr/bin/curl` 7.64.0（带 `nghttp2/1.36.0`）实测 `-k --http2` 协商 `ALPN server accepted to use h2`
+        │               并返回 `HTTP/2 200` + 合法 pkt-line `# service=git-upload-pack` + 提交 OID（见 `tls_and_ai_dropin_e2e` 测试 1）
+        └── Harness ──> 上游 `lib-httpd/ssl.cnf` 无 x509 扩展，生成的是 X.509 v1 证书，严格 webpki/rustls 拒绝
+                        (`UnsupportedCertVersion`)；`ref/git-testsuite/graft-httpd` 在 ` -DSSL` 启动前把该*测试夹具*
+                        原位升级为带 SAN 的 v3 自签证书（保留私钥），生产 `graftd` TLS 校验保持严格
 ```
 
 ## 复现命令
@@ -56,7 +71,8 @@ nwverse/graft :: GIT-CONFORMANCE [VERIFIED @ 2026-12-18]
 # 3) Graft 原生 Reftable 后端全量回归（-j64 约 47s）
 ./scripts/run-git-suite.sh --mode reftable --jobs 64
 
-# 4) 单独复测指定上游脚本
+# 4) 单独复测指定上游脚本（t5559 Link3 实测 9s 跑完 56 子用例、零挂起）
+./scripts/run-git-suite.sh --mode custom -- t5559-http-fetch-smart-http2.sh
 ./scripts/run-git-suite.sh --mode custom -- t5551-http-fetch-smart.sh t5411-proc-receive-hook.sh
 ```
 

@@ -9,6 +9,9 @@
 mod cgi;
 mod dav;
 mod dispatch;
+mod h2;
+mod hpack;
+mod huffman_table;
 mod server;
 pub(crate) mod smart;
 mod state;
@@ -20,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use graft_core::tls;
 
 use state::{CompatFeature, State};
 
@@ -87,6 +92,9 @@ fn parse_args(args: &[String]) -> Result<Config, i32> {
             }
             "-DSSL" => {
                 cfg.features.insert(CompatFeature::Ssl);
+            }
+            "-DHTTP2" => {
+                cfg.features.insert(CompatFeature::Http2);
             }
             "-DPROXY" => {
                 cfg.features.insert(CompatFeature::Proxy);
@@ -190,6 +198,9 @@ fn spawn_compat_daemon(cfg: &Config) -> i32 {
     if cfg.features.contains(&CompatFeature::Ssl) {
         daemon_args.push("-DSSL".to_string());
     }
+    if cfg.features.contains(&CompatFeature::Http2) {
+        daemon_args.push("-DHTTP2".to_string());
+    }
     if cfg.features.contains(&CompatFeature::Proxy) {
         daemon_args.push("-DPROXY".to_string());
     }
@@ -276,18 +287,39 @@ fn serve_compat_daemon(cfg: &Config, pid_file: &Path) -> i32 {
     }
 
     let root = PathBuf::from(&cfg.root_dir);
-    let state = Arc::new(State::new(root, cfg.features.clone()));
+    let state = Arc::new(State::new(root.clone(), cfg.features.clone()));
 
-    if cfg.features.contains(&CompatFeature::Ssl) {
-        // TLS is not available under the no-new-crate / forbid-unsafe constraint
-        // in this spike; serve plain HTTP so the rest of the surface is testable
-        // and report the limitation explicitly in the error log.
-        eprintln!(
-            "graftd httpd-compat: -DSSL requested but Rust TLS is not linked; serving plain HTTP"
-        );
-    }
+    let tls_config = if cfg.features.contains(&CompatFeature::Ssl) {
+        // Upstream lib-httpd writes a combined PEM (cert + key) to
+        // `$HTTPD_ROOT_PATH/httpd.pem`; the same file is valid for both slots.
+        let pem = root.join("httpd.pem");
+        let alpn: Vec<&[u8]> = if cfg.features.contains(&CompatFeature::Http2) {
+            vec![b"h2".as_slice(), b"http/1.1".as_slice()]
+        } else {
+            vec![b"http/1.1".as_slice()]
+        };
+        match tls::load_server_config(&pem, &pem, &alpn) {
+            Ok(cfg_tls) => {
+                eprintln!(
+                    "graftd httpd-compat: native TLS enabled (ALPN {}) from {}",
+                    alpn.iter()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    pem.display()
+                );
+                Some(cfg_tls)
+            }
+            Err(e) => {
+                eprintln!("graftd httpd-compat: TLS requested but config failed: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
 
-    if let Err(e) = server::serve(listener, state) {
+    if let Err(e) = server::serve(listener, state, tls_config) {
         eprintln!("serve error: {e}");
         return 1;
     }

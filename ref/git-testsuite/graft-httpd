@@ -1,2 +1,48 @@
 #!/bin/sh
+# Graft replacement for Apache httpd used by the upstream git conformance
+# suites. The upstream lib-httpd ssl.cnf has no x509 extensions, so the
+# generated self-signed httpd.pem is an X.509 v1 certificate. Apache/Go accept
+# it, but strict rustls/webpki rejects v1 end-entity certs
+# (UnsupportedCertVersion). Upgrade the *test fixture* to a v3 SAN certificate
+# while preserving its private key; production `graftd` TLS remains strict.
+set -u
+
+root=""
+prev=""
+for arg in "$@"; do
+	if [ "$prev" = "-d" ]; then
+		root=$arg
+	fi
+	case "$arg" in
+		-d) prev=-d ;;
+		-d*) root=${arg#-d} ;;
+		*) prev="" ;;
+	esac
+done
+
+ssl=0
+for arg in "$@"; do
+	if [ "$arg" = "-DSSL" ]; then
+		ssl=1
+	fi
+done
+
+if [ "$ssl" = "1" ] && [ -n "$root" ] && [ -f "$root/httpd.pem" ] && command -v openssl >/dev/null 2>&1; then
+	if openssl x509 -in "$root/httpd.pem" -noout -text 2>/dev/null | grep -q "Version: 1 (0x0)"; then
+		tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/graft-httpd-cert.XXXXXX")
+		if openssl pkey -in "$root/httpd.pem" -out "$tmpdir/key.pem" 2>/dev/null \
+			|| openssl rsa -in "$root/httpd.pem" -out "$tmpdir/key.pem" 2>/dev/null; then
+			if openssl req -new -x509 -key "$tmpdir/key.pem" -nodes -days 1 \
+				-subj /CN=127.0.0.1 \
+				-addext "subjectAltName=IP:127.0.0.1,DNS:localhost" \
+				-out "$tmpdir/cert.pem" 2>/dev/null; then
+				cat "$tmpdir/cert.pem" "$tmpdir/key.pem" > "$root/httpd.pem.new"
+				mv "$root/httpd.pem.new" "$root/httpd.pem"
+			fi
+		fi
+		rm -f "$tmpdir/key.pem" "$tmpdir/cert.pem"
+		rmdir "$tmpdir" 2>/dev/null || true
+	fi
+fi
+
 exec "${GRAFTD_BIN:?GRAFTD_BIN must be set}" httpd-compat "$@"

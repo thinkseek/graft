@@ -17,8 +17,10 @@ pub enum CompatFeature {
     Proxy,
     /// `-DDAV`: WebDAV methods on dumb/auth zones.
     Dav,
-    /// `-DSSL`: TLS listener (unsupported in the no-new-crate build; logged).
+    /// `-DSSL`: native Rustls TLS listener with ALPN.
     Ssl,
+    /// `-DHTTP2`: advertise/serve HTTP/2 over TLS ALPN (`h2`).
+    Http2,
 }
 
 pub struct State {
