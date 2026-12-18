@@ -1,0 +1,1007 @@
+//! Rust port of `internal/gitexec/gitexec.go`.
+//!
+//! Every Git operation is a real `git` subprocess with a fixed `--git-dir`,
+//! a non-interactive environment (`GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`) and
+//! caller-supplied `KEY=VALUE` environment entries. No Git library is linked;
+//! the reference implementation itself shells out.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use graft_core::wire::{CommitMeta, MergeTreeJob, MergeTreeResult, Ref};
+
+/// The all-zero object id used as the "no parent / empty tree boundary".
+pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Added/modified/deleted/all path summary from a name-status diff.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+    pub all: Vec<String>,
+}
+
+/// Captured git invocation result. A nonzero exit is represented by `code`;
+/// only a failure to spawn git yields `Err` from the runner.
+#[derive(Debug, Clone)]
+pub struct GitOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl GitOutput {
+    #[must_use]
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    #[must_use]
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).trim().to_string()
+    }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn apply_env(cmd: &mut Command, extra_env: &[String]) {
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("LC_ALL", "C");
+    for kv in extra_env {
+        if let Some((k, v)) = kv.split_once('=') {
+            cmd.env(k, v);
+        } else {
+            cmd.env(kv, "");
+        }
+    }
+}
+
+/// Run git with an optional fixed `--git-dir`.
+pub fn run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<GitOutput, String> {
+    run_with_stdin(git_dir, extra_env, args, None)
+}
+
+/// Run git, feeding `stdin` bytes to the child.
+pub fn run_with_stdin(
+    git_dir: &str,
+    extra_env: &[String],
+    args: &[String],
+    stdin: Option<&[u8]>,
+) -> Result<GitOutput, String> {
+    let mut full: Vec<String> = Vec::with_capacity(args.len() + 2);
+    if !git_dir.is_empty() {
+        full.push("--git-dir".to_string());
+        full.push(git_dir.to_string());
+    }
+    full.extend(args.iter().cloned());
+
+    let mut cmd = Command::new("git");
+    cmd.args(&full);
+    apply_env(&mut cmd, extra_env);
+
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+
+    if let Some(data) = stdin
+        && let Some(mut sin) = child.stdin.take()
+    {
+        let _ = sin.write_all(data);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("git wait failed: {e}"))?;
+    let code = output.status.code().unwrap_or(-1);
+    Ok(GitOutput {
+        code,
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
+}
+
+/// Run git and require exit 0, returning trimmed stdout.
+pub fn must_run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<String, String> {
+    let out = run(git_dir, extra_env, args)?;
+    if out.code != 0 {
+        return Err(format!(
+            "git {} failed (exit {}): {}",
+            args.join(" "),
+            out.code,
+            out.stderr_lossy()
+        ));
+    }
+    Ok(out.stdout_lossy())
+}
+
+fn split_ref_line(line: &str, sep: char) -> Option<Ref> {
+    let (oid, name) = line.split_once(sep)?;
+    Some(Ref {
+        name: name.trim().to_string(),
+        oid: oid.trim().to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Repository lifecycle
+// ---------------------------------------------------------------------------
+
+/// Create a bare repository (reftable when supported, files fallback) and apply
+/// the Smart HTTP / bundle / hook configuration.
+pub fn init_bare(
+    git_dir: &str,
+    default_branch: &str,
+    hooks_dir: &str,
+    bundle_uri: &str,
+) -> Result<(), String> {
+    let parent = Path::new(git_dir)
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {e}"))?;
+
+    if !Path::new(git_dir).join("HEAD").exists() {
+        let branch = if default_branch.is_empty() {
+            "main"
+        } else {
+            default_branch
+        };
+        let primary = vec![
+            "init".to_string(),
+            "--bare".to_string(),
+            "--initial-branch".to_string(),
+            branch.to_string(),
+            "--ref-format=reftable".to_string(),
+            git_dir.to_string(),
+        ];
+        if let Err(first) = must_run("", &[], &primary) {
+            let fallback = vec![
+                "init".to_string(),
+                "--bare".to_string(),
+                "--initial-branch".to_string(),
+                branch.to_string(),
+                git_dir.to_string(),
+            ];
+            must_run("", &[], &fallback).map_err(|e2| format!("{first}; fallback: {e2}"))?;
+        }
+    }
+
+    let mut configs: Vec<(String, String)> = vec![
+        ("http.receivepack".into(), "true".into()),
+        ("http.uploadpack".into(), "true".into()),
+        ("uploadpack.allowFilter".into(), "true".into()),
+        ("uploadpack.allowAnySHA1InWant".into(), "true".into()),
+        ("uploadpack.allowTipSHA1InWant".into(), "true".into()),
+        // Keep allowRefInWant off for Git 2.52 compatibility.
+        ("uploadpack.allowRefInWant".into(), "false".into()),
+        ("transfer.advertiseSID".into(), "true".into()),
+        ("receive.advertisePushOptions".into(), "true".into()),
+        ("receive.procReceiveRefs".into(), "refs/for/".into()),
+        ("gc.auto".into(), "0".into()),
+    ];
+    if !bundle_uri.is_empty() {
+        configs.extend([
+            (
+                "uploadpack.advertiseBundleURIs".to_string(),
+                "true".to_string(),
+            ),
+            ("bundle.version".to_string(), "1".to_string()),
+            ("bundle.mode".to_string(), "any".to_string()),
+            ("bundle.default.uri".to_string(), bundle_uri.to_string()),
+        ]);
+    }
+    if !hooks_dir.is_empty() {
+        configs.push(("core.hooksPath".to_string(), hooks_dir.to_string()));
+    }
+    for (k, v) in &configs {
+        must_run(git_dir, &[], &["config".into(), k.clone(), v.clone()])?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Refs
+// ---------------------------------------------------------------------------
+
+/// Resolve a revision to an OID. `Ok((oid, false))` for an unknown revision.
+pub fn resolve_ref(
+    git_dir: &str,
+    extra_env: &[String],
+    rev: &str,
+) -> Result<(String, bool), String> {
+    let out = run(
+        git_dir,
+        extra_env,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            rev.into(),
+        ],
+    )?;
+    if out.code == 1 {
+        return Ok((String::new(), false));
+    }
+    if out.code != 0 {
+        return Err(out.stderr_lossy());
+    }
+    Ok((out.stdout_lossy().trim().to_string(), true))
+}
+
+/// Atomic-ish ref update with optional expected old OID.
+pub fn update_ref(
+    git_dir: &str,
+    ref_name: &str,
+    new_oid: &str,
+    old_oid: &str,
+) -> Result<(), String> {
+    let mut args = vec![
+        "update-ref".to_string(),
+        ref_name.to_string(),
+        new_oid.to_string(),
+    ];
+    if !old_oid.is_empty() {
+        args.push(old_oid.to_string());
+    }
+    must_run(git_dir, &[], &args).map(|_| ())
+}
+
+/// Delete a ref.
+pub fn delete_ref(git_dir: &str, ref_name: &str) -> Result<(), String> {
+    must_run(
+        git_dir,
+        &[],
+        &["update-ref".into(), "-d".into(), ref_name.into()],
+    )
+    .map(|_| ())
+}
+
+/// List all refs as `(oid, name)`.
+pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
+    let out = must_run(
+        git_dir,
+        &[],
+        &[
+            "for-each-ref".into(),
+            "--format=%(objectname) %(refname)".into(),
+        ],
+    )?;
+    Ok(parse_ref_lines(&out, ' '))
+}
+
+/// List remote heads via `git ls-remote --heads`.
+pub fn ls_remote_heads(upstream_url: &str) -> Result<Vec<Ref>, String> {
+    let out = must_run(
+        "",
+        &[],
+        &["ls-remote".into(), "--heads".into(), upstream_url.into()],
+    )?;
+    Ok(parse_ref_lines(&out, '\t'))
+}
+
+fn parse_ref_lines(out: &str, sep: char) -> Vec<Ref> {
+    let mut refs = Vec::new();
+    for line in out.split('\n') {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(r) = split_ref_line(line, sep) {
+            refs.push(r);
+        }
+    }
+    refs
+}
+
+/// List refs under a prefix.
+pub fn list_refs_by_prefix(git_dir: &str, prefix: &str) -> Result<Vec<Ref>, String> {
+    let out = must_run(
+        git_dir,
+        &[],
+        &[
+            "for-each-ref".into(),
+            "--format=%(objectname) %(refname)".into(),
+            prefix.into(),
+        ],
+    )?;
+    Ok(parse_ref_lines(&out, ' '))
+}
+
+// ---------------------------------------------------------------------------
+// Commits / diffs / blobs
+// ---------------------------------------------------------------------------
+
+/// Read commit metadata via a unit-separated `show -s` format.
+pub fn commit_info(git_dir: &str, extra_env: &[String], rev: &str) -> Result<CommitMeta, String> {
+    let format = "%H\x1f%T\x1f%P\x1f%an\x1f%ae\x1f%aI\x1f%s\x1f%b";
+    let out = must_run(
+        git_dir,
+        extra_env,
+        &["show".into(), "-s".into(), format.into(), rev.into()],
+    )?;
+    let parts: Vec<&str> = out.split('\x1f').collect();
+    if parts.len() < 8 {
+        return Err(format!("unexpected commit format for {rev}"));
+    }
+    let parents = if parts[2].trim().is_empty() {
+        Vec::new()
+    } else {
+        parts[2].split_whitespace().map(str::to_string).collect()
+    };
+    Ok(CommitMeta {
+        oid: parts[0].trim().to_string(),
+        tree_oid: parts[1].trim().to_string(),
+        parents,
+        author_name: parts[3].to_string(),
+        author_email: parts[4].to_string(),
+        author_date: parts[5].to_string(),
+        subject: parts[6].to_string(),
+        body: parts[7].trim().to_string(),
+    })
+}
+
+/// Find the merge base of two revisions.
+pub fn merge_base(
+    git_dir: &str,
+    extra_env: &[String],
+    a: &str,
+    b: &str,
+) -> Result<(String, bool), String> {
+    let out = run(
+        git_dir,
+        extra_env,
+        &["merge-base".into(), a.into(), b.into()],
+    )?;
+    if out.code == 1 {
+        return Ok((String::new(), false));
+    }
+    if out.code != 0 {
+        return Err(out.stderr_lossy());
+    }
+    Ok((out.stdout_lossy().trim().to_string(), true))
+}
+
+/// Name-status diff summary (`diff-stat`).
+pub fn diff_stat(
+    git_dir: &str,
+    extra_env: &[String],
+    base: &str,
+    head: &str,
+) -> Result<DiffStat, String> {
+    let args = if base.is_empty() || base == ZERO_OID {
+        vec![
+            "diff-tree".to_string(),
+            "--no-commit-id".to_string(),
+            "--name-status".to_string(),
+            "-r".to_string(),
+            "--root".to_string(),
+            head.to_string(),
+        ]
+    } else {
+        vec![
+            "diff-tree".to_string(),
+            "--no-commit-id".to_string(),
+            "--name-status".to_string(),
+            "-r".to_string(),
+            base.to_string(),
+            head.to_string(),
+        ]
+    };
+    let out = must_run(git_dir, extra_env, &args)?;
+    let mut ds = DiffStat::default();
+    let mut seen = std::collections::HashSet::new();
+    for line in out.split('\n') {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let status = fields[0];
+        let path = fields[fields.len() - 1];
+        if seen.insert(path.to_string()) {
+            ds.all.push(path.to_string());
+        }
+        if status.starts_with('A') {
+            ds.added.push(path.to_string());
+        } else if status.starts_with('D') {
+            ds.deleted.push(path.to_string());
+        } else {
+            ds.modified.push(path.to_string());
+        }
+    }
+    Ok(ds)
+}
+
+/// Raw added-line unified diff for quarantine scanning.
+pub fn added_lines(
+    git_dir: &str,
+    extra_env: &[String],
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
+    if base.is_empty() || base == ZERO_OID {
+        must_run(
+            git_dir,
+            extra_env,
+            &[
+                "diff-tree".into(),
+                "-p".into(),
+                "-U0".into(),
+                "--no-color".into(),
+                "--root".into(),
+                head.into(),
+            ],
+        )
+    } else {
+        must_run(
+            git_dir,
+            extra_env,
+            &[
+                "diff".into(),
+                "-U0".into(),
+                "--no-color".into(),
+                base.into(),
+                head.into(),
+            ],
+        )
+    }
+}
+
+/// Commit messages in `base..head` (or all of head for root).
+pub fn commit_messages_in_range(
+    git_dir: &str,
+    extra_env: &[String],
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
+    let spec = if base.is_empty() || base == ZERO_OID {
+        head.to_string()
+    } else {
+        format!("{base}..{head}")
+    };
+    must_run(
+        git_dir,
+        extra_env,
+        &[
+            "log".into(),
+            "--format=%B\x1e".into(),
+            "-n".into(),
+            "100".into(),
+            spec,
+        ],
+    )
+}
+
+/// Read a blob at `rev:path` as text.
+pub fn read_blob(
+    git_dir: &str,
+    extra_env: &[String],
+    rev: &str,
+    path: &str,
+) -> Result<(String, bool), String> {
+    let spec = format!("{rev}:{path}");
+    let out = run(git_dir, extra_env, &["cat-file".into(), "-p".into(), spec])?;
+    if out.code != 0 {
+        return Ok((String::new(), false));
+    }
+    Ok((out.stdout_lossy(), true))
+}
+
+/// Read raw blob bytes by object OID.
+pub fn read_blob_by_oid(git_dir: &str, oid: &str) -> Result<Vec<u8>, String> {
+    let out = run(
+        git_dir,
+        &[],
+        &["cat-file".into(), "blob".into(), oid.into()],
+    )?;
+    if out.code != 0 {
+        return Err(format!(
+            "git cat-file blob {oid} failed: {}",
+            out.stderr_lossy()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// Write raw bytes as a blob (no ref update).
+pub fn hash_object(git_dir: &str, data: &[u8]) -> Result<String, String> {
+    let out = run_with_stdin(
+        git_dir,
+        &[],
+        &["hash-object".into(), "-w".into(), "--stdin".into()],
+        Some(data),
+    )?;
+    if out.code != 0 {
+        return Err(format!("git hash-object failed: {}", out.stderr_lossy()));
+    }
+    Ok(out.stdout_lossy().trim().to_string())
+}
+
+/// Write raw bytes as a Git blob and point `ref_name` at it.
+pub fn write_blob_ref(git_dir: &str, ref_name: &str, data: &[u8]) -> Result<String, String> {
+    let blob_oid = hash_object(git_dir, data)?;
+    update_ref(git_dir, ref_name, &blob_oid, "")?;
+    Ok(blob_oid)
+}
+
+// ---------------------------------------------------------------------------
+// Merge trees
+// ---------------------------------------------------------------------------
+
+/// Run 1..N zero-worktree ORT merges via one `git merge-tree --stdin`.
+pub fn batch_merge_tree(
+    git_dir: &str,
+    extra_env: &[String],
+    jobs: &[MergeTreeJob],
+) -> Result<Vec<MergeTreeResult>, String> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stdin = String::new();
+    for j in jobs {
+        if !j.merge_base.is_empty() {
+            stdin.push_str(&format!("{} -- {} {}\n", j.merge_base, j.tree_a, j.tree_b));
+        } else {
+            stdin.push_str(&format!("{} {}\n", j.tree_a, j.tree_b));
+        }
+    }
+    let out = run_with_stdin(
+        git_dir,
+        extra_env,
+        &[
+            "merge-tree".into(),
+            "--write-tree".into(),
+            "--name-only".into(),
+            "--no-messages".into(),
+            "--stdin".into(),
+        ],
+        Some(stdin.as_bytes()),
+    )?;
+
+    if out.code != 0 {
+        if jobs.len() > 1 {
+            let mut results = Vec::with_capacity(jobs.len());
+            for j in jobs {
+                match merge_tree_single(git_dir, extra_env, j) {
+                    Ok(r) => results.push(r),
+                    Err(e) => results.push(MergeTreeResult {
+                        clean: false,
+                        tree_oid: String::new(),
+                        conflict_paths: Vec::new(),
+                        error: e,
+                    }),
+                }
+            }
+            return Ok(results);
+        }
+        return Err(format!(
+            "git merge-tree --stdin failed: {}",
+            out.stderr_lossy()
+        ));
+    }
+    parse_merge_tree_batch_output(&out.stdout, jobs.len())
+}
+
+/// Single merge-tree job. This is the name used by the `gitexec` surface; it
+/// delegates to [`merge_tree_single`].
+pub fn merge_tree(
+    git_dir: &str,
+    extra_env: &[String],
+    job: &MergeTreeJob,
+) -> Result<MergeTreeResult, String> {
+    merge_tree_single(git_dir, extra_env, job)
+}
+
+/// Single merge-tree invocation. Exit 0 = clean, exit 1 = conflicts.
+pub fn merge_tree_single(
+    git_dir: &str,
+    extra_env: &[String],
+    job: &MergeTreeJob,
+) -> Result<MergeTreeResult, String> {
+    let mut args = vec![
+        "merge-tree".to_string(),
+        "--write-tree".to_string(),
+        "--name-only".to_string(),
+        "--no-messages".to_string(),
+    ];
+    if !job.merge_base.is_empty() {
+        args.push(format!("--merge-base={}", job.merge_base));
+    }
+    args.push(job.tree_a.clone());
+    args.push(job.tree_b.clone());
+    let out = run(git_dir, extra_env, &args)?;
+    if out.code != 0 && out.code != 1 {
+        return Err(format!(
+            "git merge-tree failed (exit {}): {}",
+            out.code,
+            out.stderr_lossy()
+        ));
+    }
+    let text = out.stdout_lossy();
+    let lines: Vec<&str> = text.split('\n').collect();
+    if lines.is_empty() || lines[0].trim().is_empty() {
+        return Err("git merge-tree empty output".to_string());
+    }
+    let mut res = MergeTreeResult {
+        clean: out.code == 0,
+        tree_oid: lines[0].trim().to_string(),
+        conflict_paths: Vec::new(),
+        error: String::new(),
+    };
+    if out.code == 1 {
+        for l in &lines[1..] {
+            let l = l.trim();
+            if !l.is_empty() {
+                res.conflict_paths.push(l.to_string());
+            }
+        }
+    }
+    Ok(res)
+}
+
+/// Parse NUL-delimited batch records terminated by `\0\0`.
+pub fn parse_merge_tree_batch_output(
+    raw: &[u8],
+    expected: usize,
+) -> Result<Vec<MergeTreeResult>, String> {
+    let mut records: Vec<&[u8]> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 1 < raw.len() {
+        if raw[i] == 0 && raw[i + 1] == 0 {
+            records.push(&raw[start..i]);
+            i += 2;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < raw.len() {
+        records.push(&raw[start..]);
+    }
+
+    let mut out = Vec::new();
+    for rec in records {
+        if rec.is_empty() {
+            continue;
+        }
+        let fields: Vec<&[u8]> = rec.split(|b| *b == 0).collect();
+        if fields.len() < 2 {
+            continue;
+        }
+        let clean = fields[0] == b"1";
+        let tree_oid = String::from_utf8_lossy(fields[1]).into_owned();
+        let mut conflict_paths = Vec::new();
+        for f in &fields[2..] {
+            if !f.is_empty() {
+                conflict_paths.push(String::from_utf8_lossy(f).into_owned());
+            }
+        }
+        out.push(MergeTreeResult {
+            clean,
+            tree_oid,
+            conflict_paths,
+            error: String::new(),
+        });
+    }
+    if out.len() != expected {
+        return Err(format!(
+            "merge-tree batch count mismatch: got {} want {expected}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Create a commit object from a tree with optional parent.
+pub fn commit_tree(
+    git_dir: &str,
+    tree_oid: &str,
+    parent_oid: &str,
+    author_name: &str,
+    author_email: &str,
+    message: &str,
+) -> Result<String, String> {
+    let mut args = vec!["commit-tree".to_string(), tree_oid.to_string()];
+    if !parent_oid.is_empty() && parent_oid != ZERO_OID {
+        args.push("-p".to_string());
+        args.push(parent_oid.to_string());
+    }
+    args.push("-m".to_string());
+    args.push(message.to_string());
+    let env = vec![
+        format!("GIT_AUTHOR_NAME={author_name}"),
+        format!("GIT_AUTHOR_EMAIL={author_email}"),
+        format!("GIT_COMMITTER_NAME={author_name}"),
+        format!("GIT_COMMITTER_EMAIL={author_email}"),
+    ];
+    let out = must_run(git_dir, &env, &args)?;
+    Ok(out.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance / stats / bundles
+// ---------------------------------------------------------------------------
+
+/// Count `.pack` files under `objects/pack`.
+pub fn count_pack_files(git_dir: &str) -> i64 {
+    let Ok(entries) = fs::read_dir(Path::new(git_dir).join("objects").join("pack")) else {
+        return 0;
+    };
+    let mut n = 0i64;
+    for e in entries.flatten() {
+        if e.file_type().map(|t| t.is_file()).unwrap_or(false)
+            && e.file_name().to_string_lossy().ends_with(".pack")
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Recursively sum regular-file sizes under `root`.
+pub fn dir_disk_bytes(root: &str) -> i64 {
+    fn walk(dir: &Path, total: &mut i64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                walk(&path, total);
+            } else if ft.is_file()
+                && let Ok(meta) = e.metadata()
+            {
+                *total += meta.len() as i64;
+            }
+        }
+    }
+    let mut total = 0i64;
+    walk(Path::new(root), &mut total);
+    total
+}
+
+/// Combined disk + pack stats.
+pub fn repo_disk_and_pack_stats(git_dir: &str) -> (i64, i64) {
+    (dir_disk_bytes(git_dir), count_pack_files(git_dir))
+}
+
+/// Write a commit-graph (best effort).
+pub fn write_commit_graph(git_dir: &str) -> bool {
+    run(
+        git_dir,
+        &[],
+        &[
+            "commit-graph".into(),
+            "write".into(),
+            "--reachable".into(),
+            "--changed-paths".into(),
+        ],
+    )
+    .map(|o| o.code == 0)
+    .unwrap_or(false)
+}
+
+/// Geometric repack + midx + pack-refs + commit-graph.
+pub fn maintain_odb(git_dir: &str) -> Result<(i64, i64, bool), String> {
+    let packs_before = count_pack_files(git_dir);
+    let is_shallow = Path::new(git_dir).join("shallow").exists();
+
+    let mut repack = vec![
+        "repack".to_string(),
+        "--geometric=2".to_string(),
+        "-d".to_string(),
+        "--write-midx".to_string(),
+    ];
+    if !is_shallow {
+        repack.push("--write-bitmap-index".to_string());
+    }
+    if must_run(git_dir, &[], &repack).is_err() {
+        // Older git / single-pack shallow repos may reject --write-midx.
+        must_run(git_dir, &[], &["repack".into(), "-a".into(), "-d".into()])
+            .map_err(|e| format!("repack failed (geometric and fallback): {e}"))?;
+    }
+    let _ = run(git_dir, &[], &["pack-refs".into(), "--auto".into()]);
+    let cg_ok = write_commit_graph(git_dir);
+    let packs_after = count_pack_files(git_dir);
+    Ok((packs_before, packs_after, cg_ok))
+}
+
+/// Atomically create a bundle for `refs/heads/<branch>` at `out_path`.
+pub fn create_bundle(git_dir: &str, branch: &str, out_path: &str) -> Result<i64, String> {
+    let branch = if branch.is_empty() { "main" } else { branch };
+    let out = Path::new(out_path);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("bundle mkdir: {e}"))?;
+    }
+    let tmp = format!("{out_path}.tmp");
+    let _ = fs::remove_file(&tmp);
+    if let Err(e) = must_run(
+        git_dir,
+        &[],
+        &[
+            "bundle".into(),
+            "create".into(),
+            tmp.clone(),
+            format!("refs/heads/{branch}"),
+        ],
+    ) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, out).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename bundle: {e}")
+    })?;
+    let meta = fs::metadata(out).map_err(|e| format!("stat bundle: {e}"))?;
+    Ok(meta.len() as i64)
+}
+
+// ---------------------------------------------------------------------------
+// Fetch / bundles ingest
+// ---------------------------------------------------------------------------
+
+/// Fetch standard heads, changes and COB refs from a peer Graft node.
+pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
+    must_run(
+        git_dir,
+        &[],
+        &[
+            "fetch".into(),
+            "--no-tags".into(),
+            peer_url.into(),
+            "+refs/heads/*:refs/graft/peer-heads/*".into(),
+            "+refs/changes/*:refs/changes/*".into(),
+            "+refs/graft/cob/*:refs/graft/cob/*".into(),
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Fetch PR heads in one batch, bisecting on failure to isolate bad refs.
+#[must_use]
+pub fn fetch_pr_refs_bisect(
+    git_dir: &str,
+    upstream_url: &str,
+    depth: i64,
+    nums: &[i64],
+) -> Vec<String> {
+    if nums.is_empty() {
+        return Vec::new();
+    }
+    let mut args = vec!["fetch".to_string(), "--no-tags".to_string()];
+    if depth > 0 {
+        args.push(format!("--depth={depth}"));
+    }
+    args.push(upstream_url.to_string());
+    for n in nums {
+        args.push(format!("+refs/pull/{n}/head:refs/graft/upstream-pr/{n}"));
+    }
+    let ok = run(git_dir, &[], &args)
+        .map(|o| o.code == 0)
+        .unwrap_or(false);
+    if ok {
+        return Vec::new();
+    }
+    if nums.len() == 1 {
+        let detail = run(git_dir, &[], &args)
+            .map(|o| o.stderr_lossy())
+            .unwrap_or_else(|e| e);
+        return vec![format!("PR #{} fetch failed: {}", nums[0], detail)];
+    }
+    let mid = nums.len() / 2;
+    let mut warnings = fetch_pr_refs_bisect(git_dir, upstream_url, depth, &nums[..mid]);
+    warnings.extend(fetch_pr_refs_bisect(
+        git_dir,
+        upstream_url,
+        depth,
+        &nums[mid..],
+    ));
+    warnings
+}
+
+fn unique_temp_bundle(git_dir: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    Path::new(git_dir).join(format!(
+        ".spawn-bundle-{}-{nanos}-{seq}.bundle",
+        std::process::id()
+    ))
+}
+
+/// Unbundle bytes into the ODB and point `target_ref` at the first head.
+pub fn unbundle_to_ref(
+    git_dir: &str,
+    bundle_data: &[u8],
+    target_ref: &str,
+) -> Result<String, String> {
+    let tmp_path = unique_temp_bundle(git_dir);
+    fs::write(&tmp_path, bundle_data).map_err(|e| format!("write temp bundle: {e}"))?;
+
+    let result = (|| -> Result<String, String> {
+        let out = must_run(
+            git_dir,
+            &[],
+            &[
+                "bundle".into(),
+                "unbundle".into(),
+                tmp_path.display().to_string(),
+            ],
+        )?;
+        let mut head_oid = String::new();
+        for line in out.split('\n') {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 2 {
+                head_oid = fields[0].to_string();
+                break;
+            }
+        }
+        if head_oid.is_empty() {
+            return Err("bundle contained no refs".to_string());
+        }
+        if !target_ref.is_empty() {
+            update_ref(git_dir, target_ref, &head_oid, "")?;
+        }
+        Ok(head_oid)
+    })();
+
+    let _ = fs::remove_file(&tmp_path);
+    result
+}
+
+/// Read up to `limit` bytes from a file (used by HTTP handlers).
+pub fn read_file_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > limit {
+            buf.extend_from_slice(&chunk[..limit.saturating_sub(buf.len())]);
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// Ensure a path's parent directory exists.
+pub fn ensure_parent(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Shell-quote a path for embedding in a POSIX `sh -c` wrapper.
+pub fn shell_quote(path: &OsStr) -> String {
+    let s = path.to_string_lossy();
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':' | '~'))
+    {
+        s.into_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}

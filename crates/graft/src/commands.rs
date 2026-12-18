@@ -1,0 +1,661 @@
+//! Command execution: maps parsed [`Command`]s to graftd HTTP calls and turns
+//! responses into rendered stdout.
+
+use std::fmt::Write as _;
+use std::process::Command as ProcessCommand;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::args::{
+    Command, DoctorArgs, GlobalOpts, LeaseClaimArgs, MaintainArgs, RepoCreateArgs, ShadowSyncArgs,
+};
+use crate::httpclient::{HttpClient, HttpError};
+use crate::render;
+
+/// The outcome of running a command: rendered stdout plus a health flag that
+/// controls the process exit code (used by `doctor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// Text to print to stdout.
+    pub text: String,
+    /// Whether the command succeeded (doctor reports `false` when a check fails).
+    pub ok: bool,
+}
+
+/// Errors that map to a CLI exit code of 1.
+#[derive(Debug)]
+pub enum CliError {
+    /// A transport/protocol failure.
+    Transport(HttpError),
+    /// The server answered with a status code >= 400.
+    Status {
+        /// HTTP status code.
+        code: u16,
+        /// Trimmed response body.
+        body: String,
+    },
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Transport(err) => write!(f, "request failed: {err}"),
+            CliError::Status { code, body } => write!(f, "HTTP {code}: {body}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<HttpError> for CliError {
+    fn from(value: HttpError) -> Self {
+        CliError::Transport(value)
+    }
+}
+
+/// HTTP API executor bound to one resolved [`GlobalOpts`].
+#[derive(Debug, Clone)]
+pub struct Api {
+    http: HttpClient,
+}
+
+impl Api {
+    /// Construct an executor from global options, validating the server URL.
+    pub fn new(global: &GlobalOpts) -> Result<Self, CliError> {
+        Ok(Self {
+            http: HttpClient::new(&global.server, &global.actor)?,
+        })
+    }
+
+    /// Execute a parsed command and produce its stdout outcome.
+    pub fn execute(&self, command: &Command) -> Result<Outcome, CliError> {
+        let global = command
+            .global()
+            .expect("non-Help commands carry global options");
+        match command {
+            Command::Help => Ok(Outcome {
+                text: crate::args::usage().to_owned(),
+                ok: true,
+            }),
+            Command::RepoCreate(args) => self.repo_create(args, global),
+            Command::RepoList(_) => self.simple_get(global, "/api/v1/repos", command),
+            Command::Changes(args) => self.changes(args, global, command),
+            Command::Change(args) => {
+                let path = format!(
+                    "/api/v1/repos/{}/{}/pulls/{}",
+                    args.repo.owner, args.repo.name, args.number
+                );
+                self.simple_get(global, &path, command)
+            }
+            Command::Radar(args) => {
+                let path = repo_suffix(&args.repo, "/radar");
+                self.simple_get(global, &path, command)
+            }
+            Command::Train(args) => {
+                let path = repo_suffix(&args.repo, "/train");
+                self.simple_get(global, &path, command)
+            }
+            Command::Land(args) => {
+                let path = format!(
+                    "/api/v1/repos/{}/{}/pulls/{}/land",
+                    args.repo.owner, args.repo.name, args.number
+                );
+                let body = self.send("POST", &path, None)?;
+                Ok(Outcome {
+                    text: render::render(command, &body, global.json),
+                    ok: true,
+                })
+            }
+            Command::LeaseClaim(args) => self.lease_claim(args, global, command),
+            Command::LeaseList(args) => {
+                let path = repo_suffix(&args.repo, "/leases");
+                self.simple_get(global, &path, command)
+            }
+            Command::ShadowSync(args) => self.shadow_sync(args, global, command),
+            Command::ShadowStatus(args) => {
+                let path = repo_suffix(&args.repo, "/shadow/status");
+                self.simple_get(global, &path, command)
+            }
+            Command::ShadowReport(args) => {
+                let path = repo_suffix(&args.repo, "/shadow/report");
+                self.simple_get(global, &path, command)
+            }
+            Command::Maintain(args) => self.maintain(args, global, command),
+            Command::Doctor(args) => self.doctor(args),
+        }
+    }
+
+    fn simple_get(
+        &self,
+        global: &GlobalOpts,
+        path: &str,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let body = self.send("GET", path, None)?;
+        Ok(Outcome {
+            text: render::render(command, &body, global.json),
+            ok: true,
+        })
+    }
+
+    fn send(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+        let response = self.http.request(method, path, body)?;
+        if response.status >= 400 {
+            return Err(CliError::Status {
+                code: response.status,
+                body: String::from_utf8_lossy(&response.body).trim().to_owned(),
+            });
+        }
+        Ok(response.body)
+    }
+
+    fn repo_create(&self, args: &RepoCreateArgs, global: &GlobalOpts) -> Result<Outcome, CliError> {
+        let payload = CreateRepoBody {
+            owner: &args.repo.owner,
+            name: &args.repo.name,
+            default_branch: &args.branch,
+            mode: &args.mode,
+            upstream_url: &args.upstream,
+            reject_ai_trailer: args.reject_ai_trailer,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("repo body serializes");
+        let body = self.send("POST", "/api/v1/repos", Some(&bytes))?;
+        Ok(Outcome {
+            text: render::render(&Command::RepoCreate(args.clone()), &body, global.json),
+            ok: true,
+        })
+    }
+
+    fn changes(
+        &self,
+        args: &crate::args::ChangesArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let mut path = repo_suffix(&args.repo, "/pulls");
+        if !args.state.is_empty() {
+            path.push('?');
+            path.push_str(&encode_query(&args.state));
+        }
+        self.simple_get(global, &path, command)
+    }
+
+    fn lease_claim(
+        &self,
+        args: &LeaseClaimArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let holder_kind = if args.agent.is_empty() {
+            "human"
+        } else {
+            "agent"
+        };
+        let payload = LeaseClaimBody {
+            scope_kind: &args.kind,
+            scope_value: &args.value,
+            ttl_seconds: args.ttl,
+            holder: HolderBody {
+                kind: holder_kind,
+                login: &args.login,
+                agent_id: &args.agent,
+                machine_id: &args.machine,
+            },
+        };
+        let bytes = serde_json::to_vec(&payload).expect("lease body serializes");
+        let path = repo_suffix(&args.repo, "/leases");
+        let body = self.send("POST", &path, Some(&bytes))?;
+        Ok(Outcome {
+            text: render::render(command, &body, global.json),
+            ok: true,
+        })
+    }
+
+    fn shadow_sync(
+        &self,
+        args: &ShadowSyncArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        // Best-effort creation of the shadow repository when an upstream is
+        // supplied, matching the Go CLI: failures here (e.g. already exists)
+        // are ignored and the sync call below remains authoritative.
+        if !args.upstream.is_empty() {
+            let create = CreateRepoBody {
+                owner: &args.repo.owner,
+                name: &args.repo.name,
+                default_branch: "main",
+                mode: "shadow_read_only",
+                upstream_url: &args.upstream,
+                reject_ai_trailer: true,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&create) {
+                let _ = self.http.request("POST", "/api/v1/repos", Some(&bytes));
+            }
+        }
+
+        let payload = ShadowSyncBody {
+            shallow_depth: args.depth,
+            max_prs: args.max_prs,
+            fetch_all_kept: args.fetch_all_kept,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("shadow body serializes");
+        let path = repo_suffix(&args.repo, "/shadow/sync");
+        let body = self.send("POST", &path, Some(&bytes))?;
+        Ok(Outcome {
+            text: render::render(command, &body, global.json),
+            ok: true,
+        })
+    }
+
+    fn maintain(
+        &self,
+        args: &MaintainArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let payload = MaintenanceBody {
+            artifact_max_age_seconds: args.artifact_max_age_seconds,
+            refresh_bundle: args.refresh_bundle,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("maintenance body serializes");
+        let path = repo_suffix(&args.repo, "/maintenance");
+        let body = self.send("POST", &path, Some(&bytes))?;
+        Ok(Outcome {
+            text: render::render(command, &body, global.json),
+            ok: true,
+        })
+    }
+
+    fn doctor(&self, args: &DoctorArgs) -> Result<Outcome, CliError> {
+        let mut checks: Vec<Value> = Vec::new();
+
+        let (server_ok, server_detail) = match self.http.request("GET", "/healthz", None) {
+            Ok(response) if response.status == 200 => {
+                let report: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+                let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let role = report.get("role").and_then(Value::as_str).unwrap_or("");
+                let detail = if role.is_empty() {
+                    "healthz ok".to_owned()
+                } else {
+                    format!("healthz ok (role={role})")
+                };
+                (ok, detail)
+            }
+            Ok(response) => (false, format!("healthz returned HTTP {}", response.status)),
+            Err(error) => (false, error.to_string()),
+        };
+        checks.push(json!({
+            "name": "graftd",
+            "ok": server_ok,
+            "detail": server_detail,
+        }));
+
+        let (git_ok, git_detail) = match ProcessCommand::new("git").arg("--version").output() {
+            Ok(output) if output.status.success() => {
+                let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                (
+                    true,
+                    if version.is_empty() {
+                        "git available".into()
+                    } else {
+                        version
+                    },
+                )
+            }
+            Ok(output) => (
+                false,
+                format!(
+                    "git --version failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ),
+            Err(error) => (false, format!("git not found: {error}")),
+        };
+        checks.push(json!({
+            "name": "git",
+            "ok": git_ok,
+            "detail": git_detail,
+        }));
+
+        let healthy = checks
+            .iter()
+            .all(|check| check.get("ok").and_then(Value::as_bool).unwrap_or(false));
+        let report = json!({
+            "server": self.http.base_url(),
+            "healthy": healthy,
+            "checks": checks,
+        });
+        let bytes = serde_json::to_vec_pretty(&report).expect("doctor report serializes");
+        let text = if args.global.json {
+            render::pretty_json(&bytes)
+        } else {
+            render::render(&Command::Doctor(args.clone()), &bytes, false)
+        };
+        Ok(Outcome { text, ok: healthy })
+    }
+}
+
+fn repo_suffix(repo: &crate::args::RepoRef, suffix: &str) -> String {
+    format!("/api/v1/repos/{}{}", repo.full_name(), suffix)
+}
+
+/// Minimal percent-encoding for query values (unreserved RFC 3986 chars pass).
+fn encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char);
+            }
+            _ => {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+        }
+    }
+    encoded
+}
+
+#[derive(Serialize)]
+struct CreateRepoBody<'a> {
+    owner: &'a str,
+    name: &'a str,
+    default_branch: &'a str,
+    mode: &'a str,
+    upstream_url: &'a str,
+    reject_ai_trailer: bool,
+}
+
+#[derive(Serialize)]
+struct HolderBody<'a> {
+    kind: &'a str,
+    login: &'a str,
+    agent_id: &'a str,
+    machine_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct LeaseClaimBody<'a> {
+    scope_kind: &'a str,
+    scope_value: &'a str,
+    ttl_seconds: i64,
+    holder: HolderBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ShadowSyncBody {
+    shallow_depth: i64,
+    max_prs: i64,
+    fetch_all_kept: bool,
+}
+
+#[derive(Serialize)]
+struct MaintenanceBody {
+    artifact_max_age_seconds: i64,
+    refresh_bundle: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::{Env, parse};
+    use crate::test_support::{MockReply, MockServer};
+
+    fn parse_cmd(args: &[&str], server: &str) -> Command {
+        let mut owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        owned.push("--server".to_owned());
+        owned.push(server.to_owned());
+        owned.push("--actor".to_owned());
+        owned.push("actor-test".to_owned());
+        parse(&owned, Env::from_values(None, None)).expect("parse")
+    }
+
+    fn api_for(server: &MockServer) -> Api {
+        Api {
+            http: HttpClient::new(&server.base_url, "actor-test").expect("client"),
+        }
+    }
+
+    fn recorded_json(server: &MockServer, index: usize) -> Value {
+        let requests = server.requests.lock().unwrap();
+        serde_json::from_slice(&requests[index].body).expect("json body")
+    }
+
+    #[test]
+    fn roundtrip_repo_list() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/api/v1/repos");
+            MockReply::json(
+                200,
+                r#"[{"owner":"o","name":"r","mode":"primary","default_branch":"main"}]"#,
+            )
+        });
+        let command = parse_cmd(&["repo", "list"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.ok);
+        assert!(outcome.text.contains("o/r"));
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]
+                .headers
+                .iter()
+                .find(|(n, _)| n == "x-graft-actor")
+                .map(|(_, v)| v.as_str()),
+            Some("actor-test")
+        );
+    }
+
+    #[test]
+    fn roundtrip_radar() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.target, "/api/v1/repos/o/r/radar");
+            // Use chunked framing here to exercise end-to-end chunk decoding.
+            MockReply::chunked_json(
+                r#"{"repo":"o/r","active_changes":2,"pair_overlaps":[{"change_a":1,"change_b":2,"merge_conflict":true,"shared_paths":["src/a.rs"]}],"hotspot_contention":[]}"#,
+            )
+        });
+        let command = parse_cmd(&["radar", "--repo", "o/r", "--json"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.text.contains("\"pair_overlaps\""));
+        assert!(outcome.text.contains("change_a"));
+        assert_eq!(mock.requests.lock().unwrap()[0].method, "GET");
+    }
+
+    #[test]
+    fn roundtrip_train() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.target, "/api/v1/repos/o/r/train");
+            MockReply::json(
+                200,
+                r#"{"repo":"o/r","clean_count":1,"blocked_count":1,"entries":[{"position":1,"change_number":3,"status":"clean","title":"three"},{"position":2,"change_number":4,"status":"blocked","title":"four","reason":"conflict"}]}"#,
+            )
+        });
+        let command = parse_cmd(&["train", "--repo", "o/r"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.text.contains("clean: 1"));
+        assert!(outcome.text.contains("#3 [clean] three"));
+        assert!(outcome.text.contains("#4 [blocked] four"));
+    }
+
+    #[test]
+    fn roundtrip_shadow_report() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.target, "/api/v1/repos/o/r/shadow/report");
+            MockReply::json(
+                200,
+                r#"{"repo":"o/r","samples_count":7,"avg_sync_duration_ms":120,"etag_hit_count":3,"etag_hit_rate":0.42,"latest_disk_bytes":1048576,"total_alerted_prs":2,"confirmed_followups":1}"#,
+            )
+        });
+        let command = parse_cmd(&["shadow", "report", "--repo", "o/r"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.text.contains("Shadow report for o/r"));
+        assert!(outcome.text.contains("samples: 7"));
+    }
+
+    #[test]
+    fn roundtrip_maintain_posts_body() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/repos/o/r/maintenance");
+            MockReply::json(
+                200,
+                r#"{"disk_bytes_before":2048,"disk_bytes_after":1024,"packs_before":3,"packs_after":2,"artifacts_swept":4,"artifacts_bytes_swept":512,"commit_graph_written":true,"duration_ms":12}"#,
+            )
+        });
+        let command = parse_cmd(
+            &[
+                "maintain",
+                "--repo",
+                "o/r",
+                "--artifact-max-age",
+                "86400",
+                "--refresh-bundle",
+            ],
+            &mock.base_url,
+        );
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.text.contains("Maintenance complete."));
+        let body = recorded_json(&mock, 0);
+        assert_eq!(body["artifact_max_age_seconds"], 86400);
+        assert_eq!(body["refresh_bundle"], true);
+    }
+
+    #[test]
+    fn land_posts_to_land_path_with_actor() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/repos/o/r/pulls/9/land");
+            MockReply::json(
+                200,
+                r#"{"number":9,"state":"merged","merged_commit_oid":"abc123def456"}"#,
+            )
+        });
+        let command = parse_cmd(&["land", "9", "--repo", "o/r"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.text.contains("Landed change #9"));
+        let req = &mock.requests.lock().unwrap()[0];
+        assert_eq!(
+            req.headers
+                .iter()
+                .find(|(n, _)| n == "x-graft-actor")
+                .map(|(_, v)| v.as_str()),
+            Some("actor-test")
+        );
+    }
+
+    #[test]
+    fn lease_claim_posts_expected_body() {
+        let mock = MockServer::start(|_| {
+            MockReply::json(
+                201,
+                r#"{"id":"lease-1","scope_kind":"issue","scope_value":"7","holder":{"kind":"agent","login":"","agent_id":"ag-1","machine_id":""},"expires_at":"2026-12-18T00:00:00Z"}"#,
+            )
+        });
+        let command = parse_cmd(
+            &[
+                "lease",
+                "claim",
+                "--repo",
+                "o/r",
+                "--kind",
+                "path_prefix",
+                "--value",
+                "src/",
+                "--agent",
+                "ag-1",
+                "--ttl",
+                "60",
+            ],
+            &mock.base_url,
+        );
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.text.contains("Lease lease-1 claimed"));
+        let body = recorded_json(&mock, 0);
+        assert_eq!(body["scope_kind"], "path_prefix");
+        assert_eq!(body["scope_value"], "src/");
+        assert_eq!(body["ttl_seconds"], 60);
+        assert_eq!(body["holder"]["kind"], "agent");
+        assert_eq!(body["holder"]["agent_id"], "ag-1");
+    }
+
+    #[test]
+    fn shadow_sync_creates_shadow_then_syncs() {
+        let mock = MockServer::start(|req| {
+            if req.target.ends_with("/shadow/sync") {
+                return MockReply::json(
+                    200,
+                    r#"{"repo":"o/r","last_sync_at":"2026-12-18T00:00:00Z"}"#,
+                );
+            }
+            MockReply::json(201, r#"{"owner":"o","name":"r","mode":"shadow_read_only"}"#)
+        });
+        let command = parse_cmd(
+            &[
+                "shadow",
+                "sync",
+                "--repo",
+                "o/r",
+                "--upstream",
+                "https://example.com/r.git",
+                "--depth",
+                "10",
+            ],
+            &mock.base_url,
+        );
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.ok);
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target, "/api/v1/repos");
+        assert_eq!(requests[1].target, "/api/v1/repos/o/r/shadow/sync");
+        let sync_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(sync_body["shallow_depth"], 10);
+        assert_eq!(sync_body["max_prs"], 25);
+        assert_eq!(sync_body["fetch_all_kept"], false);
+    }
+
+    #[test]
+    fn http_error_status_is_reported() {
+        let mock = MockServer::start(|_| MockReply::json(409, r#"{"error":"lease conflict"}"#));
+        let command = parse_cmd(&["lease", "list", "--repo", "o/r"], &mock.base_url);
+        let error = api_for(&mock).execute(&command).unwrap_err();
+        match error {
+            CliError::Status { code, body } => {
+                assert_eq!(code, 409);
+                assert!(body.contains("lease conflict"));
+            }
+            other => panic!("expected status error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn doctor_reports_healthy_against_mock_and_real_git() {
+        let mock = MockServer::start(|req| {
+            assert_eq!(req.target, "/healthz");
+            MockReply::json(200, r#"{"ok":true,"role":"all_in_one"}"#)
+        });
+        let command = parse_cmd(&["doctor"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(outcome.ok);
+        assert!(outcome.text.contains("[PASS] graftd"));
+        assert!(outcome.text.contains("[PASS] git"));
+    }
+
+    #[test]
+    fn doctor_unhealthy_when_server_500() {
+        let mock = MockServer::start(|_| MockReply::json(500, "boom"));
+        let command = parse_cmd(&["doctor"], &mock.base_url);
+        let outcome = api_for(&mock).execute(&command).unwrap();
+        assert!(!outcome.ok);
+        assert!(outcome.text.contains("[FAIL] graftd"));
+    }
+
+    #[test]
+    fn encode_query_handles_special_chars() {
+        assert_eq!(encode_query("open"), "open");
+        assert_eq!(encode_query("a b&c"), "a%20b%26c");
+    }
+}

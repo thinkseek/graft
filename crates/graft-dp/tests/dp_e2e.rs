@@ -1,0 +1,706 @@
+//! Production acceptance tests for `graft-dp`.
+//!
+//! These exercise real `git` binaries against real bare repositories plus a
+//! live HTTP server/client round trip. Every temp directory is unique and
+//! removed with a scoped `remove_dir_all` (never a broad recursive delete).
+
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use graft_core::federation::QuorumCert;
+use graft_core::model::Timestamp;
+use graft_core::traits::{DataPlaneClient, RpcError};
+use graft_core::wire::{EnsureRepoRequest, FailoverRequest, RepoKey, UpdateRefRequest};
+use graft_dp::dataplane::DataPlane;
+use graft_dp::gitexec;
+use graft_dp::httpc;
+use graft_dp::rpc::{RemoteDataPlaneClient, serve_listener};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_root(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "graft-dp-{label}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .output()
+        .expect("git spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn seed_work_repo(root: &Path) -> PathBuf {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    git(&work, &["config", "user.name", "Test User"]);
+    git(&work, &["config", "user.email", "test@example.com"]);
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    git(&work, &["commit", "-m", "base commit"]);
+    work
+}
+
+fn cert(term: u64) -> QuorumCert {
+    QuorumCert {
+        repo: "o/r".to_string(),
+        term,
+        node_id: "node-1".to_string(),
+        boot_id: "boot-1".to_string(),
+        leader_pub_key: "leader-pub".to_string(),
+        issued_at: Timestamp::now_utc(),
+        signatures: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn epoch_meta_persists_across_restart() {
+    let root = temp_root("epoch");
+    let base = "http://127.0.0.1:1";
+    let dp = DataPlane::new(&root, base.to_string(), "tok".into(), None, None).unwrap();
+
+    let resp = dp
+        .apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: cert(7),
+        })
+        .unwrap();
+    assert_eq!(resp.persisted_term, 7);
+    assert_eq!(resp.node_id, "node-1");
+
+    let meta = root.join("dp-repos/o/r/epoch.meta");
+    assert!(meta.is_file(), "epoch.meta must be atomically written");
+    let raw = std::fs::read_to_string(&meta).unwrap();
+    assert!(raw.contains("\"epoch\": 7") || raw.contains("\"epoch\":7"));
+
+    // A lower fencing epoch is rejected before touching git.
+    let stale = dp.update_ref(UpdateRefRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        r#ref: "refs/heads/x".into(),
+        new_oid: "a".repeat(40),
+        expected_old_oid: String::new(),
+        fencing_epoch: 3,
+    });
+    assert!(matches!(stale, Err(RpcError::StaleEpoch(_))));
+
+    // Restart: epochs are reloaded from disk.
+    drop(dp);
+    let dp2 = DataPlane::new(&root, base.to_string(), "tok".into(), None, None).unwrap();
+    let stale5 = dp2.apply_failover(FailoverRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        cert: cert(5),
+    });
+    assert!(matches!(stale5, Err(RpcError::StaleEpoch(_))));
+
+    let advanced = dp2
+        .apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: cert(9),
+        })
+        .unwrap();
+    assert_eq!(advanced.persisted_term, 9);
+    let raw = std::fs::read_to_string(&meta).unwrap();
+    assert!(raw.contains("9"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
+    let root = temp_root("gitexec");
+    let bare = root.join("repo.git");
+    let hooks = root.join("hooks");
+    gitexec::init_bare(
+        &bare.display().to_string(),
+        "main",
+        &hooks.display().to_string(),
+        "",
+    )
+    .unwrap();
+    assert!(bare.join("HEAD").is_file());
+
+    let work = seed_work_repo(&root);
+    let c1 = git(&work, &["rev-parse", "HEAD"]);
+
+    // Divergent branches touching distinct files -> clean merge.
+    git(&work, &["checkout", "-b", "feature"]);
+    std::fs::write(work.join("feature.txt"), "feature\n").unwrap();
+    git(&work, &["add", "feature.txt"]);
+    git(&work, &["commit", "-m", "feature commit"]);
+    let f1 = git(&work, &["rev-parse", "HEAD"]);
+
+    git(&work, &["checkout", "main"]);
+    std::fs::write(work.join("main.txt"), "main\n").unwrap();
+    git(&work, &["add", "main.txt"]);
+    git(&work, &["commit", "-m", "main commit"]);
+    let m1 = git(&work, &["rev-parse", "HEAD"]);
+
+    git(
+        &work,
+        &["push", &bare.display().to_string(), "main", "feature"],
+    );
+
+    let refs = gitexec::list_refs(&bare.display().to_string()).unwrap();
+    let names: Vec<String> = refs.iter().map(|r| r.name.clone()).collect();
+    assert!(names.contains(&"refs/heads/main".to_string()));
+    assert!(names.contains(&"refs/heads/feature".to_string()));
+
+    let clean = gitexec::batch_merge_tree(
+        &bare.display().to_string(),
+        &[],
+        &[graft_core::wire::MergeTreeJob {
+            merge_base: String::new(),
+            tree_a: m1.clone(),
+            tree_b: f1.clone(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(clean.len(), 1);
+    assert!(clean[0].clean, "distinct-file merge should be clean");
+    assert!(!clean[0].tree_oid.is_empty());
+
+    // Same file edited on both sides -> conflict.
+    git(&work, &["checkout", "feature"]);
+    std::fs::write(work.join("base.txt"), "feature side\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    git(&work, &["commit", "-m", "feature conflict"]);
+    let f2 = git(&work, &["rev-parse", "HEAD"]);
+
+    git(&work, &["checkout", "main"]);
+    std::fs::write(work.join("base.txt"), "main side\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    git(&work, &["commit", "-m", "main conflict"]);
+    let m2 = git(&work, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        &["push", &bare.display().to_string(), "main", "feature"],
+    );
+
+    let conflict = gitexec::merge_tree_single(
+        &bare.display().to_string(),
+        &[],
+        &graft_core::wire::MergeTreeJob {
+            merge_base: c1,
+            tree_a: m2.clone(),
+            tree_b: f2,
+        },
+    )
+    .unwrap();
+    assert!(!conflict.clean, "same-file merge must conflict");
+    assert!(
+        conflict.conflict_paths.iter().any(|p| p == "base.txt"),
+        "expected base.txt conflict, got {:?}",
+        conflict.conflict_paths
+    );
+
+    // Blob ref write/read round trip.
+    let blob_oid = gitexec::write_blob_ref(
+        &bare.display().to_string(),
+        "refs/graft/cob/test/x",
+        b"{\"ok\":true}",
+    )
+    .unwrap();
+    let back = gitexec::read_blob_by_oid(&bare.display().to_string(), &blob_oid).unwrap();
+    assert_eq!(back, b"{\"ok\":true}");
+    let cob_refs =
+        gitexec::list_refs_by_prefix(&bare.display().to_string(), "refs/graft/cob/").unwrap();
+    assert_eq!(cob_refs.len(), 1);
+
+    // Bundle creation + unbundle into a fresh bare repo.
+    let bundle_path = root.join("base.bundle");
+    let size = gitexec::create_bundle(
+        &bare.display().to_string(),
+        "main",
+        &bundle_path.display().to_string(),
+    )
+    .unwrap();
+    assert!(size > 0);
+    let bundle_bytes = std::fs::read(&bundle_path).unwrap();
+    assert!(bundle_bytes.starts_with(b"# v"));
+
+    let bare2 = root.join("repo2.git");
+    gitexec::init_bare(
+        &bare2.display().to_string(),
+        "main",
+        &root.join("hooks2").display().to_string(),
+        "",
+    )
+    .unwrap();
+    let head = gitexec::unbundle_to_ref(
+        &bare2.display().to_string(),
+        &bundle_bytes,
+        "refs/heads/main",
+    )
+    .unwrap();
+    assert_eq!(head, m2);
+    let (oid, found) = gitexec::resolve_ref(&bare2.display().to_string(), &[], "main").unwrap();
+    assert!(found);
+    assert_eq!(oid, m2);
+
+    // Disk/pack stats are sane.
+    let (disk, packs) = gitexec::repo_disk_and_pack_stats(&bare.display().to_string());
+    assert!(disk > 0);
+    assert!(packs >= 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_data_plane_http_round_trip() {
+    let root = temp_root("http");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let token = "roundtrip-token";
+
+    let dp = Arc::new(DataPlane::new(&root, base.clone(), token.to_string(), None, None).unwrap());
+    let server_dp = Arc::clone(&dp);
+    std::thread::spawn(move || {
+        let _ = serve_listener(listener, server_dp);
+    });
+
+    let client = RemoteDataPlaneClient::new(&base, token);
+
+    client
+        .ensure_repo(EnsureRepoRequest {
+            owner: "acme".into(),
+            name: "widgets".into(),
+            default_branch: "main".into(),
+            bundle_uri: String::new(),
+        })
+        .unwrap();
+
+    let refs = client
+        .list_refs(RepoKey {
+            owner: "acme".into(),
+            name: "widgets".into(),
+        })
+        .unwrap();
+    assert!(refs.is_empty());
+
+    // Artifact CAS put/get over HTTP.
+    let meta = client
+        .put_artifact(
+            "acme",
+            "widgets",
+            "report.txt",
+            "text/plain",
+            42,
+            b"hello artifact",
+        )
+        .unwrap();
+    assert_eq!(meta.digest.len(), 64);
+    assert_eq!(meta.size_bytes, 14);
+    assert_eq!(meta.change_number, 42);
+    assert_eq!(meta.filename, "report.txt");
+
+    let (data, got_meta) = client
+        .get_artifact("acme", "widgets", &meta.digest)
+        .unwrap();
+    assert_eq!(data, b"hello artifact");
+    assert_eq!(got_meta.filename, "report.txt");
+    assert_eq!(got_meta.content_type, "text/plain");
+
+    // Missing artifact -> NotFound.
+    let missing = client.get_artifact("acme", "widgets", &"f".repeat(64));
+    assert!(matches!(missing, Err(RpcError::NotFound(_))));
+
+    // Wrong internal token -> Forbidden.
+    let bad = RemoteDataPlaneClient::new(&base, "nope");
+    let denied = bad.list_refs(RepoKey {
+        owner: "acme".into(),
+        name: "widgets".into(),
+    });
+    assert!(matches!(denied, Err(RpcError::Forbidden(_))));
+
+    // healthz is unauthenticated.
+    let health = httpc::request("GET", &format!("{base}/healthz"), &[], None, 10).unwrap();
+    assert_eq!(health.status, 200);
+    assert!(String::from_utf8_lossy(&health.body).contains("data-plane"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn git_no_proxy(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("ALL_PROXY")
+        .env("no_proxy", "*")
+        .env("NO_PROXY", "*")
+        .output()
+        .expect("git spawn");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn smart_http_clone_and_ls_remote_through_rpc_server() {
+    let root = temp_root("smarthttp");
+    let bare = root.join("dp-repos/acme/widgets/repo.git");
+    std::fs::create_dir_all(&bare).unwrap();
+
+    // Seed the bare repo with one commit via a local work repo.
+    gitexec::init_bare(
+        &bare.display().to_string(),
+        "main",
+        &root.join("hooks").display().to_string(),
+        "",
+    )
+    .unwrap();
+    let work = seed_work_repo(&root);
+    std::fs::write(work.join("hello.txt"), "hello over http\n").unwrap();
+    git(&work, &["add", "hello.txt"]);
+    git(&work, &["commit", "-m", "hello"]);
+    git(&work, &["push", &bare.display().to_string(), "main"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let dp = Arc::new(DataPlane::new(&root, base.clone(), String::new(), None, None).unwrap());
+    let server_dp = Arc::clone(&dp);
+    std::thread::spawn(move || {
+        let _ = serve_listener(listener, server_dp);
+    });
+
+    // ls-remote over the smart HTTP front door (with and without .git).
+    let ls = git_no_proxy(&root, &["ls-remote", &format!("{base}/acme/widgets")]);
+    assert!(ls.contains("refs/heads/main"), "ls-remote output: {ls}");
+    let ls_git = git_no_proxy(&root, &["ls-remote", &format!("{base}/acme/widgets.git")]);
+    assert!(ls_git.contains("refs/heads/main"));
+
+    // Real clone over HTTP.
+    let clone_dir = root.join("cloned");
+    let out = Command::new("git")
+        .current_dir(&root)
+        .args([
+            "clone",
+            "--quiet",
+            &format!("{base}/acme/widgets.git"),
+            clone_dir.to_str().unwrap(),
+        ])
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env("no_proxy", "*")
+        .env("NO_PROXY", "*")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hello = std::fs::read_to_string(clone_dir.join("hello.txt")).unwrap();
+    assert_eq!(hello, "hello over http\n");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+use std::sync::Mutex;
+
+use graft_core::traits::ControlPlaneClient;
+use graft_core::wire::{AuthorizeGitRequest, AuthorizeGitResponse, HookRequest, HookResponse};
+
+#[derive(Default)]
+struct MockCp {
+    hooks: Mutex<Vec<HookRequest>>,
+}
+
+impl ControlPlaneClient for MockCp {
+    fn authorize_git(&self, _req: AuthorizeGitRequest) -> Result<AuthorizeGitResponse, RpcError> {
+        Ok(AuthorizeGitResponse {
+            allowed: true,
+            reason: String::new(),
+            default_branch: "main".into(),
+            mode: graft_core::model::RepoModeKind::Primary,
+            hide_ref_prefixes: vec!["refs/secret/".into()],
+            bundle_uri: String::new(),
+        })
+    }
+
+    fn handle_hook(&self, req: HookRequest) -> Result<HookResponse, RpcError> {
+        self.hooks.lock().unwrap().push(req);
+        Ok(HookResponse {
+            allowed: true,
+            messages: vec!["hook ok".into()],
+            results: vec![],
+        })
+    }
+}
+
+#[test]
+fn hook_bridge_dispatches_to_control_plane() {
+    let root = temp_root("hookbridge");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let dp = Arc::new(DataPlane::new(&root, base.clone(), "dp-token".into(), None, None).unwrap());
+    let cp = Arc::new(MockCp::default());
+    dp.set_cp(cp.clone());
+    let server_dp = Arc::clone(&dp);
+    std::thread::spawn(move || {
+        let _ = serve_listener(listener, server_dp);
+    });
+
+    // Missing/wrong hook token -> 403.
+    let bad = httpc::request(
+        "POST",
+        &format!("{base}/internal/dp/hook-bridge"),
+        &[
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Graft-Hook-Token".into(), "wrong".into()),
+        ],
+        Some(br#"{"kind":"pre-receive","repo":"o/r","actor":"a","updates":[]}"#),
+        10,
+    )
+    .unwrap();
+    assert_eq!(bad.status, 403);
+
+    // Correct token -> CP receives the request and verdict is returned.
+    let token = dp.hook_token().to_string();
+    let body = serde_json::json!({
+        "kind":"pre-receive","repo":"o/r","actor":"alice",
+        "updates":[{"old_oid":"0".repeat(40),"new_oid":"a".repeat(40),"ref_name":"refs/heads/main"}]
+    });
+    let resp = httpc::request(
+        "POST",
+        &format!("{base}/internal/dp/hook-bridge"),
+        &[
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Graft-Hook-Token".into(), token),
+        ],
+        Some(body.to_string().as_bytes()),
+        10,
+    )
+    .unwrap();
+    assert_eq!(resp.status, 200);
+    let out: HookResponse = serde_json::from_slice(&resp.body).unwrap();
+    assert!(out.allowed);
+    assert_eq!(out.messages, vec!["hook ok".to_string()]);
+    let recorded = cp.hooks.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].repo, "o/r");
+    assert_eq!(recorded[0].updates.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn maintain_runs_repack_commit_graph_and_bundle() {
+    let root = temp_root("maintain");
+    let base = "http://127.0.0.1:1";
+    // Use a benign hook binary so the installed pre-receive wrapper exits 0
+    // during the local seed push (the real graftd dispatches `hook`).
+    let dp = DataPlane::new(
+        &root,
+        base.to_string(),
+        "t".into(),
+        None,
+        Some(PathBuf::from("/bin/true")),
+    )
+    .unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "m".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+
+    // Seed one commit into the bare repo.
+    let bare = dp.git_dir("o", "m");
+    let work = seed_work_repo(&root);
+    std::fs::write(work.join("data.txt"), "x".repeat(128)).unwrap();
+    git(&work, &["add", "data.txt"]);
+    git(&work, &["commit", "-m", "data"]);
+    git(&work, &["push", &bare.display().to_string(), "main"]);
+
+    let resp = dp
+        .maintain(graft_core::wire::MaintainRequest {
+            owner: "o".into(),
+            name: "m".into(),
+            default_branch: "main".into(),
+            artifact_max_age_seconds: 0,
+            refresh_bundle: true,
+        })
+        .unwrap();
+    assert!(resp.commit_graph_written, "commit-graph should be written");
+    assert!(resp.bundle_bytes > 0, "bundle should be produced");
+    assert!(resp.bundle_uri.ends_with("/o/m/bundles/list"));
+    assert!(dp.bundles_dir("o", "m").join("base.bundle").is_file());
+    assert!(dp.bundles_dir("o", "m").join("list").is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn signed_cob_write_and_list_round_trip() {
+    use graft_core::federation::{COBKind, KeyPair, SignedCOB};
+    let root = temp_root("cob");
+    let dp = DataPlane::new(&root, "http://127.0.0.1:1".into(), "t".into(), None, None).unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "c".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+
+    let kp = KeyPair::generate().unwrap();
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/c".into(),
+        id: "cob-1".into(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "agent-1".into(),
+        timestamp: Timestamp::now_utc(),
+        payload: serde_json::json!({"title": "hello"}),
+        signature: String::new(),
+    };
+    cob.sign(&kp).unwrap();
+
+    let written = dp
+        .write_cob(graft_core::wire::COBWriteRequest {
+            owner: "o".into(),
+            name: "c".into(),
+            cob: cob.clone(),
+        })
+        .unwrap();
+    assert_eq!(written.ref_name, "refs/graft/cob/change/cob-1");
+    assert!(!written.blob_oid.is_empty());
+
+    let listed = dp
+        .list_cobs(graft_core::wire::COBListRequest {
+            owner: "o".into(),
+            name: "c".into(),
+            prefix: String::new(),
+        })
+        .unwrap();
+    assert_eq!(listed.cobs.len(), 1);
+    assert_eq!(listed.cobs[0].id, "cob-1");
+    assert_eq!(listed.cobs[0].signature, cob.signature);
+
+    // A tampered COB is rejected by verification.
+    let mut bad = cob.clone();
+    bad.payload = serde_json::json!({"title": "tampered"});
+    assert!(
+        dp.write_cob(graft_core::wire::COBWriteRequest {
+            owner: "o".into(),
+            name: "c".into(),
+            cob: bad,
+        })
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hook_cli_pre_receive_posts_to_bridge_and_allows() {
+    let root = temp_root("hookcli");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let dp = Arc::new(DataPlane::new(&root, base.clone(), "dp-token".into(), None, None).unwrap());
+    let cp = Arc::new(MockCp::default());
+    dp.set_cp(cp.clone());
+    let server_dp = Arc::clone(&dp);
+    std::thread::spawn(move || {
+        let _ = serve_listener(listener, server_dp);
+    });
+
+    // Locate the `httpd_compat` example binary next to the test executable.
+    let exe = std::env::current_exe().unwrap();
+    let example = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join("examples").join("httpd_compat"))
+        .expect("target dir");
+    if !example.exists() {
+        // Example not built in this invocation; the in-process bridge/pkt
+        // tests still cover the hook logic.
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+
+    let token = dp.hook_token().to_string();
+    let mut child = Command::new(&example)
+        .args([
+            "hook",
+            "pre-receive",
+            "--dp-url",
+            &base,
+            "--owner",
+            "o",
+            "--repo",
+            "r",
+        ])
+        .env("GRAFT_HOOK_TOKEN", &token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let sin = child.stdin.as_mut().unwrap();
+        writeln!(sin, "{} {} refs/heads/main", "0".repeat(40), "a".repeat(40)).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "hook cli failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded = cp.hooks.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].kind, "pre-receive");
+    assert_eq!(recorded[0].updates.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

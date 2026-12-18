@@ -22,6 +22,8 @@ Graft 的核心策略：**所有现有 Agent 与工具继续讲标准 Git（Prot
 - [docs/GIT-CONFORMANCE.tree.md](docs/GIT-CONFORMANCE.tree.md) — **Git 全量测试套件一致性参考 (`ref`)**：锁定上游 `git/git@v2.52.0` 测试基线、`graftd httpd-compat` + `cmd/graft-git` 接入与实跑成绩单。
 - [docs/VERIFICATION.tree.md](docs/VERIFICATION.tree.md) — **唯一验证公式共识**：`Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)` 收敛公理与认领/结案规约。
 - [docs/BENCHMARK.tree.md](docs/BENCHMARK.tree.md) — **Graft vs GitHub 量化证明体系**：三层递进证明公式与 N252 同机配对实测成绩单（复跑 `./scripts/bench-vs-github.sh`）。
+- [docs/RUST-AB-BENCHMARK.tree.md](docs/RUST-AB-BENCHMARK.tree.md) — **Go → Rust 交错配对 A/B 实验与 ADT 切仓实证**：3 轮交错配对数据（`V1` 快 1.38×、启动快 3.46×、内存 -58%、`/train` 快 1.78×）与 `0/0/0/0/0/0` ADT 零违例证明。
+- [docs/RELEASE.md](docs/RELEASE.md) — **解耦式跨平台发布指南**：发版专用 `scripts/release.sh`（日常开发与 CI 仅编原生目标，零耦合）。
 - [docs/BACKLOG.tree.md](docs/BACKLOG.tree.md) — **全量 Open Issue 关系图与证据链索引**：8 大 Epic × 37 个 Sub-Issue 的父子关系、前置依赖与并行认领入口。
 - [docs/rfcs/RFC-001-decentralized-graft.md](docs/rfcs/RFC-001-decentralized-graft.md) — **RFC-001 讨论稿**：Graft 去中心化可行性、CAP/CRDT 边界拆分与联邦演进路线。
 - [docs/rfcs/RFC-002-decentralized-spawn-core.md](docs/rfcs/RFC-002-decentralized-spawn-core.md) — **RFC-002 演进方案**：将去中心化 Graft 作为 `thinkseek/spawn` 核心代码与合并组件（Ed25519 COB / Quorum 切主 / `AgentReturn` Bundle 接入）。

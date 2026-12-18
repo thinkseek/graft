@@ -16,23 +16,23 @@ $$\text{Done}(E) \;\iff\; \Big(\forall\, I \in \text{SubIssues}(E),\; \text{Done
 nwverse/graft :: VERIFICATION_FORMULA [SSOT · v1.0]
 ├── V0 · Repo_Spine_Gate (必过 · 零豁免)
 │   ├── Command   ──> `./scripts/check.sh` (exit 0)
-│   └── Enforces  ──> (1) `gofmt -l .` 为空 + `go vet ./...` 退出 0
-│                     (2) `go.mod` 零冗余外部依赖 + `CGO_ENABLED=0` 静态构建 (`graftd`/`graft`/`graft-git`)
-│                     (3) 平面边界 AST 机检 (`TestArchitectureBoundaryControlPlaneZeroGitExec`: CP 零 `gitexec`/`.git` IO)
-│                     (4) 全仓 `go test -race -count=1 ./...` 100% 通过
+│   └── Enforces  ──> (1) `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`
+│                     (2) `python3 -I scripts/check-adt.py` (`tagged_unit_variant=0`, `bool_cartesian_struct=0`, `dead_or_unused=0`, `too_many_lines=0`, `too_many_arguments=0`, `unsafe=0`)
+│                     (3) 编译期平面隔离守护 (`cargo tree -p graft-cp` 零 `graft-dp`、`crates/graft-cp/src` 零 `Command::new("git")`)
+│                     (4) 全仓 `cargo test --workspace` + 原生 `cargo build --release --workspace` (`graftd`/`graft`/`graft-git`)
 │                     (5) 零明文密钥 + 零 `Co-Authored-By` / AI 署名尾巴
 │
 ├── V1 · Upstream_Git_Conformance_Gate (按修改域强制触发 · 只允许收敛绝不回退)
-│   ├── Scope_HTTP  ──> 触及 `internal/dataplane/{githttp,httpdcompat,hooks}.go` 或 `internal/gitexec/`:
+│   ├── Scope_HTTP  ──> 触及 `crates/graft-dp/`:
 │   │                   `./scripts/run-git-suite.sh --mode httpd` 必须退出 0 (`30/30` 套件, `1,718/1,718` 子用例 PASS)
-│   ├── Scope_Full  ──> 触及 `cmd/graft-git/`、Ref/ODB 存储格式或传输底层:
+│   ├── Scope_Full  ──> 触及 `crates/graft-git/`、Ref/ODB 存储格式或传输底层:
 │   │                   `./scripts/run-git-suite.sh --mode all --jobs 64` 与 `--mode reftable --jobs 64`
 │   │                   相对 `docs/GIT-CONFORMANCE.tree.md` 基线 **新增失败数 = 0**
 │   └── Baseline    ──> 锁定上游 `git/git@v2.52.0` (`ref/git-testsuite/UPSTREAM.lock`)
 │
 ├── V2(I) · Issue_Unique_Deterministic_Proof (一 Issue 唯一命名测试 · 永久固化入 V0)
-│   ├── Naming      ──> 每个 Sub-Issue `#N` 声明唯一确定性测试名 `TestIssue<N>_<Slug>`（或 Epic 级 `TestEpic<E>_<Slug>`）
-│   ├── Command     ──> `go test -race -count=1 -v -run '^TestIssue<N>_' ./...`（或指定确定性脚本命令）退出 0
+│   ├── Naming      ──> 每个 Sub-Issue `#N` 声明唯一确定性测试名 `issue_<N>_<slug>`（或 `test_issue_<N>_*`）
+│   ├── Command     ──> `cargo test --workspace -- issue_<N>_`（或指定确定性脚本命令）退出 0
 │   ├── Real_Wiring ──> 必须经由真实生产入口验证（真实 `git` 子进程 / 真实 HTTP+SSE / 真实双进程 CP↔DP RPC / 真实 CLI），
 │   │                   严禁只测内部私有函数或用 mock 绕过接线
 │   └── Permanence  ──> 该测试必须在关闭 `#N` 的同一笔 PR 合入代码仓，从此永久成为 `V0` 子集

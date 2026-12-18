@@ -1,0 +1,84 @@
+//! Architectural boundary traits between Control Plane (`graft-cp`) and Data Plane (`graft-dp`).
+//!
+//! Because `graft-cp` depends ONLY on `graft-core` and NEVER on `graft-dp`,
+//! Rust's crate dependency graph enforces the CP/DP separation invariant at compile time.
+
+use thiserror::Error;
+
+use crate::model::ArtifactMeta;
+use crate::wire::{
+    AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
+    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
+    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
+    HookRequest, HookResponse, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
+    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
+    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+};
+
+/// Closed error sum type across CP <-> DP boundaries.
+#[derive(Debug, Error)]
+pub enum RpcError {
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("stale fencing epoch: {0}")]
+    StaleEpoch(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("upstream error: {0}")]
+    BadGateway(String),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+/// Sole boundary through which Control Plane invokes Git ODB, merge compute, federation refs, and CAS I/O.
+pub trait DataPlaneClient: Send + Sync {
+    fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError>;
+    fn list_refs(&self, key: RepoKey) -> Result<Vec<Ref>, RpcError>;
+    fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError>;
+    fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError>;
+    fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError>;
+    fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError>;
+    fn batch_merge_tree(
+        &self,
+        req: BatchMergeTreeRequest,
+    ) -> Result<BatchMergeTreeResponse, RpcError>;
+    fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError>;
+    fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError>;
+    fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError>;
+    fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError>;
+    fn maintain(&self, req: MaintainRequest) -> Result<MaintainResponse, RpcError>;
+    fn write_cob(&self, req: COBWriteRequest) -> Result<COBWriteResponse, RpcError>;
+    fn list_cobs(&self, req: COBListRequest) -> Result<COBListResponse, RpcError>;
+    fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError>;
+    fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError>;
+    fn ingest_bundle(
+        &self,
+        req: SpawnBundleIngestDPRequest,
+    ) -> Result<SpawnBundleIngestDPResponse, RpcError>;
+    fn put_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        data: &[u8],
+    ) -> Result<ArtifactMeta, RpcError>;
+    fn get_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+    ) -> Result<(Vec<u8>, ArtifactMeta), RpcError>;
+}
+
+/// Sole boundary through which Data Plane queries authorization and receive hooks.
+pub trait ControlPlaneClient: Send + Sync {
+    fn authorize_git(&self, req: AuthorizeGitRequest) -> Result<AuthorizeGitResponse, RpcError>;
+    fn handle_hook(&self, req: HookRequest) -> Result<HookResponse, RpcError>;
+}

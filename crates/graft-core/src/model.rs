@@ -1,0 +1,1243 @@
+//! Closed domain model for `graft`.
+//!
+//! Rust port of `internal/model/model.go`. Every Go string-kind enum is a
+//! closed Rust ADT that (de)serializes to the exact same wire token.
+//!
+//! `Timestamp` is a small Go `time.Time`-compatible RFC3339Nano value with
+//! nanosecond precision. It keeps the original display offset for JSON (Go
+//! preserves the location) but always renders UTC (`Z`) for the federation
+//! canonical signing strings, exactly like Go's `t.UTC().Format(RFC3339Nano)`.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Error returned by model normalization / timestamp parsing.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    #[error("invalid repo identity {0:?}/{1:?}")]
+    InvalidRepoIdentity(String, String),
+    #[error("invalid repo mode {0:?}")]
+    InvalidRepoMode(String),
+    #[error("invalid RFC3339 timestamp {0:?}")]
+    InvalidTimestamp(String),
+}
+
+// ---------------------------------------------------------------------------
+// Timestamp
+// ---------------------------------------------------------------------------
+
+/// A nanosecond-precision instant rendered as RFC3339Nano on the wire.
+///
+/// The UTC civil components are the canonical instant; `offset_secs` retains
+/// the offset of the representation the value was parsed from so JSON output
+/// mirrors Go's location-preserving `time.Time.MarshalJSON`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timestamp {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    nano: u32,
+    /// Display offset east of UTC in seconds; 0 renders as `Z`.
+    offset_secs: i32,
+}
+
+impl Default for Timestamp {
+    /// Go's zero `time.Time`: `0001-01-01T00:00:00Z`.
+    fn default() -> Self {
+        Self {
+            year: 1,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            nano: 0,
+            offset_secs: 0,
+        }
+    }
+}
+
+impl Timestamp {
+    /// Construct a UTC timestamp from civil components and nanoseconds.
+    #[must_use]
+    pub fn utc(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+        nano: u32,
+    ) -> Self {
+        Self {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nano,
+            offset_secs: 0,
+        }
+    }
+
+    /// The current wall-clock instant in UTC.
+    #[must_use]
+    pub fn now_utc() -> Self {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = dur.as_secs();
+        let nano = dur.subsec_nanos();
+        let days = (secs / 86_400) as i64;
+        let sod = secs % 86_400;
+        let (y, m, d) = civil_from_days(days);
+        Self {
+            year: y as i32,
+            month: m,
+            day: d,
+            hour: (sod / 3600) as u32,
+            minute: ((sod % 3600) / 60) as u32,
+            second: (sod % 60) as u32,
+            nano,
+            offset_secs: 0,
+        }
+    }
+
+    /// True for the Go zero time (`0001-01-01T00:00:00Z`).
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.year == 1
+            && self.month == 1
+            && self.day == 1
+            && self.hour == 0
+            && self.minute == 0
+            && self.second == 0
+            && self.nano == 0
+    }
+
+    /// RFC3339Nano rendering in UTC with a trailing `Z`. This is the form
+    /// used inside every federation canonical signing string.
+    #[must_use]
+    pub fn to_rfc3339_nano_utc(&self) -> String {
+        let frac = fractional_suffix(self.nano);
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second, frac
+        )
+    }
+
+    /// RFC3339Nano rendering using the retained display offset (JSON form).
+    #[must_use]
+    pub fn to_rfc3339_nano_display(&self) -> String {
+        let utc_days = days_from_civil(self.year as i64, self.month, self.day);
+        let utc_sod = self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64;
+        let local_total = utc_days * 86_400 + utc_sod + i64::from(self.offset_secs);
+        let local_days = local_total.div_euclid(86_400);
+        let local_sod = local_total.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(local_days);
+        let h = (local_sod / 3600) as u32;
+        let mi = ((local_sod % 3600) / 60) as u32;
+        let s = (local_sod % 60) as u32;
+        let frac = fractional_suffix(self.nano);
+        let offset = offset_suffix(self.offset_secs);
+        format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}{frac}{offset}")
+    }
+
+    /// Parse an RFC3339 / RFC3339Nano timestamp.
+    pub fn parse(input: &str) -> Result<Self, ModelError> {
+        parse_rfc3339(input)
+    }
+}
+
+impl Serialize for Timestamp {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_rfc3339_nano_display())
+    }
+}
+
+impl<'de> Deserialize<'de> for Timestamp {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+fn fractional_suffix(nano: u32) -> String {
+    if nano == 0 {
+        return String::new();
+    }
+    // Go's `.999999999` prints up to 9 digits and strips trailing zeros.
+    let digits = format!("{nano:09}");
+    let trimmed = digits.trim_end_matches('0');
+    format!(".{trimmed}")
+}
+
+fn offset_suffix(offset_secs: i32) -> String {
+    if offset_secs == 0 {
+        return "Z".to_string();
+    }
+    let abs = offset_secs.abs();
+    let sign = if offset_secs > 0 { '+' } else { '-' };
+    format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+}
+
+fn parse_rfc3339(input: &str) -> Result<Timestamp, ModelError> {
+    let b = input.as_bytes();
+    let bad = || ModelError::InvalidTimestamp(input.to_string());
+    if b.len() < 19 {
+        return Err(bad());
+    }
+    let year = parse_digits(&input[0..4])? as i32;
+    expect_byte(b[4], b'-')?;
+    let month = parse_digits(&input[5..7])?;
+    expect_byte(b[7], b'-')?;
+    let day = parse_digits(&input[8..10])?;
+    if !matches!(b[10], b'T' | b't' | b' ') {
+        return Err(bad());
+    }
+    let hour = parse_digits(&input[11..13])?;
+    expect_byte(b[13], b':')?;
+    let minute = parse_digits(&input[14..16])?;
+    expect_byte(b[16], b':')?;
+    let second = parse_digits(&input[17..19])?;
+
+    let mut idx = 19;
+    let mut nano = 0u32;
+    if idx < b.len() && b[idx] == b'.' {
+        idx += 1;
+        let start = idx;
+        while idx < b.len() && b[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == start {
+            return Err(bad());
+        }
+        let frac = &input[start..idx];
+        let padded = if frac.len() >= 9 {
+            frac[..9].to_string()
+        } else {
+            let mut p = frac.to_string();
+            p.push_str(&"0".repeat(9 - frac.len()));
+            p
+        };
+        nano = parse_digits(&padded)?;
+    }
+
+    let rest = &input[idx..];
+    let offset_secs = parse_offset(rest).ok_or_else(bad)?;
+
+    // Convert the wall-clock local representation to the UTC instant.
+    let days = days_from_civil(i64::from(year), month, day);
+    let sod = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second);
+    let total = days * 86_400 + sod - i64::from(offset_secs);
+    let utc_days = total.div_euclid(86_400);
+    let utc_sod = total.rem_euclid(86_400);
+    let (uy, um, ud) = civil_from_days(utc_days);
+    Ok(Timestamp {
+        year: uy as i32,
+        month: um,
+        day: ud,
+        hour: (utc_sod / 3600) as u32,
+        minute: ((utc_sod % 3600) / 60) as u32,
+        second: (utc_sod % 60) as u32,
+        nano,
+        offset_secs,
+    })
+}
+
+fn parse_offset(rest: &str) -> Option<i32> {
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let b = rest.as_bytes();
+    if b[0] == b'Z' || b[0] == b'z' {
+        return Some(0);
+    }
+    let sign = match b[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let body = &rest[1..];
+    let (hh, mm) = if let Some(colon) = body.find(':') {
+        let h = body[..colon].parse::<i32>().ok()?;
+        let m = body[colon + 1..].parse::<i32>().ok()?;
+        (h, m)
+    } else if body.len() == 4 {
+        let h = body[..2].parse::<i32>().ok()?;
+        let m = body[2..].parse::<i32>().ok()?;
+        (h, m)
+    } else {
+        return None;
+    };
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+fn parse_digits(s: &str) -> Result<u32, ModelError> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(ModelError::InvalidTimestamp(s.to_string()));
+    }
+    s.parse::<u32>()
+        .map_err(|_| ModelError::InvalidTimestamp(s.to_string()))
+}
+
+fn expect_byte(actual: u8, expected: u8) -> Result<(), ModelError> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ModelError::InvalidTimestamp(format!(
+            "expected {expected:?}, got {actual:?}"
+        )))
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 };
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5;
+    let doy = i64::from(doy) + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of [`days_from_civil`].
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 {
+        z / 146_097
+    } else {
+        (z - 146_096) / 146_097
+    };
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+// ---------------------------------------------------------------------------
+// Closed kind ADTs
+// ---------------------------------------------------------------------------
+
+/// `graftd` process role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeRole {
+    #[serde(rename = "all-in-one")]
+    AllInOne,
+    #[serde(rename = "control-plane")]
+    ControlPlane,
+    #[serde(rename = "data-plane")]
+    DataPlane,
+}
+
+impl NodeRole {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllInOne => "all-in-one",
+            Self::ControlPlane => "control-plane",
+            Self::DataPlane => "data-plane",
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        true
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "all-in-one" => Some(Self::AllInOne),
+            "control-plane" => Some(Self::ControlPlane),
+            "data-plane" => Some(Self::DataPlane),
+            _ => None,
+        }
+    }
+}
+
+/// Repository authority mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepoModeKind {
+    #[serde(rename = "shadow_read_only")]
+    ShadowReadOnly,
+    #[serde(rename = "shadow_write_through")]
+    ShadowWriteThrough,
+    #[serde(rename = "primary")]
+    Primary,
+}
+
+impl RepoModeKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ShadowReadOnly => "shadow_read_only",
+            Self::ShadowWriteThrough => "shadow_write_through",
+            Self::Primary => "primary",
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        true
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "shadow_read_only" => Some(Self::ShadowReadOnly),
+            "shadow_write_through" => Some(Self::ShadowWriteThrough),
+            "primary" => Some(Self::Primary),
+            _ => None,
+        }
+    }
+}
+
+/// Mergeability state — never GitHub's opaque `UNKNOWN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeabilityKind {
+    #[serde(rename = "clean")]
+    Clean,
+    #[serde(rename = "conflict")]
+    Conflict,
+    #[serde(rename = "unchecked")]
+    Unchecked,
+}
+
+impl MergeabilityKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Conflict => "conflict",
+            Self::Unchecked => "unchecked",
+        }
+    }
+}
+
+/// Change / PR lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeStateKind {
+    #[serde(rename = "open")]
+    Open,
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "merged")]
+    Merged,
+    #[serde(rename = "closed")]
+    Closed,
+}
+
+impl ChangeStateKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Queued => "queued",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// Principal kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrincipalKind {
+    #[serde(rename = "human")]
+    Human,
+    #[serde(rename = "agent")]
+    Agent,
+}
+
+impl PrincipalKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Enforceable ownership scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseScopeKind {
+    #[serde(rename = "issue")]
+    Issue,
+    #[serde(rename = "path_prefix")]
+    PathPrefix,
+}
+
+impl LeaseScopeKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Issue => "issue",
+            Self::PathPrefix => "path_prefix",
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        true
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "issue" => Some(Self::Issue),
+            "path_prefix" => Some(Self::PathPrefix),
+            _ => None,
+        }
+    }
+}
+
+/// Exact-head verification verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttestationVerdictKind {
+    #[serde(rename = "pass")]
+    Pass,
+    #[serde(rename = "fail")]
+    Fail,
+    #[serde(rename = "infra_error")]
+    InfraError,
+}
+
+impl AttestationVerdictKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::InfraError => "infra_error",
+        }
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        true
+    }
+}
+
+/// Policy evaluation outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PolicyVerdictKind {
+    #[serde(rename = "allow")]
+    Allow,
+    #[serde(rename = "reject")]
+    Reject,
+}
+
+impl PolicyVerdictKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Reject => "reject",
+        }
+    }
+}
+
+/// Train entry status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrainEntryStatus {
+    #[serde(rename = "clean")]
+    Clean,
+    #[serde(rename = "blocked")]
+    Blocked,
+    #[serde(rename = "skipped")]
+    Skipped,
+}
+
+impl TrainEntryStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Blocked => "blocked",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Default path sets
+// ---------------------------------------------------------------------------
+
+/// Strips binary/evidence branches from default Git views.
+pub const DEFAULT_HIDDEN_REF_PREFIXES: &[&str] = &[
+    "refs/heads/artifacts/",
+    "refs/heads/pr-assets/",
+    "refs/heads/screenshots/",
+    "refs/heads/evidence/",
+    "refs/heads/assets/",
+];
+
+/// Guards gate/constitution files against untrusted edits.
+pub const DEFAULT_PROTECTED_PATHS: &[&str] = &[
+    "docs/SUPER_RULES.md",
+    ".github/",
+    "scripts/hooks/",
+    "schema/core-paths.txt",
+];
+
+/// Shared budgets/ratchets where concurrent PRs cause main drift.
+pub const DEFAULT_HOTSPOT_PATHS: &[&str] = &[
+    "web/src/startup-preload.ts",
+    "web/package-lock.json",
+    "server/internal/archguard/testdata/",
+    "server/internal/assistant/testdata/prompt_sizes.json",
+    "schema/module-classification.txt",
+    "schema/core-paths.txt",
+    "docs/README.md",
+    "server/internal/i18n/",
+    "server/internal/db/migrations/",
+    "scripts/ci/",
+];
+
+/// serde `skip_serializing_if` predicate: omit when the value equals its
+/// default (`false` for bool, `0` for integers).
+#[must_use]
+pub fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+fn default_string_list(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Validate owner/repo path segments without path traversal.
+///
+/// Mirrors `model.ValidSegment` exactly.
+#[must_use]
+pub fn valid_segment(s: &str) -> bool {
+    if s.is_empty() || s.len() > 100 || s == "." || s == ".." {
+        return false;
+    }
+    for c in s.chars() {
+        let ok = c.is_ascii_lowercase()
+            || c.is_ascii_uppercase()
+            || c.is_ascii_digit()
+            || c == '-'
+            || c == '_'
+            || c == '.';
+        if !ok {
+            return false;
+        }
+    }
+    !s.starts_with('.') && !s.ends_with(".git")
+}
+
+// ---------------------------------------------------------------------------
+// Core structs
+// ---------------------------------------------------------------------------
+
+/// Repository configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoConfig {
+    pub owner: String,
+    pub name: String,
+    #[serde(default = "default_main_branch")]
+    pub default_branch: String,
+    pub mode: RepoModeKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mirror_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bundle_uri: String,
+    #[serde(default)]
+    pub hide_ref_prefixes: Vec<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub hotspot_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub privacy_literals: Vec<String>,
+    #[serde(default)]
+    pub reject_ai_trailer: bool,
+    pub created_at: Timestamp,
+}
+
+fn default_main_branch() -> String {
+    "main".to_string()
+}
+
+impl RepoConfig {
+    #[must_use]
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+
+    /// Apply defaults and validate, mirroring `RepoConfig.Normalize`.
+    pub fn normalize(&mut self) -> Result<(), ModelError> {
+        if !valid_segment(&self.owner) || !valid_segment(&self.name) {
+            return Err(ModelError::InvalidRepoIdentity(
+                self.owner.clone(),
+                self.name.clone(),
+            ));
+        }
+        if self.default_branch.is_empty() {
+            self.default_branch = "main".to_string();
+        }
+        // Go treats the zero Mode string specially before validation; the Rust
+        // enum cannot represent the empty string, so callers construct via
+        // `with_default_mode` when the mode is genuinely unset.
+        if !self.mode.is_valid() {
+            return Err(ModelError::InvalidRepoMode(self.mode.as_str().to_string()));
+        }
+        if self.hide_ref_prefixes.is_empty() {
+            self.hide_ref_prefixes = default_string_list(DEFAULT_HIDDEN_REF_PREFIXES);
+        }
+        if self.protected_paths.is_empty() {
+            self.protected_paths = default_string_list(DEFAULT_PROTECTED_PATHS);
+        }
+        if self.hotspot_paths.is_empty() {
+            self.hotspot_paths = default_string_list(DEFAULT_HOTSPOT_PATHS);
+        }
+        if self.created_at.is_zero() {
+            self.created_at = Timestamp::now_utc();
+        }
+        Ok(())
+    }
+
+    /// Construct a config whose mode follows the Go zero-value rule: an
+    /// explicit upstream implies `shadow_read_only`, otherwise `primary`.
+    #[must_use]
+    pub fn new(
+        owner: impl Into<String>,
+        name: impl Into<String>,
+        upstream_url: Option<String>,
+    ) -> Self {
+        let upstream = upstream_url.unwrap_or_default();
+        let mode = if upstream.is_empty() {
+            RepoModeKind::Primary
+        } else {
+            RepoModeKind::ShadowReadOnly
+        };
+        Self {
+            owner: owner.into(),
+            name: name.into(),
+            default_branch: "main".to_string(),
+            mode,
+            upstream_url: upstream,
+            mirror_url: String::new(),
+            bundle_uri: String::new(),
+            hide_ref_prefixes: Vec::new(),
+            protected_paths: Vec::new(),
+            hotspot_paths: Vec::new(),
+            privacy_literals: Vec::new(),
+            reject_ai_trailer: false,
+            created_at: Timestamp::default(),
+        }
+    }
+}
+
+/// Mergeability result for one change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mergeability {
+    pub kind: MergeabilityKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result_tree_oid: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub mechanical_only: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// A human or automated principal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Principal {
+    pub kind: PrincipalKind,
+    pub login: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
+}
+
+/// One change / pull request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub number: i64,
+    pub change_id: String,
+    pub title: String,
+    pub source_ref: String,
+    pub target_branch: String,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub state: ChangeStateKind,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub draft: bool,
+    pub author: Principal,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claim_issue: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blast_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub core_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotspot_hits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_hits: Vec<String>,
+    pub mergeability: Mergeability,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub train_position: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative_tree_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merged_commit_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_url: String,
+    pub updated_at: Timestamp,
+}
+
+/// An enforceable ownership lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub id: String,
+    pub scope_kind: LeaseScopeKind,
+    pub scope_value: String,
+    pub holder: Principal,
+    pub acquired_at: Timestamp,
+    pub expires_at: Timestamp,
+}
+
+/// An exact-head verification attestation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attestation {
+    pub id: String,
+    pub check_id: String,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub policy_hash: String,
+    pub verdict: AttestationVerdictKind,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub base_also_failed: bool,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub duration_ms: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub artifact_digest: String,
+    pub recorded_at: Timestamp,
+}
+
+/// Policy evaluation verdict (CP-facing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyVerdict {
+    pub kind: PolicyVerdictKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub core_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blast_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotspot_hits: Vec<String>,
+    pub policy_hash: String,
+}
+
+/// Closed conflict classification for a pairwise overlap, eliminating the
+/// impossible `(merge_conflict: false, mechanical_only: true)` Cartesian state
+/// while preserving exact JSON wire compatibility with Go `model.OverlapPair`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "OverlapConflictWire", into = "OverlapConflictWire")]
+pub enum OverlapConflict {
+    None {},
+    MechanicalOnly {},
+    SemanticConflict {},
+}
+
+impl Default for OverlapConflict {
+    fn default() -> Self {
+        Self::None {}
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct OverlapConflictWire {
+    #[serde(default)]
+    merge_conflict: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    mechanical_only: bool,
+}
+
+impl TryFrom<OverlapConflictWire> for OverlapConflict {
+    type Error = &'static str;
+
+    fn try_from(w: OverlapConflictWire) -> Result<Self, Self::Error> {
+        match (w.merge_conflict, w.mechanical_only) {
+            (false, false) => Ok(Self::None {}),
+            (true, true) => Ok(Self::MechanicalOnly {}),
+            (true, false) => Ok(Self::SemanticConflict {}),
+            (false, true) => Err("mechanical_only requires merge_conflict=true"),
+        }
+    }
+}
+
+impl From<OverlapConflict> for OverlapConflictWire {
+    fn from(c: OverlapConflict) -> Self {
+        match c {
+            OverlapConflict::None {} => Self {
+                merge_conflict: false,
+                mechanical_only: false,
+            },
+            OverlapConflict::MechanicalOnly {} => Self {
+                merge_conflict: true,
+                mechanical_only: true,
+            },
+            OverlapConflict::SemanticConflict {} => Self {
+                merge_conflict: true,
+                mechanical_only: false,
+            },
+        }
+    }
+}
+
+/// Pairwise overlap between two changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlapPair {
+    pub change_a: i64,
+    pub change_b: i64,
+    pub title_a: String,
+    pub title_b: String,
+    pub shared_paths: Vec<String>,
+    #[serde(flatten)]
+    pub conflict: OverlapConflict,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_paths: Vec<String>,
+}
+
+/// Hotspot contention summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotspotContention {
+    pub hotspot: String,
+    pub changes: Vec<i64>,
+}
+
+/// Radar report for a repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadarReport {
+    pub repo: String,
+    pub base_branch: String,
+    pub base_oid: String,
+    pub active_changes: i64,
+    pub pair_overlaps: Vec<OverlapPair>,
+    pub hotspot_contention: Vec<HotspotContention>,
+    pub generated_at: Timestamp,
+}
+
+/// One train entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainEntry {
+    pub position: i64,
+    pub change_number: i64,
+    pub change_id: String,
+    pub title: String,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub status: TrainEntryStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cumulative_tree_oid: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub mechanical_only: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotspot_hits: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+/// Train report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainReport {
+    pub repo: String,
+    pub base_branch: String,
+    pub base_oid: String,
+    pub final_tree_oid: String,
+    pub clean_count: i64,
+    pub blocked_count: i64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cumulative_hotspots: std::collections::BTreeMap<String, Vec<i64>>,
+    pub entries: Vec<TrainEntry>,
+    pub generated_at: Timestamp,
+}
+
+/// Compact shadow-sync status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowStatus {
+    pub repo: String,
+    pub upstream_url: String,
+    pub mode: RepoModeKind,
+    pub last_sync_at: Timestamp,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+    pub base_branch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_oid: String,
+    pub upstream_ref_count: i64,
+    pub kept_ref_count: i64,
+    pub hidden_ref_count: i64,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hidden_prefix_counts: std::collections::BTreeMap<String, i64>,
+    pub repo_disk_bytes: i64,
+    pub open_pr_count: i64,
+    pub clean_pr_count: i64,
+    pub conflict_pr_count: i64,
+    pub overlap_pair_count: i64,
+    pub hotspot_contention: i64,
+    pub train_clean_count: i64,
+    pub train_blocked_count: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub pruned_pr_refs: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub etag_hit: bool,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub sync_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_alerts: Vec<String>,
+}
+
+/// One point-in-time shadow observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowSnapshot {
+    pub synced_at: Timestamp,
+    pub base_oid: String,
+    pub repo_disk_bytes: i64,
+    pub hidden_ref_count: i64,
+    pub open_pr_count: i64,
+    pub conflict_pr_count: i64,
+    pub overlap_pair_count: i64,
+    pub hotspot_contention: i64,
+    pub train_clean_count: i64,
+    pub train_blocked_count: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub etag_hit: bool,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub pruned_pr_refs: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub sync_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerted_prs: Vec<i64>,
+}
+
+/// Follow-up record for a previously flagged PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftHitRecord {
+    pub observed_at: Timestamp,
+    pub pr_number: i64,
+    pub base_oid: String,
+    pub previous_alerts: Vec<String>,
+    pub outcome: String,
+}
+
+/// Rolling shadow report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShadowReport {
+    pub repo: String,
+    pub samples_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_start: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<Timestamp>,
+    pub avg_sync_duration_ms: i64,
+    pub etag_hit_count: i64,
+    pub etag_hit_rate: f64,
+    pub latest_disk_bytes: i64,
+    pub hidden_ref_count: i64,
+    pub total_alerted_prs: i64,
+    pub confirmed_followups: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_snapshots: Vec<ShadowSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_ledger: Vec<DriftHitRecord>,
+}
+
+/// Artifact metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactMeta {
+    pub digest: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub change_number: i64,
+    pub created_at: Timestamp,
+}
+
+/// Domain event envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub repo: String,
+    pub at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_segment_matches_go() {
+        assert!(valid_segment("nwverse"));
+        assert!(valid_segment("persona-2"));
+        assert!(valid_segment("a_b.c"));
+        assert!(!valid_segment(""));
+        assert!(!valid_segment("."));
+        assert!(!valid_segment(".."));
+        assert!(!valid_segment("../etc"));
+        assert!(!valid_segment("a/b"));
+        assert!(!valid_segment("a b"));
+    }
+
+    #[test]
+    fn valid_segment_rejects_leading_dot_and_git_suffix() {
+        assert!(!valid_segment(".hidden"));
+        assert!(!valid_segment("repo.git"));
+        assert!(!valid_segment("a.git/x")); // slash already rejected
+        assert!(valid_segment("repo.gitx"));
+        assert!(!valid_segment(&"a".repeat(101)));
+        assert!(valid_segment(&"a".repeat(100)));
+    }
+
+    #[test]
+    fn timestamp_formats_match_go_rfc3339nano() {
+        let t = Timestamp::utc(2026, 12, 18, 10, 20, 30, 123_456_789);
+        assert_eq!(t.to_rfc3339_nano_utc(), "2026-12-18T10:20:30.123456789Z");
+
+        let t = Timestamp::utc(2026, 12, 18, 10, 20, 30, 123_400_000);
+        assert_eq!(t.to_rfc3339_nano_utc(), "2026-12-18T10:20:30.1234Z");
+
+        let t = Timestamp::utc(2026, 12, 18, 10, 20, 30, 0);
+        assert_eq!(t.to_rfc3339_nano_utc(), "2026-12-18T10:20:30Z");
+
+        // Parsed +08:00 preserves display offset but UTC signing form is Z.
+        let parsed = Timestamp::parse("2026-12-18T18:20:30.1234+08:00").unwrap();
+        assert_eq!(
+            parsed.to_rfc3339_nano_display(),
+            "2026-12-18T18:20:30.1234+08:00"
+        );
+        assert_eq!(parsed.to_rfc3339_nano_utc(), "2026-12-18T10:20:30.1234Z");
+
+        let neg = Timestamp::parse("2026-12-18T05:20:30-05:00").unwrap();
+        assert_eq!(neg.to_rfc3339_nano_utc(), "2026-12-18T10:20:30Z");
+        assert_eq!(neg.to_rfc3339_nano_display(), "2026-12-18T05:20:30-05:00");
+
+        // +00:00 renders as Z (Go rule).
+        let z = Timestamp::parse("2026-12-18T10:20:30+00:00").unwrap();
+        assert_eq!(z.to_rfc3339_nano_display(), "2026-12-18T10:20:30Z");
+    }
+
+    #[test]
+    fn timestamp_json_roundtrip() {
+        let t = Timestamp::utc(2026, 12, 18, 10, 20, 30, 123_456_789);
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, "\"2026-12-18T10:20:30.123456789Z\"");
+        let back: Timestamp = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, t);
+    }
+
+    #[test]
+    fn repo_config_normalize_fills_defaults() {
+        let mut cfg = RepoConfig::new("nwverse", "graft", None);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.default_branch, "main");
+        assert_eq!(cfg.mode, RepoModeKind::Primary);
+        assert_eq!(
+            cfg.hide_ref_prefixes.len(),
+            DEFAULT_HIDDEN_REF_PREFIXES.len()
+        );
+        assert_eq!(cfg.protected_paths.len(), DEFAULT_PROTECTED_PATHS.len());
+        assert_eq!(cfg.hotspot_paths.len(), DEFAULT_HOTSPOT_PATHS.len());
+        assert!(!cfg.created_at.is_zero());
+        assert_eq!(cfg.full_name(), "nwverse/graft");
+    }
+
+    #[test]
+    fn repo_config_rejects_bad_identity() {
+        let mut cfg = RepoConfig::new("..", "x", None);
+        assert!(cfg.normalize().is_err());
+    }
+
+    #[test]
+    fn string_kind_enums_roundtrip_wire_tokens() {
+        assert_eq!(
+            serde_json::to_string(&RepoModeKind::ShadowReadOnly).unwrap(),
+            "\"shadow_read_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RepoModeKind::ShadowWriteThrough).unwrap(),
+            "\"shadow_write_through\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RepoModeKind::Primary).unwrap(),
+            "\"primary\""
+        );
+        assert_eq!(
+            serde_json::to_string(&NodeRole::AllInOne).unwrap(),
+            "\"all-in-one\""
+        );
+        assert_eq!(
+            serde_json::to_string(&NodeRole::ControlPlane).unwrap(),
+            "\"control-plane\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LeaseScopeKind::PathPrefix).unwrap(),
+            "\"path_prefix\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AttestationVerdictKind::InfraError).unwrap(),
+            "\"infra_error\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ChangeStateKind::Queued).unwrap(),
+            "\"queued\""
+        );
+        assert_eq!(
+            serde_json::to_string(&TrainEntryStatus::Blocked).unwrap(),
+            "\"blocked\""
+        );
+    }
+}

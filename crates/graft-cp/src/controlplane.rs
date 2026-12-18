@@ -1,0 +1,2062 @@
+//! Control Plane orchestration: repo lifecycle, exact-head evaluation, radar,
+//! speculative train, landing, shadow sync, hooks and background loops.
+//!
+//! Rust port of `internal/controlplane/controlplane.go`. Every Git/ODB/CAS
+//! operation goes through [`graft_core::traits::DataPlaneClient`]; this crate
+//! never depends on `graft-dp` and never spawns `git`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use graft_core::model::{
+    Change, ChangeStateKind, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict,
+    OverlapPair, Principal, PrincipalKind, RadarReport, RepoConfig, ShadowSnapshot, ShadowStatus,
+    TrainEntry, TrainEntryStatus, TrainReport,
+};
+use graft_core::policy::{
+    TrustedPolicy, analyze_blast, build_trusted_policy, evaluate_path_policy, is_mechanical_only,
+};
+use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
+use graft_core::wire::{
+    AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
+    DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest, HookResponse,
+    LandRequest, MaintainRequest, MergeTreeJob, ReadBlobRequest, Ref, ResolveRefRequest,
+    ScanRequest, ShadowFetchRequest, UpdateRefRequest,
+};
+
+use crate::error::{CpError, CpResult};
+use crate::github::{self, GithubPR, RawHttpResponse};
+use crate::store::Store;
+use crate::timex;
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Options for one shadow synchronization pass.
+#[derive(Debug, Clone)]
+pub struct ShadowSyncOptions {
+    pub shallow_depth: i64,
+    pub max_prs: i64,
+    pub fetch_all_kept: FetchAllKept,
+    pub github_api: GitHubApiMode,
+    pub github_repo: String,
+}
+
+/// Closed toggle for `fetch_all_kept` (avoids a two-bool Cartesian struct).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchAllKept {
+    On,
+    Off,
+}
+
+/// Closed toggle for the GitHub REST API (`skip_github_api` inverted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitHubApiMode {
+    Enabled,
+    Disabled,
+}
+
+impl Default for ShadowSyncOptions {
+    fn default() -> Self {
+        Self {
+            shallow_depth: 0,
+            max_prs: 0,
+            fetch_all_kept: FetchAllKept::Off,
+            github_api: GitHubApiMode::Enabled,
+            github_repo: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedGithubPrs {
+    etag: String,
+    limit: i64,
+    prs: Vec<GithubPR>,
+}
+
+struct Candidate {
+    idx_a: usize,
+    idx_b: usize,
+    pair: OverlapPair,
+}
+
+/// The Control Plane. Coordination truth lives in [`Store`]; all Git work is
+/// delegated to the injected [`DataPlaneClient`].
+pub struct ControlPlane {
+    pub store: Arc<Store>,
+    pub dp: Arc<dyn DataPlaneClient>,
+    pub internal_token: String,
+    pub role: String,
+    /// Optional override for the GitHub API base (local fake servers). Empty
+    /// means `gh api` when available, else `https://api.github.com`.
+    pub github_api_base: String,
+    pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
+    shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl ControlPlane {
+    /// Construct a Control Plane.
+    #[must_use]
+    pub fn new(
+        store: Arc<Store>,
+        dp: Arc<dyn DataPlaneClient>,
+        internal_token: impl Into<String>,
+        role: impl Into<String>,
+    ) -> Self {
+        Self {
+            store,
+            dp,
+            internal_token: internal_token.into(),
+            role: role.into(),
+            github_api_base: String::new(),
+            pr_cache: Mutex::new(HashMap::new()),
+            shadow_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Override the GitHub API base URL (builder style).
+    #[must_use]
+    pub fn with_github_api_base(mut self, base: impl Into<String>) -> Self {
+        self.github_api_base = base.into();
+        self
+    }
+
+    fn repo_shadow_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.shadow_locks.lock().expect("shadow lock poisoned");
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    // -- repos -------------------------------------------------------------
+
+    /// Create CP state and ensure the Data Plane repository exists.
+    pub fn create_repo(&self, cfg: RepoConfig) -> CpResult<RepoConfig> {
+        let created = self.store.create_repo(cfg)?;
+        self.dp.ensure_repo(EnsureRepoRequest {
+            owner: created.owner.clone(),
+            name: created.name.clone(),
+            default_branch: created.default_branch.clone(),
+            bundle_uri: created.bundle_uri.clone(),
+        })?;
+        Ok(created)
+    }
+
+    pub(crate) fn load_trusted_policy(
+        &self,
+        cfg: &RepoConfig,
+        base_oid: &str,
+        git_env: &[String],
+    ) -> TrustedPolicy {
+        let mut core_raw = String::new();
+        let mut attrs_raw = String::new();
+        let mut overlay_raw = String::new();
+        if !base_oid.is_empty() && base_oid != ZERO_OID {
+            if let Ok(r) = self.dp.read_blob(ReadBlobRequest {
+                owner: cfg.owner.clone(),
+                name: cfg.name.clone(),
+                rev: base_oid.to_string(),
+                path: "schema/core-paths.txt".to_string(),
+                git_env: git_env.to_vec(),
+            }) && r.found
+            {
+                core_raw = r.content;
+            }
+            if let Ok(r) = self.dp.read_blob(ReadBlobRequest {
+                owner: cfg.owner.clone(),
+                name: cfg.name.clone(),
+                rev: base_oid.to_string(),
+                path: ".gitattributes".to_string(),
+                git_env: git_env.to_vec(),
+            }) && r.found
+            {
+                attrs_raw = r.content;
+            }
+            if let Ok(r) = self.dp.read_blob(ReadBlobRequest {
+                owner: cfg.owner.clone(),
+                name: cfg.name.clone(),
+                rev: base_oid.to_string(),
+                path: ".graft/policy.json".to_string(),
+                git_env: git_env.to_vec(),
+            }) && r.found
+            {
+                overlay_raw = r.content;
+            }
+        }
+        build_trusted_policy(cfg, &core_raw, &attrs_raw, &overlay_raw)
+    }
+
+    /// Authorize a Data Plane Git operation and build the virtual-ref view.
+    pub fn authorize_git(&self, req: AuthorizeGitRequest) -> CpResult<AuthorizeGitResponse> {
+        let cfg = match self.store.get_repo(&req.owner, &req.name) {
+            Ok(cfg) => cfg,
+            Err(CpError::NotFound(_)) => {
+                return Ok(AuthorizeGitResponse {
+                    allowed: false,
+                    reason: "repository not found".to_string(),
+                    default_branch: String::new(),
+                    mode: graft_core::model::RepoModeKind::Primary,
+                    hide_ref_prefixes: Vec::new(),
+                    bundle_uri: String::new(),
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(AuthorizeGitResponse {
+            allowed: true,
+            reason: String::new(),
+            default_branch: cfg.default_branch,
+            mode: cfg.mode,
+            hide_ref_prefixes: cfg.hide_ref_prefixes,
+            bundle_uri: cfg.bundle_uri,
+        })
+    }
+
+    // -- evaluation --------------------------------------------------------
+
+    /// Compute base-pinned mergeability, touched paths, blast radius, hotspots.
+    pub fn evaluate_change(
+        &self,
+        owner: &str,
+        name: &str,
+        git_env: &[String],
+        mut c: Change,
+    ) -> CpResult<(Change, TrustedPolicy)> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let target = if c.target_branch.is_empty() {
+            cfg.default_branch.clone()
+        } else {
+            c.target_branch.clone()
+        };
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{target}"),
+            git_env: git_env.to_vec(),
+        })?;
+        let tp = self.load_trusted_policy(&cfg, &base_res.oid, git_env);
+
+        if c.head_oid.is_empty() || c.head_oid == ZERO_OID {
+            c.mergeability = Mergeability {
+                kind: MergeabilityKind::Unchecked,
+                reason: "missing head commit".to_string(),
+                ..zero_mergeability()
+            };
+            return Ok((c, tp));
+        }
+        if !base_res.found || base_res.oid.is_empty() {
+            let diff = self
+                .dp
+                .diff(DiffRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    base: String::new(),
+                    head: c.head_oid.clone(),
+                    git_env: git_env.to_vec(),
+                })
+                .ok();
+            if let Some(diff) = diff {
+                let blast = analyze_blast(&tp, &diff.all);
+                c.touched_paths = diff.all;
+                c.deleted_paths = diff.deleted;
+                c.blast_modules = blast.modules;
+                c.core_paths = blast.core_paths;
+                c.hotspot_hits = blast.hotspot_hits;
+                c.protected_hits = blast.protected_paths;
+            }
+            c.mergeability = Mergeability {
+                kind: MergeabilityKind::Clean,
+                head_oid: c.head_oid.clone(),
+                ..zero_mergeability()
+            };
+            return Ok((c, tp));
+        }
+
+        c.base_oid = base_res.oid.clone();
+        if let Ok(diff) = self.dp.diff(DiffRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            base: base_res.oid.clone(),
+            head: c.head_oid.clone(),
+            git_env: git_env.to_vec(),
+        }) {
+            let blast = analyze_blast(&tp, &diff.all);
+            c.touched_paths = diff.all;
+            c.deleted_paths = diff.deleted;
+            c.blast_modules = blast.modules;
+            c.core_paths = blast.core_paths;
+            c.hotspot_hits = blast.hotspot_hits;
+            c.protected_hits = blast.protected_paths;
+        }
+
+        let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            git_env: git_env.to_vec(),
+            jobs: vec![MergeTreeJob {
+                merge_base: String::new(),
+                tree_a: base_res.oid.clone(),
+                tree_b: c.head_oid.clone(),
+            }],
+        });
+        let mr = match batch {
+            Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => b.results[0].clone(),
+            Ok(b) => {
+                let reason = b
+                    .results
+                    .first()
+                    .map(|r| r.error.clone())
+                    .unwrap_or_default();
+                c.mergeability = Mergeability {
+                    kind: MergeabilityKind::Unchecked,
+                    base_oid: base_res.oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    reason,
+                    ..zero_mergeability()
+                };
+                return Ok((c, tp));
+            }
+            Err(e) => {
+                c.mergeability = Mergeability {
+                    kind: MergeabilityKind::Unchecked,
+                    base_oid: base_res.oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    reason: e.to_string(),
+                    ..zero_mergeability()
+                };
+                return Ok((c, tp));
+            }
+        };
+
+        if mr.clean {
+            c.mergeability = Mergeability {
+                kind: MergeabilityKind::Clean,
+                base_oid: base_res.oid,
+                head_oid: c.head_oid.clone(),
+                result_tree_oid: mr.tree_oid,
+                ..zero_mergeability()
+            };
+        } else {
+            let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
+            c.mergeability = Mergeability {
+                kind: MergeabilityKind::Conflict,
+                base_oid: base_res.oid,
+                head_oid: c.head_oid.clone(),
+                result_tree_oid: mr.tree_oid,
+                conflict_paths: mr.conflict_paths,
+                mechanical_only: mechanical,
+                reason: String::new(),
+            };
+        }
+        Ok((c, tp))
+    }
+
+    // -- radar -------------------------------------------------------------
+
+    /// Detect path overlaps and pairwise merge conflicts via batched DP RPCs.
+    pub fn build_radar(&self, owner: &str, name: &str) -> CpResult<RadarReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_res = self
+            .dp
+            .resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{}", cfg.default_branch),
+                git_env: Vec::new(),
+            })
+            .ok();
+        let base_oid = base_res.as_ref().map(|r| r.oid.clone()).unwrap_or_default();
+        let base_found = base_res.as_ref().is_some_and(|r| r.found);
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+
+        let changes = self.active_changes(owner, name)?;
+
+        let mut path_sets: Vec<StringSet> = Vec::with_capacity(changes.len());
+        let mut hotspots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+        for c in &changes {
+            let set: StringSet = c.touched_paths.iter().cloned().collect();
+            path_sets.push(set);
+            for h in &c.hotspot_hits {
+                hotspots.entry(h.clone()).or_default().push(c.number);
+            }
+        }
+
+        let mut cands: Vec<Candidate> = Vec::new();
+        for i in 0..changes.len() {
+            for j in (i + 1)..changes.len() {
+                let shared = intersect_sorted(&path_sets[i], &path_sets[j]);
+                if shared.is_empty() {
+                    continue;
+                }
+                cands.push(Candidate {
+                    idx_a: i,
+                    idx_b: j,
+                    pair: OverlapPair {
+                        change_a: changes[i].number,
+                        change_b: changes[j].number,
+                        title_a: changes[i].title.clone(),
+                        title_b: changes[j].title.clone(),
+                        shared_paths: shared,
+                        conflict: OverlapConflict::None {},
+                        conflict_paths: Vec::new(),
+                    },
+                });
+            }
+        }
+
+        if base_found && !cands.is_empty() {
+            let mut involved: IdxSet = IdxSet::new();
+            for c in &cands {
+                involved.insert(c.idx_a);
+                involved.insert(c.idx_b);
+            }
+            let mut mb_by_idx: HashMap<usize, String> = HashMap::new();
+            let mut tree_by_idx: HashMap<usize, String> = HashMap::new();
+            let mut stage1_indices: Vec<usize> = Vec::new();
+            let mut stage1_jobs: Vec<MergeTreeJob> = Vec::new();
+            for idx in involved {
+                let c = &changes[idx];
+                if c.head_oid.is_empty() {
+                    continue;
+                }
+                let diff = self.dp.diff(DiffRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    base: base_oid.clone(),
+                    head: c.head_oid.clone(),
+                    git_env: Vec::new(),
+                });
+                if let Ok(diff) = diff
+                    && diff.has_merge_base
+                    && !diff.merge_base.is_empty()
+                {
+                    mb_by_idx.insert(idx, diff.merge_base.clone());
+                    stage1_indices.push(idx);
+                    stage1_jobs.push(MergeTreeJob {
+                        merge_base: diff.merge_base,
+                        tree_a: format!("{base_oid}^{{tree}}"),
+                        tree_b: c.head_oid.clone(),
+                    });
+                }
+            }
+            if !stage1_jobs.is_empty()
+                && let Ok(r1) = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    git_env: Vec::new(),
+                    jobs: stage1_jobs,
+                })
+            {
+                for (k, res) in r1.results.iter().enumerate() {
+                    if res.clean && !res.tree_oid.is_empty() {
+                        tree_by_idx.insert(stage1_indices[k], res.tree_oid.clone());
+                    }
+                }
+            }
+
+            let mut stage2_cand_idx: Vec<usize> = Vec::new();
+            let mut stage2_jobs: Vec<MergeTreeJob> = Vec::new();
+            for (k, c) in cands.iter().enumerate() {
+                let Some(tree_a) = tree_by_idx.get(&c.idx_a) else {
+                    continue;
+                };
+                let Some(mb_b) = mb_by_idx.get(&c.idx_b) else {
+                    continue;
+                };
+                let head_b = changes[c.idx_b].head_oid.clone();
+                if head_b.is_empty() {
+                    continue;
+                }
+                stage2_cand_idx.push(k);
+                stage2_jobs.push(MergeTreeJob {
+                    merge_base: mb_b.clone(),
+                    tree_a: tree_a.clone(),
+                    tree_b: head_b,
+                });
+            }
+            if !stage2_jobs.is_empty()
+                && let Ok(r2) = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    git_env: Vec::new(),
+                    jobs: stage2_jobs,
+                })
+            {
+                for (k, res) in r2.results.iter().enumerate() {
+                    if res.error.is_empty() && !res.clean {
+                        let ci = stage2_cand_idx[k];
+                        let mechanical = is_mechanical_only(&tp, &res.conflict_paths);
+                        cands[ci].pair.conflict = if mechanical {
+                            OverlapConflict::MechanicalOnly {}
+                        } else {
+                            OverlapConflict::SemanticConflict {}
+                        };
+                        cands[ci].pair.conflict_paths = res.conflict_paths.clone();
+                    }
+                }
+            }
+        }
+
+        let pairs: Vec<OverlapPair> = cands.into_iter().map(|c| c.pair).collect();
+        let mut contention: Vec<HotspotContention> = Vec::new();
+        for (h, mut nums) in hotspots {
+            if nums.len() >= 2 {
+                nums.sort_unstable();
+                contention.push(HotspotContention {
+                    hotspot: h,
+                    changes: nums,
+                });
+            }
+        }
+        contention.sort_by(|a, b| a.hotspot.cmp(&b.hotspot));
+
+        Ok(RadarReport {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch,
+            base_oid,
+            active_changes: changes.len() as i64,
+            pair_overlaps: pairs,
+            hotspot_contention: contention,
+            generated_at: timex::now(),
+        })
+    }
+
+    // -- train -------------------------------------------------------------
+
+    /// Chain active non-draft changes onto the speculative train tree.
+    pub fn simulate_train(&self, owner: &str, name: &str) -> CpResult<TrainReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        let mut report = TrainReport {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: base_res.oid.clone(),
+            final_tree_oid: String::new(),
+            clean_count: 0,
+            blocked_count: 0,
+            cumulative_hotspots: BTreeMap::new(),
+            entries: Vec::new(),
+            generated_at: timex::now(),
+        };
+        if !base_res.found || base_res.oid.is_empty() {
+            return Ok(report);
+        }
+        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("{}^{{tree}}", base_res.oid),
+            git_env: Vec::new(),
+        });
+        let tree_oid = match tree_res {
+            Ok(r) if r.found => r.oid,
+            _ => {
+                return Err(CpError::invalid(format!(
+                    "cannot resolve base tree for {}",
+                    base_res.oid
+                )));
+            }
+        };
+        let tp = self.load_trusted_policy(&cfg, &base_res.oid, &[]);
+        let mut changes = self.active_changes(owner, name)?;
+        changes.sort_by(|a, b| {
+            let qa = a.state == ChangeStateKind::Queued;
+            let qb = b.state == ChangeStateKind::Queued;
+            match (qa, qb) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.number.cmp(&b.number),
+            }
+        });
+
+        let mut cur_tree = tree_oid;
+        let mut pos: i64 = 0;
+        for c in &changes {
+            if c.draft {
+                report.entries.push(TrainEntry {
+                    position: 0,
+                    change_number: c.number,
+                    change_id: c.change_id.clone(),
+                    title: c.title.clone(),
+                    base_oid: base_res.oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    status: TrainEntryStatus::Skipped,
+                    cumulative_tree_oid: String::new(),
+                    conflict_paths: Vec::new(),
+                    mechanical_only: false,
+                    hotspot_hits: Vec::new(),
+                    reason: "draft".to_string(),
+                });
+                continue;
+            }
+            let diff = self.dp.diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: base_res.oid.clone(),
+                head: c.head_oid.clone(),
+                git_env: Vec::new(),
+            });
+            let diff = match diff {
+                Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
+                Ok(_) => {
+                    report.blocked_count += 1;
+                    report.entries.push(blocked_entry(
+                        c,
+                        &base_res.oid,
+                        "no common merge-base with ".to_string() + &cfg.default_branch,
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    report.blocked_count += 1;
+                    report
+                        .entries
+                        .push(blocked_entry(c, &base_res.oid, e.to_string()));
+                    continue;
+                }
+            };
+            let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                git_env: Vec::new(),
+                jobs: vec![MergeTreeJob {
+                    merge_base: diff.merge_base,
+                    tree_a: cur_tree.clone(),
+                    tree_b: c.head_oid.clone(),
+                }],
+            });
+            let mr = match batch {
+                Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => {
+                    b.results[0].clone()
+                }
+                Ok(b) => {
+                    let reason = b
+                        .results
+                        .first()
+                        .map(|r| r.error.clone())
+                        .unwrap_or_default();
+                    report.blocked_count += 1;
+                    report.entries.push(blocked_entry(c, &base_res.oid, reason));
+                    continue;
+                }
+                Err(e) => {
+                    report.blocked_count += 1;
+                    report
+                        .entries
+                        .push(blocked_entry(c, &base_res.oid, e.to_string()));
+                    continue;
+                }
+            };
+            if !mr.clean {
+                report.blocked_count += 1;
+                let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
+                report.entries.push(TrainEntry {
+                    position: 0,
+                    change_number: c.number,
+                    change_id: c.change_id.clone(),
+                    title: c.title.clone(),
+                    base_oid: base_res.oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    status: TrainEntryStatus::Blocked,
+                    cumulative_tree_oid: String::new(),
+                    conflict_paths: mr.conflict_paths,
+                    mechanical_only: mechanical,
+                    hotspot_hits: c.hotspot_hits.clone(),
+                    reason: "conflicts with speculative train tree".to_string(),
+                });
+                continue;
+            }
+            pos += 1;
+            cur_tree = mr.tree_oid.clone();
+            report.clean_count += 1;
+            for h in &c.hotspot_hits {
+                report
+                    .cumulative_hotspots
+                    .entry(h.clone())
+                    .or_default()
+                    .push(c.number);
+            }
+            report.entries.push(TrainEntry {
+                position: pos,
+                change_number: c.number,
+                change_id: c.change_id.clone(),
+                title: c.title.clone(),
+                base_oid: base_res.oid.clone(),
+                head_oid: c.head_oid.clone(),
+                status: TrainEntryStatus::Clean,
+                cumulative_tree_oid: cur_tree.clone(),
+                conflict_paths: Vec::new(),
+                mechanical_only: false,
+                hotspot_hits: c.hotspot_hits.clone(),
+                reason: String::new(),
+            });
+        }
+        report.final_tree_oid = cur_tree;
+        Ok(report)
+    }
+
+    // -- land --------------------------------------------------------------
+
+    /// Fence and instruct the Data Plane to land a change.
+    pub fn land_change(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        actor: &str,
+    ) -> CpResult<Change> {
+        let cfg = self.store.get_repo(owner, name)?;
+        if cfg.mode == graft_core::model::RepoModeKind::ShadowReadOnly {
+            return Err(CpError::invalid(format!(
+                "repository {} is in shadow_read_only mode; upstream owns {}",
+                cfg.full_name(),
+                cfg.default_branch
+            )));
+        }
+        let c = self.store.get_change(owner, name, number)?;
+        if c.state == ChangeStateKind::Merged {
+            return Ok(c);
+        }
+        let target = if c.target_branch.is_empty() {
+            cfg.default_branch.clone()
+        } else {
+            c.target_branch.clone()
+        };
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{target}"),
+            git_env: Vec::new(),
+        })?;
+        if !base_res.found {
+            return Err(CpError::invalid(format!(
+                "target branch {target} does not exist"
+            )));
+        }
+        let epoch = self.store.next_ref_epoch(owner, name)?;
+        let msg = format!("{} (#{})\n\nChange-Id: {}", c.title, c.number, c.change_id);
+        let land_res = self.dp.land(LandRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            target_branch: target,
+            expected_base: base_res.oid.clone(),
+            head_oid: c.head_oid.clone(),
+            actor: actor.to_string(),
+            commit_message: msg,
+            fencing_epoch: epoch,
+        })?;
+        if !land_res.clean {
+            return Err(CpError::invalid(format!(
+                "change #{} conflicts on {:?}",
+                c.number, land_res.conflict_paths
+            )));
+        }
+        let mut updated = c;
+        updated.state = ChangeStateKind::Merged;
+        updated.base_oid = base_res.oid;
+        updated.merged_commit_oid = land_res.commit_oid;
+        updated.updated_at = timex::now();
+        self.store.upsert_change(owner, name, updated)
+    }
+
+    // -- hooks -------------------------------------------------------------
+
+    /// Adjudicate a Data Plane receive-pack hook.
+    pub fn handle_hook(&self, req: HookRequest) -> CpResult<HookResponse> {
+        let Some((owner, name)) = req.repo.split_once('/') else {
+            return Ok(HookResponse {
+                allowed: false,
+                messages: vec!["[graft] invalid repo".to_string()],
+                results: Vec::new(),
+            });
+        };
+        let owner = owner.to_string();
+        let name = name.to_string();
+        let resp = match req.kind.as_str() {
+            "pre-receive" => self.eval_pre_receive(&owner, &name, &req),
+            "proc-receive" => self.eval_proc_receive(&owner, &name, &req),
+            "post-receive" => self.eval_post_receive(&owner, &name, &req),
+            _ => HookResponse {
+                allowed: false,
+                messages: vec!["[graft] unknown hook kind".to_string()],
+                results: Vec::new(),
+            },
+        };
+        Ok(resp)
+    }
+
+    fn eval_pre_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
+        let cfg = match self.store.get_repo(owner, name) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec!["[graft] repository not found".to_string()],
+                    results: Vec::new(),
+                };
+            }
+        };
+        let opts = parse_push_options(&req.push_options);
+        let principal = principal_from_hook(&req.actor, &opts);
+        let allow_protected = opts.get("allow-protected").map(String::as_str) == Some("true");
+        let base_oid = self
+            .dp
+            .resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{}", cfg.default_branch),
+                git_env: req.git_env.clone(),
+            })
+            .map(|r| r.oid)
+            .unwrap_or_default();
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &req.git_env);
+
+        let mut msgs: Vec<String> = Vec::new();
+        for u in &req.updates {
+            for pref in &cfg.hide_ref_prefixes {
+                if !pref.is_empty() && u.ref_name.starts_with(pref) {
+                    return HookResponse {
+                        allowed: false,
+                        messages: vec![format!(
+                            "[graft] REJECT {}: binary/artifact branches are blocked; upload via POST /api/v1/repos/{}/artifacts instead",
+                            u.ref_name,
+                            cfg.full_name()
+                        )],
+                        results: Vec::new(),
+                    };
+                }
+            }
+            if cfg.mode == graft_core::model::RepoModeKind::ShadowReadOnly
+                && u.ref_name == format!("refs/heads/{}", cfg.default_branch)
+            {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec![format!(
+                        "[graft] REJECT {}: repo is in shadow_read_only mode; push to a feature branch or refs/for/{}",
+                        u.ref_name, cfg.default_branch
+                    )],
+                    results: Vec::new(),
+                };
+            }
+            if u.new_oid == ZERO_OID {
+                continue;
+            }
+            let diff = self
+                .dp
+                .diff(DiffRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    base: base_oid.clone(),
+                    head: u.new_oid.clone(),
+                    git_env: req.git_env.clone(),
+                })
+                .unwrap_or_else(|_| empty_diff());
+            let path_verdict = evaluate_path_policy(&tp, &diff.all, allow_protected);
+            if path_verdict.kind == graft_core::model::PolicyVerdictKind::Reject {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec![format!(
+                        "[graft] REJECT ({} / {}): {}",
+                        path_verdict.code, path_verdict.rule_id, path_verdict.summary
+                    )],
+                    results: Vec::new(),
+                };
+            }
+            let diff_base = if diff.has_merge_base && !diff.merge_base.is_empty() {
+                diff.merge_base.clone()
+            } else {
+                base_oid.clone()
+            };
+            let scan = self.dp.scan_quarantine(ScanRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base_oid: diff_base,
+                head_oid: u.new_oid.clone(),
+                privacy_literals: tp.privacy_literals.clone(),
+                reject_ai_trailer: tp.reject_ai_trailer,
+                git_env: req.git_env.clone(),
+            });
+            match scan {
+                Ok(s) if !s.allowed => {
+                    return HookResponse {
+                        allowed: false,
+                        messages: vec![format!(
+                            "[graft] REJECT ({} / {}): {}",
+                            s.code, s.rule_id, s.summary
+                        )],
+                        results: Vec::new(),
+                    };
+                }
+                Err(e) => {
+                    return HookResponse {
+                        allowed: false,
+                        messages: vec![format!("[graft] quarantine scan error: {e}")],
+                        results: Vec::new(),
+                    };
+                }
+                _ => {}
+            }
+            for w in &path_verdict.warnings {
+                msgs.push(format!("[graft] WARN: {w}"));
+            }
+            let claim = opts.get("claim").cloned().unwrap_or_default();
+            let conflicts = self
+                .store
+                .check_lease_contention(owner, name, &claim, &diff.all, &principal)
+                .unwrap_or_default();
+            for l in conflicts {
+                if opts.get("strict-lease").map(String::as_str) == Some("true") {
+                    return HookResponse {
+                        allowed: false,
+                        messages: vec![format!(
+                            "[graft] REJECT lease conflict: {}:{} is held by {} (agent={}) until {}",
+                            l.scope_kind.as_str(),
+                            l.scope_value,
+                            l.holder.login,
+                            l.holder.agent_id,
+                            l.expires_at.to_rfc3339_nano_display()
+                        )],
+                        results: Vec::new(),
+                    };
+                }
+                msgs.push(format!(
+                    "[graft] WARN lease overlap: {}:{} held by {} (agent={})",
+                    l.scope_kind.as_str(),
+                    l.scope_value,
+                    l.holder.login,
+                    l.holder.agent_id
+                ));
+            }
+            if let Ok(active) = self.store.list_changes(owner, name, None) {
+                let pushed: StringSet = diff.all.iter().cloned().collect();
+                for ex in active {
+                    if !matches!(ex.state, ChangeStateKind::Open | ChangeStateKind::Queued)
+                        || ex.source_ref == u.ref_name
+                    {
+                        continue;
+                    }
+                    let shared: Vec<&String> = ex
+                        .touched_paths
+                        .iter()
+                        .filter(|p| pushed.contains(*p))
+                        .collect();
+                    if !shared.is_empty() {
+                        let joined = shared
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        msgs.push(format!(
+                            "[graft] RADAR overlap with #{} ({}): {joined}",
+                            ex.number, ex.title
+                        ));
+                    }
+                }
+            }
+        }
+        HookResponse {
+            allowed: true,
+            messages: msgs,
+            results: Vec::new(),
+        }
+    }
+
+    fn eval_proc_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
+        let opts = parse_push_options(&req.push_options);
+        let principal = principal_from_hook(&req.actor, &opts);
+        let mut msgs: Vec<String> = Vec::new();
+        let mut results: Vec<HookRefResult> = Vec::new();
+
+        for u in &req.updates {
+            let Some(target) = u.ref_name.strip_prefix("refs/for/") else {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason: "unsupported virtual ref".to_string(),
+                });
+                continue;
+            };
+            if target.is_empty() {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason: "unsupported virtual ref".to_string(),
+                });
+                continue;
+            }
+            let meta = self
+                .dp
+                .commit_info(CommitInfoRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: u.new_oid.clone(),
+                    git_env: req.git_env.clone(),
+                })
+                .ok();
+            let mut title = opts.get("title").cloned().unwrap_or_default();
+            if title.is_empty()
+                && let Some(m) = &meta
+            {
+                title = m.subject.clone();
+            }
+            if title.is_empty() {
+                title = format!("change for {target}");
+            }
+            let mut change_id = opts.get("change-id").cloned().unwrap_or_default();
+            if change_id.is_empty()
+                && let Some(m) = &meta
+            {
+                change_id = extract_trailer(&m.body, "Change-Id:");
+            }
+            let c = Change {
+                change_id,
+                title,
+                target_branch: target.to_string(),
+                head_oid: u.new_oid.clone(),
+                state: ChangeStateKind::Queued,
+                author: principal.clone(),
+                claim_issue: opts.get("claim").cloned().unwrap_or_default(),
+                updated_at: timex::now(),
+                ..zero_change()
+            };
+            let (evaluated, _) = match self.evaluate_change(owner, name, &req.git_env, c) {
+                Ok(v) => v,
+                Err(e) => {
+                    results.push(HookRefResult {
+                        ref_name: u.ref_name.clone(),
+                        ok: false,
+                        actual_ref: String::new(),
+                        new_oid: String::new(),
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let saved = match self.store.upsert_change(owner, name, evaluated) {
+                Ok(c) => c,
+                Err(e) => {
+                    results.push(HookRefResult {
+                        ref_name: u.ref_name.clone(),
+                        ok: false,
+                        actual_ref: String::new(),
+                        new_oid: String::new(),
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let actual_ref = format!("refs/changes/{}/head", saved.number);
+            let mut saved = saved;
+            saved.source_ref = actual_ref.clone();
+            if let Ok(s) = self.store.upsert_change(owner, name, saved.clone()) {
+                saved = s;
+            }
+            let epoch = self.store.next_ref_epoch(owner, name).unwrap_or(0);
+            if let Err(e) = self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: actual_ref.clone(),
+                new_oid: u.new_oid.clone(),
+                expected_old_oid: String::new(),
+                fencing_epoch: epoch,
+            }) {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+            let train = self.simulate_train(owner, name).ok();
+            let mut train_info = "unscheduled".to_string();
+            if let Some(train) = train {
+                for entry in &train.entries {
+                    if entry.change_number == saved.number {
+                        train_info =
+                            format!("status={} pos={}", entry.status.as_str(), entry.position);
+                        saved.train_position = entry.position;
+                        saved.speculative_tree_oid = entry.cumulative_tree_oid.clone();
+                        let _ = self.store.upsert_change(owner, name, saved.clone());
+                        break;
+                    }
+                }
+            }
+            msgs.push(format!(
+                "[graft] queued #{} ({}) -> {} | merge={} | train=({}) | modules={:?}",
+                saved.number,
+                saved.change_id,
+                actual_ref,
+                saved.mergeability.kind.as_str(),
+                train_info,
+                saved.blast_modules
+            ));
+            results.push(HookRefResult {
+                ref_name: u.ref_name.clone(),
+                ok: true,
+                actual_ref,
+                new_oid: u.new_oid.clone(),
+                reason: String::new(),
+            });
+        }
+        HookResponse {
+            allowed: true,
+            messages: msgs,
+            results,
+        }
+    }
+
+    fn eval_post_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
+        let cfg = match self.store.get_repo(owner, name) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                return HookResponse {
+                    allowed: true,
+                    messages: Vec::new(),
+                    results: Vec::new(),
+                };
+            }
+        };
+        let opts = parse_push_options(&req.push_options);
+        let principal = principal_from_hook(&req.actor, &opts);
+        let mut msgs: Vec<String> = Vec::new();
+        for u in &req.updates {
+            if u.new_oid == ZERO_OID
+                || u.ref_name == format!("refs/heads/{}", cfg.default_branch)
+                || !u.ref_name.starts_with("refs/heads/")
+            {
+                continue;
+            }
+            let meta = self
+                .dp
+                .commit_info(CommitInfoRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: u.new_oid.clone(),
+                    git_env: req.git_env.clone(),
+                })
+                .ok();
+            let mut title = opts.get("title").cloned().unwrap_or_default();
+            if title.is_empty()
+                && let Some(m) = &meta
+            {
+                title = m.subject.clone();
+            }
+            let c = Change {
+                change_id: opts.get("change-id").cloned().unwrap_or_default(),
+                title,
+                source_ref: u.ref_name.clone(),
+                target_branch: cfg.default_branch.clone(),
+                head_oid: u.new_oid.clone(),
+                state: ChangeStateKind::Open,
+                author: principal.clone(),
+                claim_issue: opts.get("claim").cloned().unwrap_or_default(),
+                updated_at: timex::now(),
+                ..zero_change()
+            };
+            let (evaluated, _) = match self.evaluate_change(owner, name, &req.git_env, c) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let saved = match self.store.upsert_change(owner, name, evaluated) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            msgs.push(format!(
+                "[graft] change #{} ({}) synced | merge={} | files={} | modules={:?}",
+                saved.number,
+                saved.change_id,
+                saved.mergeability.kind.as_str(),
+                saved.touched_paths.len(),
+                saved.blast_modules
+            ));
+        }
+        HookResponse {
+            allowed: true,
+            messages: msgs,
+            results: Vec::new(),
+        }
+    }
+
+    // -- shadow sync -------------------------------------------------------
+
+    /// Coordinate GitHub PR metadata, filtered DP fetch, radar and train.
+    pub fn shadow_sync(
+        &self,
+        owner: &str,
+        name: &str,
+        opts: ShadowSyncOptions,
+    ) -> CpResult<ShadowStatus> {
+        let sync_start = std::time::Instant::now();
+        let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
+        let _guard = lock.lock().expect("shadow lock poisoned");
+
+        let cfg = self.store.get_repo(owner, name)?;
+        if cfg.upstream_url.is_empty() {
+            return Err(CpError::invalid(format!(
+                "repo {} has no upstream_url configured",
+                cfg.full_name()
+            )));
+        }
+        let mut opts = opts;
+        if opts.max_prs <= 0 {
+            opts.max_prs = 25;
+        }
+
+        let mut gh_owner = String::new();
+        let mut gh_repo = String::new();
+        let mut is_github = false;
+        if let Some((o, r)) = github::parse_github_repo(&cfg.upstream_url) {
+            gh_owner = o;
+            gh_repo = r;
+            is_github = true;
+        }
+        if !is_github
+            && !opts.github_repo.is_empty()
+            && let Some((o, r)) = opts.github_repo.split_once('/')
+            && !o.is_empty()
+            && !r.is_empty()
+        {
+            gh_owner = o.to_string();
+            gh_repo = r.to_string();
+            is_github = true;
+        }
+
+        let mut prs: Vec<GithubPR> = Vec::new();
+        let mut pr_nums: Vec<i64> = Vec::new();
+        let mut etag_hit = false;
+        if is_github && opts.github_api == GitHubApiMode::Enabled {
+            match self.fetch_github_open_prs(&gh_owner, &gh_repo, opts.max_prs) {
+                Ok((fetched, hit)) => {
+                    prs = fetched;
+                    etag_hit = hit;
+                }
+                Err(e) => {
+                    return Err(self.record_shadow_err(owner, name, &cfg, e));
+                }
+            }
+            for pr in &prs {
+                pr_nums.push(pr.number);
+            }
+        }
+
+        let epoch = self.store.next_ref_epoch(owner, name).unwrap_or(0);
+        let fetched = match self.dp.shadow_fetch(ShadowFetchRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            upstream_url: cfg.upstream_url.clone(),
+            default_branch: cfg.default_branch.clone(),
+            hide_ref_prefixes: cfg.hide_ref_prefixes.clone(),
+            shallow_depth: opts.shallow_depth,
+            fetch_all_kept: opts.fetch_all_kept == FetchAllKept::On,
+            pr_numbers: pr_nums,
+            fencing_epoch: epoch,
+        }) {
+            Ok(f) => f,
+            Err(e) => return Err(self.record_shadow_err(owner, name, &cfg, CpError::Rpc(e))),
+        };
+
+        if is_github && opts.github_api == GitHubApiMode::Enabled {
+            let open_nums: HashSet<i64> = prs.iter().map(|p| p.number).collect();
+            for pr in &prs {
+                let head_oid = fetched
+                    .pr_heads
+                    .get(&pr.number)
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| pr.head.sha.clone());
+                let c = Change {
+                    number: pr.number,
+                    change_id: format!("gh-pr-{}", pr.number),
+                    title: pr.title.clone(),
+                    source_ref: format!("refs/heads/{}", pr.head.ref_name),
+                    target_branch: pr.base.ref_name.clone(),
+                    base_oid: fetched.base_oid.clone(),
+                    head_oid,
+                    state: ChangeStateKind::Open,
+                    draft: pr.draft,
+                    author: Principal {
+                        kind: PrincipalKind::Human,
+                        login: pr.user.login.clone(),
+                        ..zero_principal()
+                    },
+                    upstream_url: pr.html_url.clone(),
+                    updated_at: pr.updated_at.clone(),
+                    ..zero_change()
+                };
+                // Evaluation is best-effort: persist the raw change if DP fails.
+                let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
+                    Ok((ev, _)) => ev,
+                    Err(_) => c,
+                };
+                let _ = self.store.upsert_change(owner, name, evaluated);
+            }
+            if let Ok(existing) = self
+                .store
+                .list_changes(owner, name, Some(ChangeStateKind::Open))
+            {
+                for ex in existing {
+                    if ex.change_id.starts_with("gh-pr-") && !open_nums.contains(&ex.number) {
+                        let mut closed = ex;
+                        closed.state = ChangeStateKind::Closed;
+                        closed.updated_at = timex::now();
+                        let _ = self.store.upsert_change(owner, name, closed);
+                    }
+                }
+            }
+        } else if opts.fetch_all_kept == FetchAllKept::On {
+            for r in &fetched.kept_refs {
+                if r.name == format!("refs/heads/{}", cfg.default_branch) {
+                    continue;
+                }
+                let meta = self
+                    .dp
+                    .commit_info(CommitInfoRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        rev: r.oid.clone(),
+                        git_env: Vec::new(),
+                    })
+                    .ok();
+                let mut title = r.name.trim_start_matches("refs/heads/").to_string();
+                let mut author = "upstream".to_string();
+                if let Some(m) = &meta {
+                    if !m.subject.is_empty() {
+                        title = m.subject.clone();
+                    }
+                    if !m.author_name.is_empty() {
+                        author = m.author_name.clone();
+                    }
+                }
+                let c = Change {
+                    source_ref: r.name.clone(),
+                    target_branch: cfg.default_branch.clone(),
+                    base_oid: fetched.base_oid.clone(),
+                    head_oid: r.oid.clone(),
+                    title,
+                    state: ChangeStateKind::Open,
+                    author: Principal {
+                        kind: PrincipalKind::Human,
+                        login: author,
+                        ..zero_principal()
+                    },
+                    ..zero_change()
+                };
+                let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
+                    Ok((ev, _)) => ev,
+                    Err(_) => c,
+                };
+                let _ = self.store.upsert_change(owner, name, evaluated);
+            }
+        }
+
+        let open_changes = self
+            .store
+            .list_changes(owner, name, Some(ChangeStateKind::Open))
+            .unwrap_or_default();
+        let radar = self.build_radar(owner, name).ok();
+        let train = self.simulate_train(owner, name).ok();
+        let radar = radar.unwrap_or_else(|| RadarReport {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: String::new(),
+            active_changes: 0,
+            pair_overlaps: Vec::new(),
+            hotspot_contention: Vec::new(),
+            generated_at: timex::now(),
+        });
+        let train = train.unwrap_or_else(|| TrainReport {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: String::new(),
+            final_tree_oid: String::new(),
+            clean_count: 0,
+            blocked_count: 0,
+            cumulative_hotspots: BTreeMap::new(),
+            entries: Vec::new(),
+            generated_at: timex::now(),
+        });
+
+        let mut clean_count: i64 = 0;
+        let mut conflict_count: i64 = 0;
+        let mut alerts: Vec<String> = Vec::new();
+        let mut alerted_map: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        let mut add_alert = |pr: i64, msg: String| {
+            alerts.push(msg.clone());
+            alerted_map.entry(pr).or_default().push(msg);
+        };
+        for c in &open_changes {
+            match c.mergeability.kind {
+                MergeabilityKind::Clean => clean_count += 1,
+                MergeabilityKind::Conflict => {
+                    conflict_count += 1;
+                    let tag = if c.mergeability.mechanical_only {
+                        "mechanical"
+                    } else {
+                        "semantic"
+                    };
+                    let paths = c.mergeability.conflict_paths.join(", ");
+                    add_alert(
+                        c.number,
+                        format!(
+                            "PR #{} conflicts with {} ({tag}): {paths}",
+                            c.number, cfg.default_branch
+                        ),
+                    );
+                }
+                MergeabilityKind::Unchecked => {}
+            }
+        }
+        for p in &radar.pair_overlaps {
+            if matches!(
+                p.conflict,
+                OverlapConflict::SemanticConflict {} | OverlapConflict::MechanicalOnly {}
+            ) {
+                let msg = format!(
+                    "PR #{} <-> PR #{} pairwise conflict: {}",
+                    p.change_a,
+                    p.change_b,
+                    p.conflict_paths.join(", ")
+                );
+                alerts.push(msg.clone());
+                alerted_map.entry(p.change_a).or_default().push(msg.clone());
+                alerted_map.entry(p.change_b).or_default().push(msg);
+            }
+        }
+        for hc in &radar.hotspot_contention {
+            let msg = format!(
+                "Hotspot contention on {} across PRs {:?}",
+                hc.hotspot, hc.changes
+            );
+            alerts.push(msg.clone());
+            for pr in &hc.changes {
+                alerted_map.entry(*pr).or_default().push(msg.clone());
+            }
+        }
+        alerts.sort();
+        let alerted_prs: Vec<i64> = alerted_map.keys().copied().collect();
+
+        let now = timex::now();
+        let dur_ms = sync_start.elapsed().as_millis() as i64;
+        let mut status = ShadowStatus {
+            repo: cfg.full_name(),
+            upstream_url: cfg.upstream_url.clone(),
+            mode: cfg.mode,
+            last_sync_at: now.clone(),
+            last_error: String::new(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: fetched.base_oid.clone(),
+            upstream_ref_count: fetched.upstream_ref_count,
+            kept_ref_count: fetched.kept_ref_count,
+            hidden_ref_count: fetched.hidden_ref_count,
+            hidden_prefix_counts: fetched.hidden_prefix_counts.clone(),
+            repo_disk_bytes: fetched.repo_disk_bytes,
+            open_pr_count: open_changes.len() as i64,
+            clean_pr_count: clean_count,
+            conflict_pr_count: conflict_count,
+            overlap_pair_count: radar.pair_overlaps.len() as i64,
+            hotspot_contention: radar.hotspot_contention.len() as i64,
+            train_clean_count: train.clean_count,
+            train_blocked_count: train.blocked_count,
+            pruned_pr_refs: fetched.pruned_pr_refs,
+            etag_hit,
+            sync_duration_ms: dur_ms,
+            warnings: fetched.pr_fetch_warnings.clone(),
+            drift_alerts: alerts,
+        };
+        if !fetched.pr_fetch_warnings.is_empty() {
+            status.last_error = fetched.pr_fetch_warnings.join("; ");
+        }
+        let _ = self.store.update_shadow(owner, name, status.clone());
+        let snapshot = ShadowSnapshot {
+            synced_at: now,
+            base_oid: fetched.base_oid,
+            repo_disk_bytes: fetched.repo_disk_bytes,
+            hidden_ref_count: fetched.hidden_ref_count,
+            open_pr_count: open_changes.len() as i64,
+            conflict_pr_count: conflict_count,
+            overlap_pair_count: radar.pair_overlaps.len() as i64,
+            hotspot_contention: radar.hotspot_contention.len() as i64,
+            train_clean_count: train.clean_count,
+            train_blocked_count: train.blocked_count,
+            etag_hit,
+            pruned_pr_refs: fetched.pruned_pr_refs,
+            sync_duration_ms: dur_ms,
+            alerted_prs,
+        };
+        let _ = self
+            .store
+            .record_shadow_snapshot(owner, name, snapshot, &alerted_map);
+        Ok(status)
+    }
+
+    /// Task-named alias for [`ControlPlane::shadow_sync`].
+    pub fn sync_shadow(
+        &self,
+        owner: &str,
+        name: &str,
+        opts: ShadowSyncOptions,
+    ) -> CpResult<ShadowStatus> {
+        self.shadow_sync(owner, name, opts)
+    }
+
+    /// Task-named alias for the rolling shadow report.
+    pub fn shadow_report(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> CpResult<graft_core::model::ShadowReport> {
+        self.store.get_shadow_report(owner, name)
+    }
+
+    fn record_shadow_err(
+        &self,
+        owner: &str,
+        name: &str,
+        cfg: &RepoConfig,
+        err: CpError,
+    ) -> CpError {
+        let mut prev = self
+            .store
+            .get_shadow(owner, name)
+            .unwrap_or_else(|_| fallback_shadow_status(cfg));
+        prev.repo = cfg.full_name();
+        prev.upstream_url = cfg.upstream_url.clone();
+        prev.mode = cfg.mode;
+        prev.last_error = err.to_string();
+        let _ = self.store.update_shadow(owner, name, prev);
+        err
+    }
+
+    /// Maintenance: geometric repack / CAS GC / bundle refresh via DP.
+    pub fn maintain_repo(
+        &self,
+        owner: &str,
+        name: &str,
+        artifact_max_age_sec: i64,
+        refresh_bundle: bool,
+    ) -> CpResult<graft_core::wire::MaintainResponse> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
+        let _guard = lock.lock().expect("shadow lock poisoned");
+        Ok(self.dp.maintain(MaintainRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            default_branch: cfg.default_branch,
+            artifact_max_age_seconds: artifact_max_age_sec,
+            refresh_bundle,
+        })?)
+    }
+
+    /// Spawn the periodic shadow-sync loop (method form on an `Arc`).
+    #[must_use]
+    pub fn start_shadow_loop(
+        self: &Arc<Self>,
+        interval: Duration,
+        run_on_start: bool,
+        opts: ShadowSyncOptions,
+    ) -> LoopHandle {
+        start_shadow_loop(self.clone(), interval, run_on_start, opts)
+    }
+
+    /// Spawn the periodic maintenance loop (method form on an `Arc`).
+    #[must_use]
+    pub fn start_maintenance_loop(
+        self: &Arc<Self>,
+        interval: Duration,
+        artifact_max_age_sec: i64,
+    ) -> LoopHandle {
+        start_maintenance_loop(self.clone(), interval, artifact_max_age_sec)
+    }
+
+    // -- GitHub fetch + pagination -----------------------------------------
+
+    fn fetch_github_open_prs(
+        &self,
+        owner: &str,
+        repo: &str,
+        limit: i64,
+    ) -> CpResult<(Vec<GithubPR>, bool)> {
+        let limit = if limit <= 0 { 25 } else { limit };
+        let cache_key = format!("{owner}/{repo}");
+        let cached = self
+            .pr_cache
+            .lock()
+            .expect("pr cache poisoned")
+            .get(&cache_key)
+            .cloned();
+
+        let per_page = limit.min(100);
+        let base_url = self.github_api_base.trim_end_matches('/').to_string();
+        let mut use_gh = base_url.is_empty();
+        let base_url = if use_gh && !gh_available() {
+            use_gh = false;
+            "https://api.github.com".to_string()
+        } else {
+            base_url
+        };
+
+        let mut next_path = format!(
+            "repos/{owner}/{repo}/pulls?state=open&sort=updated&direction=desc&per_page={per_page}"
+        );
+        let mut all: Vec<GithubPR> = Vec::new();
+        let mut page1_etag = String::new();
+        let mut page = 1u32;
+
+        while !next_path.is_empty() && (all.len() as i64) < limit {
+            let if_none_match = if page == 1 {
+                cached
+                    .as_ref()
+                    .filter(|c| !c.etag.is_empty() && c.limit == limit)
+                    .map(|c| c.etag.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
+            let resp: RawHttpResponse = if use_gh {
+                github::fetch_via_gh(&next_path, &if_none_match)?
+            } else {
+                let req_url =
+                    if next_path.starts_with("http://") || next_path.starts_with("https://") {
+                        next_path.clone()
+                    } else {
+                        format!("{base_url}/{}", next_path.trim_start_matches('/'))
+                    };
+                github::fetch_via_http(&req_url, &if_none_match, &github::github_token())?
+            };
+
+            if resp.status == 304
+                && page == 1
+                && let Some(c) = &cached
+            {
+                return Ok((c.prs.clone(), true));
+            }
+            if resp.status != 200 {
+                return Err(CpError::Upstream(format!(
+                    "github api HTTP {}: {}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body).trim()
+                )));
+            }
+            if page == 1 && !resp.etag.is_empty() {
+                page1_etag = resp.etag.clone();
+            }
+            let page_prs: Vec<GithubPR> = serde_json::from_slice(&resp.body)
+                .map_err(|e| CpError::Upstream(format!("decode github pulls page {page}: {e}")))?;
+            let page_len = page_prs.len();
+            all.extend(page_prs);
+            if page_len < per_page as usize || all.len() as i64 >= limit {
+                break;
+            }
+            next_path = github::parse_next_link(&resp.link);
+            page += 1;
+        }
+
+        if all.len() as i64 > limit {
+            all.truncate(limit as usize);
+        }
+        if !page1_etag.is_empty() {
+            let mut cache = self.pr_cache.lock().expect("pr cache poisoned");
+            cache.insert(
+                cache_key,
+                CachedGithubPrs {
+                    etag: page1_etag,
+                    limit,
+                    prs: all.clone(),
+                },
+            );
+        }
+        Ok((all, false))
+    }
+
+    // -- helpers -----------------------------------------------------------
+
+    fn active_changes(&self, owner: &str, name: &str) -> CpResult<Vec<Change>> {
+        let all = self.store.list_changes(owner, name, None)?;
+        Ok(all
+            .into_iter()
+            .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
+            .collect())
+    }
+}
+
+// -- ControlPlaneClient trait impl -----------------------------------------
+
+impl ControlPlaneClient for ControlPlane {
+    fn authorize_git(&self, req: AuthorizeGitRequest) -> Result<AuthorizeGitResponse, RpcError> {
+        ControlPlane::authorize_git(self, req).map_err(|e| e.to_rpc())
+    }
+
+    fn handle_hook(&self, req: HookRequest) -> Result<HookResponse, RpcError> {
+        ControlPlane::handle_hook(self, req).map_err(|e| e.to_rpc())
+    }
+}
+
+// -- background loops -------------------------------------------------------
+
+/// Handle for a spawned background loop.
+pub struct LoopHandle {
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl LoopHandle {
+    /// Signal the loop to stop at the next tick boundary.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait for the loop thread to finish.
+    pub fn join(&self) {
+        if let Some(h) = self.thread.lock().expect("loop handle poisoned").take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for LoopHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.thread.lock().expect("loop handle poisoned").take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn sleep_until_stop(stop: &AtomicBool, total: Duration) -> bool {
+    let step = Duration::from_millis(100);
+    let mut waited = Duration::ZERO;
+    while waited < total {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let chunk = step.min(total - waited);
+        std::thread::sleep(chunk);
+        waited += chunk;
+    }
+    !stop.load(Ordering::SeqCst)
+}
+
+/// Spawn the periodic shadow-sync loop.
+#[must_use]
+pub fn start_shadow_loop(
+    cp: Arc<ControlPlane>,
+    interval: Duration,
+    run_on_start: bool,
+    opts: ShadowSyncOptions,
+) -> LoopHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let run_once = |cp: &ControlPlane, opts: &ShadowSyncOptions, stop: &AtomicBool| {
+            for cfg in cp.store.list_repos() {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if cfg.mode == graft_core::model::RepoModeKind::Primary
+                    || cfg.upstream_url.is_empty()
+                {
+                    continue;
+                }
+                match cp.shadow_sync(&cfg.owner, &cfg.name, opts.clone()) {
+                    Ok(st) => eprintln!(
+                        "shadow sync {} ok: refs={} (hidden={} pruned_prs={} etag={}) prs={} clean={} conflict={} overlaps={} train_clean={}/{}",
+                        cfg.full_name(),
+                        st.upstream_ref_count,
+                        st.hidden_ref_count,
+                        st.pruned_pr_refs,
+                        st.etag_hit,
+                        st.open_pr_count,
+                        st.clean_pr_count,
+                        st.conflict_pr_count,
+                        st.overlap_pair_count,
+                        st.train_clean_count,
+                        st.train_clean_count + st.train_blocked_count
+                    ),
+                    Err(e) => eprintln!("shadow sync {} failed: {e}", cfg.full_name()),
+                }
+            }
+        };
+        if run_on_start {
+            run_once(&cp, &opts, &stop_t);
+        }
+        while sleep_until_stop(&stop_t, interval) {
+            run_once(&cp, &opts, &stop_t);
+        }
+    });
+    LoopHandle {
+        stop,
+        thread: Mutex::new(Some(thread)),
+    }
+}
+
+/// Spawn the periodic maintenance loop.
+#[must_use]
+pub fn start_maintenance_loop(
+    cp: Arc<ControlPlane>,
+    interval: Duration,
+    artifact_max_age_sec: i64,
+) -> LoopHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let thread = std::thread::spawn(move || {
+        while sleep_until_stop(&stop_t, interval) {
+            for cfg in cp.store.list_repos() {
+                if stop_t.load(Ordering::SeqCst) {
+                    return;
+                }
+                match cp.maintain_repo(&cfg.owner, &cfg.name, artifact_max_age_sec, true) {
+                    Ok(r) => eprintln!(
+                        "maintenance {} ok: packs={}->{} disk={:.1}MiB->{:.1}MiB bundle={:.1}MiB artifacts_swept={} duration={}ms",
+                        cfg.full_name(),
+                        r.packs_before,
+                        r.packs_after,
+                        r.disk_bytes_before as f64 / 1024.0 / 1024.0,
+                        r.disk_bytes_after as f64 / 1024.0 / 1024.0,
+                        r.bundle_bytes as f64 / 1024.0 / 1024.0,
+                        r.artifacts_swept,
+                        r.duration_ms
+                    ),
+                    Err(e) => eprintln!("maintenance {} failed: {e}", cfg.full_name()),
+                }
+            }
+        }
+    });
+    LoopHandle {
+        stop,
+        thread: Mutex::new(Some(thread)),
+    }
+}
+
+// -- pure helpers ----------------------------------------------------------
+
+/// Parse a Go-style comma/space? push option list (`k=v` or bare flag).
+#[must_use]
+pub fn parse_push_options(raw: &[String]) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for o in raw {
+        if let Some((k, v)) = o.split_once('=') {
+            m.insert(k.trim().to_string(), v.trim().to_string());
+        } else {
+            let s = o.trim();
+            if !s.is_empty() {
+                m.insert(s.to_string(), "true".to_string());
+            }
+        }
+    }
+    m
+}
+
+#[must_use]
+pub fn principal_from_hook(actor: &str, opts: &HashMap<String, String>) -> Principal {
+    let actor = if actor.is_empty() { "anonymous" } else { actor };
+    if let Some(agent) = opts.get("agent")
+        && !agent.is_empty()
+    {
+        return Principal {
+            kind: PrincipalKind::Agent,
+            login: actor.to_string(),
+            agent_id: agent.clone(),
+            machine_id: opts.get("machine").cloned().unwrap_or_default(),
+            session_id: opts.get("session").cloned().unwrap_or_default(),
+        };
+    }
+    Principal {
+        kind: PrincipalKind::Human,
+        login: actor.to_string(),
+        ..zero_principal()
+    }
+}
+
+#[must_use]
+pub fn extract_trailer(body: &str, prefix: &str) -> String {
+    for line in body.split('\n') {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// Parse a `state` query token into the closed enum.
+#[must_use]
+pub fn parse_change_state(s: &str) -> Option<ChangeStateKind> {
+    match s {
+        "open" => Some(ChangeStateKind::Open),
+        "queued" => Some(ChangeStateKind::Queued),
+        "merged" => Some(ChangeStateKind::Merged),
+        "closed" => Some(ChangeStateKind::Closed),
+        _ => None,
+    }
+}
+
+fn gh_available() -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join("gh");
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+type StringSet = HashSet<String>;
+type IdxSet = HashSet<usize>;
+
+fn intersect_sorted(a: &StringSet, b: &StringSet) -> Vec<String> {
+    let mut out: Vec<String> = a.iter().filter(|k| b.contains(*k)).cloned().collect();
+    out.sort();
+    out
+}
+
+fn empty_diff() -> DiffResponse {
+    DiffResponse {
+        merge_base: String::new(),
+        has_merge_base: false,
+        added: Vec::new(),
+        modified: Vec::new(),
+        deleted: Vec::new(),
+        all: Vec::new(),
+    }
+}
+
+fn blocked_entry(c: &Change, base_oid: &str, reason: String) -> TrainEntry {
+    TrainEntry {
+        position: 0,
+        change_number: c.number,
+        change_id: c.change_id.clone(),
+        title: c.title.clone(),
+        base_oid: base_oid.to_string(),
+        head_oid: c.head_oid.clone(),
+        status: TrainEntryStatus::Blocked,
+        cumulative_tree_oid: String::new(),
+        conflict_paths: Vec::new(),
+        mechanical_only: false,
+        hotspot_hits: c.hotspot_hits.clone(),
+        reason,
+    }
+}
+
+/// A zero-valued principal (Go zero `model.Principal`).
+#[must_use]
+pub fn zero_principal() -> Principal {
+    Principal {
+        kind: PrincipalKind::Human,
+        login: String::new(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+    }
+}
+
+/// A zero-valued mergeability with the unchecked kind.
+#[must_use]
+pub fn zero_mergeability() -> Mergeability {
+    Mergeability {
+        kind: MergeabilityKind::Unchecked,
+        base_oid: String::new(),
+        head_oid: String::new(),
+        result_tree_oid: String::new(),
+        conflict_paths: Vec::new(),
+        mechanical_only: false,
+        reason: String::new(),
+    }
+}
+
+/// A zero-valued [`Change`] with the required nested structs populated.
+#[must_use]
+pub fn zero_change() -> Change {
+    Change {
+        number: 0,
+        change_id: String::new(),
+        title: String::new(),
+        source_ref: String::new(),
+        target_branch: String::new(),
+        base_oid: String::new(),
+        head_oid: String::new(),
+        state: ChangeStateKind::Open,
+        draft: false,
+        author: zero_principal(),
+        claim_issue: String::new(),
+        touched_paths: Vec::new(),
+        deleted_paths: Vec::new(),
+        blast_modules: Vec::new(),
+        core_paths: Vec::new(),
+        hotspot_hits: Vec::new(),
+        protected_hits: Vec::new(),
+        mergeability: zero_mergeability(),
+        train_position: 0,
+        speculative_tree_oid: String::new(),
+        merged_commit_oid: String::new(),
+        upstream_url: String::new(),
+        updated_at: timex::now(),
+    }
+}
+
+/// Minimal shadow status used when no prior status exists and an error is
+/// being recorded.
+#[must_use]
+pub fn fallback_shadow_status(cfg: &RepoConfig) -> ShadowStatus {
+    ShadowStatus {
+        repo: cfg.full_name(),
+        upstream_url: cfg.upstream_url.clone(),
+        mode: cfg.mode,
+        last_sync_at: timex::now(),
+        last_error: String::new(),
+        base_branch: cfg.default_branch.clone(),
+        base_oid: String::new(),
+        upstream_ref_count: 0,
+        kept_ref_count: 0,
+        hidden_ref_count: 0,
+        hidden_prefix_counts: BTreeMap::new(),
+        repo_disk_bytes: 0,
+        open_pr_count: 0,
+        clean_pr_count: 0,
+        conflict_pr_count: 0,
+        overlap_pair_count: 0,
+        hotspot_contention: 0,
+        train_clean_count: 0,
+        train_blocked_count: 0,
+        pruned_pr_refs: 0,
+        etag_hit: false,
+        sync_duration_ms: 0,
+        warnings: Vec::new(),
+        drift_alerts: Vec::new(),
+    }
+}
+
+/// Reference list helper used by the HTTP refs endpoint.
+#[must_use]
+pub fn filter_refs(refs: Vec<Ref>, hide_prefixes: &[String], show_all: bool) -> Vec<Ref> {
+    refs.into_iter()
+        .filter(|r| {
+            if show_all {
+                return true;
+            }
+            if r.name.starts_with("refs/graft/") {
+                return false;
+            }
+            !hide_prefixes
+                .iter()
+                .any(|p| !p.is_empty() && r.name.starts_with(p))
+        })
+        .collect()
+}
