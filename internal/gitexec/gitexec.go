@@ -461,3 +461,101 @@ func DirDiskBytes(root string) int64 {
 	})
 	return total
 }
+
+// WriteBlobRef writes raw bytes as a Git blob and points ref to it (used for Git-native signed COBs under refs/graft/cob/*).
+func WriteBlobRef(ctx context.Context, gitDir, ref string, data []byte) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", gitDir, "hash-object", "-w", "--stdin")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Stdin = bytes.NewReader(data)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git hash-object failed: %s", strings.TrimSpace(errBuf.String()))
+	}
+	blobOID := strings.TrimSpace(outBuf.String())
+	if err := UpdateRef(ctx, gitDir, ref, blobOID, ""); err != nil {
+		return "", err
+	}
+	return blobOID, nil
+}
+
+// ReadBlobByOID reads raw blob content by object OID.
+func ReadBlobByOID(ctx context.Context, gitDir, oid string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", gitDir, "cat-file", "blob", oid)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git cat-file blob %s failed: %s", oid, strings.TrimSpace(errBuf.String()))
+	}
+	return outBuf.Bytes(), nil
+}
+
+// ListRefsByPrefix returns all refs matching prefix (e.g. "refs/graft/cob/").
+func ListRefsByPrefix(ctx context.Context, gitDir, prefix string) ([]wire.Ref, error) {
+	out, err := MustRun(ctx, gitDir, nil, "for-each-ref", "--format=%(objectname) %(refname)", prefix)
+	if err != nil {
+		return nil, err
+	}
+	var refs []wire.Ref
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		oid, name, ok := strings.Cut(line, " ")
+		if ok {
+			refs = append(refs, wire.Ref{Name: name, OID: oid})
+		}
+	}
+	return refs, nil
+}
+
+// FetchPeerCOBs fetches standard heads and Git-native signed COBs (`refs/graft/cob/*`) from a peer Graft node.
+func FetchPeerCOBs(ctx context.Context, gitDir, peerURL string) error {
+	_, err := MustRun(ctx, gitDir, nil, "fetch", "--no-tags", peerURL,
+		"+refs/heads/*:refs/graft/peer-heads/*",
+		"+refs/changes/*:refs/changes/*",
+		"+refs/graft/cob/*:refs/graft/cob/*",
+	)
+	return err
+}
+
+// UnbundleToRef ingests a standard Git bundle (such as a thinkseek/spawn AgentReturn bundle) into bare ODB and points targetRef to its head.
+func UnbundleToRef(ctx context.Context, gitDir string, bundleData []byte, targetRef string) (string, error) {
+	tmp, err := os.CreateTemp(gitDir, "spawn-bundle-*.bundle")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.Write(bundleData); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	out, err := MustRun(ctx, gitDir, nil, "bundle", "unbundle", tmpPath)
+	if err != nil {
+		return "", err
+	}
+	var headOID string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			headOID = fields[0]
+			break
+		}
+	}
+	if headOID == "" {
+		return "", fmt.Errorf("bundle contained no refs")
+	}
+	if targetRef != "" {
+		if err := UpdateRef(ctx, gitDir, targetRef, headOID, ""); err != nil {
+			return "", err
+		}
+	}
+	return headOID, nil
+}
