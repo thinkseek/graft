@@ -16,3 +16,4 @@ pub mod httpdcompat;
 pub mod httpmod;
 pub mod reply;
 pub mod rpc;
+pub mod ssh;

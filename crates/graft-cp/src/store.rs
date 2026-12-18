@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use graft_core::model::{
     ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
     LeaseScopeKind, Principal, ProtectedApproval, RepoConfig, ShadowReport, ShadowSnapshot,
-    ShadowStatus,
+    ShadowStatus, path_prefix_overlaps,
 };
 
 use crate::compat::normalize_go_json;
@@ -564,6 +564,97 @@ impl Store {
         Ok(())
     }
 
+    /// Renew an active lease held by `caller` (#31).
+    ///
+    /// Missing or expired leases map to [`CpError::NotFound`] (HTTP 404); a
+    /// lease held by another principal maps to [`CpError::Forbidden`] (403).
+    /// A non-positive `ttl_seconds` selects the 7200-second default.
+    pub fn renew_lease(
+        &self,
+        owner: &str,
+        name: &str,
+        lease_id: &str,
+        caller: &Principal,
+        ttl_seconds: i64,
+    ) -> CpResult<Lease> {
+        let ttl_secs = if ttl_seconds <= 0 {
+            2 * 60 * 60
+        } else {
+            ttl_seconds.max(1) as u64
+        };
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let now = timex::now();
+        let pos = st
+            .leases
+            .iter()
+            .position(|l| l.id == lease_id)
+            .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))?;
+        if !timex::after(&st.leases[pos].expires_at, &now) {
+            return Err(CpError::NotFound(format!("lease {lease_id} expired")));
+        }
+        if !same_holder(&st.leases[pos].holder, caller) {
+            return Err(CpError::Forbidden(format!(
+                "lease {lease_id} is held by another principal"
+            )));
+        }
+        st.leases[pos].expires_at = expiry(Duration::from_secs(ttl_secs));
+        let renewed = st.leases[pos].clone();
+        self.persist(st)?;
+        self.publish_locked(
+            &mut inner,
+            &key,
+            "lease.renewed",
+            serde_json::to_value(&renewed)?,
+        );
+        Ok(renewed)
+    }
+
+    /// Release every active lease owned by `change.author` that is scoped to
+    /// the change's issue number or overlaps one of its touched paths (#31).
+    ///
+    /// Leases held by other principals are never touched. Each released lease
+    /// is persisted once and broadcasts `lease.released`.
+    pub fn auto_release_for_change(
+        &self,
+        owner: &str,
+        name: &str,
+        change: &Change,
+    ) -> CpResult<Vec<Lease>> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let now = timex::now();
+        let matching: Vec<Lease> = st
+            .leases
+            .iter()
+            .filter(|l| lease_matches_change(l, change, &now))
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: std::collections::HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
+        st.leases.retain(|l| !ids.contains(l.id.as_str()));
+        self.persist(st)?;
+        for lease in &matching {
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "lease.released",
+                serde_json::to_value(lease)?,
+            );
+        }
+        Ok(matching)
+    }
+
     /// Find active leases that contend with an issue claim and touched paths.
     pub fn check_lease_contention(
         &self,
@@ -587,7 +678,9 @@ impl Store {
                 continue;
             }
             if l.scope_kind == LeaseScopeKind::PathPrefix
-                && paths.iter().any(|p| p.starts_with(&l.scope_value))
+                && paths
+                    .iter()
+                    .any(|p| path_prefix_overlaps(&l.scope_value, p))
             {
                 conflicts.push(l);
             }
@@ -1100,7 +1193,34 @@ fn scopes_overlap(k1: LeaseScopeKind, v1: &str, k2: LeaseScopeKind, v2: &str) ->
     if k1 == LeaseScopeKind::Issue {
         return v1 == v2;
     }
-    v1.starts_with(v2) || v2.starts_with(v1)
+    // Segment-boundary overlap (#31): `api` must not collide with `apiclient`.
+    path_prefix_overlaps(v1, v2)
+}
+
+/// Whether an active lease should be auto-released when `change` lands/closes.
+/// The holder must be the change author; issue leases match the bare or `#`
+/// prefixed number, path leases use the boundary-safe overlap helper.
+fn lease_matches_change(
+    lease: &Lease,
+    change: &Change,
+    now: &graft_core::model::Timestamp,
+) -> bool {
+    if !timex::after(&lease.expires_at, now) {
+        return false;
+    }
+    if !same_holder(&lease.holder, &change.author) {
+        return false;
+    }
+    match lease.scope_kind {
+        LeaseScopeKind::Issue => {
+            let num = change.number.to_string();
+            lease.scope_value == num || lease.scope_value == format!("#{num}")
+        }
+        LeaseScopeKind::PathPrefix => change
+            .touched_paths
+            .iter()
+            .any(|p| path_prefix_overlaps(&lease.scope_value, p)),
+    }
 }
 
 pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {

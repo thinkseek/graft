@@ -925,6 +925,7 @@ mod tests {
             hotspot_paths: vec!["web/package-lock.json".into()],
             privacy_literals: vec!["literal-secret-XYZ".into()],
             reject_ai_trailer: false,
+            lease_enforcement: crate::model::LeaseEnforcement::WarnOnly {},
             max_blob_bytes: 0,
             max_scan_bytes: 0,
             custom_rules: Vec::new(),

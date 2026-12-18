@@ -153,6 +153,47 @@ fn split_ref_line(line: &str, sep: char) -> Option<Ref> {
 // Repository lifecycle
 // ---------------------------------------------------------------------------
 
+/// Canonical `-c` configuration overrides for a Git service invocation.
+///
+/// This is the ONE source of truth for the virtual-ref `uploadpack.hideRefs`
+/// view filter and the bundle-URI advertisement. Smart HTTP
+/// (`httpdcompat::smart`) and the SSH transport (`ssh`) both build their
+/// argument prefix through here so the two transports can never drift (#10).
+/// The returned vector contains only `-c <key=value>` pairs; the caller appends
+/// the subcommand and repository path.
+#[must_use]
+pub fn service_config_args(
+    subcmd: &str,
+    hide_ref_prefixes: &[String],
+    show_all: bool,
+    bundle_uri: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if subcmd == "upload-pack" {
+        if !show_all {
+            for p in hide_ref_prefixes {
+                if !p.is_empty() {
+                    args.push("-c".to_string());
+                    args.push(format!("uploadpack.hideRefs={p}"));
+                }
+            }
+        }
+        if !bundle_uri.is_empty() {
+            args.extend([
+                "-c".to_string(),
+                "uploadpack.advertiseBundleURIs=true".to_string(),
+                "-c".to_string(),
+                "bundle.version=1".to_string(),
+                "-c".to_string(),
+                "bundle.mode=any".to_string(),
+                "-c".to_string(),
+                format!("bundle.default.uri={bundle_uri}"),
+            ]);
+        }
+    }
+    args
+}
+
 /// Create a bare repository (reftable when supported, files fallback) and apply
 /// the Smart HTTP / bundle / hook configuration.
 pub fn init_bare(

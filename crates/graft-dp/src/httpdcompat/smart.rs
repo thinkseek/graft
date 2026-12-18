@@ -163,31 +163,16 @@ pub fn service_enabled(git_dir: &Path, service: &str, enforce_rec_pack: bool) ->
 }
 
 /// Build the `git <subcmd> ...` argument prefix, mirroring
-/// `buildGitServiceArgs`: `-c` overrides precede the subcommand.
+/// `buildGitServiceArgs`: `-c` overrides precede the subcommand. The exact
+/// hideRefs/bundle `-c` pairs come from the single shared
+/// [`crate::gitexec::service_config_args`] builder used by SSH too (#10).
 fn build_service_args(subcmd: &str, opts: &SmartGitOptions) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    if subcmd == "upload-pack" {
-        if !opts.flags.has(SmartFlags::SHOW_ALL) {
-            for p in &opts.hide_ref_prefixes {
-                if !p.is_empty() {
-                    args.push("-c".to_string());
-                    args.push(format!("uploadpack.hideRefs={p}"));
-                }
-            }
-        }
-        if !opts.bundle_uri.is_empty() {
-            args.extend([
-                "-c".to_string(),
-                "uploadpack.advertiseBundleURIs=true".to_string(),
-                "-c".to_string(),
-                "bundle.version=1".to_string(),
-                "-c".to_string(),
-                "bundle.mode=any".to_string(),
-                "-c".to_string(),
-                format!("bundle.default.uri={}", opts.bundle_uri),
-            ]);
-        }
-    }
+    let mut args = crate::gitexec::service_config_args(
+        subcmd,
+        &opts.hide_ref_prefixes,
+        opts.flags.has(SmartFlags::SHOW_ALL),
+        &opts.bundle_uri,
+    );
     args.push(subcmd.to_string());
     args
 }

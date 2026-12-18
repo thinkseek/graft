@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod home;
+mod sshserve;
 
 use std::env;
 use std::net::{TcpListener, TcpStream};
@@ -62,6 +63,7 @@ fn main() {
                 return;
             }
             "hook" => process::exit(graft_dp::hooks::run_hook(&args[1..])),
+            "ssh-serve" => process::exit(sshserve::run(&args[2..])),
             "httpd-compat" => process::exit(graft_dp::httpdcompat::run_cli(&args[2..])),
             "-h" | "--help" | "help" => {
                 print_usage();
@@ -87,7 +89,13 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Usage: graftd [init --home <dir> ... | hook ... | httpd-compat ... | --home <dir> ...]\n\
+        "Usage: graftd [init --home <dir> ... | hook ... | ssh-serve ... | httpd-compat ... | --home <dir> ...]\n\
+         \nSSH Git transport (OpenSSH ForceCommand):\n\
+         \x20 graftd ssh-serve [--home <dir> | --data-dir <dir>] [--cp-url <url>] \\\n\
+         \x20   [--internal-token <tok>] [--auth-mode strict|dev-open] [--tokens-file <path>] \\\n\
+         \x20   [--actor <login>] [--token <bearer>] [--command <cmd>]\n\
+         \x20 Reads SSH_ORIGINAL_COMMAND; use --cp-url against a live graftd or serve\n\
+         \x20 standalone from --data-dir (ephemeral loopback hook bridge for receive-pack).\n\
          \nSingle-directory deployment (recommended):\n\
          \x20 graftd init --home /data01/graft [--listen 127.0.0.1:8420]\n\
          \x20 GRAFT_HOME=/data01/graft graftd\n\

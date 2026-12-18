@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use graft_core::model::{Principal, PrincipalKind, Role};
-use graft_core::wire::{HookRefUpdate, HookRequest, HookResponse};
+use graft_core::wire::{HookRefUpdate, HookRequest, HookResponse, INTERNAL_TOKEN_HEADER};
 
 use crate::httpc;
 
@@ -72,9 +72,17 @@ fn env_or(key: &str, fallback: &str) -> String {
 }
 
 /// Normalize a `--dp-url`/`GRAFT_HOOK_URL` value to the full bridge endpoint.
+///
+/// A value already naming either the Data Plane hook bridge
+/// (`/internal/dp/hook-bridge`) or the Control Plane internal hook endpoint
+/// (`/internal/cp/hook[s]`) is used verbatim; a bare base URL gets the Data
+/// Plane bridge suffix appended (Smart HTTP / installed-hook behaviour).
 fn resolve_bridge_url(raw: &str) -> String {
     let trimmed = raw.trim_end_matches('/');
-    if trimmed.contains("/internal/dp/hook-bridge") {
+    if trimmed.contains("/internal/dp/hook-bridge")
+        || trimmed.ends_with("/internal/cp/hook")
+        || trimmed.ends_with("/internal/cp/hooks")
+    {
         trimmed.to_string()
     } else {
         format!("{trimmed}{HOOK_BRIDGE_SUFFIX}")
@@ -203,7 +211,12 @@ fn post_hook(bridge_url: &str, token: &str, payload: &HookRequest) -> Result<Hoo
     let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
     let headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),
+        // Data Plane bridge authenticates on the hook token.
         (HOOK_TOKEN_HEADER.to_string(), token.to_string()),
+        // Control Plane `/internal/cp/hook` authenticates on the shared
+        // internal token. Sending both keeps one hook binary working against
+        // either bridge (the recipient ignores the header it does not use).
+        (INTERNAL_TOKEN_HEADER.to_string(), token.to_string()),
     ];
     let resp = httpc::request("POST", bridge_url, &headers, Some(&body), 60)?;
     if resp.status != 200 {

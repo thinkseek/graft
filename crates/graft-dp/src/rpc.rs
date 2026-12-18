@@ -458,19 +458,9 @@ fn parse_owner_repo(prefix: &str) -> Option<(String, String)> {
     Some((owner.to_string(), repo.to_string()))
 }
 
-/// Virtual ref view selected by the `/all/` prefix (or `view=all`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ViewMode {
-    #[default]
-    Default,
-    All,
-}
-
-impl ViewMode {
-    fn is_all(self) -> bool {
-        matches!(self, Self::All)
-    }
-}
+/// Virtual ref view selected by the `/all/` prefix (or `view=all`). This is
+/// the single shared [`crate::ssh::GitView`] used by both Smart HTTP and SSH.
+type ViewMode = crate::ssh::GitView;
 
 /// Result of classifying a Git Smart HTTP / bundle path.
 #[derive(Debug)]
@@ -495,9 +485,9 @@ enum GitPath {
 
 fn classify_git_path(path: &str) -> Option<GitPath> {
     let mut p = path;
-    let mut view = ViewMode::Default;
+    let mut view = ViewMode::Default {};
     if let Some(rest) = p.strip_prefix("/all/") {
-        view = ViewMode::All;
+        view = ViewMode::All {};
         p = rest;
     }
     // p now starts with '/'.
@@ -796,8 +786,7 @@ impl DataPlane {
             flags = flags.with(SmartFlags::SHOW_ALL);
         }
         // Production DP uses standard header ordering (not the compat raw mode).
-        let mut hide = auth.hide_ref_prefixes.clone();
-        hide.insert(0, "refs/graft/".to_string());
+        let hide = crate::dataplane::effective_hide_ref_prefixes(&auth.hide_ref_prefixes);
         let bundle_uri = if !auth.bundle_uri.is_empty() {
             auth.bundle_uri.clone()
         } else {
@@ -997,7 +986,7 @@ mod route_tests {
             Some(GitPath::InfoRefs { owner, repo, view }) => {
                 assert_eq!(owner, "acme");
                 assert_eq!(repo, "widgets");
-                assert_eq!(view, ViewMode::Default);
+                assert_eq!(view, ViewMode::Default {});
             }
             other => panic!("expected info refs, got {other:?}"),
         }
@@ -1012,7 +1001,7 @@ mod route_tests {
                 assert_eq!(owner, "acme");
                 assert_eq!(repo, "widgets");
                 assert_eq!(service, "git-receive-pack");
-                assert_eq!(view, ViewMode::All);
+                assert_eq!(view, ViewMode::All {});
             }
             other => panic!("expected rpc, got {other:?}"),
         }
