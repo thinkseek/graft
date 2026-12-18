@@ -61,6 +61,14 @@ func (cp *ControlPlane) registerRoutes() {
 	// Persona Code Host Adapter endpoint (aligned with nwverse/persona repositorywire).
 	cp.mux.HandleFunc("GET /api/v1/persona/repos/{owner}/{repo}/pulls/{number}", cp.handlePersonaPRStatus)
 
+	// Decentralized Federation & Spawn Core Component surfaces (RFC-002 / Ed25519 COBs / Quorum Failover / Bundle Ingest).
+	cp.mux.HandleFunc("POST /api/v1/federation/repos/{owner}/{repo}/cobs", cp.handleRecordCOB)
+	cp.mux.HandleFunc("GET /api/v1/federation/repos/{owner}/{repo}/cobs", cp.handleListCOBs)
+	cp.mux.HandleFunc("POST /api/v1/federation/repos/{owner}/{repo}/sync", cp.handleFederationSync)
+	cp.mux.HandleFunc("POST /api/v1/federation/repos/{owner}/{repo}/failover", cp.handleFederationFailover)
+	cp.mux.HandleFunc("POST /api/v1/spawn/repos/{owner}/{repo}/ingest-bundle", cp.handleSpawnIngestBundle)
+	cp.mux.HandleFunc("POST /api/v1/spawn/repos/{owner}/{repo}/attest", cp.handleRecordCOB)
+
 	// AI-Native Coordination Plane: Leases, Radar, Speculative Merge Train, Shadow, Artifacts (proxied to DP CAS), SSE.
 	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/leases", cp.handleListLeases)
 	cp.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/leases", cp.handleAcquireLease)

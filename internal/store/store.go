@@ -187,6 +187,33 @@ func (s *Store) NextRefEpoch(owner, name string) (uint64, error) {
 	return st.RefEpoch, nil
 }
 
+// AdvanceRefEpoch raises the repo's fencing epoch to at least term (used during Quorum failover).
+func (s *Store) AdvanceRefEpoch(owner, name string, term uint64) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.repos[owner+"/"+name]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	if term > st.RefEpoch {
+		st.RefEpoch = term
+		if err := s.persistLocked(st); err != nil {
+			return 0, err
+		}
+	}
+	return st.RefEpoch, nil
+}
+
+func (s *Store) CurrentRefEpoch(owner, name string) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.repos[owner+"/"+name]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	return st.RefEpoch, nil
+}
+
 func (s *Store) UpsertChange(owner, name string, c model.Change) (model.Change, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

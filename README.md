@@ -24,6 +24,7 @@ Graft 的核心策略：**所有现有 Agent 与工具继续讲标准 Git（Prot
 - [docs/BENCHMARK.tree.md](docs/BENCHMARK.tree.md) — **Graft vs GitHub 量化证明体系**：三层递进证明公式与 N252 同机配对实测成绩单（复跑 `./scripts/bench-vs-github.sh`）。
 - [docs/BACKLOG.tree.md](docs/BACKLOG.tree.md) — **全量 Open Issue 关系图与证据链索引**：8 大 Epic × 37 个 Sub-Issue 的父子关系、前置依赖与并行认领入口。
 - [docs/rfcs/RFC-001-decentralized-graft.md](docs/rfcs/RFC-001-decentralized-graft.md) — **RFC-001 讨论稿**：Graft 去中心化可行性、CAP/CRDT 边界拆分与联邦演进路线。
+- [docs/rfcs/RFC-002-decentralized-spawn-core.md](docs/rfcs/RFC-002-decentralized-spawn-core.md) — **RFC-002 演进方案**：将去中心化 Graft 作为 `thinkseek/spawn` 核心代码与合并组件（Ed25519 COB / Quorum 切主 / `AgentReturn` Bundle 接入）。
 - [AGENTS.md](AGENTS.md) — 面向代理的最小执行与验证守则。
 
 ## 快速开始

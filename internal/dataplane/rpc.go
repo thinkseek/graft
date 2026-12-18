@@ -46,6 +46,11 @@ func (dp *DataPlane) registerRoutes() {
 	dp.mux.HandleFunc("POST /internal/dp/git/land", dp.requireInternal(dp.rpcLand))
 	dp.mux.HandleFunc("POST /internal/dp/shadow/fetch", dp.requireInternal(dp.rpcShadowFetch))
 	dp.mux.HandleFunc("POST /internal/dp/maintenance", dp.requireInternal(dp.rpcMaintain))
+	dp.mux.HandleFunc("POST /internal/dp/cob/write", dp.requireInternal(dp.rpcWriteCOB))
+	dp.mux.HandleFunc("POST /internal/dp/cob/list", dp.requireInternal(dp.rpcListCOBs))
+	dp.mux.HandleFunc("POST /internal/dp/federation/sync", dp.requireInternal(dp.rpcSyncPeer))
+	dp.mux.HandleFunc("POST /internal/dp/federation/failover", dp.requireInternal(dp.rpcApplyFailover))
+	dp.mux.HandleFunc("POST /internal/dp/spawn/ingest-bundle", dp.requireInternal(dp.rpcIngestBundle))
 	dp.mux.HandleFunc("PUT /internal/dp/artifacts/{owner}/{repo}", dp.requireInternal(dp.rpcPutArtifact))
 	dp.mux.HandleFunc("GET /internal/dp/artifacts/{owner}/{repo}/{digest}", dp.requireInternal(dp.rpcGetArtifact))
 }
@@ -252,6 +257,80 @@ func (dp *DataPlane) handleStaticBundle(w http.ResponseWriter, r *http.Request) 
 	http.ServeFile(w, r, p)
 }
 
+func (dp *DataPlane) rpcWriteCOB(w http.ResponseWriter, r *http.Request) {
+	var req wire.COBWriteRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := dp.WriteCOB(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (dp *DataPlane) rpcListCOBs(w http.ResponseWriter, r *http.Request) {
+	var req wire.COBListRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := dp.ListCOBs(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (dp *DataPlane) rpcSyncPeer(w http.ResponseWriter, r *http.Request) {
+	var req wire.PeerSyncRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := dp.SyncPeer(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (dp *DataPlane) rpcApplyFailover(w http.ResponseWriter, r *http.Request) {
+	var req wire.FailoverRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := dp.ApplyFailover(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (dp *DataPlane) rpcIngestBundle(w http.ResponseWriter, r *http.Request) {
+	var req wire.SpawnBundleIngestDPRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := dp.IngestBundle(r.Context(), req)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, ErrStaleEpoch) {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (dp *DataPlane) rpcPutArtifact(w http.ResponseWriter, r *http.Request) {
 	owner, repo := r.PathValue("owner"), r.PathValue("repo")
 	data, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
@@ -397,6 +476,31 @@ func (c *RemoteClient) ShadowFetch(ctx context.Context, req wire.ShadowFetchRequ
 func (c *RemoteClient) Maintain(ctx context.Context, req wire.MaintainRequest) (wire.MaintainResponse, error) {
 	var out wire.MaintainResponse
 	return out, c.post(ctx, "/internal/dp/maintenance", req, &out)
+}
+
+func (c *RemoteClient) WriteCOB(ctx context.Context, req wire.COBWriteRequest) (wire.COBWriteResponse, error) {
+	var out wire.COBWriteResponse
+	return out, c.post(ctx, "/internal/dp/cob/write", req, &out)
+}
+
+func (c *RemoteClient) ListCOBs(ctx context.Context, req wire.COBListRequest) (wire.COBListResponse, error) {
+	var out wire.COBListResponse
+	return out, c.post(ctx, "/internal/dp/cob/list", req, &out)
+}
+
+func (c *RemoteClient) SyncPeer(ctx context.Context, req wire.PeerSyncRequest) (wire.PeerSyncResponse, error) {
+	var out wire.PeerSyncResponse
+	return out, c.post(ctx, "/internal/dp/federation/sync", req, &out)
+}
+
+func (c *RemoteClient) ApplyFailover(ctx context.Context, req wire.FailoverRequest) (wire.FailoverResponse, error) {
+	var out wire.FailoverResponse
+	return out, c.post(ctx, "/internal/dp/federation/failover", req, &out)
+}
+
+func (c *RemoteClient) IngestBundle(ctx context.Context, req wire.SpawnBundleIngestDPRequest) (wire.SpawnBundleIngestDPResponse, error) {
+	var out wire.SpawnBundleIngestDPResponse
+	return out, c.post(ctx, "/internal/dp/spawn/ingest-bundle", req, &out)
 }
 
 func (c *RemoteClient) PutArtifact(ctx context.Context, owner, name, filename, contentType string, changeNum int, data []byte) (model.ArtifactMeta, error) {

@@ -264,6 +264,11 @@ type DataPlaneClient interface {
 	Land(ctx context.Context, req LandRequest) (LandResponse, error)
 	ShadowFetch(ctx context.Context, req ShadowFetchRequest) (ShadowFetchResponse, error)
 	Maintain(ctx context.Context, req MaintainRequest) (MaintainResponse, error)
+	WriteCOB(ctx context.Context, req COBWriteRequest) (COBWriteResponse, error)
+	ListCOBs(ctx context.Context, req COBListRequest) (COBListResponse, error)
+	SyncPeer(ctx context.Context, req PeerSyncRequest) (PeerSyncResponse, error)
+	ApplyFailover(ctx context.Context, req FailoverRequest) (FailoverResponse, error)
+	IngestBundle(ctx context.Context, req SpawnBundleIngestDPRequest) (SpawnBundleIngestDPResponse, error)
 	PutArtifact(ctx context.Context, owner, name, filename, contentType string, changeNum int, data []byte) (model.ArtifactMeta, error)
 	GetArtifact(ctx context.Context, owner, name, digest string) ([]byte, model.ArtifactMeta, error)
 }

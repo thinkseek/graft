@@ -17,11 +17,19 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/graft/internal/federation"
 	"github.com/nwverse/graft/internal/gitexec"
 	"github.com/nwverse/graft/internal/model"
 	"github.com/nwverse/graft/internal/policy"
 	"github.com/nwverse/graft/internal/wire"
 )
+
+type persistedEpoch struct {
+	Epoch        uint64 `json:"epoch"`
+	NodeID       string `json:"node_id,omitempty"`
+	BootID       string `json:"boot_id,omitempty"`
+	LeaderPubKey string `json:"leader_pub_key,omitempty"`
+}
 
 var (
 	ErrStaleEpoch       = errors.New("stale fencing epoch")
@@ -40,7 +48,7 @@ type DataPlane struct {
 
 	mu      sync.RWMutex
 	baseURL string
-	epochs  map[string]uint64
+	epochs  map[string]persistedEpoch
 	mux     *http.ServeMux
 }
 
@@ -67,9 +75,10 @@ func New(dataDir, hookBinary, internalToken string, cp wire.ControlPlaneClient) 
 		cp:            cp,
 		internalToken: internalToken,
 		hookToken:     hex.EncodeToString(ht),
-		epochs:        map[string]uint64{},
+		epochs:        map[string]persistedEpoch{},
 		mux:           http.NewServeMux(),
 	}
+	dp.loadPersistedEpochs()
 	dp.registerRoutes()
 	return dp, nil
 }
@@ -157,6 +166,71 @@ func (dp *DataPlane) refreshStaticBundle(ctx context.Context, owner, name, branc
 	return size, dp.defaultBundleURI(owner, name), nil
 }
 
+func (dp *DataPlane) epochPath(owner, name string) string {
+	return filepath.Join(dp.repoDir(owner, name), "epoch.meta")
+}
+
+func (dp *DataPlane) loadPersistedEpochs() {
+	base := filepath.Join(dp.dataDir, "dp-repos")
+	owners, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, o := range owners {
+		if !o.IsDir() {
+			continue
+		}
+		repos, err := os.ReadDir(filepath.Join(base, o.Name()))
+		if err != nil {
+			continue
+		}
+		for _, r := range repos {
+			if !r.IsDir() {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(base, o.Name(), r.Name(), "epoch.meta"))
+			if err != nil {
+				continue
+			}
+			var pe persistedEpoch
+			if json.Unmarshal(raw, &pe) == nil && pe.Epoch > 0 {
+				dp.epochs[o.Name()+"/"+r.Name()] = pe
+			}
+		}
+	}
+}
+
+func (dp *DataPlane) saveEpochLocked(owner, name string, pe persistedEpoch) error {
+	p := dp.epochPath(owner, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(pe)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), "epoch-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, p)
+}
+
 func (dp *DataPlane) checkEpoch(owner, name string, epoch uint64) error {
 	if epoch == 0 {
 		return nil
@@ -164,10 +238,17 @@ func (dp *DataPlane) checkEpoch(owner, name string, epoch uint64) error {
 	key := owner + "/" + name
 	dp.mu.Lock()
 	defer dp.mu.Unlock()
-	if cur := dp.epochs[key]; epoch < cur {
-		return fmt.Errorf("%w: got %d < current %d for %s", ErrStaleEpoch, epoch, cur, key)
+	cur := dp.epochs[key]
+	if epoch < cur.Epoch {
+		return fmt.Errorf("%w: got %d < current %d for %s", ErrStaleEpoch, epoch, cur.Epoch, key)
 	}
-	dp.epochs[key] = epoch
+	if epoch > cur.Epoch {
+		cur.Epoch = epoch
+		if err := dp.saveEpochLocked(owner, name, cur); err != nil {
+			return fmt.Errorf("persist fencing epoch: %w", err)
+		}
+		dp.epochs[key] = cur
+	}
 	return nil
 }
 
@@ -483,6 +564,113 @@ func (dp *DataPlane) GetArtifact(_ context.Context, owner, name, digest string) 
 		meta.SizeBytes = int64(len(data))
 	}
 	return data, meta, nil
+}
+
+// WriteCOB persists a verified signed Collaborative Object into Data Plane's hidden `refs/graft/cob/<kind>/<id>` namespace.
+func (dp *DataPlane) WriteCOB(ctx context.Context, req wire.COBWriteRequest) (wire.COBWriteResponse, error) {
+	if err := federation.VerifyCOB(req.COB); err != nil {
+		return wire.COBWriteResponse{}, err
+	}
+	raw, err := json.Marshal(req.COB)
+	if err != nil {
+		return wire.COBWriteResponse{}, err
+	}
+	ref := req.COB.RefName()
+	oid, err := gitexec.WriteBlobRef(ctx, dp.GitDir(req.Owner, req.Name), ref, raw)
+	if err != nil {
+		return wire.COBWriteResponse{}, err
+	}
+	return wire.COBWriteResponse{RefName: ref, BlobOID: oid}, nil
+}
+
+// ListCOBs reads all signed Collaborative Objects stored under `refs/graft/cob/` in the repository's Git ODB.
+func (dp *DataPlane) ListCOBs(ctx context.Context, req wire.COBListRequest) (wire.COBListResponse, error) {
+	prefix := req.Prefix
+	if prefix == "" {
+		prefix = "refs/graft/cob/"
+	}
+	gitDir := dp.GitDir(req.Owner, req.Name)
+	refs, err := gitexec.ListRefsByPrefix(ctx, gitDir, prefix)
+	if err != nil {
+		return wire.COBListResponse{}, err
+	}
+	cobs := make([]federation.SignedCOB, 0, len(refs))
+	for _, r := range refs {
+		raw, err := gitexec.ReadBlobByOID(ctx, gitDir, r.OID)
+		if err != nil {
+			continue
+		}
+		var c federation.SignedCOB
+		if json.Unmarshal(raw, &c) == nil && c.Kind.Valid() {
+			cobs = append(cobs, c)
+		}
+	}
+	return wire.COBListResponse{COBs: cobs}, nil
+}
+
+// SyncPeer fetches heads, changes, and signed COBs from a peer Graft node over standard Git Smart HTTP v2.
+func (dp *DataPlane) SyncPeer(ctx context.Context, req wire.PeerSyncRequest) (wire.PeerSyncResponse, error) {
+	gitDir := dp.GitDir(req.Owner, req.Name)
+	if err := gitexec.FetchPeerCOBs(ctx, gitDir, req.PeerGitURL); err != nil {
+		return wire.PeerSyncResponse{}, err
+	}
+	listed, err := dp.ListCOBs(ctx, wire.COBListRequest{Owner: req.Owner, Name: req.Name})
+	if err != nil {
+		return wire.PeerSyncResponse{}, err
+	}
+	return wire.PeerSyncResponse{FetchedRefs: len(listed.COBs), COBs: listed.COBs}, nil
+}
+
+// ApplyFailover atomically advances the persisted fencing watermark using a verified QuorumCert,
+// immediately fencing out any deposed sequencer holding a lower Term.
+func (dp *DataPlane) ApplyFailover(ctx context.Context, req wire.FailoverRequest) (wire.FailoverResponse, error) {
+	key := req.Owner + "/" + req.Name
+	dp.mu.Lock()
+	cur := dp.epochs[key]
+	if req.Cert.Term <= cur.Epoch {
+		dp.mu.Unlock()
+		return wire.FailoverResponse{}, fmt.Errorf("%w: failover term %d <= current persisted %d", ErrStaleEpoch, req.Cert.Term, cur.Epoch)
+	}
+	next := persistedEpoch{
+		Epoch:        req.Cert.Term,
+		NodeID:       req.Cert.NodeID,
+		BootID:       req.Cert.BootID,
+		LeaderPubKey: req.Cert.LeaderPubKey,
+	}
+	if err := dp.saveEpochLocked(req.Owner, req.Name, next); err != nil {
+		dp.mu.Unlock()
+		return wire.FailoverResponse{}, err
+	}
+	dp.epochs[key] = next
+	dp.mu.Unlock()
+
+	rawCert, _ := json.Marshal(req.Cert)
+	_, _ = gitexec.WriteBlobRef(ctx, dp.GitDir(req.Owner, req.Name),
+		fmt.Sprintf("refs/graft/cob/quorum_cert/term-%d", req.Cert.Term), rawCert)
+
+	return wire.FailoverResponse{
+		PersistedTerm: next.Epoch,
+		NodeID:        next.NodeID,
+		BootID:        next.BootID,
+		LeaderPubKey:  next.LeaderPubKey,
+	}, nil
+}
+
+// IngestBundle verifies SHA-256 and fencing epoch of a thinkseek/spawn AgentReturn Git bundle and unbundles it directly into bare ODB.
+func (dp *DataPlane) IngestBundle(ctx context.Context, req wire.SpawnBundleIngestDPRequest) (wire.SpawnBundleIngestDPResponse, error) {
+	if err := dp.checkEpoch(req.Owner, req.Name, req.FencingEpoch); err != nil {
+		return wire.SpawnBundleIngestDPResponse{}, err
+	}
+	sum := sha256.Sum256(req.BundleBytes)
+	gotHex := hex.EncodeToString(sum[:])
+	if req.BundleSHA256 != "" && !strings.EqualFold(gotHex, strings.TrimSpace(req.BundleSHA256)) {
+		return wire.SpawnBundleIngestDPResponse{}, fmt.Errorf("bundle sha256 mismatch: got %s want %s", gotHex, req.BundleSHA256)
+	}
+	headOID, err := gitexec.UnbundleToRef(ctx, dp.GitDir(req.Owner, req.Name), req.BundleBytes, req.TargetRef)
+	if err != nil {
+		return wire.SpawnBundleIngestDPResponse{}, err
+	}
+	return wire.SpawnBundleIngestDPResponse{RefName: req.TargetRef, HeadOID: headOID}, nil
 }
 
 func matchedPrefix(ref string, prefixes []string) string {
