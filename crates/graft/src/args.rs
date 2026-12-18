@@ -27,15 +27,20 @@ pub struct Env {
     pub actor: Option<String>,
     /// `GRAFT_TOKEN`: bearer token sent as `Authorization: Bearer …`.
     pub token: Option<String>,
+    /// `GRAFT_REPO`: default `owner/name` coordinate (fallback after `--repo`).
+    pub repo: Option<String>,
 }
 
 impl Env {
-    /// Read `GRAFT_SERVER` / `GRAFT_ACTOR` / `GRAFT_TOKEN` from the process env.
+    /// Read `GRAFT_SERVER` / `GRAFT_ACTOR` / `GRAFT_TOKEN` / `GRAFT_REPO`.
     pub fn from_process() -> Self {
         Self {
             server: std::env::var("GRAFT_SERVER").ok().filter(|v| !v.is_empty()),
             actor: std::env::var("GRAFT_ACTOR").ok().filter(|v| !v.is_empty()),
             token: std::env::var("GRAFT_TOKEN").ok().filter(|v| !v.is_empty()),
+            repo: std::env::var("GRAFT_REPO")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         }
     }
 
@@ -46,6 +51,7 @@ impl Env {
             server: server.map(str::to_owned),
             actor: actor.map(str::to_owned),
             token: None,
+            repo: None,
         }
     }
 }
@@ -203,13 +209,138 @@ pub struct DoctorArgs {
     pub global: GlobalOpts,
 }
 
+/// `repo update` arguments (#21). Every patch field is optional; an empty
+/// string for an option that carries a value still serializes as present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoUpdateArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// New mode (`primary` / `shadow_read_only` / `shadow_write_through`).
+    pub mode: Option<String>,
+    /// New upstream URL.
+    pub upstream: Option<String>,
+    /// New default branch.
+    pub branch: Option<String>,
+    /// New bundle URI.
+    pub bundle_uri: Option<String>,
+    /// Lease enforcement token (`warn_only` / `enforce_on_push`).
+    pub lease_enforcement: Option<String>,
+    /// AI-trailer rejection flag (`--reject-ai-trailer[=bool]`).
+    pub reject_ai_trailer: Option<bool>,
+}
+
+/// `lease release` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseReleaseArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Lease id.
+    pub lease_id: String,
+}
+
+/// `lease renew` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRenewArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Lease id.
+    pub lease_id: String,
+    /// New TTL in seconds (`0` lets the server keep its default).
+    pub ttl: i64,
+}
+
+/// `check record` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRecordArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Exact head OID the check ran against.
+    pub head: String,
+    /// Stable check identifier.
+    pub check: String,
+    /// Verdict (`pass` / `fail` / `pending`).
+    pub status: String,
+    /// Policy hash the check was evaluated against.
+    pub policy_hash: String,
+    /// Human summary.
+    pub summary: String,
+}
+
+/// `check list` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckListArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Optional head OID filter.
+    pub head: String,
+}
+
+/// `artifact put` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactPutArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Local file to upload (mutually exclusive with `data`).
+    pub file: String,
+    /// Inline text payload (mutually exclusive with `file`).
+    pub data: String,
+    /// Artifact name / filename.
+    pub name: String,
+    /// Content type.
+    pub content_type: String,
+}
+
+/// `artifact get` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactGetArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Artifact digest.
+    pub digest: String,
+    /// Optional output path; absent writes raw bytes to stdout.
+    pub out: String,
+}
+
+/// `events watch` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsWatchArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Replay events with seq strictly greater than this id.
+    pub since: i64,
+    /// Stop after N events (`0` means unbounded until timeout).
+    pub limit: u64,
+    /// Stop after this many seconds (`0` means wait indefinitely).
+    pub timeout: u64,
+}
+
 /// Every supported CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// `graft --version` / `graft -V` / `graft version`.
+    Version,
     /// `graft repo create ...`
     RepoCreate(RepoCreateArgs),
     /// `graft repo list`
     RepoList(RepoListArgs),
+    /// `graft repo update ...` (#21)
+    RepoUpdate(RepoUpdateArgs),
     /// `graft changes ...` (alias `pulls`)
     Changes(ChangesArgs),
     /// `graft change <num> ...`
@@ -224,6 +355,22 @@ pub enum Command {
     LeaseClaim(LeaseClaimArgs),
     /// `graft lease list ...`
     LeaseList(CommonArgs),
+    /// `graft lease release <id> ...`
+    LeaseRelease(LeaseReleaseArgs),
+    /// `graft lease renew <id> ...`
+    LeaseRenew(LeaseRenewArgs),
+    /// `graft check record ...`
+    CheckRecord(CheckRecordArgs),
+    /// `graft check list ...`
+    CheckList(CheckListArgs),
+    /// `graft artifact put ...`
+    ArtifactPut(ArtifactPutArgs),
+    /// `graft artifact list ...`
+    ArtifactList(CommonArgs),
+    /// `graft artifact get <digest> ...`
+    ArtifactGet(ArtifactGetArgs),
+    /// `graft events watch ...`
+    EventsWatch(EventsWatchArgs),
     /// `graft shadow sync ...`
     ShadowSync(ShadowSyncArgs),
     /// `graft shadow status ...`
@@ -239,11 +386,14 @@ pub enum Command {
 }
 
 impl Command {
-    /// The global options carried by every command except [`Command::Help`].
+    /// The global options carried by every command except [`Command::Help`]
+    /// and [`Command::Version`].
     pub fn global(&self) -> Option<&GlobalOpts> {
         match self {
+            Command::Version | Command::Help => None,
             Command::RepoCreate(a) => Some(&a.global),
             Command::RepoList(a) => Some(&a.global),
+            Command::RepoUpdate(a) => Some(&a.global),
             Command::Changes(a) => Some(&a.global),
             Command::Change(a) => Some(&a.global),
             Command::Radar(a) => Some(&a.global),
@@ -251,12 +401,19 @@ impl Command {
             Command::Land(a) => Some(&a.global),
             Command::LeaseClaim(a) => Some(&a.global),
             Command::LeaseList(a) => Some(&a.global),
+            Command::LeaseRelease(a) => Some(&a.global),
+            Command::LeaseRenew(a) => Some(&a.global),
+            Command::CheckRecord(a) => Some(&a.global),
+            Command::CheckList(a) => Some(&a.global),
+            Command::ArtifactPut(a) => Some(&a.global),
+            Command::ArtifactList(a) => Some(&a.global),
+            Command::ArtifactGet(a) => Some(&a.global),
+            Command::EventsWatch(a) => Some(&a.global),
             Command::ShadowSync(a) => Some(&a.global),
             Command::ShadowStatus(a) => Some(&a.global),
             Command::ShadowReport(a) => Some(&a.global),
             Command::Maintain(a) => Some(&a.global),
             Command::Doctor(a) => Some(&a.global),
-            Command::Help => None,
         }
     }
 }
@@ -393,6 +550,70 @@ const FLAG_SPECS: &[FlagSpec] = &[
         name: "refresh-bundle",
         kind: ValueKind::Boolean,
     },
+    FlagSpec {
+        name: "format",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "bundle-uri",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "lease-enforcement",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "head",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "check",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "status",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "policy-hash",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "summary",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "file",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "data",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "name",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "content-type",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "out",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "since",
+        kind: ValueKind::Integer,
+    },
+    FlagSpec {
+        name: "limit",
+        kind: ValueKind::Integer,
+    },
+    FlagSpec {
+        name: "timeout",
+        kind: ValueKind::Integer,
+    },
 ];
 
 fn spec_for(raw_name: &str) -> Option<&'static FlagSpec> {
@@ -528,15 +749,19 @@ pub fn split_repo(raw: &str) -> Result<RepoRef, ParseError> {
     })
 }
 
-fn resolve_repo(bag: &FlagBag, positionals: &[String]) -> Result<RepoRef, ParseError> {
+fn resolve_repo(bag: &FlagBag, positionals: &[String], env: &Env) -> Result<RepoRef, ParseError> {
     if let Some(raw) = bag.string("repo") {
         return split_repo(&raw);
     }
     if let Some(raw) = positionals.iter().find(|p| p.contains('/')) {
         return split_repo(raw);
     }
+    if let Some(raw) = &env.repo {
+        return split_repo(raw);
+    }
     Err(ParseError::new(
-        "missing required --repo owner/name".to_owned(),
+        "missing required --repo owner/name (or set GRAFT_REPO / run inside a git clone)"
+            .to_owned(),
     ))
 }
 
@@ -556,14 +781,30 @@ fn resolve_number(bag: &FlagBag, positionals: &[String], command: &str) -> Resul
     )))
 }
 
-fn resolve_global(bag: &FlagBag, env: Env) -> Result<GlobalOpts, ParseError> {
+fn resolve_global(bag: &FlagBag, env: &Env) -> Result<GlobalOpts, ParseError> {
     let server = bag
         .string("server")
-        .or(env.server)
+        .or_else(|| env.server.clone())
         .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
-    let actor = bag.string("actor").or(env.actor).unwrap_or_default();
-    let token = bag.string("token").or(env.token).unwrap_or_default();
-    let json = bag.boolean("json", false)?;
+    let actor = bag
+        .string("actor")
+        .or_else(|| env.actor.clone())
+        .unwrap_or_default();
+    let token = bag
+        .string("token")
+        .or_else(|| env.token.clone())
+        .unwrap_or_default();
+    let json_flag = bag.boolean("json", false)?;
+    let json = match bag.string("format").as_deref() {
+        Some("json") => true,
+        Some("table") => json_flag,
+        Some(other) => {
+            return Err(ParseError::new(format!(
+                "invalid --format {other:?} (expected table|json)"
+            )));
+        }
+        None => json_flag,
+    };
     Ok(GlobalOpts {
         server,
         actor,
@@ -576,10 +817,11 @@ fn common_args(
     global: &GlobalOpts,
     bag: &FlagBag,
     positionals: &[String],
+    env: &Env,
 ) -> Result<CommonArgs, ParseError> {
     Ok(CommonArgs {
         global: global.clone(),
-        repo: resolve_repo(bag, positionals)?,
+        repo: resolve_repo(bag, positionals, env)?,
     })
 }
 
@@ -587,14 +829,16 @@ fn parse_repo(
     global: &GlobalOpts,
     bag: &FlagBag,
     positionals: &[String],
+    env: &Env,
 ) -> Result<Command, ParseError> {
     let sub = positionals
         .first()
         .map(String::as_str)
-        .ok_or_else(|| ParseError::new("usage: graft repo create|list [flags]"))?;
+        .ok_or_else(|| ParseError::new("usage: graft repo create|list|update [flags]"))?;
+    let rest = &positionals[1..];
     match sub {
         "create" => {
-            let repo = resolve_repo(bag, &positionals[1..])?;
+            let repo = resolve_repo(bag, &positionals[1..], env)?;
             Ok(Command::RepoCreate(RepoCreateArgs {
                 global: global.clone(),
                 repo,
@@ -607,8 +851,26 @@ fn parse_repo(
         "list" => Ok(Command::RepoList(RepoListArgs {
             global: global.clone(),
         })),
+        "update" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            let reject_ai_trailer = match bag.values.get("reject-ai-trailer") {
+                Some(FlagValue::Bare) => Some(true),
+                Some(FlagValue::Text(v)) => Some(parse_bool(v)?),
+                None => None,
+            };
+            Ok(Command::RepoUpdate(RepoUpdateArgs {
+                global: global.clone(),
+                repo,
+                mode: bag.string("mode"),
+                upstream: bag.string("upstream"),
+                branch: bag.string("branch"),
+                bundle_uri: bag.string("bundle-uri"),
+                lease_enforcement: bag.string("lease-enforcement"),
+                reject_ai_trailer,
+            }))
+        }
         other => Err(ParseError::new(format!(
-            "unknown repo subcommand {other:?} (expected create|list)"
+            "unknown repo subcommand {other:?} (expected create|list|update)"
         ))),
     }
 }
@@ -617,6 +879,7 @@ fn parse_shadow(
     global: &GlobalOpts,
     bag: &FlagBag,
     positionals: &[String],
+    env: &Env,
 ) -> Result<Command, ParseError> {
     let sub = positionals
         .first()
@@ -625,7 +888,7 @@ fn parse_shadow(
     let rest = &positionals[1..];
     match sub {
         "sync" => {
-            let repo = resolve_repo(bag, rest)?;
+            let repo = resolve_repo(bag, rest, env)?;
             Ok(Command::ShadowSync(ShadowSyncArgs {
                 global: global.clone(),
                 repo,
@@ -635,8 +898,8 @@ fn parse_shadow(
                 fetch_all_kept: bag.boolean("fetch-all-kept", false)?,
             }))
         }
-        "status" => Ok(Command::ShadowStatus(common_args(global, bag, rest)?)),
-        "report" => Ok(Command::ShadowReport(common_args(global, bag, rest)?)),
+        "status" => Ok(Command::ShadowStatus(common_args(global, bag, rest, env)?)),
+        "report" => Ok(Command::ShadowReport(common_args(global, bag, rest, env)?)),
         other => Err(ParseError::new(format!(
             "unknown shadow subcommand {other:?} (expected sync|status|report)"
         ))),
@@ -647,15 +910,15 @@ fn parse_lease(
     global: &GlobalOpts,
     bag: &FlagBag,
     positionals: &[String],
+    env: &Env,
 ) -> Result<Command, ParseError> {
-    let sub = positionals
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| ParseError::new("usage: graft lease claim|list [flags]"))?;
+    let sub = positionals.first().map(String::as_str).ok_or_else(|| {
+        ParseError::new("usage: graft lease claim|list|renew|release [flags]".to_owned())
+    })?;
     let rest = &positionals[1..];
     match sub {
         "claim" | "acquire" => {
-            let repo = resolve_repo(bag, rest)?;
+            let repo = resolve_repo(bag, rest, env)?;
             Ok(Command::LeaseClaim(LeaseClaimArgs {
                 global: global.clone(),
                 repo,
@@ -667,21 +930,186 @@ fn parse_lease(
                 ttl: bag.integer("ttl", 7200)?,
             }))
         }
-        "list" => Ok(Command::LeaseList(common_args(global, bag, rest)?)),
+        "list" => Ok(Command::LeaseList(common_args(global, bag, rest, env)?)),
+        "release" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            let lease_id = positional_id(rest, "lease id")?;
+            Ok(Command::LeaseRelease(LeaseReleaseArgs {
+                global: global.clone(),
+                repo,
+                lease_id,
+            }))
+        }
+        "renew" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            let lease_id = positional_id(rest, "lease id")?;
+            Ok(Command::LeaseRenew(LeaseRenewArgs {
+                global: global.clone(),
+                repo,
+                lease_id,
+                ttl: bag.integer("ttl", 0)?,
+            }))
+        }
         other => Err(ParseError::new(format!(
-            "unknown lease subcommand {other:?} (expected claim|list)"
+            "unknown lease subcommand {other:?} (expected claim|list|renew|release)"
         ))),
     }
 }
 
+/// First non-`owner/name` positional is an id (lease id / digest / ...).
+fn positional_id(positionals: &[String], what: &str) -> Result<String, ParseError> {
+    positionals
+        .iter()
+        .find(|p| !p.contains('/'))
+        .cloned()
+        .ok_or_else(|| ParseError::new(format!("missing {what}")))
+}
+
+fn parse_check(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let sub = positionals
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| ParseError::new("usage: graft check record|list [flags]"))?;
+    let rest = &positionals[1..];
+    match sub {
+        "record" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            let head = bag.string("head").unwrap_or_default();
+            if head.is_empty() {
+                return Err(ParseError::new(
+                    "check record requires --head <oid>".to_owned(),
+                ));
+            }
+            let check = bag.string("check").unwrap_or_default();
+            if check.is_empty() {
+                return Err(ParseError::new(
+                    "check record requires --check <id>".to_owned(),
+                ));
+            }
+            let status = bag.string("status").unwrap_or_default();
+            if graft_core::model::AttestationVerdictKind::from_wire(&status).is_none() {
+                return Err(ParseError::new(
+                    "check record --status must be pass|fail|pending".to_owned(),
+                ));
+            }
+            Ok(Command::CheckRecord(CheckRecordArgs {
+                global: global.clone(),
+                repo,
+                head,
+                check,
+                status,
+                policy_hash: bag.string("policy-hash").unwrap_or_default(),
+                summary: bag.string("summary").unwrap_or_default(),
+            }))
+        }
+        "list" => Ok(Command::CheckList(CheckListArgs {
+            global: global.clone(),
+            repo: resolve_repo(bag, rest, env)?,
+            head: bag.string("head").unwrap_or_default(),
+        })),
+        other => Err(ParseError::new(format!(
+            "unknown check subcommand {other:?} (expected record|list)"
+        ))),
+    }
+}
+
+fn parse_artifact(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let sub = positionals
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| ParseError::new("usage: graft artifact put|list|get [flags]"))?;
+    let rest = &positionals[1..];
+    match sub {
+        "put" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            let file = bag.string("file").unwrap_or_default();
+            let data = bag.string("data").unwrap_or_default();
+            if file.is_empty() && data.is_empty() {
+                return Err(ParseError::new(
+                    "artifact put requires --file <path> or --data <text>".to_owned(),
+                ));
+            }
+            if !file.is_empty() && !data.is_empty() {
+                return Err(ParseError::new(
+                    "artifact put accepts only one of --file and --data".to_owned(),
+                ));
+            }
+            Ok(Command::ArtifactPut(ArtifactPutArgs {
+                global: global.clone(),
+                repo,
+                file,
+                data,
+                name: bag.string("name").unwrap_or_default(),
+                content_type: bag
+                    .string("content-type")
+                    .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            }))
+        }
+        "list" => Ok(Command::ArtifactList(common_args(global, bag, rest, env)?)),
+        "get" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            let digest = positional_id(rest, "artifact digest")?;
+            Ok(Command::ArtifactGet(ArtifactGetArgs {
+                global: global.clone(),
+                repo,
+                digest,
+                out: bag.string("out").unwrap_or_default(),
+            }))
+        }
+        other => Err(ParseError::new(format!(
+            "unknown artifact subcommand {other:?} (expected put|list|get)"
+        ))),
+    }
+}
+
+fn parse_events(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let sub = positionals
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| ParseError::new("usage: graft events watch [flags]"))?;
+    let rest = &positionals[1..];
+    if sub != "watch" {
+        return Err(ParseError::new(format!(
+            "unknown events subcommand {sub:?} (expected watch)"
+        )));
+    }
+    Ok(Command::EventsWatch(EventsWatchArgs {
+        global: global.clone(),
+        repo: resolve_repo(bag, rest, env)?,
+        since: bag.integer("since", 0)?,
+        limit: bag.integer("limit", 0)? as u64,
+        timeout: bag.integer("timeout", 0)? as u64,
+    }))
+}
+
 /// Parse raw argv tokens (excluding the program name) into a command.
 pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
+    // `--version`/`-V` are handled before lexing so the short alias does not
+    // need a value kind in the flag table.
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        return Ok(Command::Version);
+    }
     let lexed = lex(args)?;
     if lexed.flags.iter().any(|(name, _)| name == "help") {
         return Ok(Command::Help);
     }
     let bag = FlagBag::from_tokens(lexed.flags);
-    let global = resolve_global(&bag, env)?;
+    let global = resolve_global(&bag, &env)?;
     let positionals = lexed.positionals;
     if positionals.is_empty() {
         return Err(ParseError::new("missing command".to_owned()));
@@ -690,29 +1118,33 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
     let head = positionals[0].as_str();
     let rest = &positionals[1..];
     let command = match head {
-        "repo" => parse_repo(&global, &bag, rest)?,
-        "shadow" => parse_shadow(&global, &bag, rest)?,
-        "lease" => parse_lease(&global, &bag, rest)?,
-        "radar" => Command::Radar(common_args(&global, &bag, rest)?),
-        "train" => Command::Train(common_args(&global, &bag, rest)?),
+        "version" => Command::Version,
+        "repo" => parse_repo(&global, &bag, rest, &env)?,
+        "shadow" => parse_shadow(&global, &bag, rest, &env)?,
+        "lease" => parse_lease(&global, &bag, rest, &env)?,
+        "check" => parse_check(&global, &bag, rest, &env)?,
+        "artifact" => parse_artifact(&global, &bag, rest, &env)?,
+        "events" => parse_events(&global, &bag, rest, &env)?,
+        "radar" => Command::Radar(common_args(&global, &bag, rest, &env)?),
+        "train" => Command::Train(common_args(&global, &bag, rest, &env)?),
         "changes" | "pulls" => Command::Changes(ChangesArgs {
             global,
-            repo: resolve_repo(&bag, rest)?,
+            repo: resolve_repo(&bag, rest, &env)?,
             state: bag.string("state").unwrap_or_default(),
         }),
         "change" => Command::Change(ChangeArgs {
             global,
-            repo: resolve_repo(&bag, rest)?,
+            repo: resolve_repo(&bag, rest, &env)?,
             number: resolve_number(&bag, rest, "change")?,
         }),
         "land" => Command::Land(LandArgs {
             global,
-            repo: resolve_repo(&bag, rest)?,
+            repo: resolve_repo(&bag, rest, &env)?,
             number: resolve_number(&bag, rest, "land")?,
         }),
         "maintain" => Command::Maintain(MaintainArgs {
             global,
-            repo: resolve_repo(&bag, rest)?,
+            repo: resolve_repo(&bag, rest, &env)?,
             artifact_max_age_seconds: bag.integer("artifact-max-age", 0)?,
             refresh_bundle: bag.boolean("refresh-bundle", false)?,
         }),
@@ -733,8 +1165,10 @@ pub fn usage() -> &'static str {
     "graft — AI-native Git-compatible code platform CLI
 
 Commands:
+  graft version | --version | -V
   graft repo create   --server URL --repo owner/name [--mode primary|shadow_read_only|shadow_write_through] [--upstream URL] [--branch main] [--reject-ai-trailer=true]
-  graft repo list     [--server URL] [--json]
+  graft repo list     [--server URL] [--format table|json]
+  graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool]
   graft changes       --server URL --repo owner/name [--state open|queued|merged|closed]
   graft change <num>  --server URL --repo owner/name
   graft radar         --server URL --repo owner/name
@@ -742,17 +1176,30 @@ Commands:
   graft land <num>    --server URL --repo owner/name
   graft lease claim   --server URL --repo owner/name --kind issue|path_prefix --value SCOPE --login USER [--agent ID] [--machine ID] [--ttl 7200]
   graft lease list    --server URL --repo owner/name
+  graft lease renew   [owner/name] <lease-id> [--ttl SECS]
+  graft lease release [owner/name] <lease-id>
+  graft check record  [owner/name] --head OID --check ID --status pass|fail|pending [--policy-hash H] [--summary T]
+  graft check list    [owner/name] [--head OID]
+  graft artifact put  [owner/name] (--file PATH | --data TEXT) [--name N] [--content-type CT]
+  graft artifact list [owner/name]
+  graft artifact get  [owner/name] <digest> [--out PATH]
+  graft events watch  [owner/name] [--since ID] [--limit N] [--timeout SECS]
   graft shadow sync   --server URL --repo owner/name [--upstream URL] [--depth 50] [--max-prs 25] [--fetch-all-kept]
   graft shadow status --server URL --repo owner/name
   graft shadow report --server URL --repo owner/name
   graft maintain      --server URL --repo owner/name [--artifact-max-age SECONDS] [--refresh-bundle]
   graft doctor        [--server URL]
 
+Repository resolution: --repo owner/name > GRAFT_REPO > git origin (inside a clone).
+
 Global flags:
-  --server URL   graftd base URL (default http://127.0.0.1:8420; env GRAFT_SERVER)
-  --actor ID     actor forwarded as X-Graft-Actor (env GRAFT_ACTOR)
-  --json         print raw JSON responses
-  -h, --help     show this help
+  --server URL      graftd base URL (default http://127.0.0.1:8420; env GRAFT_SERVER)
+  --actor ID        actor forwarded as X-Graft-Actor (env GRAFT_ACTOR)
+  --token TOKEN     bearer token (env GRAFT_TOKEN)
+  --repo owner/name repository coordinate (env GRAFT_REPO)
+  --format table|json  output format (default table; --json is a shorthand for json)
+  --json            print raw JSON responses
+  -h, --help        show this help
 "
 }
 
@@ -1022,6 +1469,169 @@ mod tests {
         match cmd {
             Command::Change(a) => assert_eq!(a.number, 9),
             other => panic!("expected Change, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn version_variants_parse() {
+        assert!(matches!(
+            parse_str(&["--version"]).unwrap(),
+            Command::Version
+        ));
+        assert!(matches!(parse_str(&["-V"]).unwrap(), Command::Version));
+        assert!(matches!(parse_str(&["version"]).unwrap(), Command::Version));
+    }
+
+    #[test]
+    fn format_flag_maps_to_json_and_rejects_unknown() {
+        let json = parse_str(&["repo", "list", "--format", "json"]).unwrap();
+        assert!(json.global().unwrap().json);
+        let table = parse_str(&["repo", "list", "--format", "table"]).unwrap();
+        assert!(!table.global().unwrap().json);
+        assert!(parse_str(&["repo", "list", "--format", "yaml"]).is_err());
+    }
+
+    #[test]
+    fn graft_repo_env_is_used_as_fallback() {
+        let env = Env {
+            server: None,
+            actor: None,
+            token: None,
+            repo: Some("env/repo".to_owned()),
+        };
+        let owned: Vec<String> = ["lease", "list"].iter().map(|s| s.to_string()).collect();
+        let cmd = parse(&owned, env).unwrap();
+        match cmd {
+            Command::LeaseList(a) => assert_eq!(a.repo.full_name(), "env/repo"),
+            other => panic!("expected LeaseList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repo_update_parses_all_patch_fields() {
+        let cmd = parse_str(&[
+            "repo",
+            "update",
+            "o/r",
+            "--mode",
+            "shadow_write_through",
+            "--upstream",
+            "https://e/r.git",
+            "--branch",
+            "dev",
+            "--bundle-uri",
+            "bundle://x",
+            "--lease-enforcement",
+            "enforce_on_push",
+            "--reject-ai-trailer=false",
+        ])
+        .unwrap();
+        match cmd {
+            Command::RepoUpdate(a) => {
+                assert_eq!(a.repo.full_name(), "o/r");
+                assert_eq!(a.mode.as_deref(), Some("shadow_write_through"));
+                assert_eq!(a.upstream.as_deref(), Some("https://e/r.git"));
+                assert_eq!(a.branch.as_deref(), Some("dev"));
+                assert_eq!(a.bundle_uri.as_deref(), Some("bundle://x"));
+                assert_eq!(a.lease_enforcement.as_deref(), Some("enforce_on_push"));
+                assert_eq!(a.reject_ai_trailer, Some(false));
+            }
+            other => panic!("expected RepoUpdate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lease_renew_and_release_parse_id_and_ttl() {
+        let renew = parse_str(&["lease", "renew", "o/r", "lease-7", "--ttl", "300"]).unwrap();
+        match renew {
+            Command::LeaseRenew(a) => {
+                assert_eq!(a.lease_id, "lease-7");
+                assert_eq!(a.ttl, 300);
+                assert_eq!(a.repo.full_name(), "o/r");
+            }
+            other => panic!("expected LeaseRenew, got {other:?}"),
+        }
+        let release = parse_str(&["lease", "release", "lease-9", "--repo", "o/r"]).unwrap();
+        match release {
+            Command::LeaseRelease(a) => assert_eq!(a.lease_id, "lease-9"),
+            other => panic!("expected LeaseRelease, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_record_requires_head_check_and_valid_status() {
+        let ok = parse_str(&[
+            "check",
+            "record",
+            "o/r",
+            "--head",
+            "abc123",
+            "--check",
+            "build",
+            "--status",
+            "pending",
+            "--policy-hash",
+            "ph",
+        ])
+        .unwrap();
+        assert!(matches!(ok, Command::CheckRecord(_)));
+        assert!(
+            parse_str(&["check", "record", "o/r", "--check", "c", "--status", "pass"]).is_err()
+        );
+        assert!(
+            parse_str(&[
+                "check", "record", "o/r", "--head", "h", "--check", "c", "--status", "bogus"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn artifact_put_requires_exactly_one_source() {
+        let file = parse_str(&[
+            "artifact",
+            "put",
+            "o/r",
+            "--file",
+            "/tmp/a.bin",
+            "--name",
+            "a",
+        ])
+        .unwrap();
+        assert!(matches!(file, Command::ArtifactPut(_)));
+        assert!(parse_str(&["artifact", "put", "o/r"]).is_err());
+        assert!(parse_str(&["artifact", "put", "o/r", "--file", "a", "--data", "x"]).is_err());
+    }
+
+    #[test]
+    fn artifact_get_and_events_watch_parse() {
+        let get = parse_str(&["artifact", "get", "o/r", "sha256:abc", "--out", "/tmp/o"]).unwrap();
+        match get {
+            Command::ArtifactGet(a) => {
+                assert_eq!(a.digest, "sha256:abc");
+                assert_eq!(a.out, "/tmp/o");
+            }
+            other => panic!("expected ArtifactGet, got {other:?}"),
+        }
+        let watch = parse_str(&[
+            "events",
+            "watch",
+            "o/r",
+            "--since",
+            "3",
+            "--limit",
+            "2",
+            "--timeout",
+            "5",
+        ])
+        .unwrap();
+        match watch {
+            Command::EventsWatch(a) => {
+                assert_eq!(a.since, 3);
+                assert_eq!(a.limit, 2);
+                assert_eq!(a.timeout, 5);
+            }
+            other => panic!("expected EventsWatch, got {other:?}"),
         }
     }
 }

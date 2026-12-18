@@ -1,534 +1,781 @@
 {
-  "adr": "ADR-015",
-  "title": "Graft Minimal-Verifiable Chain",
-  "spec": "docs/CHAIN-SPEC.tree.md",
-  "ledger_version": 1,
-  "updated_at": "2026-12-18T18:10:00Z",
-  "chain_definition": "Link := (Base, Scope, ADT/ETT Invariants, Check) -> Outcome",
-  "toolchain": {
-    "rust": "1.95.0-x86_64-unknown-linux-gnu",
-    "git": "2.52.0",
-    "cargo_target_dir": "/data01/cargo-target-graft-link3",
-    "host": "n252"
-  },
-  "anchors": {
-    "S_0": {
-      "sha": "dfeb740356c29d602a8222ca592f5ed69afd8376",
-      "short_sha": "dfeb740",
-      "subject": "fix(dp): prune dangling shallow boundary OIDs before shadow fetch and gc (#57) (#58)",
-      "branch": "main",
-      "baseline_evidence": "docs/GIT-CONFORMANCE.tree.md [VERIFIED 2026-12-18]",
-      "upstream_mode_all": {
-        "result": "896 OK files (non-skipped); 128 env-prereq skipped; sole Rust delta t5559 (-DSSL plain-HTTP stub hang)",
-        "note": "In Rust S_0 HEAD, graftd httpd-compat -DSSL serves plain HTTP (no TLS linked yet), causing t5559 to hang; additionally N252 git-remote-https/curl-8.16.0 lacks libnghttp2. Tracked as Link 3 (#12 + #54)."
-      },
-      "upstream_mode_httpd": {
-        "files": 30,
-        "tests": 1718,
-        "result": "PASS (30/30 suites, 1718/1718 subtests)"
+ "adr": "ADR-015",
+ "title": "Graft Minimal-Verifiable Chain",
+ "spec": "docs/CHAIN-SPEC.tree.md",
+ "ledger_version": 1,
+ "updated_at": "2026-12-18T18:14:07Z",
+ "chain_definition": "Link := (Base, Scope, ADT/ETT Invariants, Check) -> Outcome",
+ "toolchain": {
+  "rust": "1.95.0-x86_64-unknown-linux-gnu",
+  "git": "2.52.0",
+  "cargo_target_dir": "/data01/cargo-target-graft-link4",
+  "host": "n252"
+ },
+ "anchors": {
+  "S_0": {
+   "sha": "dfeb740356c29d602a8222ca592f5ed69afd8376",
+   "short_sha": "dfeb740",
+   "subject": "fix(dp): prune dangling shallow boundary OIDs before shadow fetch and gc (#57) (#58)",
+   "branch": "main",
+   "baseline_evidence": "docs/GIT-CONFORMANCE.tree.md [VERIFIED 2026-12-18]",
+   "upstream_mode_all": {
+    "result": "896 OK files (non-skipped); 128 env-prereq skipped; sole Rust delta t5559 (-DSSL plain-HTTP stub hang)",
+    "note": "In Rust S_0 HEAD, graftd httpd-compat -DSSL serves plain HTTP (no TLS linked yet), causing t5559 to hang; additionally N252 git-remote-https/curl-8.16.0 lacks libnghttp2. Tracked as Link 3 (#12 + #54)."
+   },
+   "upstream_mode_httpd": {
+    "files": 30,
+    "tests": 1718,
+    "result": "PASS (30/30 suites, 1718/1718 subtests)"
+   }
+  }
+ },
+ "links": [
+  {
+   "id": "Link 1",
+   "name": "Option/Lease Single-Truth + git-upload-archive /all Route Parity",
+   "issues": [
+    13,
+    9
+   ],
+   "base_sha": "dfeb740356c29d602a8222ca592f5ed69afd8376",
+   "head_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
+   "pr": 59,
+   "status": "verified-merged",
+   "head_sha_note": "Merged as PR #59 (commit d809442, 'feat(git-protocol): unify PushOption ADT, enforce lease push options, and add upload-archive /all parity (#9, #13) (#59)'). Link 2 base is this exact SHA.",
+   "scope": [
+    "crates/graft-core/src/wire.rs",
+    "crates/graft-git/Cargo.toml",
+    "crates/graft-git/src/main.rs",
+    "crates/graft-cp/src/controlplane.rs",
+    "crates/graft-cp/src/store.rs",
+    "crates/graft-cp/src/http.rs",
+    "crates/graft-dp/src/gitexec.rs",
+    "crates/graftd/src/main.rs",
+    "crates/graftd/tests/git_protocol_link1_e2e.rs",
+    "docs/CHAIN-SPEC.tree.md",
+    "docs/chain-ledger.json",
+    "Cargo.lock"
+   ],
+   "contract": {
+    "push_option_adt": {
+     "type": "graft_core::wire::PushOption (closed enum)",
+     "variants": [
+      "Lease(String) -> lease",
+      "Claim(String) -> claim",
+      "Agent(String) -> agent",
+      "Session(String) -> session",
+      "ChangeId(String) -> change-id",
+      "Title(String) -> title",
+      "StrictLease(bool) -> strict-lease"
+     ],
+     "methods": [
+      "parse_wire(&str) -> Option<Self>",
+      "to_wire(&self) -> String",
+      "key(&self) -> &'static str"
+     ],
+     "shared_at_compile_time": "graft-git depends on graft-core; graft-cp already did. Zero graft.lease vs lease drift."
+    },
+    "graft_git": [
+     "Detects graft subcommand after global options (-C/-c/--git-dir/--work-tree/--namespace/--super-prefix/--config-env, attached and separate forms) via find_git_subcommand_index; honors leading -C via Command::current_dir.",
+     "git --version and all standard git commands remain 100% passthrough to resolved real git.",
+     "New graft-git --graft-version prints wrapper version + resolved underlying git binary.",
+     "When GRAFT_SERVER is set, injects canonical -o lease=<GRAFT_LEASE_ID>, -o agent=<GRAFT_AGENT_ID>, -o session=<GRAFT_SESSION_ID> after push unless the caller already supplied that canonical key before --.",
+     "Replaces legacy -o graft.lease=<id> injection."
+    ],
+    "cp_lease_enforcement": [
+     "Parses push options through graft_core::wire::PushOption (lease_id_from_push_options).",
+     "lease=<id> on pre-receive and proc-receive hard-rejects when the lease is missing, expired (now > expires_at), or holder != server-bound effective principal.",
+     "Valid owned lease passes the ownership gate; check_lease_contention still guards other holders' active conflicting leases and strict-lease=true hard-rejects (now parsed via PushOption).",
+     "claim= and strict-lease=true behavior preserved."
+    ],
+    "upload_archive_parity": [
+     "init_bare sets http.uploadarchive=true so managed bare repos serve git archive --remote out of the box.",
+     "graft-dp rpc.rs classifies POST/GET git-upload-archive and /all/<owner>/<repo>/git-upload-archive with AuthorizeGit (git-upload-archive -> Read).",
+     "graft-cp http.rs exposes the same smart-HTTP surface: all-in-one via the in-process DP fallback; split control-plane via a zero-dependency std TCP transparent proxy to --dp-url (CP still never depends on graft-dp nor spawns git).",
+     "Identical view/auth: DP AuthorizeGit is authoritative in both modes; /all sets SHOW_ALL view."
+    ]
+   },
+   "invariants": {
+    "unsafe": 0,
+    "allow_attributes": 0,
+    "tagged_unit_variant": 0,
+    "bool_cartesian_struct": 0,
+    "dead_or_unused": 0,
+    "too_many_lines": 0,
+    "too_many_arguments": 0,
+    "cp_depends_on_dp": false,
+    "cp_spawns_git": false,
+    "new_external_crates": 0,
+    "rm_rf_used": false,
+    "co_authored_by": false
+   },
+   "checks": [
+    {
+     "name": "scripts/check.sh",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link1 bash scripts/check.sh",
+     "exit_code": 0,
+     "metrics": {
+      "fmt": "clean",
+      "clippy": "workspace --all-targets -D warnings clean",
+      "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
+      "cp_no_dp": true,
+      "cp_no_git": true,
+      "cargo_test_workspace_passed": 144,
+      "cargo_test_workspace_failed": 0,
+      "release_build": "ok"
+     }
+    },
+    {
+     "name": "git_protocol_link1_e2e",
+     "command": "cargo test -p graftd --test git_protocol_link1_e2e",
+     "exit_code": 0,
+     "metrics": {
+      "tests": 2,
+      "passed": 2,
+      "failed": 0,
+      "test_names": [
+       "test_issue9_upload_archive_and_all_route_parity",
+       "test_issue13_align_graft_git_and_cp_push_options"
+      ]
+     }
+    },
+    {
+     "name": "upstream_httpd_conformance",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link1 bash scripts/run-git-suite.sh --mode httpd",
+     "exit_code": 0,
+     "metrics": {
+      "Files": 30,
+      "Tests": 1718,
+      "Result": "PASS",
+      "wallclock_seconds": 22,
+      "required_cases": {
+       "t5003-archive-zip.sh": "ok",
+       "t5545-push-options.sh": "ok"
       }
+     }
+    },
+    {
+     "name": "process_cleanup",
+     "result": "no link1 graftd / graftd httpd-compat processes left; pre-existing production /data01/graft graftd (pid 3118780) untouched"
     }
+   ],
+   "v2_tests": [
+    "test_issue9_upload_archive_and_all_route_parity",
+    "test_issue13_align_graft_git_and_cp_push_options"
+   ],
+   "unit_tests_added": [
+    "graft_core::wire::tests::push_option_keys_are_canonical_and_closed",
+    "graft_core::wire::tests::push_option_wire_roundtrips",
+    "graft_core::wire::tests::lease_id_extracted_from_mixed_push_options",
+    "graft_git::tests::finds_plain_and_globally_prefixed_subcommand",
+    "graft_git::tests::plans_graft_dispatch_with_c_dir_and_tail_args",
+    "graft_git::tests::injects_canonical_lease_agent_session_after_push",
+    "graft_git::tests::injects_with_global_c_option_before_push",
+    "graft_git::tests::dedupes_keys_supplied_in_every_push_option_form_and_at_dashdash",
+    "graft_git::tests::does_not_inject_for_non_push_subcommands",
+    "graft_git::tests::version_line_names_wrapper_and_git",
+    "graft_cp::http::link1_route_tests::classifies_archive_and_pack_routes_with_and_without_all"
+   ],
+   "known_deltas": [
+    "Raw-SHA git archive over the remote protocol is rejected by upstream git unless uploadarchive.allowUnreachable=true; tests archive by ref name as real clients do. This is upstream-faithful behavior, not a Graft defect."
+   ]
   },
-  "links": [
-    {
-      "id": "Link 1",
-      "name": "Option/Lease Single-Truth + git-upload-archive /all Route Parity",
-      "issues": [13, 9],
-      "base_sha": "dfeb740356c29d602a8222ca592f5ed69afd8376",
-      "head_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
-      "pr": 59,
-      "status": "verified-merged",
-      "head_sha_note": "Merged as PR #59 (commit d809442, 'feat(git-protocol): unify PushOption ADT, enforce lease push options, and add upload-archive /all parity (#9, #13) (#59)'). Link 2 base is this exact SHA.",
-      "scope": [
-        "crates/graft-core/src/wire.rs",
-        "crates/graft-git/Cargo.toml",
-        "crates/graft-git/src/main.rs",
-        "crates/graft-cp/src/controlplane.rs",
-        "crates/graft-cp/src/store.rs",
-        "crates/graft-cp/src/http.rs",
-        "crates/graft-dp/src/gitexec.rs",
-        "crates/graftd/src/main.rs",
-        "crates/graftd/tests/git_protocol_link1_e2e.rs",
-        "docs/CHAIN-SPEC.tree.md",
-        "docs/chain-ledger.json",
-        "Cargo.lock"
-      ],
-      "contract": {
-        "push_option_adt": {
-          "type": "graft_core::wire::PushOption (closed enum)",
-          "variants": [
-            "Lease(String) -> lease",
-            "Claim(String) -> claim",
-            "Agent(String) -> agent",
-            "Session(String) -> session",
-            "ChangeId(String) -> change-id",
-            "Title(String) -> title",
-            "StrictLease(bool) -> strict-lease"
-          ],
-          "methods": ["parse_wire(&str) -> Option<Self>", "to_wire(&self) -> String", "key(&self) -> &'static str"],
-          "shared_at_compile_time": "graft-git depends on graft-core; graft-cp already did. Zero graft.lease vs lease drift."
-        },
-        "graft_git": [
-          "Detects graft subcommand after global options (-C/-c/--git-dir/--work-tree/--namespace/--super-prefix/--config-env, attached and separate forms) via find_git_subcommand_index; honors leading -C via Command::current_dir.",
-          "git --version and all standard git commands remain 100% passthrough to resolved real git.",
-          "New graft-git --graft-version prints wrapper version + resolved underlying git binary.",
-          "When GRAFT_SERVER is set, injects canonical -o lease=<GRAFT_LEASE_ID>, -o agent=<GRAFT_AGENT_ID>, -o session=<GRAFT_SESSION_ID> after push unless the caller already supplied that canonical key before --.",
-          "Replaces legacy -o graft.lease=<id> injection."
-        ],
-        "cp_lease_enforcement": [
-          "Parses push options through graft_core::wire::PushOption (lease_id_from_push_options).",
-          "lease=<id> on pre-receive and proc-receive hard-rejects when the lease is missing, expired (now > expires_at), or holder != server-bound effective principal.",
-          "Valid owned lease passes the ownership gate; check_lease_contention still guards other holders' active conflicting leases and strict-lease=true hard-rejects (now parsed via PushOption).",
-          "claim= and strict-lease=true behavior preserved."
-        ],
-        "upload_archive_parity": [
-          "init_bare sets http.uploadarchive=true so managed bare repos serve git archive --remote out of the box.",
-          "graft-dp rpc.rs classifies POST/GET git-upload-archive and /all/<owner>/<repo>/git-upload-archive with AuthorizeGit (git-upload-archive -> Read).",
-          "graft-cp http.rs exposes the same smart-HTTP surface: all-in-one via the in-process DP fallback; split control-plane via a zero-dependency std TCP transparent proxy to --dp-url (CP still never depends on graft-dp nor spawns git).",
-          "Identical view/auth: DP AuthorizeGit is authoritative in both modes; /all sets SHOW_ALL view."
-        ]
-      },
-      "invariants": {
-        "unsafe": 0,
-        "allow_attributes": 0,
-        "tagged_unit_variant": 0,
-        "bool_cartesian_struct": 0,
-        "dead_or_unused": 0,
-        "too_many_lines": 0,
-        "too_many_arguments": 0,
-        "cp_depends_on_dp": false,
-        "cp_spawns_git": false,
-        "new_external_crates": 0,
-        "rm_rf_used": false,
-        "co_authored_by": false
-      },
-      "checks": [
-        {
-          "name": "scripts/check.sh",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link1 bash scripts/check.sh",
-          "exit_code": 0,
-          "metrics": {
-            "fmt": "clean",
-            "clippy": "workspace --all-targets -D warnings clean",
-            "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
-            "cp_no_dp": true,
-            "cp_no_git": true,
-            "cargo_test_workspace_passed": 144,
-            "cargo_test_workspace_failed": 0,
-            "release_build": "ok"
-          }
-        },
-        {
-          "name": "git_protocol_link1_e2e",
-          "command": "cargo test -p graftd --test git_protocol_link1_e2e",
-          "exit_code": 0,
-          "metrics": {
-            "tests": 2,
-            "passed": 2,
-            "failed": 0,
-            "test_names": [
-              "test_issue9_upload_archive_and_all_route_parity",
-              "test_issue13_align_graft_git_and_cp_push_options"
-            ]
-          }
-        },
-        {
-          "name": "upstream_httpd_conformance",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link1 bash scripts/run-git-suite.sh --mode httpd",
-          "exit_code": 0,
-          "metrics": {
-            "Files": 30,
-            "Tests": 1718,
-            "Result": "PASS",
-            "wallclock_seconds": 22,
-            "required_cases": {
-              "t5003-archive-zip.sh": "ok",
-              "t5545-push-options.sh": "ok"
-            }
-          }
-        },
-        {
-          "name": "process_cleanup",
-          "result": "no link1 graftd / graftd httpd-compat processes left; pre-existing production /data01/graft graftd (pid 3118780) untouched"
-        }
-      ],
-      "v2_tests": [
-        "test_issue9_upload_archive_and_all_route_parity",
-        "test_issue13_align_graft_git_and_cp_push_options"
-      ],
-      "unit_tests_added": [
-        "graft_core::wire::tests::push_option_keys_are_canonical_and_closed",
-        "graft_core::wire::tests::push_option_wire_roundtrips",
-        "graft_core::wire::tests::lease_id_extracted_from_mixed_push_options",
-        "graft_git::tests::finds_plain_and_globally_prefixed_subcommand",
-        "graft_git::tests::plans_graft_dispatch_with_c_dir_and_tail_args",
-        "graft_git::tests::injects_canonical_lease_agent_session_after_push",
-        "graft_git::tests::injects_with_global_c_option_before_push",
-        "graft_git::tests::dedupes_keys_supplied_in_every_push_option_form_and_at_dashdash",
-        "graft_git::tests::does_not_inject_for_non_push_subcommands",
-        "graft_git::tests::version_line_names_wrapper_and_git",
-        "graft_cp::http::link1_route_tests::classifies_archive_and_pack_routes_with_and_without_all"
-      ],
-      "known_deltas": [
-        "Raw-SHA git archive over the remote protocol is rejected by upstream git unless uploadarchive.allowUnreachable=true; tests archive by ref name as real clients do. This is upstream-faithful behavior, not a Graft defect."
-      ]
+  {
+   "id": "Link 2",
+   "name": "SSH Git Transport (#10) & Path-Lease Boundary/Enforcement/Auto-Release (#31, Epic #5)",
+   "issues": [
+    10,
+    31,
+    5
+   ],
+   "status": "verified-merged",
+   "base_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
+   "head_sha": "8ae1e5c87e9e7614277db02c9b1b916bc7681f30",
+   "pr": 60,
+   "head_sha_note": "Merged as PR #60 (commit 8ae1e5c, 'feat(git-protocol,policy): add graftd ssh-serve and path-lease boundary enforcement/renew/auto-release (#10, #31) (#60)'). Link 3 base is this exact SHA.",
+   "scope": [
+    "crates/graft-core/src/model.rs",
+    "crates/graft-core/src/policy.rs",
+    "crates/graft-cp/src/store.rs",
+    "crates/graft-cp/src/controlplane.rs",
+    "crates/graft-cp/src/http.rs",
+    "crates/graft-cp/src/error.rs",
+    "crates/graft-dp/src/ssh.rs",
+    "crates/graft-dp/src/lib.rs",
+    "crates/graft-dp/src/gitexec.rs",
+    "crates/graft-dp/src/dataplane.rs",
+    "crates/graft-dp/src/hooks.rs",
+    "crates/graft-dp/src/rpc.rs",
+    "crates/graft-dp/src/httpdcompat/smart.rs",
+    "crates/graftd/src/main.rs",
+    "crates/graftd/src/sshserve.rs",
+    "crates/graftd/tests/git_protocol_link2_e2e.rs",
+    "docs/chain-ledger.json"
+   ],
+   "contract": {
+    "ssh_git_service_adt": {
+     "type": "graft_dp::ssh::SshGitService (closed enum, empty struct variants)",
+     "variants": [
+      "UploadPack {}",
+      "ReceivePack {}",
+      "UploadArchive {}"
+     ],
+     "methods": [
+      "from_wire",
+      "subcommand",
+      "wire_service",
+      "requires_write"
+     ],
+     "parser": "graft_dp::ssh::parse_ssh_command(&str) -> Result<SshCommand,String>",
+     "accepted": [
+      "git-upload-pack 'owner/repo.git'",
+      "git upload-pack 'owner/repo.git'",
+      "git-receive-pack '/owner/repo.git'",
+      "git receive-pack '/all/owner/repo.git'",
+      "git-upload-archive 'owner/repo.git'",
+      "git upload-archive '/all/owner/repo'",
+      "single/double quoted and unquoted single path"
+     ],
+     "fail_closed": [
+      "unknown command/subcommand",
+      "extra arguments",
+      "shell metacharacters via strict ASCII allowlist (; | & $ backtick newline < > etc.)",
+      "unterminated quotes",
+      ".. / . traversal",
+      "invalid owner/repo segments via graft_core::model::valid_segment"
+     ],
+     "view": "graft_dp::ssh::GitView { Default {}, All {} } is the single type aliased as rpc::ViewMode for Smart HTTP; optional /all/ prefix sets All"
     },
-    {
-      "id": "Link 2",
-      "name": "SSH Git Transport (#10) & Path-Lease Boundary/Enforcement/Auto-Release (#31, Epic #5)",
-      "issues": [10, 31, 5],
-      "status": "verified-merged",
-      "base_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
-      "head_sha": "8ae1e5c87e9e7614277db02c9b1b916bc7681f30",
-      "pr": 60,
-      "head_sha_note": "Merged as PR #60 (commit 8ae1e5c, 'feat(git-protocol,policy): add graftd ssh-serve and path-lease boundary enforcement/renew/auto-release (#10, #31) (#60)'). Link 3 base is this exact SHA.",
-      "scope": [
-        "crates/graft-core/src/model.rs",
-        "crates/graft-core/src/policy.rs",
-        "crates/graft-cp/src/store.rs",
-        "crates/graft-cp/src/controlplane.rs",
-        "crates/graft-cp/src/http.rs",
-        "crates/graft-cp/src/error.rs",
-        "crates/graft-dp/src/ssh.rs",
-        "crates/graft-dp/src/lib.rs",
-        "crates/graft-dp/src/gitexec.rs",
-        "crates/graft-dp/src/dataplane.rs",
-        "crates/graft-dp/src/hooks.rs",
-        "crates/graft-dp/src/rpc.rs",
-        "crates/graft-dp/src/httpdcompat/smart.rs",
-        "crates/graftd/src/main.rs",
-        "crates/graftd/src/sshserve.rs",
-        "crates/graftd/tests/git_protocol_link2_e2e.rs",
-        "docs/chain-ledger.json"
-      ],
-      "contract": {
-        "ssh_git_service_adt": {
-          "type": "graft_dp::ssh::SshGitService (closed enum, empty struct variants)",
-          "variants": ["UploadPack {}", "ReceivePack {}", "UploadArchive {}"],
-          "methods": ["from_wire", "subcommand", "wire_service", "requires_write"],
-          "parser": "graft_dp::ssh::parse_ssh_command(&str) -> Result<SshCommand,String>",
-          "accepted": [
-            "git-upload-pack 'owner/repo.git'",
-            "git upload-pack 'owner/repo.git'",
-            "git-receive-pack '/owner/repo.git'",
-            "git receive-pack '/all/owner/repo.git'",
-            "git-upload-archive 'owner/repo.git'",
-            "git upload-archive '/all/owner/repo'",
-            "single/double quoted and unquoted single path"
-          ],
-          "fail_closed": [
-            "unknown command/subcommand",
-            "extra arguments",
-            "shell metacharacters via strict ASCII allowlist (; | & $ backtick newline < > etc.)",
-            "unterminated quotes",
-            ".. / . traversal",
-            "invalid owner/repo segments via graft_core::model::valid_segment"
-          ],
-          "view": "graft_dp::ssh::GitView { Default {}, All {} } is the single type aliased as rpc::ViewMode for Smart HTTP; optional /all/ prefix sets All"
-        },
-        "single_truth_builders": {
-          "service_config_args": "graft_dp::gitexec::service_config_args(subcmd, hide_ref_prefixes, show_all, bundle_uri) builds the exact uploadpack.hideRefs -c pairs (default view only) + bundle URI; httpdcompat/smart::build_service_args and ssh::run_service_inherited both call it.",
-          "hide_prefix_composition": "graft_dp::dataplane::effective_hide_ref_prefixes prepends refs/graft/ to the CP verdict prefixes; rpc smart_options and graftd ssh-serve both call it.",
-          "hook_env": "graft_dp::dataplane::hook_env_assignments(hook_url, hook_token, owner, name, principal) is the ONE GRAFT_HOOK_* builder; DataPlane::dphook_env (Smart HTTP) and graftd ssh-serve (SSH) both use it.",
-          "execution": "ssh::run_service_inherited runs real `git <cfg> <subcmd> <bare-repo>` with stdin/stdout/stderr Stdio::inherit() for zero-copy streaming."
-        },
-        "ssh_serve_cli": {
-          "entry": "graftd ssh-serve [--home|--data-dir] [--cp-url] [--internal-token] [--auth-mode] [--tokens-file] [--actor] [--token] [--command]",
-          "env_fallbacks": ["GRAFT_HOME", "GRAFT_INTERNAL_TOKEN", "GRAFT_AUTH_MODE", "GRAFT_TOKENS_FILE", "GRAFT_SSH_ACTOR", "GRAFT_SSH_TOKEN", "GRAFT_TOKEN", "SSH_ORIGINAL_COMMAND"],
-          "remote_cp_mode": "RemoteControlPlaneClient AuthorizeGit (Read for upload-pack/upload-archive, Write for receive-pack); hooks call {cp-url}/internal/cp/hook with the shared internal token (hook binary now sends both X-Graft-Hook-Token and X-Graft-Internal-Token).",
-          "standalone_mode": "Opens local Store+ControlPlane+DataPlane, authorizes in-process, and for receive-pack serves an ephemeral 127.0.0.1:0 CP hook bridge (BoundServer dropped cleanly after git exits)."
-        },
-        "path_lease_boundary": {
-          "helper": "graft_core::model::path_prefix_overlaps(a,b) + normalize_path_prefix (trim leading ./, leading/trailing /, collapse //)",
-          "rule": "empty/'.' normalized path overlaps all; else overlap iff a==b || a.starts_with(b+'/') || b.starts_with(a+'/')",
-          "applied_to": ["Store::scopes_overlap (lease-vs-lease claim contention)", "Store::check_lease_contention (push-file-vs-lease)"],
-          "proof": "server/internal/api overlaps server/internal/api and server/internal/api/handler.rs; NEVER server/internal/apiclient/foo.go or server/internal/api_v2/bar.rs"
-        },
-        "lease_enforcement_adt": {
-          "type": "graft_core::model::LeaseEnforcement (closed enum)",
-          "variants": ["WarnOnly {}", "EnforceOnPush {}"],
-          "wire": "custom snake_case serde: warn_only / enforce_on_push; empty string \"\" (Go zero value) and missing field default to WarnOnly; unknown token rejected",
-          "repo_config": "RepoConfig.lease_enforcement #[serde(default)]; accepted by POST /api/v1/repos via repo_config_from_value; live /data01/graft/data/cp-state/nwverse/persona.json loads with 0 errors (live_state test)",
-          "enforcement": "pre-receive and proc-receive hard-reject a conflicting active lease held by another principal when repo.lease_enforcement == EnforceOnPush OR strict-lease=true; owner leases are skipped by check_lease_contention and validated by lease=<id> ownership"
-        },
-        "renew_and_auto_release": {
-          "store_renew": "Store::renew_lease(owner,name,id,caller,ttl_seconds): missing/expired -> NotFound(404); holder mismatch -> CpError::Forbidden(403); default ttl 7200 when omitted/<=0; persists atomically; broadcasts lease.renewed",
-          "http_renew": "POST /api/v1/repos/{o}/{r}/leases/{id}/renew (Write role) -> 200 updated Lease; 404 missing/expired; 403 mismatch; send_store_error maps Forbidden to 403",
-          "sse": "acquire broadcasts lease.acquired; release broadcasts lease.released; renew broadcasts lease.renewed via store.publish_locked/SSE hub",
-          "auto_release": "Store::auto_release_for_change releases ONLY active leases whose holder same_holder(change.author) and scope is Issue(value == number or #{number}) or PathPrefix boundary-overlapping change.touched_paths; persists once and broadcasts lease.released per lease",
-          "triggered_from": ["ControlPlane::land_change (Merged)", "train execute landing loop (Merged)", "HTTP POST /changes collection upsert when saved state is Merged/Closed", "GitHub shadow-sync PR close transition (Closed)"]
-        }
-      },
-      "invariants": {
-        "unsafe": 0,
-        "allow_attributes": 0,
-        "tagged_unit_variant": 0,
-        "bool_cartesian_struct": 0,
-        "dead_or_unused": 0,
-        "too_many_lines": 0,
-        "too_many_arguments": 0,
-        "cp_depends_on_dp": false,
-        "cp_spawns_git": false,
-        "new_external_crates": 0,
-        "rm_rf_invocation": "none — cleanup uses Rust std::fs::remove_dir_all; the only literal 'rm -rf' strings are the explicitly mandated malicious SSH_ORIGINAL_COMMAND attack vectors asserted to be rejected (ssh parser unit tests + link2 E2E)",
-        "co_authored_by": false
-      },
-      "checks": [
-        {
-          "name": "scripts/check.sh",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link2 bash scripts/check.sh",
-          "exit_code": 0,
-          "metrics": {
-            "fmt": "cargo fmt --all -- --check clean",
-            "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
-            "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
-            "cp_no_dp": true,
-            "cp_no_git": true,
-            "cargo_test_workspace_passed": 152,
-            "cargo_test_workspace_failed": 0,
-            "doc_tests": "graft_core/graft_cp/graft_dp each 0 passed",
-            "release_build": "cargo build --release --workspace ok"
-          }
-        },
-        {
-          "name": "git_protocol_link2_e2e",
-          "command": "cargo test -p graftd --test git_protocol_link2_e2e",
-          "exit_code": 0,
-          "metrics": {
-            "tests": 2,
-            "passed": 2,
-            "failed": 0,
-            "test_names": [
-              "test_issue10_ssh_git_transport_serve_and_virtual_refs",
-              "test_issue31_lease_boundary_overlap_enforcement_and_auto_release"
-            ]
-          }
-        },
-        {
-          "name": "graft_core_link2_units",
-          "metrics": {
-            "tests_added": [
-              "model::tests::path_prefix_boundary_proof_31",
-              "model::tests::lease_enforcement_wire_and_legacy_empty",
-              "model::tests::repo_config_lease_enforcement_defaults_warn_only",
-              "ssh::tests::parses_all_standard_client_invocations",
-              "ssh::tests::rejects_metacharacters_traversal_and_extra_args",
-              "ssh::tests::boundary_segments_are_validated_by_core_helper"
-            ]
-          }
-        },
-        {
-          "name": "live_persona_compat",
-          "command": "cargo test -p graft-cp --test live_state",
-          "exit_code": 0,
-          "metrics": {"test": "opens_live_go_state_with_zero_errors_and_matching_counts", "result": "ok (read-only copy of /data01/graft/data/cp-state/nwverse/persona.json)" }
-        },
-        {
-          "name": "upstream_httpd_conformance",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link2 bash scripts/run-git-suite.sh --mode httpd",
-          "exit_code": 0,
-          "metrics": {
-            "Files": 30,
-            "Tests": 1718,
-            "Result": "PASS",
-            "wallclock_seconds": 22,
-            "required_cases": {
-              "t5411-proc-receive-hook.sh": "ok",
-              "t5545-push-options.sh": "ok",
-              "t5541-http-push-smart.sh": "ok",
-              "t5551-http-fetch-smart.sh": "ok"
-            }
-          }
-        },
-        {
-          "name": "process_cleanup",
-          "result": "no link2 graftd / ssh-serve / httpd-compat processes left; E2E DaemonGuard kills children; pre-existing production /data01/graft graftd (pid 3118780) untouched and still running"
-        }
-      ],
-      "v2_tests": [
-        "test_issue10_ssh_git_transport_serve_and_virtual_refs",
-        "test_issue31_lease_boundary_overlap_enforcement_and_auto_release"
-      ],
-      "manual_smoke": [
-        "real git ls-remote over GIT_SSH_COMMAND ForceCommand helper: default hides refs/heads/artifacts/secret, /all reveals it",
-        "real git clone + push HEAD:refs/for/main over SSH creates Change #1 via proc-receive callback to /internal/cp/hook",
-        "git archive --remote=ssh://... main yields valid tar",
-        "bad token ls-remote fails; read-only token receive-pack fails 403; rm -rf / and git-upload-pack '../etc' fail closed",
-        "standalone ssh-serve --data-dir without --cp-url serves ls-remote and receive-pack via ephemeral 127.0.0.1:0 hook bridge (Change created)"
-      ]
+    "single_truth_builders": {
+     "service_config_args": "graft_dp::gitexec::service_config_args(subcmd, hide_ref_prefixes, show_all, bundle_uri) builds the exact uploadpack.hideRefs -c pairs (default view only) + bundle URI; httpdcompat/smart::build_service_args and ssh::run_service_inherited both call it.",
+     "hide_prefix_composition": "graft_dp::dataplane::effective_hide_ref_prefixes prepends refs/graft/ to the CP verdict prefixes; rpc smart_options and graftd ssh-serve both call it.",
+     "hook_env": "graft_dp::dataplane::hook_env_assignments(hook_url, hook_token, owner, name, principal) is the ONE GRAFT_HOOK_* builder; DataPlane::dphook_env (Smart HTTP) and graftd ssh-serve (SSH) both use it.",
+     "execution": "ssh::run_service_inherited runs real `git <cfg> <subcmd> <bare-repo>` with stdin/stdout/stderr Stdio::inherit() for zero-copy streaming."
     },
-    {
-      "id": "Link 3",
-      "name": "Native Rust TLS (#54), httpd-compat -DSSL/h2 + dynamic allowRefInWant (#12, Epic #1) & AI Drop-In E2E",
-      "issues": [12, 54, 1],
-      "status": "verified-working-tree-pending-parent-commit",
-      "base_sha": "8ae1e5c87e9e7614277db02c9b1b916bc7681f30",
-      "head_sha": null,
-      "head_sha_note": "Implementation sub-agent leaves clean, verified, uncommitted working-tree edits on main @ 8ae1e5c; no commit/push. head_sha/pr are backfilled by parent review/proof-recording/merge.",
-      "scope": [
-        "Cargo.toml",
-        "Cargo.lock",
-        "crates/graft-core/Cargo.toml",
-        "crates/graft-core/src/lib.rs",
-        "crates/graft-core/src/tls.rs",
-        "crates/graft-dp/src/httpmod.rs",
-        "crates/graft-dp/src/gitexec.rs",
-        "crates/graft-dp/src/rpc.rs",
-        "crates/graft-dp/src/httpdcompat.rs",
-        "crates/graft-dp/src/httpdcompat/state.rs",
-        "crates/graft-dp/src/httpdcompat/server.rs",
-        "crates/graft-dp/src/httpdcompat/h2.rs",
-        "crates/graft-dp/src/httpdcompat/hpack.rs",
-        "crates/graft-dp/src/httpdcompat/huffman_table.rs",
-        "crates/graft-cp/src/http.rs",
-        "crates/graftd/src/main.rs",
-        "crates/graftd/src/home.rs",
-        "crates/graft/src/main.rs",
-        "crates/graftd/tests/tls_and_ai_dropin_e2e.rs",
-        "ref/git-testsuite/graft-httpd",
-        "docs/GIT-CONFORMANCE.tree.md",
-        "docs/chain-ledger.json"
-      ],
-      "contract": {
-        "shared_tls_layer": {
-          "module": "graft_core::tls",
-          "load_server_config": "load_server_config(cert_path, key_path, alpn_protocols) -> Result<Arc<rustls::ServerConfig>, String>; ring provider explicitly; CertificateDer::pem_file_iter + PrivateKeyDer::from_pem_file; works for combined httpd.pem (cert+key) and separate cert/key",
-          "transport_stream": "closed enum TransportStream { Plain(TcpStream), Tls(Box<StreamOwned<ServerConnection,TcpStream>>) } implementing Read/Write + peer_addr/set_read_timeout/set_write_timeout/alpn_protocol/plain_tcp(_mut)",
-          "accept_tls": "completes handshake via ServerConnection::complete_io; immediate-EOF readiness probes return Err and the accept loop drops them silently (no panic)"
-        },
-        "issue12_http2": {
-          "feature_adt": "CompatFeature::Http2 {} added to the closed BTreeSet feature enum; -DHTTP2 parsed and forwarded by spawn_compat_daemon",
-          "alpn": "-DSSL loads $root/httpd.pem with ALPN [h2, http/1.1] when -DHTTP2 else [http/1.1]; plain-HTTP TLS stub removed",
-          "h2_handler": "httpdcompat/h2.rs validates the 24-byte preface, exchanges SETTINGS/ACK, handles SETTINGS/HEADERS(+CONTINUATION)/DATA/WINDOW_UPDATE/PING(ACK)/PRIORITY/RST_STREAM/GOAWAY; per-stream receive WINDOW_UPDATE for large bodies; sends HEADERS(:status + lowercase literal headers) and <=16384-byte DATA frames with END_STREAM and send flow-control windows",
-          "hpack": "httpdcompat/hpack.rs: 61-entry static table, dynamic FIFO table with size updates/eviction, integer coding, literal strings, canonical RFC7541 Huffman decode (generated huffman_table.rs from the standard 256-symbol codes); responses encoded literal-without-indexing plain strings",
-          "single_dispatch": "h2 builds crate::httpmod::Request{proto:\"HTTP/2.0\"} and calls the existing dispatch::dispatch; Buf/ Raw (HTTP/1.1 status+headers+body, hop-by-hop stripped, chunked de-chunked) converted to h2; append_access_log recorded"
-        },
-        "allow_ref_in_want": {
-          "adt": "graft_dp::gitexec::RefInWantPolicy { DisabledForBuggyGit {}, Enabled {} } with as_git_bool() -> \"false\"|\"true\"",
-          "pure_parser": "ref_in_want_policy_for_git_version(&str): 2.52.0 -> DisabledForBuggyGit (upstream shallow wanted-refs ordering bug); >=2.52.1 and >=2.53.0 -> Enabled; >=2.22.0 except exact 2.52.0 -> Enabled; unparseable/<2.22.0 -> DisabledForBuggyGit (fail closed)",
-          "probe": "OnceLock<RefInWantPolicy> probes host `git --version` once; init_bare uses current_ref_in_want_policy().as_git_bool() instead of hardcoded false"
-        },
-        "issue54_native_ingress": {
-          "config": "GraftdFileConfig gains tls_cert/tls_key/trust_proxy; CLI --tls-cert/--tls-key/--trust-proxy[=<bool>]; env GRAFT_TLS_CERT/GRAFT_TLS_KEY/GRAFT_TRUST_PROXY; precedence CLI > env > graftd.json > defaults; relative TLS paths resolved under GRAFT_HOME",
-          "closed_adt": "DaemonConfig.tls: TlsConfig { Plain {}, NativeTls { cert_path, key_path } }; DaemonConfig.proxy_trust: ProxyTrust { Untrusted {}, TrustedReverseProxy {} }",
-          "fail_closed_validation_exit2": [
-            "--tls-cert without --tls-key (or vice versa) -> Err",
-            "is_loopback_listen true only for 127.0.0.0/8, [::1], localhost; false for 0.0.0.0/[::]/:port/LAN/public",
-            "non-loopback + auth_mode != Strict {} -> refuse (requires --auth-mode strict)",
-            "non-loopback + Plain TLS + Untrusted proxy -> refuse (requires --tls-cert/--tls-key or explicit --trust-proxy)"
-          ],
-          "serving": "graft-cp serve_with_tls generalizes FallbackHandler over &mut TransportStream (serve delegates with None); chunked body decode and SSE flush work over Plain/Tls; graft-dp rpc::serve_listener_with_tls supports --role data-plane TLS; all-in-one and control-plane use serve_with_tls",
-          "all_in_one_hook_bridge": "all-in-one + NativeTls binds an internal 127.0.0.1:0 plain HTTP server on the SAME Arc<ControlPlane> + fallback and passes that loopback URL to dp.set_base_url, so `git push https://... HEAD:refs/for/main` hooks (pre-receive/proc-receive/post-receive) call back over plain loopback even with a self-signed external cert; empty internal_token keeps identical auth behavior"
-        },
-        "ai_dropin": {
-          "overlay": "tls_and_ai_dropin_e2e builds git-overlay/git symlink -> compiled graft-git and prepends to PATH (GRAFT_REAL_GIT pinned), exercises init/clone/status/add/commit/diff/log/branch/switch/checkout/worktree add+remove/stash push+pop/merge/rebase/cherry-pick/tag/fetch/pull/ls-remote/rev-parse/show-ref/bundle create+verify/archive --remote/push HEAD:refs/for/main with GRAFT_SERVER+GRAFT_LEASE_ID auto-injected and `git -C sub graft radar`",
-          "graft_cli_inference": "graft binary infers owner/name from `git remote get-url origin` when a repo-scoped command (radar) omits --repo, so the literal `git -C <subdir> graft radar` works inside a cloned repo; pure parser unit tests unchanged"
-        },
-        "harness_cert_shim": "ref/git-testsuite/graft-httpd upgrades the upstream ssl.cnf v1 self-signed httpd.pem to a v3 SAN cert (preserving key) only for the test fixture under -DSSL; production TLS verification stays strict"
-      },
-      "invariants": {
-        "unsafe": 0,
-        "allow_attributes": 0,
-        "tagged_unit_variant": 0,
-        "bool_cartesian_struct": 0,
-        "dead_or_unused": 0,
-        "too_many_lines": 0,
-        "too_many_arguments": 0,
-        "cp_depends_on_dp": false,
-        "cp_spawns_git": false,
-        "new_external_crates": "only the explicitly authorized rustls 0.23 (ring,std,tls12, default-features=false) + rustls-pki-types 1 (std), both already in the offline cache; ZERO internet downloads (cargo build --offline ok)",
-        "rm_rf_used": false,
-        "co_authored_by": false,
-        "offline_build": "cargo build --workspace --offline exits 0"
-      },
-      "checks": [
-        {
-          "name": "offline_workspace_build",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 cargo build --workspace --offline",
-          "exit_code": 0,
-          "metrics": {"result": "Finished dev profile; 100% offline, no crate downloads"}
-        },
-        {
-          "name": "scripts/check.sh",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/check.sh",
-          "exit_code": 0,
-          "metrics": {
-            "fmt": "cargo fmt --all -- --check clean",
-            "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
-            "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
-            "cp_no_dp": true,
-            "cp_no_git": true,
-            "cargo_test_workspace": "all test binaries pass (163 passing assertions summed across `test result: ok` lines in the final check3 run; 0 FAILED); includes 11 new Link3 tests (2 ref-in-want, 4 HPACK, 1 origin inference, 1 forwarded-origin, 3 E2E)",
-            "release_build": "cargo build --release --workspace ok",
-            "hygiene": "no Co-Authored-By/Generated-with trailer guard passed; zero #[allow] in crates/*/src",
-            "log": "/data01/tmp/link3-check3.log (final authoritative run; /data01/tmp/link3-check2.log is the prior green run)"
-          }
-        },
-        {
-          "name": "tls_and_ai_dropin_e2e",
-          "command": "cargo test -p graftd --test tls_and_ai_dropin_e2e",
-          "exit_code": 0,
-          "metrics": {
-            "tests": 3,
-            "passed": 3,
-            "failed": 0,
-            "test_names": [
-              "test_issue12_allow_ref_in_want_gating_and_http2_conformance",
-              "test_issue54_native_tls_and_fail_closed_non_loopback_auth",
-              "test_ai_agent_seamless_dropin_git_workflow"
-            ]
-          }
-        },
-        {
-          "name": "upstream_httpd_conformance",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode httpd",
-          "exit_code": 0,
-          "metrics": {"Files": 30, "Tests": 1718, "Passed": 1718, "Failed": 0, "wallclock_seconds": 22, "Result": "PASS", "report": "/data01/tmp/link3-httpd.log"}
-        },
-        {
-          "name": "t5559_custom_no_hang",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode custom -- t5559-http-fetch-smart-http2.sh",
-          "exit_code": 1,
-          "note": "Exit 1 solely because the host curl-8.16 lacks nghttp2 fails the client-side HTTP/2 trace assertion; the run completes in 9s with ZERO hang (the Link2/S_0 plain-SSL stub hung). Honest counts recorded.",
-          "metrics": {"Files": 1, "Tests": 56, "Passed": 55, "Failed": 1, "failing_subtest": "not ok 5 - clone http repository", "wallclock_seconds": 9, "hang": false, "report": "/data01/tmp/link3-t5559c.log"}
-        },
-        {
-          "name": "upstream_mode_all_j64",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode all --jobs 64",
-          "exit_code": 1,
-          "note": "Same single host-curl t5559 client-capability delta as the S_0 scoreboard; no new failures and no hang.",
-          "metrics": {"Files": 1025, "Tests": 32968, "OK_files": 896, "Failed_subtests": 1, "failed_file": "t5559-http-fetch-smart-http2.sh (Failed 1/56)", "wallclock_seconds": 46, "Result": "FAIL only on t5559.5", "report": "/data01/tmp/link3-all.log"}
-        },
-        {
-          "name": "upstream_mode_reftable_j64",
-          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode reftable --jobs 64",
-          "exit_code": 1,
-          "note": "Same single host-curl t5559 delta; reftable ref backend otherwise green.",
-          "metrics": {"Files": 1025, "Tests": 32881, "OK_files": 893, "Failed_subtests": 1, "failed_file": "t5559-http-fetch-smart-http2.sh (Failed 1/56)", "wallclock_seconds": 46, "Result": "FAIL only on t5559.5", "report": "/data01/tmp/link3-reftable.log"}
-        },
-        {
-          "name": "real_h2_alpn_independent_proof",
-          "command": "/usr/bin/curl -k --http2 -i https://127.0.0.1:<port>/smart/repo.git/info/refs?service=git-upload-pack",
-          "exit_code": 0,
-          "metrics": {"curl": "7.64.0 with nghttp2/1.36.0", "observed": ["ALPN server accepted to use h2", "HTTP/2 200", "# service=git-upload-pack", "advertised commit OID"]}
-        },
-        {
-          "name": "process_cleanup",
-          "result": "no stray link3 graftd / httpd-compat / prove processes after gates; E2E DaemonGuard/CompatGuard and runner trap remove children; pre-existing production /data01/graft graftd (pid 3118780) untouched and still running; /data01/cargo-target-graft-link3 retained for parent fast re-verification"
-        }
-      ],
-      "known_deltas": [
-        "t5559 subtest 5 asserts the git client negotiates HTTP/2; N252 git-remote-https links curl-8.16.0 built without libnghttp2 (trace 'using HTTP/1.x'), so it fails on the host even though the Rust server negotiates real h2 (proven by /usr/bin/curl 7.64+nghttp2 and the Link3 E2E). On an nghttp2-enabled git-remote-https host the same server path yields HTTP/2 end to end.",
-        "Upstream lib-httpd/ssl.cnf emits an X.509 v1 fixture cert that strict rustls/webpki rejects; graft-httpd normalizes only that test fixture to v3/SAN. Production graftd keeps strict certificate parsing."
-      ]
+    "ssh_serve_cli": {
+     "entry": "graftd ssh-serve [--home|--data-dir] [--cp-url] [--internal-token] [--auth-mode] [--tokens-file] [--actor] [--token] [--command]",
+     "env_fallbacks": [
+      "GRAFT_HOME",
+      "GRAFT_INTERNAL_TOKEN",
+      "GRAFT_AUTH_MODE",
+      "GRAFT_TOKENS_FILE",
+      "GRAFT_SSH_ACTOR",
+      "GRAFT_SSH_TOKEN",
+      "GRAFT_TOKEN",
+      "SSH_ORIGINAL_COMMAND"
+     ],
+     "remote_cp_mode": "RemoteControlPlaneClient AuthorizeGit (Read for upload-pack/upload-archive, Write for receive-pack); hooks call {cp-url}/internal/cp/hook with the shared internal token (hook binary now sends both X-Graft-Hook-Token and X-Graft-Internal-Token).",
+     "standalone_mode": "Opens local Store+ControlPlane+DataPlane, authorizes in-process, and for receive-pack serves an ephemeral 127.0.0.1:0 CP hook bridge (BoundServer dropped cleanly after git exits)."
     },
-    {
-      "id": "Link 4",
-      "name": "Repo PATCH (#21), Complete CLI (#39), GitHub CI (#43), Release/Upgrade/Shim (#45, Epic #8)",
-      "issues": [21, 39, 43, 45, 8],
-      "status": "planned",
-      "base_sha": null,
-      "head_sha": null
+    "path_lease_boundary": {
+     "helper": "graft_core::model::path_prefix_overlaps(a,b) + normalize_path_prefix (trim leading ./, leading/trailing /, collapse //)",
+     "rule": "empty/'.' normalized path overlaps all; else overlap iff a==b || a.starts_with(b+'/') || b.starts_with(a+'/')",
+     "applied_to": [
+      "Store::scopes_overlap (lease-vs-lease claim contention)",
+      "Store::check_lease_contention (push-file-vs-lease)"
+     ],
+     "proof": "server/internal/api overlaps server/internal/api and server/internal/api/handler.rs; NEVER server/internal/apiclient/foo.go or server/internal/api_v2/bar.rs"
+    },
+    "lease_enforcement_adt": {
+     "type": "graft_core::model::LeaseEnforcement (closed enum)",
+     "variants": [
+      "WarnOnly {}",
+      "EnforceOnPush {}"
+     ],
+     "wire": "custom snake_case serde: warn_only / enforce_on_push; empty string \"\" (Go zero value) and missing field default to WarnOnly; unknown token rejected",
+     "repo_config": "RepoConfig.lease_enforcement #[serde(default)]; accepted by POST /api/v1/repos via repo_config_from_value; live /data01/graft/data/cp-state/nwverse/persona.json loads with 0 errors (live_state test)",
+     "enforcement": "pre-receive and proc-receive hard-reject a conflicting active lease held by another principal when repo.lease_enforcement == EnforceOnPush OR strict-lease=true; owner leases are skipped by check_lease_contention and validated by lease=<id> ownership"
+    },
+    "renew_and_auto_release": {
+     "store_renew": "Store::renew_lease(owner,name,id,caller,ttl_seconds): missing/expired -> NotFound(404); holder mismatch -> CpError::Forbidden(403); default ttl 7200 when omitted/<=0; persists atomically; broadcasts lease.renewed",
+     "http_renew": "POST /api/v1/repos/{o}/{r}/leases/{id}/renew (Write role) -> 200 updated Lease; 404 missing/expired; 403 mismatch; send_store_error maps Forbidden to 403",
+     "sse": "acquire broadcasts lease.acquired; release broadcasts lease.released; renew broadcasts lease.renewed via store.publish_locked/SSE hub",
+     "auto_release": "Store::auto_release_for_change releases ONLY active leases whose holder same_holder(change.author) and scope is Issue(value == number or #{number}) or PathPrefix boundary-overlapping change.touched_paths; persists once and broadcasts lease.released per lease",
+     "triggered_from": [
+      "ControlPlane::land_change (Merged)",
+      "train execute landing loop (Merged)",
+      "HTTP POST /changes collection upsert when saved state is Merged/Closed",
+      "GitHub shadow-sync PR close transition (Closed)"
+     ]
     }
-  ]
+   },
+   "invariants": {
+    "unsafe": 0,
+    "allow_attributes": 0,
+    "tagged_unit_variant": 0,
+    "bool_cartesian_struct": 0,
+    "dead_or_unused": 0,
+    "too_many_lines": 0,
+    "too_many_arguments": 0,
+    "cp_depends_on_dp": false,
+    "cp_spawns_git": false,
+    "new_external_crates": 0,
+    "rm_rf_invocation": "none — cleanup uses Rust std::fs::remove_dir_all; the only literal 'rm -rf' strings are the explicitly mandated malicious SSH_ORIGINAL_COMMAND attack vectors asserted to be rejected (ssh parser unit tests + link2 E2E)",
+    "co_authored_by": false
+   },
+   "checks": [
+    {
+     "name": "scripts/check.sh",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link2 bash scripts/check.sh",
+     "exit_code": 0,
+     "metrics": {
+      "fmt": "cargo fmt --all -- --check clean",
+      "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
+      "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
+      "cp_no_dp": true,
+      "cp_no_git": true,
+      "cargo_test_workspace_passed": 152,
+      "cargo_test_workspace_failed": 0,
+      "doc_tests": "graft_core/graft_cp/graft_dp each 0 passed",
+      "release_build": "cargo build --release --workspace ok"
+     }
+    },
+    {
+     "name": "git_protocol_link2_e2e",
+     "command": "cargo test -p graftd --test git_protocol_link2_e2e",
+     "exit_code": 0,
+     "metrics": {
+      "tests": 2,
+      "passed": 2,
+      "failed": 0,
+      "test_names": [
+       "test_issue10_ssh_git_transport_serve_and_virtual_refs",
+       "test_issue31_lease_boundary_overlap_enforcement_and_auto_release"
+      ]
+     }
+    },
+    {
+     "name": "graft_core_link2_units",
+     "metrics": {
+      "tests_added": [
+       "model::tests::path_prefix_boundary_proof_31",
+       "model::tests::lease_enforcement_wire_and_legacy_empty",
+       "model::tests::repo_config_lease_enforcement_defaults_warn_only",
+       "ssh::tests::parses_all_standard_client_invocations",
+       "ssh::tests::rejects_metacharacters_traversal_and_extra_args",
+       "ssh::tests::boundary_segments_are_validated_by_core_helper"
+      ]
+     }
+    },
+    {
+     "name": "live_persona_compat",
+     "command": "cargo test -p graft-cp --test live_state",
+     "exit_code": 0,
+     "metrics": {
+      "test": "opens_live_go_state_with_zero_errors_and_matching_counts",
+      "result": "ok (read-only copy of /data01/graft/data/cp-state/nwverse/persona.json)"
+     }
+    },
+    {
+     "name": "upstream_httpd_conformance",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link2 bash scripts/run-git-suite.sh --mode httpd",
+     "exit_code": 0,
+     "metrics": {
+      "Files": 30,
+      "Tests": 1718,
+      "Result": "PASS",
+      "wallclock_seconds": 22,
+      "required_cases": {
+       "t5411-proc-receive-hook.sh": "ok",
+       "t5545-push-options.sh": "ok",
+       "t5541-http-push-smart.sh": "ok",
+       "t5551-http-fetch-smart.sh": "ok"
+      }
+     }
+    },
+    {
+     "name": "process_cleanup",
+     "result": "no link2 graftd / ssh-serve / httpd-compat processes left; E2E DaemonGuard kills children; pre-existing production /data01/graft graftd (pid 3118780) untouched and still running"
+    }
+   ],
+   "v2_tests": [
+    "test_issue10_ssh_git_transport_serve_and_virtual_refs",
+    "test_issue31_lease_boundary_overlap_enforcement_and_auto_release"
+   ],
+   "manual_smoke": [
+    "real git ls-remote over GIT_SSH_COMMAND ForceCommand helper: default hides refs/heads/artifacts/secret, /all reveals it",
+    "real git clone + push HEAD:refs/for/main over SSH creates Change #1 via proc-receive callback to /internal/cp/hook",
+    "git archive --remote=ssh://... main yields valid tar",
+    "bad token ls-remote fails; read-only token receive-pack fails 403; rm -rf / and git-upload-pack '../etc' fail closed",
+    "standalone ssh-serve --data-dir without --cp-url serves ls-remote and receive-pack via ephemeral 127.0.0.1:0 hook bridge (Change created)"
+   ]
+  },
+  {
+   "id": "Link 3",
+   "name": "Native Rust TLS (#54), httpd-compat -DSSL/h2 + dynamic allowRefInWant (#12, Epic #1) & AI Drop-In E2E",
+   "issues": [
+    12,
+    54,
+    1
+   ],
+   "status": "verified-merged",
+   "base_sha": "8ae1e5c87e9e7614277db02c9b1b916bc7681f30",
+   "head_sha": "327576566b97edb13574c89c6554aedc9c6b8690",
+   "head_sha_note": "Parent committed the Link 3 working tree and merged PR #61 as merge commit 327576566b97edb13574c89c6554aedc9c6b8690 ('feat(tls,git-protocol): wire offline rustls TLS/HTTP2 ALPN, native graftd HTTPS, dynamic allowRefInWant & AI drop-in E2E (#12, #54) (#61)'). Link 4 base is this exact SHA.",
+   "scope": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/graft-core/Cargo.toml",
+    "crates/graft-core/src/lib.rs",
+    "crates/graft-core/src/tls.rs",
+    "crates/graft-dp/src/httpmod.rs",
+    "crates/graft-dp/src/gitexec.rs",
+    "crates/graft-dp/src/rpc.rs",
+    "crates/graft-dp/src/httpdcompat.rs",
+    "crates/graft-dp/src/httpdcompat/state.rs",
+    "crates/graft-dp/src/httpdcompat/server.rs",
+    "crates/graft-dp/src/httpdcompat/h2.rs",
+    "crates/graft-dp/src/httpdcompat/hpack.rs",
+    "crates/graft-dp/src/httpdcompat/huffman_table.rs",
+    "crates/graft-cp/src/http.rs",
+    "crates/graftd/src/main.rs",
+    "crates/graftd/src/home.rs",
+    "crates/graft/src/main.rs",
+    "crates/graftd/tests/tls_and_ai_dropin_e2e.rs",
+    "ref/git-testsuite/graft-httpd",
+    "docs/GIT-CONFORMANCE.tree.md",
+    "docs/chain-ledger.json"
+   ],
+   "contract": {
+    "shared_tls_layer": {
+     "module": "graft_core::tls",
+     "load_server_config": "load_server_config(cert_path, key_path, alpn_protocols) -> Result<Arc<rustls::ServerConfig>, String>; ring provider explicitly; CertificateDer::pem_file_iter + PrivateKeyDer::from_pem_file; works for combined httpd.pem (cert+key) and separate cert/key",
+     "transport_stream": "closed enum TransportStream { Plain(TcpStream), Tls(Box<StreamOwned<ServerConnection,TcpStream>>) } implementing Read/Write + peer_addr/set_read_timeout/set_write_timeout/alpn_protocol/plain_tcp(_mut)",
+     "accept_tls": "completes handshake via ServerConnection::complete_io; immediate-EOF readiness probes return Err and the accept loop drops them silently (no panic)"
+    },
+    "issue12_http2": {
+     "feature_adt": "CompatFeature::Http2 {} added to the closed BTreeSet feature enum; -DHTTP2 parsed and forwarded by spawn_compat_daemon",
+     "alpn": "-DSSL loads $root/httpd.pem with ALPN [h2, http/1.1] when -DHTTP2 else [http/1.1]; plain-HTTP TLS stub removed",
+     "h2_handler": "httpdcompat/h2.rs validates the 24-byte preface, exchanges SETTINGS/ACK, handles SETTINGS/HEADERS(+CONTINUATION)/DATA/WINDOW_UPDATE/PING(ACK)/PRIORITY/RST_STREAM/GOAWAY; per-stream receive WINDOW_UPDATE for large bodies; sends HEADERS(:status + lowercase literal headers) and <=16384-byte DATA frames with END_STREAM and send flow-control windows",
+     "hpack": "httpdcompat/hpack.rs: 61-entry static table, dynamic FIFO table with size updates/eviction, integer coding, literal strings, canonical RFC7541 Huffman decode (generated huffman_table.rs from the standard 256-symbol codes); responses encoded literal-without-indexing plain strings",
+     "single_dispatch": "h2 builds crate::httpmod::Request{proto:\"HTTP/2.0\"} and calls the existing dispatch::dispatch; Buf/ Raw (HTTP/1.1 status+headers+body, hop-by-hop stripped, chunked de-chunked) converted to h2; append_access_log recorded"
+    },
+    "allow_ref_in_want": {
+     "adt": "graft_dp::gitexec::RefInWantPolicy { DisabledForBuggyGit {}, Enabled {} } with as_git_bool() -> \"false\"|\"true\"",
+     "pure_parser": "ref_in_want_policy_for_git_version(&str): 2.52.0 -> DisabledForBuggyGit (upstream shallow wanted-refs ordering bug); >=2.52.1 and >=2.53.0 -> Enabled; >=2.22.0 except exact 2.52.0 -> Enabled; unparseable/<2.22.0 -> DisabledForBuggyGit (fail closed)",
+     "probe": "OnceLock<RefInWantPolicy> probes host `git --version` once; init_bare uses current_ref_in_want_policy().as_git_bool() instead of hardcoded false"
+    },
+    "issue54_native_ingress": {
+     "config": "GraftdFileConfig gains tls_cert/tls_key/trust_proxy; CLI --tls-cert/--tls-key/--trust-proxy[=<bool>]; env GRAFT_TLS_CERT/GRAFT_TLS_KEY/GRAFT_TRUST_PROXY; precedence CLI > env > graftd.json > defaults; relative TLS paths resolved under GRAFT_HOME",
+     "closed_adt": "DaemonConfig.tls: TlsConfig { Plain {}, NativeTls { cert_path, key_path } }; DaemonConfig.proxy_trust: ProxyTrust { Untrusted {}, TrustedReverseProxy {} }",
+     "fail_closed_validation_exit2": [
+      "--tls-cert without --tls-key (or vice versa) -> Err",
+      "is_loopback_listen true only for 127.0.0.0/8, [::1], localhost; false for 0.0.0.0/[::]/:port/LAN/public",
+      "non-loopback + auth_mode != Strict {} -> refuse (requires --auth-mode strict)",
+      "non-loopback + Plain TLS + Untrusted proxy -> refuse (requires --tls-cert/--tls-key or explicit --trust-proxy)"
+     ],
+     "serving": "graft-cp serve_with_tls generalizes FallbackHandler over &mut TransportStream (serve delegates with None); chunked body decode and SSE flush work over Plain/Tls; graft-dp rpc::serve_listener_with_tls supports --role data-plane TLS; all-in-one and control-plane use serve_with_tls",
+     "all_in_one_hook_bridge": "all-in-one + NativeTls binds an internal 127.0.0.1:0 plain HTTP server on the SAME Arc<ControlPlane> + fallback and passes that loopback URL to dp.set_base_url, so `git push https://... HEAD:refs/for/main` hooks (pre-receive/proc-receive/post-receive) call back over plain loopback even with a self-signed external cert; empty internal_token keeps identical auth behavior"
+    },
+    "ai_dropin": {
+     "overlay": "tls_and_ai_dropin_e2e builds git-overlay/git symlink -> compiled graft-git and prepends to PATH (GRAFT_REAL_GIT pinned), exercises init/clone/status/add/commit/diff/log/branch/switch/checkout/worktree add+remove/stash push+pop/merge/rebase/cherry-pick/tag/fetch/pull/ls-remote/rev-parse/show-ref/bundle create+verify/archive --remote/push HEAD:refs/for/main with GRAFT_SERVER+GRAFT_LEASE_ID auto-injected and `git -C sub graft radar`",
+     "graft_cli_inference": "graft binary infers owner/name from `git remote get-url origin` when a repo-scoped command (radar) omits --repo, so the literal `git -C <subdir> graft radar` works inside a cloned repo; pure parser unit tests unchanged"
+    },
+    "harness_cert_shim": "ref/git-testsuite/graft-httpd upgrades the upstream ssl.cnf v1 self-signed httpd.pem to a v3 SAN cert (preserving key) only for the test fixture under -DSSL; production TLS verification stays strict"
+   },
+   "invariants": {
+    "unsafe": 0,
+    "allow_attributes": 0,
+    "tagged_unit_variant": 0,
+    "bool_cartesian_struct": 0,
+    "dead_or_unused": 0,
+    "too_many_lines": 0,
+    "too_many_arguments": 0,
+    "cp_depends_on_dp": false,
+    "cp_spawns_git": false,
+    "new_external_crates": "only the explicitly authorized rustls 0.23 (ring,std,tls12, default-features=false) + rustls-pki-types 1 (std), both already in the offline cache; ZERO internet downloads (cargo build --offline ok)",
+    "rm_rf_used": false,
+    "co_authored_by": false,
+    "offline_build": "cargo build --workspace --offline exits 0"
+   },
+   "checks": [
+    {
+     "name": "offline_workspace_build",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 cargo build --workspace --offline",
+     "exit_code": 0,
+     "metrics": {
+      "result": "Finished dev profile; 100% offline, no crate downloads"
+     }
+    },
+    {
+     "name": "scripts/check.sh",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/check.sh",
+     "exit_code": 0,
+     "metrics": {
+      "fmt": "cargo fmt --all -- --check clean",
+      "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
+      "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
+      "cp_no_dp": true,
+      "cp_no_git": true,
+      "cargo_test_workspace": "all test binaries pass (163 passing assertions summed across `test result: ok` lines in the final check3 run; 0 FAILED); includes 11 new Link3 tests (2 ref-in-want, 4 HPACK, 1 origin inference, 1 forwarded-origin, 3 E2E)",
+      "release_build": "cargo build --release --workspace ok",
+      "hygiene": "no Co-Authored-By/Generated-with trailer guard passed; zero #[allow] in crates/*/src",
+      "log": "/data01/tmp/link3-check3.log (final authoritative run; /data01/tmp/link3-check2.log is the prior green run)"
+     }
+    },
+    {
+     "name": "tls_and_ai_dropin_e2e",
+     "command": "cargo test -p graftd --test tls_and_ai_dropin_e2e",
+     "exit_code": 0,
+     "metrics": {
+      "tests": 3,
+      "passed": 3,
+      "failed": 0,
+      "test_names": [
+       "test_issue12_allow_ref_in_want_gating_and_http2_conformance",
+       "test_issue54_native_tls_and_fail_closed_non_loopback_auth",
+       "test_ai_agent_seamless_dropin_git_workflow"
+      ]
+     }
+    },
+    {
+     "name": "upstream_httpd_conformance",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode httpd",
+     "exit_code": 0,
+     "metrics": {
+      "Files": 30,
+      "Tests": 1718,
+      "Passed": 1718,
+      "Failed": 0,
+      "wallclock_seconds": 22,
+      "Result": "PASS",
+      "report": "/data01/tmp/link3-httpd.log"
+     }
+    },
+    {
+     "name": "t5559_custom_no_hang",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode custom -- t5559-http-fetch-smart-http2.sh",
+     "exit_code": 1,
+     "note": "Exit 1 solely because the host curl-8.16 lacks nghttp2 fails the client-side HTTP/2 trace assertion; the run completes in 9s with ZERO hang (the Link2/S_0 plain-SSL stub hung). Honest counts recorded.",
+     "metrics": {
+      "Files": 1,
+      "Tests": 56,
+      "Passed": 55,
+      "Failed": 1,
+      "failing_subtest": "not ok 5 - clone http repository",
+      "wallclock_seconds": 9,
+      "hang": false,
+      "report": "/data01/tmp/link3-t5559c.log"
+     }
+    },
+    {
+     "name": "upstream_mode_all_j64",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode all --jobs 64",
+     "exit_code": 1,
+     "note": "Same single host-curl t5559 client-capability delta as the S_0 scoreboard; no new failures and no hang.",
+     "metrics": {
+      "Files": 1025,
+      "Tests": 32968,
+      "OK_files": 896,
+      "Failed_subtests": 1,
+      "failed_file": "t5559-http-fetch-smart-http2.sh (Failed 1/56)",
+      "wallclock_seconds": 46,
+      "Result": "FAIL only on t5559.5",
+      "report": "/data01/tmp/link3-all.log"
+     }
+    },
+    {
+     "name": "upstream_mode_reftable_j64",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link3 bash scripts/run-git-suite.sh --mode reftable --jobs 64",
+     "exit_code": 1,
+     "note": "Same single host-curl t5559 delta; reftable ref backend otherwise green.",
+     "metrics": {
+      "Files": 1025,
+      "Tests": 32881,
+      "OK_files": 893,
+      "Failed_subtests": 1,
+      "failed_file": "t5559-http-fetch-smart-http2.sh (Failed 1/56)",
+      "wallclock_seconds": 46,
+      "Result": "FAIL only on t5559.5",
+      "report": "/data01/tmp/link3-reftable.log"
+     }
+    },
+    {
+     "name": "real_h2_alpn_independent_proof",
+     "command": "/usr/bin/curl -k --http2 -i https://127.0.0.1:<port>/smart/repo.git/info/refs?service=git-upload-pack",
+     "exit_code": 0,
+     "metrics": {
+      "curl": "7.64.0 with nghttp2/1.36.0",
+      "observed": [
+       "ALPN server accepted to use h2",
+       "HTTP/2 200",
+       "# service=git-upload-pack",
+       "advertised commit OID"
+      ]
+     }
+    },
+    {
+     "name": "process_cleanup",
+     "result": "no stray link3 graftd / httpd-compat / prove processes after gates; E2E DaemonGuard/CompatGuard and runner trap remove children; pre-existing production /data01/graft graftd (pid 3118780) untouched and still running; /data01/cargo-target-graft-link3 retained for parent fast re-verification"
+    }
+   ],
+   "known_deltas": [
+    "t5559 subtest 5 asserts the git client negotiates HTTP/2; N252 git-remote-https links curl-8.16.0 built without libnghttp2 (trace 'using HTTP/1.x'), so it fails on the host even though the Rust server negotiates real h2 (proven by /usr/bin/curl 7.64+nghttp2 and the Link3 E2E). On an nghttp2-enabled git-remote-https host the same server path yields HTTP/2 end to end.",
+    "Upstream lib-httpd/ssl.cnf emits an X.509 v1 fixture cert that strict rustls/webpki rejects; graft-httpd normalizes only that test fixture to v3/SAN. Production graftd keeps strict certificate parsing."
+   ],
+   "pr": 61
+  },
+  {
+   "id": "Link 4a",
+   "name": "Repo PATCH (#21), Complete CLI (#39), Version/Release/Atomic Upgrade/Shim (#45)",
+   "issues": [
+    21,
+    39,
+    45
+   ],
+   "status": "verified-pending-merge",
+   "base_sha": "327576566b97edb13574c89c6554aedc9c6b8690",
+   "head_sha": null,
+   "head_sha_note": "Link 4 split cleanly into 4a (#21/#39/#45 merged immediately) and 4b (#43/#8 .github/workflows/*.yml blocked solely on host OAuth token lacking GitHub workflow scope).",
+   "scope": [
+    "crates/graft-core/build.rs",
+    "crates/graft-core/src/lib.rs",
+    "crates/graft-core/src/model.rs",
+    "crates/graft-cp/src/store.rs",
+    "crates/graft-cp/src/controlplane.rs",
+    "crates/graft-cp/src/http.rs",
+    "crates/graft-dp/src/gitexec.rs",
+    "crates/graft-git/src/main.rs",
+    "crates/graftd/src/main.rs",
+    "crates/graft/src/args.rs",
+    "crates/graft/src/commands.rs",
+    "crates/graft/src/httpclient.rs",
+    "crates/graft/src/main.rs",
+    "crates/graft/src/render.rs",
+    "crates/graftd/tests/ops_ci_link4_e2e.rs",
+    "scripts/release.sh",
+    "scripts/upgrade-systemd.sh",
+    "scripts/install-git-shim.sh",
+    "docs/chain-ledger.json"
+   ],
+   "contract": {
+    "issue21_patch_and_modes": {
+     "RepoPatch": "graft_core::model::RepoPatch with all-Option fields owner/name/default_branch/mode/upstream_url/bundle_uri/hide_ref_prefixes/hotspot_paths/reject_ai_trailer/lease_enforcement/data_plane_node_id; derives Debug/Clone/Default/Serialize/Deserialize; at most one bool field.",
+     "validator": "validate_repo_mode_transition(old,new,effective_upstream)->Result<(),String>: ShadowReadOnly/ShadowWriteThrough require non-empty trimmed upstream (transition OR stay); Primary always valid.",
+     "store_update_repo": "Store::update_repo builds a cloned candidate, rejects owner/name mismatch as CpError::Invalid(400), validates non-empty default_branch + mode transition, normalize(), then atomically persists via temp-file+rename and publishes repo.updated; validation failure never mutates live state.",
+     "controlplane": "ControlPlane::update_repo gates a non-empty data_plane_node_id through NodeRegistry::check_creatable (same gate as create_repo), persists, then dp.ensure_repo so default_branch/bundle_uri reconcile the bare ODB; init_bare now also `git symbolic-ref HEAD refs/heads/<branch>` on every ensure.",
+     "http": "PATCH /api/v1/repos/{owner}/{repo} wired in dispatch_repo repo-root arm; RBAC requires Write (PATCH already in required_api_role write set, same as POST); 200 + RepoConfig JSON, 400 invalid patch/transition, 404 unknown repo."
+    },
+    "issue39_cli": {
+     "format_env": "GlobalOpts.json resolved from --json OR --format=json; --format table|json (unknown -> parse error exit 2); GRAFT_REPO env fallback with precedence --repo > positional owner/name > GRAFT_REPO > git origin inference (main.rs broadened to all repo-scoped families; suppressed by explicit --repo or GRAFT_REPO).",
+     "version": "--version/-V/version print graft <BUILD_VERSION> (<BUILD_GIT_SHA>).",
+     "commands": "repo update; lease renew <id> [--ttl]; lease release <id>; check record (--head/--check/--status pass|fail|pending + --policy-hash/--summary) and check list [--head]; artifact put (--file|--data + --name/--content-type, raw Content-Type) / list / get <digest> [--out] (raw bytes to stdout or file); events watch [--since] [--limit] [--timeout] streaming SSE with compact lines or JSON lines.",
+     "httpclient": "stdlib-only client gains request_bytes(method,path,body,content_type) and open_sse() returning a line reader with short read timeout; SSE parsed id/event/data, blank-line dispatch, deadline + limit stop.",
+     "render": "Compact tables for check list (CHECK/STATUS/HEAD/POLICY/SUMMARY), artifact list (DIGEST/NAME/SIZE/TYPE), plus record/put/release/renew/update renderers and event_line(); every new command has parser + renderer unit tests.",
+     "doctor": "doctor adds a `graft` client check (BUILD_VERSION/SHA) and graftd detail/top-level client_version/client_commit/server_version/server_commit from /healthz version+commit.",
+     "verdict_adt": "AttestationVerdictKind gains Pending {} wire token `pending` (serde rename) with from_wire; slot_passes treats Pending like InfraError (non-pass). This makes the CLI pending status honest end-to-end."
+    },
+    "issue43_ci": {
+     "ci_yml": "on push main + pull_request; ubuntu-latest; env CARGO_TARGET_DIR=${{github.workspace}}/target, GRAFT_GIT_SRC_DIR=${{runner.temp}}/git-2.52, GRAFT_SUITE_WORK_DIR=${{runner.temp}}/graft-suite; checkout@v4 fetch-depth 0; rust stable rustfmt+clippy; cache cargo registry/target and git helpers keyed on ref/git-testsuite/UPSTREAM.lock; V0 ./scripts/check.sh; V1 ./scripts/run-git-suite.sh --mode httpd; V2 python3 -m json.tool docs/chain-ledger.json and PR gate asserting crates/graftd/tests has test_issue*/v2_* proof tests and that check-v0.log ran ops_ci_link4_e2e. Actionlint-clean scoping: CARGO_TARGET_DIR=${{github.workspace}}/target is workflow-level; the runner.temp GRAFT_GIT_SRC_DIR/GRAFT_SUITE_WORK_DIR are set on the conformance run-step env (GitHub forbids the runner context at workflow/job env); both workflows pass `actionlint` zero findings.",
+     "nightly": "git-conformance-nightly.yml cron '0 3 * * *' + workflow_dispatch; two explicit jobs running ./scripts/run-git-suite.sh --mode all --jobs 4 and --mode reftable --jobs 4 with cached git@v2.52.0 helpers and uploaded reports.",
+     "hermetic": "No /data01 paths, private hostnames/IPs, or secrets in either workflow; E2E test_issue43 statically enforces this."
+    },
+    "issue45_version_release_upgrade_shim": {
+     "build_rs": "crates/graft-core/build.rs emits GRAFT_BUILD_VERSION (env or CARGO_PKG_VERSION) and GRAFT_BUILD_SHA (env GRAFT_BUILD_SHA or `git rev-parse --short=12 HEAD` or unknown); rerun-if-env-changed for both and rerun-if-changed=../../.git/HEAD; no new crates.",
+     "exports": "graft_core::{BUILD_VERSION, BUILD_GIT_SHA, version_banner(bin)}; graftd/graft --version/-V/version use it; graft-git --graft-version includes version+sha while `git --version` stays a pure passthrough to the real git; /healthz JSON adds version+commit.",
+     "release_sh": "scripts/release.sh --out <dir> (default dist) --version <ver> (default workspace 0.1.0) --target-dir <dir> (honors CARGO_TARGET_DIR) --online; builds cargo build --release --workspace --offline (online only with --online); stages graftd/graft/graft-git into <out>/graft-<ver>-linux-amd64/; deterministic tarball (tar --sort=name --mtime=UTC2020-01-01 --owner/--group 0 --numeric-owner | gzip -n -9); SHA256SUMS covers the three binaries AND the tarball; self-verifies sha256sum -c; zero recursive forced-delete.",
+     "upgrade_systemd_sh": "scripts/upgrade-systemd.sh --home (default /data01/graft) --bin-dir (required) --service (graftd.service) --health-url (default 127.0.0.1:8420/healthz) --timeout 5 --systemctl (default 'systemctl --user'; sandbox wrapper override) --dry-run. Validates all 3 versions; copies to releases/<ts>-<sha12>-<pid>; snapshots current bin entries (regular file OR symlink, dereferenced with cp -Lp; absent marker) into releases/backup-<id>/; atomically swaps each link via `ln -sfn target .name.new && mv -Tf .name.new name`; restart; polls every 100ms; on failure atomically restores backup links, restarts, logs ROLLBACK target, exits 1.",
+     "install_git_shim_sh": "scripts/install-git-shim.sh --bin-dir (default ~/.local/bin) --graft-bin-dir (default /data01/graft/bin) --real-git (auto-detect excluding graft-git itself) --check; atomic symlinks git->graft-git, graft, graftd; verifies GRAFT_REAL_GIT=<real> <bin>/git --version equals <real> --version verbatim and `git --graft-version` prints the graft banner; --check is verify-only.",
+     "e2e_sandbox": "test_issue45 runs release.sh, sha256sum -c, then upgrade-systemd against an isolated temp --home and a generated --systemctl wrapper that manages a real dev-open graftd on an ephemeral port: (a) legacy regular files -> symlinks + healthz 200 + exit 0; (b) broken graftd stub (--version ok, daemon exit 1) -> probe failure -> automatic rollback to backup symlinks + healthy restart + non-zero exit; then install-git-shim and verbatim git --version + --graft-version + --check."
+    },
+    "epic8": "Parent Epic #8 (complete the verifiable chain / ops & release hardening) is closed by Link 4 scope; parent performs the actual issue/PR closure."
+   },
+   "invariants": {
+    "unsafe": 0,
+    "allow_attributes_production": 0,
+    "tagged_unit_variant": 0,
+    "bool_cartesian_struct": 0,
+    "dead_or_unused": 0,
+    "too_many_lines": 0,
+    "too_many_arguments": 0,
+    "check_adt_output": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
+    "cp_depends_on_dp": false,
+    "cp_spawns_git": false,
+    "new_external_crates": "none: build.rs uses std::process only; CLI stays std + graft-core + serde/serde_json; cargo build --workspace --offline succeeds with zero downloads.",
+    "rm_rf_literal": false,
+    "co_authored_by_added": false,
+    "plaintext_secrets": false,
+    "offline_build": "cargo build --workspace --offline exits 0",
+    "production_graftd_touched": false
+   },
+   "checks": [
+    {
+     "name": "offline_workspace_build",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link4 cargo build --workspace --offline",
+     "exit_code": 0,
+     "metrics": {
+      "result": "Finished dev profile; 100% offline."
+     }
+    },
+    {
+     "name": "scripts/check.sh",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link4 bash scripts/check.sh",
+     "exit_code": 0,
+     "metrics": {
+      "fmt": "cargo fmt --all -- --check clean (ran cargo fmt --all first)",
+      "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
+      "check_adt": "0/0/0/0/0/0",
+      "cp_no_dp": true,
+      "cp_no_git": true,
+      "cargo_test_workspace": "ALL CHECKS PASSED; 180 passing test assertions across workspace test-result groups, 0 failed (includes graft crate 59 unit tests and the 4 new ops_ci_link4_e2e tests).",
+      "release_build": "cargo build --release --workspace ok",
+      "hygiene": "Co-Authored-By/Generated-with trailer guard passed.",
+      "log": "/data01/tmp-link4-check.log"
+     }
+    },
+    {
+     "name": "ops_ci_link4_e2e",
+     "command": "cargo test -p graftd --test ops_ci_link4_e2e",
+     "exit_code": 0,
+     "metrics": {
+      "tests": 3,
+      "passed": 3,
+      "failed": 0,
+      "test_names": [
+       "test_issue21_repo_config_update_and_mode_transition",
+       "test_issue39_complete_graft_cli_subcommands_and_output",
+       "test_issue45_reproducible_release_and_atomic_systemd_upgrade"
+      ]
+     }
+    },
+    {
+     "name": "upstream_httpd_conformance",
+     "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link4 bash scripts/run-git-suite.sh --mode httpd",
+     "exit_code": 0,
+     "metrics": {
+      "Files": 30,
+      "Tests": 1718,
+      "Passed": 1718,
+      "Failed": 0,
+      "wallclock_seconds": 22,
+      "Result": "PASS",
+      "report": "/data01/tmp-link4-httpd.log"
+     }
+    },
+    {
+     "name": "process_and_production_cleanup",
+     "result": "no stray graft-link4 graftd/wrapper processes after gates (E2E DaemonGuard/PidGuard and wrapper stop kill exact PIDs); pre-existing production /data01/graft graftd pid 3118780 (--home /data01/graft) untouched and still running; no repo dist/ left behind; /data01/cargo-target-graft-link4 retained for parent fast re-verification and the live N252 atomic upgrade."
+    }
+   ],
+   "known_deltas": [
+    "The mandatory Link 4a conformance gate is --mode httpd (30/30, 1718/1718). Link 4b (#43 GitHub Actions CI + Epic #8) is verified locally (actionlint 0 findings + test_issue43 PASS) and staged on local branch chain/link4b-github-actions-ci-43 pending push with a workflow-scoped GitHub token."
+   ]
+  },
+  {
+   "id": "Link 4b",
+   "name": "GitHub Actions CI V0∧V1∧V2 + Nightly Conformance (#43, Epic #8)",
+   "issues": [
+    43,
+    8
+   ],
+   "status": "verified-locally-blocked-on-github-workflow-scope",
+   "branch": "chain/link4b-github-actions-ci-43",
+   "scope": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/git-conformance-nightly.yml",
+    "crates/graftd/tests/ops_ci_link4_e2e.rs",
+    "docs/chain-ledger.json"
+   ]
+  }
+ ]
 }

@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 
 use graft_core::model::{
     ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
-    LeaseScopeKind, Principal, ProtectedApproval, RepoConfig, ShadowReport, ShadowSnapshot,
-    ShadowStatus, path_prefix_overlaps,
+    LeaseScopeKind, Principal, ProtectedApproval, RepoConfig, RepoPatch, ShadowReport,
+    ShadowSnapshot, ShadowStatus, path_prefix_overlaps, validate_repo_mode_transition,
 };
 
 use crate::compat::normalize_go_json;
@@ -192,6 +192,64 @@ impl Store {
         let mut out: Vec<RepoConfig> = inner.repos.values().map(|st| st.config.clone()).collect();
         out.sort_by_key(|a| a.full_name());
         out
+    }
+
+    /// Apply a partial [`RepoPatch`] atomically (#21).
+    ///
+    /// All validation runs on a cloned candidate *before* the live state is
+    /// touched, so an invalid patch (immutable identity mismatch, blank branch,
+    /// or an illegal mode transition) leaves the stored config byte-for-byte
+    /// unchanged. The validated candidate is persisted via the atomic
+    /// temp-file + rename path and a `repo.updated` event is published.
+    pub fn update_repo(&self, owner: &str, name: &str, patch: &RepoPatch) -> CpResult<RepoConfig> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+
+        // Immutable identity: a supplied owner/name must match the URL.
+        if let Some(new_owner) = &patch.owner
+            && new_owner != owner
+        {
+            return Err(CpError::Invalid(format!(
+                "owner is immutable: URL owner {owner:?} but patch supplies {new_owner:?}"
+            )));
+        }
+        if let Some(new_name) = &patch.name
+            && new_name != name
+        {
+            return Err(CpError::Invalid(format!(
+                "name is immutable: URL name {name:?} but patch supplies {new_name:?}"
+            )));
+        }
+
+        let old = st.config.clone();
+        let mut candidate = old.clone();
+        apply_repo_patch(&mut candidate, patch)?;
+
+        if candidate.default_branch.trim().is_empty() {
+            return Err(CpError::Invalid(
+                "default_branch must be non-empty".to_owned(),
+            ));
+        }
+        validate_repo_mode_transition(old.mode, candidate.mode, &candidate.upstream_url)
+            .map_err(CpError::Invalid)?;
+        candidate
+            .normalize()
+            .map_err(|e| CpError::Invalid(e.to_string()))?;
+
+        // Validation succeeded: commit the candidate, persist, and announce.
+        st.config = candidate.clone();
+        self.persist(st)?;
+        self.publish_locked(
+            &mut inner,
+            &key,
+            "repo.updated",
+            serde_json::to_value(&candidate)?,
+        );
+        Ok(candidate)
     }
 
     // -- protected-path approvals (#29) ------------------------------------
@@ -1049,6 +1107,19 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// Highest buffered event sequence for a repo (0 when it has none). Used
+    /// by the SSE live-tail mode when `since` is omitted.
+    #[must_use]
+    pub fn latest_event_seq(&self, owner: &str, name: &str) -> i64 {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        inner
+            .events
+            .get(&key)
+            .and_then(|hist| hist.last().map(|e| e.seq))
+            .unwrap_or(0)
+    }
+
     /// Subscribe to live events for a repository.
     ///
     /// Returns a bounded receiver and a subscription id passed to
@@ -1107,6 +1178,39 @@ impl Store {
 }
 
 // -- free helpers ---------------------------------------------------------
+
+/// Copy every `Some` field of `patch` onto `candidate`. Identity fields are
+/// intentionally not applied here (the caller validates them against the URL).
+fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<()> {
+    if let Some(branch) = &patch.default_branch {
+        candidate.default_branch = branch.trim().to_owned();
+    }
+    if let Some(mode) = patch.mode {
+        candidate.mode = mode;
+    }
+    if let Some(upstream) = &patch.upstream_url {
+        candidate.upstream_url = upstream.trim().to_owned();
+    }
+    if let Some(bundle) = &patch.bundle_uri {
+        candidate.bundle_uri = bundle.trim().to_owned();
+    }
+    if let Some(prefixes) = &patch.hide_ref_prefixes {
+        candidate.hide_ref_prefixes = prefixes.clone();
+    }
+    if let Some(paths) = &patch.hotspot_paths {
+        candidate.hotspot_paths = paths.clone();
+    }
+    if let Some(reject) = patch.reject_ai_trailer {
+        candidate.reject_ai_trailer = reject;
+    }
+    if let Some(enforcement) = patch.lease_enforcement {
+        candidate.lease_enforcement = enforcement;
+    }
+    if let Some(node) = &patch.data_plane_node_id {
+        candidate.data_plane_node_id = node.trim().to_owned();
+    }
+    Ok(())
+}
 
 fn repo_key(owner: &str, name: &str) -> String {
     format!("{owner}/{name}")

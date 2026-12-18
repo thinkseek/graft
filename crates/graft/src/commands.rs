@@ -8,19 +8,49 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    Command, DoctorArgs, GlobalOpts, LeaseClaimArgs, MaintainArgs, RepoCreateArgs, ShadowSyncArgs,
+    ArtifactGetArgs, ArtifactPutArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
+    EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseReleaseArgs, LeaseRenewArgs, MaintainArgs,
+    RepoCreateArgs, RepoUpdateArgs, ShadowSyncArgs,
 };
 use crate::httpclient::{HttpClient, HttpError};
 use crate::render;
 
+/// Shared `graft` version banner (single source of truth in `graft-core`).
+pub fn banner() -> String {
+    graft_core::version_banner("graft")
+}
+
 /// The outcome of running a command: rendered stdout plus a health flag that
-/// controls the process exit code (used by `doctor`).
+/// controls the process exit code (used by `doctor`). `raw` carries binary
+/// bytes (artifact get) that must bypass UTF-8 rendering and be written verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     /// Text to print to stdout.
     pub text: String,
     /// Whether the command succeeded (doctor reports `false` when a check fails).
     pub ok: bool,
+    /// Optional raw binary payload written verbatim to stdout.
+    pub raw: Option<Vec<u8>>,
+}
+
+impl Outcome {
+    /// A successful text outcome.
+    pub fn text(text: String) -> Self {
+        Self {
+            text,
+            ok: true,
+            raw: None,
+        }
+    }
+
+    /// A successful raw-bytes outcome (artifact download).
+    pub fn bytes(raw: Vec<u8>) -> Self {
+        Self {
+            text: String::new(),
+            ok: true,
+            raw: Some(raw),
+        }
+    }
 }
 
 /// Errors that map to a CLI exit code of 1.
@@ -69,16 +99,21 @@ impl Api {
 
     /// Execute a parsed command and produce its stdout outcome.
     pub fn execute(&self, command: &Command) -> Result<Outcome, CliError> {
-        let global = command
-            .global()
-            .expect("non-Help commands carry global options");
+        let global = match command.global() {
+            Some(g) => g,
+            // Version/Help are normally handled by main before construction.
+            None => match command {
+                Command::Version => return Ok(Outcome::text(banner())),
+                Command::Help => return Ok(Outcome::text(crate::args::usage().to_owned())),
+                _ => unreachable!("non-help commands carry global options"),
+            },
+        };
         match command {
-            Command::Help => Ok(Outcome {
-                text: crate::args::usage().to_owned(),
-                ok: true,
-            }),
+            Command::Version => Ok(Outcome::text(banner())),
+            Command::Help => Ok(Outcome::text(crate::args::usage().to_owned())),
             Command::RepoCreate(args) => self.repo_create(args, global),
             Command::RepoList(_) => self.simple_get(global, "/api/v1/repos", command),
+            Command::RepoUpdate(args) => self.repo_update(args, global, command),
             Command::Changes(args) => self.changes(args, global, command),
             Command::Change(args) => {
                 let path = format!(
@@ -101,16 +136,24 @@ impl Api {
                     args.repo.owner, args.repo.name, args.number
                 );
                 let body = self.send("POST", &path, None)?;
-                Ok(Outcome {
-                    text: render::render(command, &body, global.json),
-                    ok: true,
-                })
+                Ok(Outcome::text(render::render(command, &body, global.json)))
             }
             Command::LeaseClaim(args) => self.lease_claim(args, global, command),
             Command::LeaseList(args) => {
                 let path = repo_suffix(&args.repo, "/leases");
                 self.simple_get(global, &path, command)
             }
+            Command::LeaseRelease(args) => self.lease_release(args, global, command),
+            Command::LeaseRenew(args) => self.lease_renew(args, global, command),
+            Command::CheckRecord(args) => self.check_record(args, global, command),
+            Command::CheckList(args) => self.check_list(args, global, command),
+            Command::ArtifactPut(args) => self.artifact_put(args, global, command),
+            Command::ArtifactList(args) => {
+                let path = repo_suffix(&args.repo, "/artifacts");
+                self.simple_get(global, &path, command)
+            }
+            Command::ArtifactGet(args) => self.artifact_get(args, global, command),
+            Command::EventsWatch(args) => self.events_watch(args, global),
             Command::ShadowSync(args) => self.shadow_sync(args, global, command),
             Command::ShadowStatus(args) => {
                 let path = repo_suffix(&args.repo, "/shadow/status");
@@ -132,10 +175,7 @@ impl Api {
         command: &Command,
     ) -> Result<Outcome, CliError> {
         let body = self.send("GET", path, None)?;
-        Ok(Outcome {
-            text: render::render(command, &body, global.json),
-            ok: true,
-        })
+        Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 
     fn send(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
@@ -160,10 +200,11 @@ impl Api {
         };
         let bytes = serde_json::to_vec(&payload).expect("repo body serializes");
         let body = self.send("POST", "/api/v1/repos", Some(&bytes))?;
-        Ok(Outcome {
-            text: render::render(&Command::RepoCreate(args.clone()), &body, global.json),
-            ok: true,
-        })
+        Ok(Outcome::text(render::render(
+            &Command::RepoCreate(args.clone()),
+            &body,
+            global.json,
+        )))
     }
 
     fn changes(
@@ -205,10 +246,7 @@ impl Api {
         let bytes = serde_json::to_vec(&payload).expect("lease body serializes");
         let path = repo_suffix(&args.repo, "/leases");
         let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome {
-            text: render::render(command, &body, global.json),
-            ok: true,
-        })
+        Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 
     fn shadow_sync(
@@ -242,10 +280,7 @@ impl Api {
         let bytes = serde_json::to_vec(&payload).expect("shadow body serializes");
         let path = repo_suffix(&args.repo, "/shadow/sync");
         let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome {
-            text: render::render(command, &body, global.json),
-            ok: true,
-        })
+        Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 
     fn maintain(
@@ -261,34 +296,61 @@ impl Api {
         let bytes = serde_json::to_vec(&payload).expect("maintenance body serializes");
         let path = repo_suffix(&args.repo, "/maintenance");
         let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome {
-            text: render::render(command, &body, global.json),
-            ok: true,
-        })
+        Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 
     fn doctor(&self, args: &DoctorArgs) -> Result<Outcome, CliError> {
         let mut checks: Vec<Value> = Vec::new();
 
-        let (server_ok, server_detail) = match self.http.request("GET", "/healthz", None) {
-            Ok(response) if response.status == 200 => {
-                let report: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-                let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                let role = report.get("role").and_then(Value::as_str).unwrap_or("");
-                let detail = if role.is_empty() {
-                    "healthz ok".to_owned()
-                } else {
-                    format!("healthz ok (role={role})")
-                };
-                (ok, detail)
-            }
-            Ok(response) => (false, format!("healthz returned HTTP {}", response.status)),
-            Err(error) => (false, error.to_string()),
-        };
+        let (server_ok, server_detail, server_version, server_commit) =
+            match self.http.request("GET", "/healthz", None) {
+                Ok(response) if response.status == 200 => {
+                    let report: Value =
+                        serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+                    let ok = report.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    let role = report.get("role").and_then(Value::as_str).unwrap_or("");
+                    let version = report
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let commit = report
+                        .get("commit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut detail = if role.is_empty() {
+                        "healthz ok".to_owned()
+                    } else {
+                        format!("healthz ok (role={role})")
+                    };
+                    if !version.is_empty() {
+                        detail.push_str(&format!(" version={version}"));
+                    }
+                    if !commit.is_empty() && commit != "unknown" {
+                        detail.push_str(&format!(" commit={commit}"));
+                    }
+                    (ok, detail, version, commit)
+                }
+                Ok(response) => (
+                    false,
+                    format!("healthz returned HTTP {}", response.status),
+                    String::new(),
+                    String::new(),
+                ),
+                Err(error) => (false, error.to_string(), String::new(), String::new()),
+            };
         checks.push(json!({
             "name": "graftd",
             "ok": server_ok,
             "detail": server_detail,
+        }));
+
+        // Client build identity is always known at compile time.
+        checks.push(json!({
+            "name": "graft",
+            "ok": true,
+            "detail": banner(),
         }));
 
         let (git_ok, git_detail) = match ProcessCommand::new("git").arg("--version").output() {
@@ -324,6 +386,10 @@ impl Api {
         let report = json!({
             "server": self.http.base_url(),
             "healthy": healthy,
+            "client_version": graft_core::BUILD_VERSION,
+            "client_commit": graft_core::BUILD_GIT_SHA,
+            "server_version": server_version,
+            "server_commit": server_commit,
             "checks": checks,
         });
         let bytes = serde_json::to_vec_pretty(&report).expect("doctor report serializes");
@@ -332,7 +398,262 @@ impl Api {
         } else {
             render::render(&Command::Doctor(args.clone()), &bytes, false)
         };
-        Ok(Outcome { text, ok: healthy })
+        Ok(Outcome {
+            text,
+            ok: healthy,
+            raw: None,
+        })
+    }
+
+    fn repo_update(
+        &self,
+        args: &RepoUpdateArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let patch = RepoPatchBody {
+            mode: args.mode.clone(),
+            upstream_url: args.upstream.clone(),
+            default_branch: args.branch.clone(),
+            bundle_uri: args.bundle_uri.clone(),
+            lease_enforcement: args.lease_enforcement.clone(),
+            reject_ai_trailer: args.reject_ai_trailer,
+        };
+        let bytes = serde_json::to_vec(&patch).expect("patch serializes");
+        let path = repo_suffix(&args.repo, "");
+        let body = self.send("PATCH", &path, Some(&bytes))?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn lease_release(
+        &self,
+        args: &LeaseReleaseArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let path = format!(
+            "/api/v1/repos/{}/{}/leases/{}",
+            args.repo.owner, args.repo.name, args.lease_id
+        );
+        let body = self.send("DELETE", &path, None)?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn lease_renew(
+        &self,
+        args: &LeaseRenewArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let payload = RenewBody {
+            ttl_seconds: args.ttl,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("renew body serializes");
+        let path = format!(
+            "/api/v1/repos/{}/{}/leases/{}/renew",
+            args.repo.owner, args.repo.name, args.lease_id
+        );
+        let body = self.send("POST", &path, Some(&bytes))?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn check_record(
+        &self,
+        args: &CheckRecordArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let payload = AttestationBody {
+            check_id: &args.check,
+            head_oid: &args.head,
+            verdict: &args.status,
+            policy_hash: &args.policy_hash,
+            summary: &args.summary,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("attestation serializes");
+        let path = repo_suffix(&args.repo, "/attestations");
+        let body = self.send("POST", &path, Some(&bytes))?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn check_list(
+        &self,
+        args: &CheckListArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let mut path = repo_suffix(&args.repo, "/attestations");
+        if !args.head.is_empty() {
+            path.push_str("?head_oid=");
+            path.push_str(&encode_query(&args.head));
+        }
+        let body = self.send("GET", &path, None)?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn artifact_put(
+        &self,
+        args: &ArtifactPutArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let (payload, name) = if !args.file.is_empty() {
+            let bytes = std::fs::read(&args.file)
+                .map_err(|e| CliError::Transport(HttpError::Io(e.to_string())))?;
+            let name = if args.name.is_empty() {
+                std::path::Path::new(&args.file)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact.bin")
+                    .to_owned()
+            } else {
+                args.name.clone()
+            };
+            (bytes, name)
+        } else {
+            (args.data.as_bytes().to_vec(), args.name.clone())
+        };
+        let name = if name.is_empty() {
+            "artifact.txt".to_owned()
+        } else {
+            name
+        };
+        let path = format!(
+            "{}/artifacts?name={}",
+            repo_suffix(&args.repo, ""),
+            encode_query(&name)
+        );
+        let response = self
+            .http
+            .request_bytes("POST", &path, &payload, &args.content_type)?;
+        if response.status >= 400 {
+            return Err(CliError::Status {
+                code: response.status,
+                body: String::from_utf8_lossy(&response.body).trim().to_owned(),
+            });
+        }
+        Ok(Outcome::text(render::render(
+            command,
+            &response.body,
+            global.json,
+        )))
+    }
+
+    fn artifact_get(
+        &self,
+        args: &ArtifactGetArgs,
+        global: &GlobalOpts,
+        _command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let path = format!(
+            "/api/v1/repos/{}/{}/artifacts/{}",
+            args.repo.owner, args.repo.name, args.digest
+        );
+        let body = self.send("GET", &path, None)?;
+        if !args.out.is_empty() {
+            std::fs::write(&args.out, &body)
+                .map_err(|e| CliError::Transport(HttpError::Io(e.to_string())))?;
+            if global.json {
+                let report = json!({"out": args.out, "bytes": body.len()});
+                let encoded = serde_json::to_vec(&report).unwrap_or_default();
+                return Ok(Outcome::text(render::pretty_json(&encoded)));
+            }
+            return Ok(Outcome::text(format!(
+                "Wrote {} bytes to {}\n",
+                body.len(),
+                args.out
+            )));
+        }
+        // Raw bytes to stdout; the caller writes `raw` verbatim.
+        Ok(Outcome::bytes(body))
+    }
+
+    fn events_watch(
+        &self,
+        args: &EventsWatchArgs,
+        global: &GlobalOpts,
+    ) -> Result<Outcome, CliError> {
+        use std::io::BufRead as _;
+        use std::time::{Duration, Instant};
+
+        let mut path = repo_suffix(&args.repo, "/events");
+        if args.since > 0 {
+            path.push_str(&format!("?since={}", args.since));
+        }
+        let mut conn = self.http.open_sse(&path)?;
+        if conn.status >= 400 {
+            return Err(CliError::Status {
+                code: conn.status,
+                body: "events stream unavailable".to_owned(),
+            });
+        }
+        let deadline = if args.timeout > 0 {
+            Some(Instant::now() + Duration::from_secs(args.timeout))
+        } else {
+            None
+        };
+
+        let mut out = String::new();
+        let mut count: u64 = 0;
+        let mut raw_line: Vec<u8> = Vec::new();
+        let mut sse_id = String::new();
+        let mut sse_event = String::new();
+        let mut data = String::new();
+
+        loop {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            raw_line.clear();
+            match conn.reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&raw_line);
+                    let line = line.trim_end_matches(['\r', '\n']);
+                    if line.is_empty() {
+                        // Blank line dispatches one complete SSE event.
+                        if !data.is_empty() || !sse_event.is_empty() {
+                            count += 1;
+                            if global.json {
+                                out.push_str(data.trim());
+                                out.push('\n');
+                            } else {
+                                out.push_str(&render::event_line(&sse_id, &sse_event, &data));
+                                out.push('\n');
+                            }
+                            if args.limit > 0 && count >= args.limit {
+                                break;
+                            }
+                        }
+                        sse_id.clear();
+                        sse_event.clear();
+                        data.clear();
+                        continue;
+                    }
+                    if let Some(v) = line.strip_prefix("id:") {
+                        sse_id = v.trim().to_owned();
+                    } else if let Some(v) = line.strip_prefix("event:") {
+                        sse_event = v.trim().to_owned();
+                    } else if let Some(v) = line.strip_prefix("data:") {
+                        let v = v.strip_prefix(' ').unwrap_or(v);
+                        if !data.is_empty() {
+                            data.push('\n');
+                        }
+                        data.push_str(v);
+                    }
+                    // Comment lines (": ...") and unknown fields are ignored.
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    // Keep any partial line in `raw_line`; retry until deadline.
+                    continue;
+                }
+                Err(e) => return Err(CliError::Transport(HttpError::Io(e.to_string()))),
+            }
+        }
+        Ok(Outcome::text(out))
     }
 }
 
@@ -393,6 +714,38 @@ struct ShadowSyncBody {
 struct MaintenanceBody {
     artifact_max_age_seconds: i64,
     refresh_bundle: bool,
+}
+
+#[derive(Serialize, Default)]
+struct RepoPatchBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_enforcement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reject_ai_trailer: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct RenewBody {
+    ttl_seconds: i64,
+}
+
+#[derive(Serialize)]
+struct AttestationBody<'a> {
+    check_id: &'a str,
+    head_oid: &'a str,
+    verdict: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    policy_hash: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    summary: &'a str,
 }
 
 #[cfg(test)]

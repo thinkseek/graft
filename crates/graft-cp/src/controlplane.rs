@@ -288,6 +288,31 @@ impl ControlPlane {
         Ok(created)
     }
 
+    /// Partial repo update (#21): validate multi-DP placement when a node is
+    /// (re)assigned, persist atomically via the store, then reconcile the bare
+    /// Data Plane repository so `default_branch` / `bundle_uri` apply at once.
+    pub fn update_repo(
+        &self,
+        owner: &str,
+        name: &str,
+        patch: &graft_core::model::RepoPatch,
+    ) -> CpResult<RepoConfig> {
+        if let Some(node) = &patch.data_plane_node_id {
+            let node_id = node.trim();
+            if !node_id.is_empty() {
+                self.nodes.check_creatable(node_id)?;
+            }
+        }
+        let updated = self.store.update_repo(owner, name, patch)?;
+        self.dp.ensure_repo(EnsureRepoRequest {
+            owner: updated.owner.clone(),
+            name: updated.name.clone(),
+            default_branch: updated.default_branch.clone(),
+            bundle_uri: updated.bundle_uri.clone(),
+        })?;
+        Ok(updated)
+    }
+
     // -- multi-DP node registry admin (#17) --------------------------------
 
     /// Register or update a Data Plane node.
@@ -3321,7 +3346,7 @@ fn slot_passes(required: &[String], exact: &[Attestation]) -> bool {
             match a.verdict {
                 AttestationVerdictKind::Fail => return false,
                 AttestationVerdictKind::Pass => saw_pass = true,
-                AttestationVerdictKind::InfraError => {}
+                AttestationVerdictKind::Pending | AttestationVerdictKind::InfraError => {}
             }
         }
         saw_pass

@@ -441,6 +441,38 @@ impl RepoModeKind {
     }
 }
 
+/// Validate a [`RepoModeKind`] transition given the upstream that will be
+/// effective after the patch.
+///
+/// Shadow modes (`shadow_read_only` / `shadow_write_through`) mirror an
+/// upstream and therefore require a non-empty trimmed `effective_upstream`.
+/// This applies both when *transitioning into* a shadow mode and when *staying*
+/// in one (a PATCH may clear the upstream while leaving the mode untouched).
+/// [`RepoModeKind::Primary`] is always valid, with or without an upstream.
+pub fn validate_repo_mode_transition(
+    old: RepoModeKind,
+    new: RepoModeKind,
+    effective_upstream: &str,
+) -> Result<(), String> {
+    let upstream = effective_upstream.trim();
+    match new {
+        RepoModeKind::Primary => Ok(()),
+        RepoModeKind::ShadowReadOnly | RepoModeKind::ShadowWriteThrough => {
+            if upstream.is_empty() {
+                Err(format!(
+                    "cannot {} repository in {} mode without a non-empty upstream_url \
+                     (current mode is {})",
+                    if old == new { "keep" } else { "transition to" },
+                    new.as_str(),
+                    old.as_str()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Mergeability state — never GitHub's opaque `UNKNOWN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeabilityKind {
@@ -888,11 +920,15 @@ impl<'de> Deserialize<'de> for LeaseEnforcement {
 
 /// Exact-head verification verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AttestationVerdictKind {
     #[serde(rename = "pass")]
     Pass,
     #[serde(rename = "fail")]
     Fail,
+    /// Check has run but not reached a terminal pass/fail conclusion.
+    #[serde(rename = "pending")]
+    Pending,
     #[serde(rename = "infra_error")]
     InfraError,
 }
@@ -903,6 +939,7 @@ impl AttestationVerdictKind {
         match self {
             Self::Pass => "pass",
             Self::Fail => "fail",
+            Self::Pending => "pending",
             Self::InfraError => "infra_error",
         }
     }
@@ -910,6 +947,16 @@ impl AttestationVerdictKind {
     #[must_use]
     pub fn is_valid(self) -> bool {
         true
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s.trim() {
+            "pass" => Some(Self::Pass),
+            "fail" => Some(Self::Fail),
+            "pending" => Some(Self::Pending),
+            "infra_error" => Some(Self::InfraError),
+            _ => None,
+        }
     }
 }
 
@@ -1216,6 +1263,59 @@ impl RepoConfig {
             github_api_base: String::new(),
             created_at: Timestamp::default(),
         }
+    }
+}
+
+/// Partial update payload for `PATCH /api/v1/repos/{owner}/{repo}` (#21).
+///
+/// Every field is optional; `None` leaves the stored value unchanged. `owner`
+/// and `name` are immutable identity fields: supplying one that differs from
+/// the URL coordinate is rejected by the store with `400`. The struct has at
+/// most one boolean field so it stays clear of the closed-ADT Cartesian rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoPatch {
+    /// Immutable owner; only accepted when equal to the URL owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Immutable repository name; only accepted when equal to the URL name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<RepoModeKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_ref_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotspot_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_ai_trailer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_enforcement: Option<LeaseEnforcement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_plane_node_id: Option<String>,
+}
+
+impl RepoPatch {
+    /// True when the patch carries no mutable field at all (identity-only
+    /// fields are still validated by the store).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.owner.is_none()
+            && self.name.is_none()
+            && self.default_branch.is_none()
+            && self.mode.is_none()
+            && self.upstream_url.is_none()
+            && self.bundle_uri.is_none()
+            && self.hide_ref_prefixes.is_none()
+            && self.hotspot_paths.is_none()
+            && self.reject_ai_trailer.is_none()
+            && self.lease_enforcement.is_none()
+            && self.data_plane_node_id.is_none()
     }
 }
 

@@ -72,19 +72,87 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
     };
     match command {
         Command::RepoList(_) => render_repo_list(&value),
-        Command::RepoCreate(_) => render_repo_create(&value),
+        Command::RepoCreate(_) | Command::RepoUpdate(_) => render_repo_create(&value),
         Command::Changes(_) => render_changes(&value),
         Command::Change(_) => render_change(&value),
         Command::Radar(_) => render_radar(&value),
         Command::Train(_) => render_train(&value),
         Command::Land(_) => render_land(&value),
         Command::LeaseList(_) => render_lease_list(&value),
-        Command::LeaseClaim(_) => render_lease_claim(&value),
+        Command::LeaseClaim(_) | Command::LeaseRenew(_) => render_lease_claim(&value),
+        Command::LeaseRelease(_) => render_lease_release(&value),
+        Command::CheckRecord(_) => render_check_record(&value),
+        Command::CheckList(_) => render_check_list(&value),
+        Command::ArtifactPut(_) => render_artifact_put(&value),
+        Command::ArtifactList(_) => render_artifact_list(&value),
+        Command::ArtifactGet(_) => json_fallback(&value),
+        Command::EventsWatch(_) => String::new(),
         Command::ShadowSync(_) | Command::ShadowStatus(_) => render_shadow_status(&value),
         Command::ShadowReport(_) => render_shadow_report(&value),
         Command::Maintain(_) => render_maintain(&value),
         Command::Doctor(_) => render_doctor(&value),
-        Command::Help => String::new(),
+        Command::Help | Command::Version => String::new(),
+    }
+}
+
+/// Compact one-line representation of an SSE event for `graft events watch`.
+#[must_use]
+pub fn event_line(id: &str, kind: &str, data: &str) -> String {
+    // Prefer the structured `type`/`repo` fields inside the data envelope.
+    let mut label = kind.to_owned();
+    let mut repo = String::new();
+    let mut detail = String::new();
+    if let Ok(v) = serde_json::from_str::<Value>(data) {
+        if label.is_empty() {
+            label = v
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("event")
+                .to_owned();
+        }
+        repo = as_str(&v, "repo").to_owned();
+        if let Some(d) = v.get("data") {
+            detail = compact_data(d);
+        }
+    }
+    let mut line = if id.is_empty() {
+        label.clone()
+    } else {
+        format!("#{id} {label}")
+    };
+    if !repo.is_empty() {
+        line.push_str(&format!(" {repo}"));
+    }
+    if !detail.is_empty() {
+        line.push_str(&format!(" — {detail}"));
+    }
+    line
+}
+
+fn compact_data(value: &Value) -> String {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .take(4)
+            .map(|(k, v)| {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                format!("{k}={}", truncate(&text, 48))
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => truncate(&other.to_string(), 120),
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let head: String = text.chars().take(max).collect();
+        format!("{head}…")
     }
 }
 
@@ -375,6 +443,97 @@ fn render_lease_claim(value: &Value) -> String {
     out
 }
 
+fn render_lease_release(value: &Value) -> String {
+    if value
+        .get("released")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        "Lease released.\n".to_owned()
+    } else {
+        json_fallback(value)
+    }
+}
+
+fn render_check_record(value: &Value) -> String {
+    let id = as_str(value, "id");
+    let check = as_str(value, "check_id");
+    let verdict = as_str(value, "verdict");
+    let head = short_oid(as_str(value, "head_oid"));
+    let mut out = format!("Recorded check {check} [{verdict}] on {head}");
+    if !id.is_empty() {
+        out.push_str(&format!(" (id={id})"));
+    }
+    out.push('\n');
+    let summary = as_str(value, "summary");
+    if !summary.is_empty() {
+        out.push_str(&format!("  {summary}\n"));
+    }
+    out
+}
+
+fn render_check_list(value: &Value) -> String {
+    let atts = match value.as_array() {
+        Some(items) => items,
+        None if value.is_null() => return "No attestations recorded.\n".to_owned(),
+        None => return json_fallback(value),
+    };
+    if atts.is_empty() {
+        return "No attestations recorded.\n".to_owned();
+    }
+    let mut out = String::new();
+    out.push_str("CHECK   STATUS   HEAD        POLICY       SUMMARY\n");
+    for att in atts {
+        let check = as_str(att, "check_id");
+        let verdict = as_str(att, "verdict");
+        let head = short_oid(as_str(att, "head_oid"));
+        let policy = short_oid(as_str(att, "policy_hash"));
+        let summary = truncate(as_str(att, "summary"), 40);
+        out.push_str(&format!(
+            "{check:<8} {verdict:<8} {head:<11} {policy:<12} {summary}\n"
+        ));
+    }
+    out
+}
+
+fn render_artifact_put(value: &Value) -> String {
+    let digest = as_str(value, "digest");
+    let name = as_str(value, "filename");
+    let size = as_i64(value, "size_bytes");
+    let ct = as_str(value, "content_type");
+    let mut out = format!("Stored artifact {digest}");
+    if !name.is_empty() {
+        out.push_str(&format!(" ({name})"));
+    }
+    out.push_str(&format!(" {size} bytes"));
+    if !ct.is_empty() {
+        out.push_str(&format!(" type={ct}"));
+    }
+    out.push('\n');
+    out
+}
+
+fn render_artifact_list(value: &Value) -> String {
+    let arts = match value.as_array() {
+        Some(items) => items,
+        None if value.is_null() => return "No artifacts stored.\n".to_owned(),
+        None => return json_fallback(value),
+    };
+    if arts.is_empty() {
+        return "No artifacts stored.\n".to_owned();
+    }
+    let mut out = String::new();
+    out.push_str("DIGEST        NAME             SIZE      TYPE\n");
+    for art in arts {
+        let digest = short_oid(as_str(art, "digest"));
+        let name = truncate(as_str(art, "filename"), 16);
+        let size = as_i64(art, "size_bytes");
+        let ct = as_str(art, "content_type");
+        out.push_str(&format!("{digest:<13} {name:<16} {size:<9} {ct}\n"));
+    }
+    out
+}
+
 fn render_shadow_status(value: &Value) -> String {
     let mut out = String::new();
     out.push_str(&format!("Shadow status for {}\n", as_str(value, "repo")));
@@ -568,5 +727,85 @@ mod tests {
             state: String::new(),
         });
         assert_eq!(render(&changes_cmd, b"null", false), "No changes.\n");
+    }
+
+    #[test]
+    fn check_list_renders_compact_table() {
+        let body = br#"[{"check_id":"build","verdict":"pass","head_oid":"0123456789abcdef","policy_hash":"ph123","summary":"ok"}]"#;
+        let cmd = Command::CheckList(crate::args::CheckListArgs {
+            global: global(false),
+            repo: crate::args::RepoRef {
+                owner: "o".to_owned(),
+                name: "r".to_owned(),
+            },
+            head: String::new(),
+        });
+        let out = render(&cmd, body, false);
+        assert!(out.contains("CHECK"));
+        assert!(out.contains("build"));
+        assert!(out.contains("pass"));
+        assert!(out.contains("0123456789ab"));
+    }
+
+    #[test]
+    fn artifact_list_and_put_render() {
+        let list_cmd = Command::ArtifactList(crate::args::CommonArgs {
+            global: global(false),
+            repo: crate::args::RepoRef {
+                owner: "o".to_owned(),
+                name: "r".to_owned(),
+            },
+        });
+        let body = br#"[{"digest":"sha256:abcd1234","filename":"a.bin","content_type":"application/octet-stream","size_bytes":7}]"#;
+        let out = render(&list_cmd, body, false);
+        assert!(out.contains("a.bin"));
+        assert!(out.contains("7"));
+
+        let put_cmd = Command::ArtifactPut(crate::args::ArtifactPutArgs {
+            global: global(false),
+            repo: crate::args::RepoRef {
+                owner: "o".to_owned(),
+                name: "r".to_owned(),
+            },
+            file: String::new(),
+            data: String::new(),
+            name: "a.bin".to_owned(),
+            content_type: "text/plain".to_owned(),
+        });
+        let out = render(&put_cmd, br#"{"digest":"sha256:z","filename":"a.bin","size_bytes":3,"content_type":"text/plain"}"#, false);
+        assert!(out.contains("Stored artifact"));
+        assert!(out.contains("a.bin"));
+    }
+
+    #[test]
+    fn lease_release_renders() {
+        let cmd = Command::LeaseRelease(crate::args::LeaseReleaseArgs {
+            global: global(false),
+            repo: crate::args::RepoRef {
+                owner: "o".to_owned(),
+                name: "r".to_owned(),
+            },
+            lease_id: "l1".to_owned(),
+        });
+        assert_eq!(
+            render(&cmd, br#"{"released":true}"#, false),
+            "Lease released.\n"
+        );
+    }
+
+    #[test]
+    fn event_line_is_compact_and_uses_envelope_fields() {
+        let data = r#"{"seq":3,"type":"repo.updated","repo":"o/r","data":{"mode":"primary"}}"#;
+        let line = event_line("3", "repo.updated", data);
+        assert!(line.contains("#3"));
+        assert!(line.contains("repo.updated"));
+        assert!(line.contains("o/r"));
+        assert!(line.contains("mode=primary"));
+    }
+
+    #[test]
+    fn event_line_falls_back_to_kind_when_data_unparseable() {
+        let line = event_line("", "ping", ": connected");
+        assert_eq!(line, "ping");
     }
 }
