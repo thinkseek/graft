@@ -1,0 +1,1521 @@
+//! Pure-stdlib multithreaded HTTP/1.1 server for the Control Plane.
+//!
+//! Every route registered by the Go `internal/controlplane/http.go` and
+//! `federation.go` is served here. An optional [`FallbackHandler`] lets
+//! `graftd --role all-in-one` mount the Data Plane's Git Smart HTTP and other
+//! routes on the exact same listener.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use graft_core::model::{Attestation, ChangeStateKind};
+use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
+
+use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
+use crate::controlplane::{ControlPlane, ShadowSyncOptions, parse_change_state};
+use crate::error::CpError;
+
+/// Parsed HTTP request handed to CP handlers and to the all-in-one fallback.
+#[derive(Debug, Clone)]
+pub struct RawHttpRequest {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Callback for routes the Control Plane does not own (Data Plane Git HTTP,
+/// bundles, `/internal/dp/*`, ...). Returns `true` when it wrote a response.
+pub type FallbackHandler = Arc<dyn Fn(&mut TcpStream, &RawHttpRequest) -> bool + Send + Sync>;
+
+/// A running server bound to a concrete socket address.
+pub struct BoundServer {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl BoundServer {
+    /// Signal the accept loop to stop and wake it with a probe connection.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+    }
+
+    /// Join the accept thread.
+    pub fn join(&self) {
+        if let Some(h) = self.thread.lock().expect("server thread poisoned").take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for BoundServer {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(h) = self.thread.lock().expect("server thread poisoned").take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Bind and serve the Control Plane.
+///
+/// `addr` may be `127.0.0.1:0` to request an ephemeral port; the returned
+/// [`BoundServer::addr`] is the concrete address.
+pub fn serve(
+    cp: Arc<ControlPlane>,
+    addr: &str,
+    fallback: Option<FallbackHandler>,
+) -> Result<BoundServer, String> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let thread = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stop_t.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let cp = cp.clone();
+            let fallback = fallback.clone();
+            std::thread::spawn(move || {
+                let _ = handle_connection(cp, fallback, stream);
+            });
+        }
+    });
+    Ok(BoundServer {
+        addr: bound,
+        stop,
+        thread: Mutex::new(Some(thread)),
+    })
+}
+
+fn handle_connection(
+    cp: Arc<ControlPlane>,
+    fallback: Option<FallbackHandler>,
+    stream: TcpStream,
+) -> Result<(), ()> {
+    let (req, mut stream) = read_request(stream).map_err(|_| ())?;
+    let handled = dispatch(&cp, &mut stream, &req);
+    if !handled {
+        if let Some(fb) = &fallback
+            && fb(&mut stream, &req)
+        {
+            return Ok(());
+        }
+        send_error(&mut stream, 404, "not found");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP parsing
+// ---------------------------------------------------------------------------
+
+const MAX_BODY: usize = 64 << 20;
+
+fn read_request(stream: TcpStream) -> Result<(RawHttpRequest, TcpStream), String> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read request line: {e}"))?;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 3 {
+        return Err("malformed request line".to_string());
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let mut expect_continue = false;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("read header: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            match key.to_ascii_lowercase().as_str() {
+                "content-length" => content_length = val.parse().ok(),
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    chunked = true;
+                }
+                "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
+                    expect_continue = true;
+                }
+                _ => {}
+            }
+            headers.push((key, val));
+        }
+    }
+
+    if expect_continue {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    let body = if chunked {
+        read_chunked(&mut reader)?
+    } else if let Some(len) = content_length {
+        if len > MAX_BODY {
+            return Err("request body too large".to_string());
+        }
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("read body: {e}"))?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    let stream = reader.into_inner();
+    Ok((
+        RawHttpRequest {
+            method,
+            target,
+            headers,
+            body,
+        },
+        stream,
+    ))
+}
+
+fn read_chunked<R: Read>(reader: &mut BufReader<R>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        reader
+            .read_line(&mut size_line)
+            .map_err(|e| format!("chunk size: {e}"))?;
+        let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|e| format!("bad chunk: {e}"))?;
+        if size == 0 {
+            let mut trailer = String::new();
+            loop {
+                trailer.clear();
+                let n = reader.read_line(&mut trailer).map_err(|e| e.to_string())?;
+                if n == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        if out.len() + size > MAX_BODY {
+            return Err("chunked body too large".to_string());
+        }
+        let mut chunk = vec![0u8; size];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|e| format!("chunk data: {e}"))?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|e| format!("chunk crlf: {e}"))?;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------------
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "Status",
+    }
+}
+
+fn send_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reason_phrase(status),
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn send_json<T: Serialize>(stream: &mut TcpStream, status: u16, value: &T) {
+    match serde_json::to_vec(value) {
+        Ok(body) => send_bytes(stream, status, "application/json", &[], &body),
+        Err(e) => send_error(stream, 500, &e.to_string()),
+    }
+}
+
+fn send_json_value(stream: &mut TcpStream, status: u16, value: serde_json::Value) {
+    match serde_json::to_vec(&value) {
+        Ok(body) => send_bytes(stream, status, "application/json", &[], &body),
+        Err(e) => send_error(stream, 500, &e.to_string()),
+    }
+}
+
+fn send_error(stream: &mut TcpStream, status: u16, msg: &str) {
+    send_json_value(stream, status, serde_json::json!({"error": msg}));
+}
+
+fn send_cp_error(stream: &mut TcpStream, err: &CpError) {
+    send_error(stream, err.http_status(), &err.to_string());
+}
+
+fn send_store_error(stream: &mut TcpStream, err: &CpError) {
+    match err {
+        CpError::NotFound(_) => send_error(stream, 404, "not found"),
+        CpError::AlreadyExists(_) => send_error(stream, 409, "already exists"),
+        CpError::LeaseConflict(_) => send_error(stream, 409, "lease conflict"),
+        _ => send_error(stream, 400, &err.to_string()),
+    }
+}
+
+fn header<'a>(req: &'a RawHttpRequest, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn body_value(req: &RawHttpRequest) -> serde_json::Value {
+    serde_json::from_slice(&req.body).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn split_target(target: &str) -> (&str, &str) {
+    match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn path_segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+        .collect()
+}
+
+fn query_map(query: &str) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            m.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    m
+}
+
+fn parse_i64(s: Option<&String>) -> Option<i64> {
+    s.and_then(|v| v.parse::<i64>().ok())
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+fn dispatch(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> bool {
+    let (path, query) = split_target(&req.target);
+    let segs = path_segments(path);
+    let q = query_map(query);
+    let m = req.method.as_str();
+
+    // -- health -------------------------------------------------------------
+    if m == "GET" && segs == ["healthz"] {
+        send_json_value(
+            stream,
+            200,
+            serde_json::json!({"ok": true, "role": cp.role}),
+        );
+        return true;
+    }
+
+    // -- internal CP <-> DP callbacks --------------------------------------
+    if m == "POST"
+        && segs.len() == 3
+        && segs[0] == "internal"
+        && segs[1] == "cp"
+        && (segs[2] == "authorize" || segs[2] == "hook" || segs[2] == "hooks")
+    {
+        if !internal_authorized(cp, req) {
+            send_error(stream, 403, "invalid internal token");
+            return true;
+        }
+        if segs[2] == "authorize" {
+            let req_body: graft_core::wire::AuthorizeGitRequest =
+                match serde_json::from_slice(&req.body) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        send_error(stream, 400, &e.to_string());
+                        return true;
+                    }
+                };
+            match cp.authorize_git(req_body) {
+                Ok(resp) => send_json(stream, 200, &resp),
+                Err(e) => send_error(stream, 500, &e.to_string()),
+            }
+        } else {
+            let req_body: graft_core::wire::HookRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_error(stream, 400, &e.to_string());
+                    return true;
+                }
+            };
+            match cp.handle_hook(req_body) {
+                Ok(resp) => send_json(stream, 200, &resp),
+                Err(e) => send_error(stream, 500, &e.to_string()),
+            }
+        }
+        return true;
+    }
+
+    // -- top-level repo collection -----------------------------------------
+    if segs == ["api", "v1", "repos"] {
+        match m {
+            "GET" => send_json(stream, 200, &cp.store.list_repos()),
+            "POST" => {
+                let cfg = match repo_config_from_value(body_value(req)) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        send_cp_error(stream, &e);
+                        return true;
+                    }
+                };
+                match cp.create_repo(cfg) {
+                    Ok(c) => send_json(stream, 201, &c),
+                    Err(CpError::AlreadyExists(_)) => {
+                        send_error(stream, 409, "repository already exists")
+                    }
+                    Err(e) => send_cp_error(stream, &e),
+                }
+            }
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+
+    // -- /api/v1/repos/{owner}/{repo}/... ----------------------------------
+    if segs.len() >= 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "repos" {
+        let owner = &segs[3];
+        let repo = &segs[4];
+        return dispatch_repo(cp, stream, req, owner, repo, &segs[5..], &q);
+    }
+
+    // -- persona code-host adapter ------------------------------------------
+    if segs.len() >= 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "persona"
+        && segs[3] == "repos"
+    {
+        let owner = &segs[4];
+        let repo = segs.get(5).map(String::as_str).unwrap_or("");
+        return dispatch_persona(cp, stream, req, owner, repo, &segs[6..], &q);
+    }
+
+    // -- federation ---------------------------------------------------------
+    if segs.len() >= 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "federation"
+        && segs[3] == "repos"
+    {
+        let owner = &segs[4];
+        let repo = &segs[5];
+        return dispatch_federation(cp, stream, req, owner, repo, &segs[6..]);
+    }
+
+    // -- spawn core component ----------------------------------------------
+    if segs.len() >= 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "spawn"
+        && segs[3] == "repos"
+    {
+        let owner = &segs[4];
+        let repo = &segs[5];
+        return dispatch_spawn(cp, stream, req, owner, repo, &segs[6..]);
+    }
+
+    false
+}
+
+fn internal_authorized(cp: &ControlPlane, req: &RawHttpRequest) -> bool {
+    if cp.internal_token.is_empty() {
+        return true;
+    }
+    header(req, INTERNAL_TOKEN_HEADER).is_some_and(|v| v == cp.internal_token)
+}
+
+fn dispatch_repo(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    tail: &[String],
+    q: &HashMap<String, String>,
+) -> bool {
+    let m = req.method.as_str();
+
+    // Repo root.
+    if tail.is_empty() {
+        match m {
+            "GET" => match cp.store.get_repo(owner, repo) {
+                Ok(cfg) => send_json(stream, 200, &cfg),
+                Err(e) => send_store_error(stream, &e),
+            },
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+
+    // refs / git refs
+    if tail.len() == 1 && (tail[0] == "refs" || tail[0] == "git") {
+        // /git/refs is tail == ["git","refs"] handled below; this arm is /refs.
+        if tail[0] == "refs" && m == "GET" {
+            handle_refs(cp, stream, owner, repo, q);
+            return true;
+        }
+    }
+    if tail.len() == 2 && tail[0] == "git" && tail[1] == "refs" && m == "GET" {
+        handle_refs(cp, stream, owner, repo, q);
+        return true;
+    }
+
+    // git commits / compare
+    if tail.len() == 3 && tail[0] == "git" && tail[1] == "commits" && m == "GET" {
+        handle_git_commit(cp, stream, owner, repo, &tail[2]);
+        return true;
+    }
+    if tail.len() == 2 && tail[0] == "compare" && m == "GET" {
+        handle_compare(cp, stream, owner, repo, &tail[1]);
+        return true;
+    }
+
+    // changes / pulls collection
+    if tail.len() == 1 && (tail[0] == "changes" || tail[0] == "pulls") {
+        match m {
+            "GET" => handle_list_changes(cp, stream, owner, repo, q),
+            "POST" => handle_create_change(cp, stream, req, owner, repo),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+
+    // changes/{number} and land
+    if tail.len() >= 2 && (tail[0] == "changes" || tail[0] == "pulls") {
+        let number = &tail[1];
+        if tail.len() == 2 && m == "GET" {
+            handle_get_change(cp, stream, owner, repo, number);
+            return true;
+        }
+        if tail.len() == 3 && tail[2] == "land" && m == "POST" {
+            let actor = header(req, "X-Graft-Actor").unwrap_or("");
+            handle_land(cp, stream, owner, repo, number, actor);
+            return true;
+        }
+    }
+
+    // check-runs under commits/{sha}
+    if tail.len() == 3 && tail[0] == "commits" && tail[2] == "check-runs" {
+        let sha = &tail[1];
+        match m {
+            "GET" => handle_list_check_runs(cp, stream, owner, repo, sha, q),
+            "POST" => handle_create_check_run(cp, stream, req, owner, repo, sha),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+
+    // leases
+    if tail[0] == "leases" {
+        if tail.len() == 1 {
+            match m {
+                "GET" => handle_list_leases(cp, stream, owner, repo),
+                "POST" => handle_acquire_lease(cp, stream, req, owner, repo),
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return true;
+        }
+        if tail.len() == 2 && m == "DELETE" {
+            match cp.store.release_lease(owner, repo, &tail[1]) {
+                Ok(()) => send_json_value(stream, 200, serde_json::json!({"released": true})),
+                Err(e) => send_store_error(stream, &e),
+            }
+            return true;
+        }
+    }
+
+    // attestations collection (task alias for check-runs)
+    if tail[0] == "attestations" && tail.len() == 1 {
+        match m {
+            "GET" => handle_list_attestations(cp, stream, owner, repo, q),
+            "POST" => handle_create_attestation(cp, stream, req, owner, repo),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+
+    // radar / train
+    if tail.len() == 1 && tail[0] == "radar" && m == "GET" {
+        match cp.build_radar(owner, repo) {
+            Ok(r) => send_json(stream, 200, &r),
+            Err(e) => send_store_error(stream, &e),
+        }
+        return true;
+    }
+    if tail.len() == 1 && tail[0] == "train" && m == "GET" {
+        match cp.simulate_train(owner, repo) {
+            Ok(r) => send_json(stream, 200, &r),
+            Err(e) => send_store_error(stream, &e),
+        }
+        return true;
+    }
+
+    // shadow
+    if tail[0] == "shadow" && tail.len() == 2 {
+        match tail[1].as_str() {
+            "sync" if m == "POST" => handle_shadow_sync(cp, stream, req, owner, repo),
+            "status" if m == "GET" => match cp.store.get_shadow(owner, repo) {
+                Ok(s) => send_json(stream, 200, &s),
+                Err(e) => send_store_error(stream, &e),
+            },
+            "report" if m == "GET" => match cp.store.get_shadow_report(owner, repo) {
+                Ok(r) => send_json(stream, 200, &r),
+                Err(e) => send_store_error(stream, &e),
+            },
+            _ => send_error(stream, 404, "not found"),
+        }
+        return true;
+    }
+
+    // maintenance
+    if tail.len() == 1 && tail[0] == "maintenance" && m == "POST" {
+        handle_maintenance(cp, stream, req, owner, repo);
+        return true;
+    }
+
+    // artifacts
+    if tail[0] == "artifacts" {
+        if tail.len() == 1 {
+            match m {
+                "POST" => handle_put_artifact(cp, stream, req, owner, repo, q),
+                "GET" => match cp.store.list_artifacts(owner, repo) {
+                    Ok(a) => send_json(stream, 200, &a),
+                    Err(e) => send_store_error(stream, &e),
+                },
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return true;
+        }
+        if tail.len() == 2 && m == "GET" {
+            handle_get_artifact(cp, stream, owner, repo, &tail[1]);
+            return true;
+        }
+    }
+
+    // events SSE
+    if tail.len() == 1 && tail[0] == "events" && m == "GET" {
+        handle_events_sse(cp, stream, owner, repo, q);
+        return true;
+    }
+
+    false
+}
+
+fn dispatch_persona(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    tail: &[String],
+    q: &HashMap<String, String>,
+) -> bool {
+    let m = req.method.as_str();
+    // /persona/repos/{o}/{r}/pulls (collection)
+    if tail.len() == 1 && tail[0] == "pulls" && m == "GET" {
+        let host = header(req, "Host").unwrap_or("localhost");
+        match cp.store.list_changes(owner, repo, None) {
+            Ok(changes) => {
+                let statuses: Vec<PersonaPRStatus> = changes
+                    .iter()
+                    .map(|c| {
+                        persona_status(
+                            c,
+                            &cp.store
+                                .list_attestations(owner, repo, &c.head_oid, &c.base_oid)
+                                .unwrap_or_default(),
+                            host,
+                            owner,
+                            repo,
+                        )
+                    })
+                    .collect();
+                send_json(stream, 200, &statuses);
+            }
+            Err(e) => send_store_error(stream, &e),
+        }
+        return true;
+    }
+    // /persona/repos/{o}/{r}/pulls/{number}
+    if tail.len() == 2 && tail[0] == "pulls" && m == "GET" {
+        let host = header(req, "Host").unwrap_or("localhost");
+        let Ok(number) = tail[1].parse::<i64>() else {
+            send_error(stream, 400, "invalid change number");
+            return true;
+        };
+        match cp.store.get_change(owner, repo, number) {
+            Ok(c) => {
+                let atts = cp
+                    .store
+                    .list_attestations(owner, repo, &c.head_oid, &c.base_oid)
+                    .unwrap_or_default();
+                send_json(stream, 200, &persona_status(&c, &atts, host, owner, repo));
+            }
+            Err(e) => send_store_error(stream, &e),
+        }
+        return true;
+    }
+    let _ = q;
+    false
+}
+
+fn dispatch_federation(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    tail: &[String],
+) -> bool {
+    let m = req.method.as_str();
+    if tail.len() == 1 && tail[0] == "cobs" {
+        match m {
+            "POST" => {
+                let cob: graft_core::federation::SignedCOB = match serde_json::from_slice(&req.body)
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        send_error(stream, 400, &e.to_string());
+                        return true;
+                    }
+                };
+                match cp.record_signed_cob(owner, repo, cob) {
+                    Ok(res) => send_json(stream, 201, &res),
+                    Err(e) => send_federation_error(stream, &e),
+                }
+            }
+            "GET" => match cp.list_cobs(owner, repo, "") {
+                Ok(res) => send_json(stream, 200, &res),
+                Err(e) => send_error(stream, 502, &e.to_string()),
+            },
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+    if tail.len() == 1 && tail[0] == "sync" && m == "POST" {
+        let body = body_value(req);
+        let peer = body["peer_git_url"].as_str().unwrap_or("");
+        if peer.is_empty() {
+            send_error(stream, 400, "peer_git_url is required");
+            return true;
+        }
+        match cp.sync_peer_federation(owner, repo, peer) {
+            Ok(res) => send_json(stream, 200, &res),
+            Err(e) => send_error(stream, 502, &e.to_string()),
+        }
+        return true;
+    }
+    if tail.len() == 1 && tail[0] == "failover" && m == "POST" {
+        let cert: graft_core::federation::QuorumCert = match serde_json::from_slice(&req.body) {
+            Ok(c) => c,
+            Err(e) => {
+                send_error(stream, 400, &e.to_string());
+                return true;
+            }
+        };
+        match cp.failover_sequencer(owner, repo, cert) {
+            Ok((failover, reconstructed)) => send_json_value(
+                stream,
+                200,
+                serde_json::json!({"failover": failover, "reconstructed": reconstructed}),
+            ),
+            Err(e) => {
+                let status = if e.is_forbidden() { 403 } else { 409 };
+                send_error(stream, status, &e.to_string());
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn dispatch_spawn(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    tail: &[String],
+) -> bool {
+    let m = req.method.as_str();
+    if tail.len() == 1 && tail[0] == "ingest-bundle" && m == "POST" {
+        let parsed: SpawnBundleIngestRequest = match serde_json::from_slice(&req.body) {
+            Ok(r) => r,
+            Err(e) => {
+                send_error(stream, 400, &e.to_string());
+                return true;
+            }
+        };
+        match cp.ingest_spawn_bundle(owner, repo, parsed) {
+            Ok(res) => send_json(stream, 201, &res),
+            Err(e) => {
+                if let Some(verdict) = e.fencing_verdict() {
+                    send_json_value(
+                        stream,
+                        409,
+                        serde_json::json!({"error": e.to_string(), "fencing_verdict": verdict}),
+                    );
+                } else {
+                    send_error(stream, 400, &e.to_string());
+                }
+            }
+        }
+        return true;
+    }
+    if tail.len() == 1 && tail[0] == "attest" && m == "POST" {
+        let cob: graft_core::federation::SignedCOB = match serde_json::from_slice(&req.body) {
+            Ok(c) => c,
+            Err(e) => {
+                send_error(stream, 400, &e.to_string());
+                return true;
+            }
+        };
+        match cp.record_spawn_attestation(owner, repo, cob) {
+            Ok(res) => send_json(stream, 201, &res),
+            Err(e) => send_federation_error(stream, &e),
+        }
+        return true;
+    }
+    false
+}
+
+fn send_federation_error(stream: &mut TcpStream, err: &CpError) {
+    if err.is_forbidden() {
+        send_error(stream, 403, &err.to_string());
+    } else {
+        send_error(stream, 400, &err.to_string());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Individual handlers
+// ---------------------------------------------------------------------------
+
+fn handle_refs(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let refs = match cp.dp.list_refs(graft_core::wire::RepoKey {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            send_error(stream, 502, &e.to_string());
+            return;
+        }
+    };
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    let filtered = crate::controlplane::filter_refs(refs, &cfg.hide_ref_prefixes, show_all);
+    send_json(stream, 200, &filtered);
+}
+
+fn handle_git_commit(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) {
+    if cp.store.get_repo(owner, repo).is_err() {
+        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+        return;
+    }
+    match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev: sha.to_string(),
+        git_env: Vec::new(),
+    }) {
+        Ok(meta) => send_json(stream, 200, &meta),
+        Err(e) => send_error(stream, 404, &e.to_string()),
+    }
+}
+
+fn handle_compare(cp: &ControlPlane, stream: &mut TcpStream, owner: &str, repo: &str, spec: &str) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let (base_s, head_s) = if let Some((b, h)) = spec.split_once("...") {
+        (b, h)
+    } else if let Some((b, h)) = spec.split_once("..") {
+        (b, h)
+    } else {
+        send_error(stream, 400, "compare spec must be base...head");
+        return;
+    };
+    if base_s.is_empty() || head_s.is_empty() {
+        send_error(stream, 400, "compare spec must be base...head");
+        return;
+    }
+    let base = cp
+        .dp
+        .resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: base_s.to_string(),
+            git_env: Vec::new(),
+        })
+        .ok();
+    let head = cp
+        .dp
+        .resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: head_s.to_string(),
+            git_env: Vec::new(),
+        })
+        .ok();
+    let (Some(b), Some(h)) = (base, head) else {
+        send_error(stream, 404, "cannot resolve base or head revision");
+        return;
+    };
+    if !b.found || !h.found {
+        send_error(stream, 404, "cannot resolve base or head revision");
+        return;
+    }
+    let diff = match cp.dp.diff(graft_core::wire::DiffRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        base: b.oid.clone(),
+        head: h.oid.clone(),
+        git_env: Vec::new(),
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            send_error(stream, 502, &e.to_string());
+            return;
+        }
+    };
+    let tp = cp.load_trusted_policy(&cfg, &b.oid, &[]);
+    let blast = graft_core::policy::analyze_blast(&tp, &diff.all);
+    let mut mergeability = graft_core::model::Mergeability {
+        kind: graft_core::model::MergeabilityKind::Unchecked,
+        base_oid: b.oid.clone(),
+        head_oid: h.oid.clone(),
+        ..crate::controlplane::zero_mergeability()
+    };
+    if let Ok(batch) = cp
+        .dp
+        .batch_merge_tree(graft_core::wire::BatchMergeTreeRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            git_env: Vec::new(),
+            jobs: vec![graft_core::wire::MergeTreeJob {
+                merge_base: String::new(),
+                tree_a: b.oid.clone(),
+                tree_b: h.oid.clone(),
+            }],
+        })
+        && let Some(mr) = batch.results.first()
+        && mr.error.is_empty()
+    {
+        if mr.clean {
+            mergeability = graft_core::model::Mergeability {
+                kind: graft_core::model::MergeabilityKind::Clean,
+                base_oid: b.oid.clone(),
+                head_oid: h.oid.clone(),
+                result_tree_oid: mr.tree_oid.clone(),
+                ..crate::controlplane::zero_mergeability()
+            };
+        } else {
+            let mechanical = graft_core::policy::is_mechanical_only(&tp, &mr.conflict_paths);
+            mergeability = graft_core::model::Mergeability {
+                kind: graft_core::model::MergeabilityKind::Conflict,
+                base_oid: b.oid.clone(),
+                head_oid: h.oid.clone(),
+                result_tree_oid: mr.tree_oid.clone(),
+                conflict_paths: mr.conflict_paths.clone(),
+                mechanical_only: mechanical,
+                ..crate::controlplane::zero_mergeability()
+            };
+        }
+    }
+    send_json_value(
+        stream,
+        200,
+        serde_json::json!({
+            "base_oid": b.oid,
+            "head_oid": h.oid,
+            "merge_base": diff.merge_base,
+            "touched_paths": diff.all,
+            "deleted_paths": diff.deleted,
+            "blast_modules": blast.modules,
+            "core_paths": blast.core_paths,
+            "hotspot_hits": blast.hotspot_hits,
+            "mergeability": mergeability,
+        }),
+    );
+}
+
+fn handle_list_changes(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let state = q.get("state").map(String::as_str).unwrap_or("");
+    let result = if state.is_empty() {
+        cp.store.list_changes(owner, repo, None)
+    } else {
+        match parse_change_state(state) {
+            Some(k) => cp.store.list_changes(owner, repo, Some(k)),
+            None => Ok(Vec::new()),
+        }
+    };
+    match result {
+        Ok(changes) => send_json(stream, 200, &changes),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_create_change(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let mut c = match change_from_value(body_value(req)) {
+        Ok(c) => c,
+        Err(e) => {
+            send_cp_error(stream, &e);
+            return;
+        }
+    };
+    if c.head_oid.is_empty()
+        && !c.source_ref.is_empty()
+        && let Ok(res) = cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: c.source_ref.clone(),
+            git_env: Vec::new(),
+        })
+        && res.found
+    {
+        c.head_oid = res.oid;
+    }
+    match cp.evaluate_change(owner, repo, &[], c) {
+        Ok((evaluated, _)) => match cp.store.upsert_change(owner, repo, evaluated) {
+            Ok(saved) => send_json(stream, 201, &saved),
+            Err(e) => send_store_error(stream, &e),
+        },
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_get_change(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let c = match cp.store.get_change(owner, repo, num) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let atts = cp
+        .store
+        .list_attestations(owner, repo, &c.head_oid, &c.base_oid)
+        .unwrap_or_default();
+    send_json_value(
+        stream,
+        200,
+        serde_json::json!({"change": c, "attestations": atts}),
+    );
+}
+
+fn handle_land(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    actor: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    match cp.land_change(owner, repo, num, actor) {
+        Ok(merged) => send_json(stream, 200, &merged),
+        Err(e) => send_error(stream, 409, &e.to_string()),
+    }
+}
+
+fn handle_list_check_runs(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    q: &HashMap<String, String>,
+) {
+    let base = q.get("base_oid").cloned().unwrap_or_default();
+    match cp.store.list_attestations(owner, repo, sha, &base) {
+        Ok(atts) => send_json_value(
+            stream,
+            200,
+            serde_json::json!({"head_oid": sha, "check_runs": atts}),
+        ),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_create_check_run(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) {
+    let mut att = match attestation_from_value(body_value(req)) {
+        Ok(a) => a,
+        Err(e) => {
+            send_cp_error(stream, &e);
+            return;
+        }
+    };
+    att.head_oid = sha.to_string();
+    match cp.store.add_attestation(owner, repo, att) {
+        Ok(saved) => send_json(stream, 201, &saved),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_list_attestations(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let head = q
+        .get("head_oid")
+        .or_else(|| q.get("head"))
+        .cloned()
+        .unwrap_or_default();
+    let base = q.get("base_oid").cloned().unwrap_or_default();
+    // No head filter: expose the full append-only collection. A head filter
+    // yields the latest attestation per check for that exact head.
+    let result = if head.is_empty() {
+        cp.store.list_all_attestations(owner, repo)
+    } else {
+        cp.store.list_attestations(owner, repo, &head, &base)
+    };
+    match result {
+        Ok(atts) => send_json(stream, 200, &atts),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_create_attestation(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let att = match attestation_from_value(body_value(req)) {
+        Ok(a) => a,
+        Err(e) => {
+            send_cp_error(stream, &e);
+            return;
+        }
+    };
+    match cp.store.add_attestation(owner, repo, att) {
+        Ok(saved) => send_json(stream, 201, &saved),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_list_leases(cp: &ControlPlane, stream: &mut TcpStream, owner: &str, repo: &str) {
+    match cp.store.list_leases(owner, repo) {
+        Ok(l) => send_json(stream, 200, &l),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_acquire_lease(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let body = body_value(req);
+    let scope_kind = body["scope_kind"].as_str().unwrap_or("");
+    let Some(kind) = graft_core::model::LeaseScopeKind::from_wire(scope_kind) else {
+        send_error(stream, 400, "invalid lease scope");
+        return;
+    };
+    let scope_value = body["scope_value"].as_str().unwrap_or("").to_string();
+    let holder = crate::compat::principal_from_value(body["holder"].clone());
+    let ttl_secs = body["ttl_seconds"].as_i64().unwrap_or(0);
+    let lease = graft_core::model::Lease {
+        id: String::new(),
+        scope_kind: kind,
+        scope_value,
+        holder,
+        acquired_at: graft_core::model::Timestamp::default(),
+        expires_at: graft_core::model::Timestamp::default(),
+    };
+    match cp.store.claim_lease(
+        owner,
+        repo,
+        lease,
+        Duration::from_secs(ttl_secs.max(0) as u64),
+    ) {
+        Ok(l) => send_json(stream, 201, &l),
+        Err(CpError::LeaseConflict(conflict)) => send_json_value(
+            stream,
+            409,
+            serde_json::json!({"error": "lease conflict", "holder": conflict}),
+        ),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_shadow_sync(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let v = body_value(req);
+    let opts = ShadowSyncOptions {
+        shallow_depth: v["shallow_depth"].as_i64().unwrap_or(0),
+        max_prs: v["max_prs"].as_i64().unwrap_or(0),
+        fetch_all_kept: if v["fetch_all_kept"].as_bool().unwrap_or(false) {
+            crate::controlplane::FetchAllKept::On
+        } else {
+            crate::controlplane::FetchAllKept::Off
+        },
+        github_api: if v["skip_github_api"].as_bool().unwrap_or(false) {
+            crate::controlplane::GitHubApiMode::Disabled
+        } else {
+            crate::controlplane::GitHubApiMode::Enabled
+        },
+        github_repo: v["github_repo"].as_str().unwrap_or("").to_string(),
+    };
+    match cp.shadow_sync(owner, repo, opts) {
+        Ok(st) => send_json(stream, 200, &st),
+        Err(e) => {
+            let status = cp.store.get_shadow(owner, repo).unwrap_or_else(|_| {
+                let cfg = cp.store.get_repo(owner, repo).unwrap_or_else(|_| {
+                    // Repo is known to exist; synthesize a minimal config.
+                    graft_core::model::RepoConfig::new(owner, repo, None)
+                });
+                crate::controlplane::fallback_shadow_status(&cfg)
+            });
+            send_json_value(
+                stream,
+                502,
+                serde_json::json!({"error": e.to_string(), "status": status}),
+            );
+        }
+    }
+}
+
+fn handle_maintenance(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let v = body_value(req);
+    let max_age = v["artifact_max_age_seconds"].as_i64().unwrap_or(0);
+    let refresh = v["refresh_bundle"].as_bool().unwrap_or(false);
+    match cp.maintain_repo(owner, repo, max_age, refresh) {
+        Ok(r) => send_json(stream, 200, &r),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_put_artifact(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    if cp.store.get_repo(owner, repo).is_err() {
+        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+        return;
+    }
+    let filename = q
+        .get("filename")
+        .cloned()
+        .unwrap_or_else(|| "artifact.bin".to_string());
+    let change_num = parse_i64(q.get("change")).unwrap_or(0);
+    let ct = header(req, "Content-Type").unwrap_or("application/octet-stream");
+    match cp
+        .dp
+        .put_artifact(owner, repo, &filename, ct, change_num, &req.body)
+    {
+        Ok(meta) => {
+            let _ = cp.store.add_artifact(owner, repo, meta.clone());
+            send_json(stream, 201, &meta);
+        }
+        Err(e) => send_error(stream, 502, &e.to_string()),
+    }
+}
+
+fn handle_get_artifact(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    digest: &str,
+) {
+    if cp.store.get_repo(owner, repo).is_err() {
+        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+        return;
+    }
+    match cp.dp.get_artifact(owner, repo, digest) {
+        Ok((data, meta)) => send_bytes(
+            stream,
+            200,
+            &meta.content_type,
+            &[("X-Graft-Digest".to_string(), meta.digest.clone())],
+            &data,
+        ),
+        Err(e) => send_error(stream, 404, &e.to_string()),
+    }
+}
+
+fn persona_status(
+    c: &graft_core::model::Change,
+    atts: &[Attestation],
+    host: &str,
+    owner: &str,
+    repo: &str,
+) -> PersonaPRStatus {
+    let mut ci_state = "unknown".to_string();
+    if !atts.is_empty() {
+        ci_state = "passed".to_string();
+        for a in atts {
+            if a.verdict == graft_core::model::AttestationVerdictKind::Fail && !a.base_also_failed {
+                ci_state = "failed".to_string();
+                break;
+            }
+            if a.verdict == graft_core::model::AttestationVerdictKind::InfraError {
+                ci_state = "pending".to_string();
+            }
+        }
+    }
+    let state = if c.state == ChangeStateKind::Queued {
+        "open"
+    } else {
+        c.state.as_str()
+    };
+    let canonical = if c.upstream_url.is_empty() {
+        format!("https://{host}/{owner}/{repo}/pull/{}", c.number)
+    } else {
+        c.upstream_url.clone()
+    };
+    PersonaPRStatus {
+        number: c.number.to_string(),
+        canonical_url: canonical,
+        title: c.title.clone(),
+        state: state.to_string(),
+        draft: c.draft,
+        head_sha: c.head_oid.clone(),
+        head_ref: c
+            .source_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&c.source_ref)
+            .to_string(),
+        base_ref: c.target_branch.clone(),
+        base_sha: c.base_oid.clone(),
+        merge_commit: c.merged_commit_oid.clone(),
+        mergeable: c.mergeability.kind.as_str().to_string(),
+        ci_state,
+        author: c.author.login.clone(),
+        train_position: c.train_position,
+        blast_modules: c.blast_modules.clone(),
+        hotspot_hits: c.hotspot_hits.clone(),
+        updated_at: c.updated_at.clone(),
+    }
+}
+
+fn handle_events_sse(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    if cp.store.get_repo(owner, repo).is_err() {
+        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+        return;
+    }
+    let since = parse_i64(q.get("since")).unwrap_or(0);
+
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let _ = stream.flush();
+
+    // Subscribe before replay to avoid missing events; track the replayed
+    // high-water mark to skip duplicates.
+    let (rx, sub_id) = cp.store.subscribe(owner, repo);
+    if stream
+        .write_all(format!(": connected to {owner}/{repo}\n\n").as_bytes())
+        .is_err()
+    {
+        cp.store.unsubscribe(owner, repo, sub_id);
+        return;
+    }
+    let _ = stream.flush();
+
+    let mut last_seq = since;
+    let replay = cp.store.events_since(owner, repo, since);
+    for ev in &replay {
+        last_seq = last_seq.max(ev.seq);
+        if write_sse_event(stream, ev).is_err() {
+            cp.store.unsubscribe(owner, repo, sub_id);
+            return;
+        }
+    }
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(ev) => {
+                if ev.seq <= last_seq {
+                    continue;
+                }
+                last_seq = ev.seq;
+                if write_sse_event(stream, &ev).is_err() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    cp.store.unsubscribe(owner, repo, sub_id);
+}
+
+fn write_sse_event(stream: &mut TcpStream, ev: &graft_core::model::Event) -> std::io::Result<()> {
+    let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
+    stream.write_all(format!("id: {}\nevent: {}\ndata: {data}\n\n", ev.seq, ev.kind).as_bytes())?;
+    stream.flush()
+}

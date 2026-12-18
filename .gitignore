@@ -5,3 +5,7 @@ dist/
 *.out
 .graft-data/
 coverage.txt
+/target
+/dist
+__pycache__/
+*.pyc

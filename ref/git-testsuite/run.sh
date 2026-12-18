@@ -62,8 +62,16 @@ if [ "$MODE" = "reftable" ] && [ -z "$REF_FORMAT" ]; then
   REF_FORMAT="reftable"
 fi
 
-if ! command -v go >/dev/null 2>&1 && [ -x /data00/spawn-toolchain/bin/go ]; then
-  export PATH="/data00/spawn-toolchain/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+  for d in \
+    /data00/spawn-toolchain/rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin \
+    /data00/spawn-toolchain/cargo/bin \
+    /data00/spawn-toolchain/bin \
+    "$HOME/.cargo/bin"; do
+    if [ -x "$d/cargo" ]; then
+      export PATH="$d:$PATH"
+    fi
+  done
 fi
 
 if [ -z "$REAL_GIT" ]; then
@@ -75,20 +83,21 @@ if [ -z "$REAL_GIT" ]; then
 fi
 
 REAL_GIT_DIR="$(cd "$(dirname "$REAL_GIT")" && pwd)"
-export GOCACHE="${GOCACHE:-/data01/cache/go-build}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data01/cargo-target-graft-suite}"
 
 cleanup() {
   pkill -f "[g]raftd httpd-compat" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
-echo "==> [1/4] Building Graft binaries (graftd, graft, graft-git)"
+echo "==> [1/4] Building Rust Graft binaries (graftd, graft, graft-git)"
 mkdir -p "$WORK_DIR/bin" "$WORK_DIR/empty-mods"
 (
   cd "$REPO_ROOT"
-  CGO_ENABLED=0 go build -o "$WORK_DIR/bin/graftd" ./cmd/graftd
-  CGO_ENABLED=0 go build -o "$WORK_DIR/bin/graft" ./cmd/graft
-  CGO_ENABLED=0 go build -o "$WORK_DIR/bin/graft-git" ./cmd/graft-git
+  cargo build --release --workspace
+  cp "$CARGO_TARGET_DIR/release/graftd" "$WORK_DIR/bin/graftd"
+  cp "$CARGO_TARGET_DIR/release/graft" "$WORK_DIR/bin/graft"
+  cp "$CARGO_TARGET_DIR/release/graft-git" "$WORK_DIR/bin/graft-git"
 )
 chmod +x "$SCRIPT_DIR/graft-httpd"
 

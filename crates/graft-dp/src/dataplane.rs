@@ -1,0 +1,1000 @@
+//! Rust port of `internal/dataplane/dataplane.go`: the data-plane owner of bare
+//! Git ODBs, federation refs, CAS artifacts and the fencing epoch watermark.
+//!
+//! `DataPlane` implements [`graft_core::DataPlaneClient`] (all 19 methods).
+//! It holds no business state beyond the persisted fencing epochs and the
+//! injected control-plane handle.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+
+use graft_core::federation::verify_cob;
+use graft_core::model::{ArtifactMeta, Timestamp, valid_segment};
+use graft_core::policy::scan_content;
+use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
+use graft_core::wire::{
+    AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
+    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
+    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
+    HookRequest, HookResponse, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
+    MergeTreeJob, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, RepoKey,
+    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+};
+
+use crate::gitexec::{self, ZERO_OID};
+use crate::hooks;
+
+/// Persisted fencing epoch + sequencer identity (mirrors `persistedEpoch`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct PersistedEpoch {
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub leader_pub_key: String,
+}
+
+struct Inner {
+    base_url: String,
+    cp: Option<Arc<dyn ControlPlaneClient>>,
+    epochs: BTreeMap<String, PersistedEpoch>,
+}
+
+/// The production data plane.
+pub struct DataPlane {
+    data_dir: PathBuf,
+    repos_root: PathBuf,
+    artifacts_root: PathBuf,
+    hook_binary: PathBuf,
+    internal_token: String,
+    hook_token: String,
+    inner: RwLock<Inner>,
+}
+
+impl DataPlane {
+    /// Construct a data plane rooted at `data_dir`.
+    pub fn new(
+        data_dir: impl Into<PathBuf>,
+        base_url: String,
+        internal_token: String,
+        cp: Option<Arc<dyn ControlPlaneClient>>,
+        graftd_bin: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let data_dir = data_dir.into();
+        let repos_root = data_dir.join("dp-repos");
+        fs::create_dir_all(&repos_root).map_err(|e| format!("mkdir dp-repos: {e}"))?;
+        let artifacts_root = data_dir.join("dp-artifacts");
+        fs::create_dir_all(&artifacts_root).map_err(|e| format!("mkdir dp-artifacts: {e}"))?;
+
+        let hook_binary = graftd_bin.unwrap_or_else(hooks::default_hook_binary);
+        let hook_token = random_hex_token();
+
+        let dp = DataPlane {
+            data_dir,
+            repos_root,
+            artifacts_root,
+            hook_binary,
+            internal_token,
+            hook_token,
+            inner: RwLock::new(Inner {
+                base_url: base_url.trim_end_matches('/').to_string(),
+                cp,
+                epochs: BTreeMap::new(),
+            }),
+        };
+        dp.load_persisted_epochs();
+        Ok(dp)
+    }
+
+    /// Install / replace the control-plane client.
+    pub fn set_cp(&self, cp: Arc<dyn ControlPlaneClient>) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.cp = Some(cp);
+    }
+
+    /// Update the externally reachable base URL used for bundle/hook URLs.
+    pub fn set_base_url(&self, base_url: String) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.base_url = base_url.trim_end_matches('/').to_string();
+    }
+
+    /// Current base URL.
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_url
+            .clone()
+    }
+
+    /// Internal token used for CP→DP RPC authentication.
+    #[must_use]
+    pub fn internal_token(&self) -> &str {
+        &self.internal_token
+    }
+
+    /// Per-install hook bridge shared secret.
+    #[must_use]
+    pub fn hook_token(&self) -> &str {
+        &self.hook_token
+    }
+
+    /// Root data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Bare git directory for `owner/name`: `<data>/dp-repos/<owner>/<name>/repo.git`.
+    #[must_use]
+    pub fn git_dir(&self, owner: &str, name: &str) -> PathBuf {
+        self.repo_dir(owner, name).join("repo.git")
+    }
+
+    /// Per-repo working directory.
+    #[must_use]
+    pub fn repo_dir(&self, owner: &str, name: &str) -> PathBuf {
+        self.repos_root.join(owner).join(name)
+    }
+
+    #[must_use]
+    pub fn hooks_dir(&self, owner: &str, name: &str) -> PathBuf {
+        self.repo_dir(owner, name).join("hooks")
+    }
+
+    #[must_use]
+    pub fn bundles_dir(&self, owner: &str, name: &str) -> PathBuf {
+        self.repo_dir(owner, name).join("bundles")
+    }
+
+    /// CAS artifact directory `<data>/dp-artifacts/<owner>/<name>`.
+    #[must_use]
+    pub fn artifacts_dir(&self, owner: &str, name: &str) -> PathBuf {
+        self.artifacts_root.join(owner).join(name)
+    }
+
+    fn epoch_path(&self, owner: &str, name: &str) -> PathBuf {
+        self.repo_dir(owner, name).join("epoch.meta")
+    }
+
+    /// Full hook-bridge URL advertised to git child processes.
+    #[must_use]
+    pub fn hook_bridge_url(&self) -> String {
+        let base = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_url
+            .clone();
+        format!("{base}/internal/dp/hook-bridge")
+    }
+
+    /// Environment assignments injected into spawned `git` Smart HTTP calls so
+    /// their hooks call back into this Data Plane.
+    #[must_use]
+    pub fn dphook_env(&self, owner: &str, name: &str, actor: &str) -> Vec<String> {
+        vec![
+            format!("GRAFT_HOOK_URL={}", self.hook_bridge_url()),
+            format!("GRAFT_HOOK_TOKEN={}", self.hook_token),
+            format!("GRAFT_REPO={owner}/{name}"),
+            format!("GRAFT_OWNER={owner}"),
+            format!("GRAFT_ACTOR={actor}"),
+            "GRAFT_HOOK_DISPATCH=1".to_string(),
+        ]
+    }
+
+    /// Whether a control-plane client is currently installed.
+    #[must_use]
+    pub fn has_control_plane(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cp
+            .is_some()
+    }
+
+    /// Authorize a Git request through the configured control plane.
+    pub fn authorize_git(
+        &self,
+        owner: &str,
+        name: &str,
+        service: &str,
+        actor: &str,
+        view: &str,
+    ) -> Result<AuthorizeGitResponse, RpcError> {
+        let cp = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cp
+            .clone()
+            .ok_or_else(|| {
+                RpcError::Internal("data plane has no control plane configured".into())
+            })?;
+        cp.authorize_git(AuthorizeGitRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            service: service.to_string(),
+            actor: actor.to_string(),
+            view: view.to_string(),
+        })
+    }
+
+    /// Forward a hook bridge request to the control plane.
+    pub fn handle_hook_bridge(&self, req: HookRequest) -> Result<HookResponse, RpcError> {
+        let cp = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cp
+            .clone()
+            .ok_or_else(|| RpcError::BadGateway("control plane unavailable".into()))?;
+        cp.handle_hook(req)
+    }
+
+    /// Resolve a static bundle file path (`list` or `base.bundle`).
+    #[must_use]
+    pub fn static_bundle_path(&self, owner: &str, name: &str, file: &str) -> Option<PathBuf> {
+        if file != "list" && file != "base.bundle" {
+            return None;
+        }
+        let p = self.bundles_dir(owner, name).join(file);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    pub(crate) fn default_bundle_uri(&self, owner: &str, name: &str) -> String {
+        if !self.bundles_dir(owner, name).join("base.bundle").exists() {
+            return String::new();
+        }
+        let base = self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .base_url
+            .clone();
+        if base.is_empty() {
+            return String::new();
+        }
+        format!("{base}/{owner}/{name}/bundles/list")
+    }
+
+    fn load_persisted_epochs(&self) {
+        let Ok(owners) = fs::read_dir(&self.repos_root) else {
+            return;
+        };
+        let mut epochs = self
+            .inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .epochs
+            .clone();
+        for owner_entry in owners.flatten() {
+            if !owner_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let owner = owner_entry.file_name().to_string_lossy().to_string();
+            let Ok(repos) = fs::read_dir(owner_entry.path()) else {
+                continue;
+            };
+            for repo_entry in repos.flatten() {
+                if !repo_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let name = repo_entry.file_name().to_string_lossy().to_string();
+                let meta_path = repo_entry.path().join("epoch.meta");
+                let Ok(raw) = fs::read_to_string(&meta_path) else {
+                    continue;
+                };
+                if let Ok(pe) = serde_json::from_str::<PersistedEpoch>(&raw)
+                    && pe.epoch > 0
+                {
+                    epochs.insert(format!("{owner}/{name}"), pe);
+                }
+            }
+        }
+        self.inner.write().unwrap_or_else(|e| e.into_inner()).epochs = epochs;
+    }
+
+    /// Atomically persist an epoch meta file: temp file → fsync → rename →
+    /// fsync directory.
+    fn save_epoch_locked(
+        &self,
+        owner: &str,
+        name: &str,
+        pe: &PersistedEpoch,
+    ) -> Result<(), String> {
+        let path = self.epoch_path(owner, name);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let raw = serde_json::to_vec_pretty(pe).map_err(|e| e.to_string())?;
+        let tmp = path.with_file_name(format!(
+            "epoch-{}-{}.tmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        {
+            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+            f.write_all(&raw).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        if let Some(dir) = path.parent()
+            && let Ok(df) = fs::File::open(dir)
+        {
+            let _ = df.sync_all();
+        }
+        Ok(())
+    }
+
+    fn check_epoch(&self, owner: &str, name: &str, epoch: u64) -> Result<(), RpcError> {
+        if epoch == 0 {
+            return Ok(());
+        }
+        let key = format!("{owner}/{name}");
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let cur = inner.epochs.get(&key).cloned().unwrap_or_default();
+        if epoch < cur.epoch {
+            return Err(RpcError::StaleEpoch(format!(
+                "got {epoch} < current {} for {key}",
+                cur.epoch
+            )));
+        }
+        if epoch > cur.epoch {
+            let mut next = cur;
+            next.epoch = epoch;
+            self.save_epoch_locked(owner, name, &next)
+                .map_err(|e| RpcError::Internal(format!("persist fencing epoch: {e}")))?;
+            inner.epochs.insert(key, next);
+        }
+        Ok(())
+    }
+
+    fn refresh_static_bundle(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+    ) -> Result<(i64, String), String> {
+        let branch = if branch.is_empty() { "main" } else { branch };
+        let bdir = self.bundles_dir(owner, name);
+        fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+        let bundle_path = bdir.join("base.bundle");
+        let size = gitexec::create_bundle(
+            &self.git_dir(owner, name).display().to_string(),
+            branch,
+            &bundle_path.display().to_string(),
+        )?;
+        let base = self.base_url();
+        let bundle_url = format!("{base}/{owner}/{name}/bundles/base.bundle");
+        let token = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let list_content = format!(
+            "[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n\
+             [bundle \"base\"]\n\turi = {bundle_url}\n\tcreationToken = {token}\n"
+        );
+        let list_tmp = bdir.join("list.tmp");
+        fs::write(&list_tmp, list_content).map_err(|e| e.to_string())?;
+        fs::rename(&list_tmp, bdir.join("list")).map_err(|e| e.to_string())?;
+        let uri = self.default_bundle_uri(owner, name);
+        Ok((size, uri))
+    }
+}
+
+fn random_hex_token() -> String {
+    let mut bytes = [0u8; 24];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut bytes);
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = Sha256::new();
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        let digest = hasher.finalize();
+        bytes.copy_from_slice(&digest[..24]);
+    }
+    hex_encode(&bytes)
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(H[(b >> 4) as usize] as char);
+        out.push(H[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn internal_err<E: std::fmt::Display>(e: E) -> RpcError {
+    RpcError::Internal(e.to_string())
+}
+
+fn matched_prefix<'a>(ref_name: &str, prefixes: &'a [String]) -> Option<&'a str> {
+    for p in prefixes {
+        if !p.is_empty() && ref_name.starts_with(p) {
+            return Some(p.as_str());
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// DataPlaneClient implementation (19 methods)
+// ---------------------------------------------------------------------------
+
+impl DataPlaneClient for DataPlane {
+    fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError> {
+        if !valid_segment(&req.owner) || !valid_segment(&req.name) {
+            return Err(RpcError::BadRequest(format!(
+                "invalid repo {}/{}",
+                req.owner, req.name
+            )));
+        }
+        let branch = if req.default_branch.is_empty() {
+            "main"
+        } else {
+            &req.default_branch
+        };
+        let hdir = self.hooks_dir(&req.owner, &req.name);
+        let base = self.base_url();
+        hooks::install_hooks(&hdir, &self.hook_binary, &req.owner, &req.name, &base)
+            .map_err(internal_err)?;
+        gitexec::init_bare(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            branch,
+            &hdir.display().to_string(),
+            &req.bundle_uri,
+        )
+        .map_err(internal_err)
+    }
+
+    fn list_refs(&self, key: RepoKey) -> Result<Vec<graft_core::wire::Ref>, RpcError> {
+        gitexec::list_refs(&self.git_dir(&key.owner, &key.name).display().to_string())
+            .map_err(internal_err)
+    }
+
+    fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
+        let (oid, found) = gitexec::resolve_ref(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &req.git_env,
+            &req.rev,
+        )
+        .map_err(internal_err)?;
+        Ok(ResolveRefResponse { oid, found })
+    }
+
+    fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
+        gitexec::commit_info(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &req.git_env,
+            &req.rev,
+        )
+        .map_err(internal_err)
+    }
+
+    fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let mut merge_base = String::new();
+        let mut has_merge_base = false;
+        let mut diff_base = req.base.clone();
+        if !req.base.is_empty()
+            && req.base != ZERO_OID
+            && let Ok((mb, ok)) = gitexec::merge_base(&git_dir, &req.git_env, &req.base, &req.head)
+            && ok
+            && !mb.is_empty()
+        {
+            merge_base = mb.clone();
+            has_merge_base = true;
+            diff_base = mb;
+        }
+        let ds = gitexec::diff_stat(&git_dir, &req.git_env, &diff_base, &req.head)
+            .map_err(internal_err)?;
+        Ok(DiffResponse {
+            merge_base,
+            has_merge_base,
+            added: ds.added,
+            modified: ds.modified,
+            deleted: ds.deleted,
+            all: ds.all,
+        })
+    }
+
+    fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
+        let (content, found) = gitexec::read_blob(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &req.git_env,
+            &req.rev,
+            &req.path,
+        )
+        .map_err(internal_err)?;
+        Ok(ReadBlobResponse { content, found })
+    }
+
+    fn batch_merge_tree(
+        &self,
+        req: BatchMergeTreeRequest,
+    ) -> Result<BatchMergeTreeResponse, RpcError> {
+        let results = gitexec::batch_merge_tree(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &req.git_env,
+            &req.jobs,
+        )
+        .map_err(internal_err)?;
+        Ok(BatchMergeTreeResponse { results })
+    }
+
+    fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let msgs =
+            gitexec::commit_messages_in_range(&git_dir, &req.git_env, &req.base_oid, &req.head_oid)
+                .unwrap_or_default();
+        let diff = gitexec::added_lines(&git_dir, &req.git_env, &req.base_oid, &req.head_oid)
+            .unwrap_or_default();
+        let finding = scan_content(&msgs, &diff, &req.privacy_literals, req.reject_ai_trailer);
+        Ok(ScanResponse {
+            allowed: finding.allowed,
+            code: finding.code,
+            rule_id: finding.rule_id,
+            summary: finding.summary,
+            paths: finding.paths,
+        })
+    }
+
+    fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
+        self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
+        gitexec::update_ref(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &req.r#ref,
+            &req.new_oid,
+            &req.expected_old_oid,
+        )
+        .map_err(internal_err)
+    }
+
+    fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
+        self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let jobs = [MergeTreeJob {
+            merge_base: String::new(),
+            tree_a: req.expected_base.clone(),
+            tree_b: req.head_oid.clone(),
+        }];
+        let results = gitexec::batch_merge_tree(&git_dir, &[], &jobs).map_err(internal_err)?;
+        let mr = results
+            .into_iter()
+            .next()
+            .ok_or_else(|| RpcError::Internal("merge-tree returned no result".into()))?;
+        if !mr.clean {
+            return Ok(LandResponse {
+                clean: false,
+                commit_oid: String::new(),
+                tree_oid: mr.tree_oid,
+                conflict_paths: mr.conflict_paths,
+            });
+        }
+        let actor = if req.actor.is_empty() {
+            "graft-train".to_string()
+        } else {
+            req.actor.clone()
+        };
+        let commit_oid = gitexec::commit_tree(
+            &git_dir,
+            &mr.tree_oid,
+            &req.expected_base,
+            &actor,
+            &format!("{actor}@nwverse.local"),
+            &req.commit_message,
+        )
+        .map_err(internal_err)?;
+        if let Err(e) = gitexec::update_ref(
+            &git_dir,
+            &format!("refs/heads/{}", req.target_branch),
+            &commit_oid,
+            &req.expected_base,
+        ) {
+            return Err(RpcError::Conflict(format!(
+                "target branch moved during land: {e}"
+            )));
+        }
+        Ok(LandResponse {
+            clean: true,
+            commit_oid,
+            tree_oid: mr.tree_oid,
+            conflict_paths: Vec::new(),
+        })
+    }
+
+    fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
+        self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
+        self.ensure_repo(EnsureRepoRequest {
+            owner: req.owner.clone(),
+            name: req.name.clone(),
+            default_branch: req.default_branch.clone(),
+            bundle_uri: String::new(),
+        })?;
+        let git_dir_path = self.git_dir(&req.owner, &req.name);
+        let git_dir = git_dir_path.display().to_string();
+
+        let remote_heads = gitexec::ls_remote_heads(&req.upstream_url).map_err(internal_err)?;
+        let mut hidden_counts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut kept_refs = Vec::new();
+        let mut hidden_total = 0i64;
+        for r in &remote_heads {
+            if let Some(pref) = matched_prefix(&r.name, &req.hide_ref_prefixes) {
+                *hidden_counts.entry(pref.to_string()).or_insert(0) += 1;
+                hidden_total += 1;
+            } else {
+                kept_refs.push(r.clone());
+            }
+        }
+
+        let mut fetch_args = vec![
+            "fetch".to_string(),
+            "--no-tags".to_string(),
+            "--prune".to_string(),
+        ];
+        if req.shallow_depth > 0 {
+            fetch_args.push(format!("--depth={}", req.shallow_depth));
+        }
+        fetch_args.push(req.upstream_url.clone());
+        fetch_args.push(format!(
+            "+refs/heads/{}:refs/heads/{}",
+            req.default_branch, req.default_branch
+        ));
+        if req.fetch_all_kept {
+            for r in &kept_refs {
+                if r.name == format!("refs/heads/{}", req.default_branch) {
+                    continue;
+                }
+                fetch_args.push(format!("+{}:{}", r.name, r.name));
+            }
+        }
+        gitexec::must_run(&git_dir, &[], &fetch_args).map_err(internal_err)?;
+
+        let base_oid =
+            gitexec::resolve_ref(&git_dir, &[], &format!("refs/heads/{}", req.default_branch))
+                .map(|(o, _)| o)
+                .unwrap_or_default();
+
+        let mut pr_heads: BTreeMap<i64, String> = BTreeMap::new();
+        let active_prs: BTreeSet<i64> = req.pr_numbers.iter().copied().collect();
+        let mut pr_warnings = Vec::new();
+        if !req.pr_numbers.is_empty() {
+            pr_warnings = gitexec::fetch_pr_refs_bisect(
+                &git_dir,
+                &req.upstream_url,
+                req.shallow_depth,
+                &req.pr_numbers,
+            );
+            for n in &req.pr_numbers {
+                if let Ok((oid, true)) =
+                    gitexec::resolve_ref(&git_dir, &[], &format!("refs/graft/upstream-pr/{n}"))
+                {
+                    pr_heads.insert(*n, oid);
+                }
+            }
+        }
+
+        let mut pruned = 0i64;
+        if let Ok(existing) = gitexec::list_refs(&git_dir) {
+            for r in existing {
+                let Some(rest) = r.name.strip_prefix("refs/graft/upstream-pr/") else {
+                    continue;
+                };
+                let num: Result<i64, _> = rest.parse();
+                match num {
+                    Ok(n) if active_prs.contains(&n) => {}
+                    _ => {
+                        if gitexec::delete_ref(&git_dir, &r.name).is_ok() {
+                            pruned += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        gitexec::write_commit_graph(&git_dir);
+        let repo_disk_bytes = gitexec::dir_disk_bytes(&git_dir);
+
+        Ok(ShadowFetchResponse {
+            base_oid,
+            upstream_ref_count: remote_heads.len() as i64,
+            kept_ref_count: kept_refs.len() as i64,
+            hidden_ref_count: hidden_total,
+            hidden_prefix_counts: hidden_counts,
+            kept_refs,
+            pr_heads,
+            pruned_pr_refs: pruned,
+            pr_fetch_warnings: pr_warnings,
+            repo_disk_bytes,
+        })
+    }
+
+    fn maintain(&self, req: MaintainRequest) -> Result<MaintainResponse, RpcError> {
+        let start = Instant::now();
+        let git_dir_path = self.git_dir(&req.owner, &req.name);
+        let git_dir = git_dir_path.display().to_string();
+        if !git_dir_path.join("HEAD").exists() {
+            return Err(RpcError::Internal(format!(
+                "repo {}/{} not initialized",
+                req.owner, req.name
+            )));
+        }
+        let before = gitexec::dir_disk_bytes(&git_dir);
+        let (packs_before, packs_after, cg_ok) =
+            gitexec::maintain_odb(&git_dir).map_err(internal_err)?;
+        let after = gitexec::dir_disk_bytes(&git_dir);
+
+        let mut bundle_bytes = 0i64;
+        let mut bundle_uri = String::new();
+        if req.refresh_bundle
+            && let Ok((size, uri)) =
+                self.refresh_static_bundle(&req.owner, &req.name, &req.default_branch)
+        {
+            bundle_bytes = size;
+            bundle_uri = uri;
+        }
+
+        let mut swept = 0i64;
+        let mut swept_bytes = 0i64;
+        if req.artifact_max_age_seconds > 0 {
+            let cutoff = SystemTime::now()
+                .checked_sub(Duration::from_secs(req.artifact_max_age_seconds as u64))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let art_root = self.artifacts_dir(&req.owner, &req.name);
+            sweep_artifacts(&art_root, cutoff, &mut swept, &mut swept_bytes);
+        }
+
+        Ok(MaintainResponse {
+            disk_bytes_before: before,
+            disk_bytes_after: after,
+            packs_before,
+            packs_after,
+            artifacts_swept: swept,
+            artifacts_bytes_swept: swept_bytes,
+            commit_graph_written: cg_ok,
+            bundle_bytes,
+            bundle_uri,
+            duration_ms: start.elapsed().as_millis() as i64,
+        })
+    }
+
+    fn write_cob(&self, req: COBWriteRequest) -> Result<COBWriteResponse, RpcError> {
+        verify_cob(&req.cob).map_err(|e| RpcError::Forbidden(e.to_string()))?;
+        let raw = serde_json::to_vec(&req.cob).map_err(internal_err)?;
+        let ref_name = req.cob.ref_name();
+        let blob_oid = gitexec::write_blob_ref(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &ref_name,
+            &raw,
+        )
+        .map_err(internal_err)?;
+        Ok(COBWriteResponse { ref_name, blob_oid })
+    }
+
+    fn list_cobs(&self, req: COBListRequest) -> Result<COBListResponse, RpcError> {
+        let prefix = if req.prefix.is_empty() {
+            "refs/graft/cob/".to_string()
+        } else {
+            req.prefix
+        };
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let refs = gitexec::list_refs_by_prefix(&git_dir, &prefix).map_err(internal_err)?;
+        let mut cobs = Vec::new();
+        for r in refs {
+            let Ok(raw) = gitexec::read_blob_by_oid(&git_dir, &r.oid) else {
+                continue;
+            };
+            if let Ok(c) = serde_json::from_slice::<graft_core::federation::SignedCOB>(&raw) {
+                cobs.push(c);
+            }
+        }
+        Ok(COBListResponse { cobs })
+    }
+
+    fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::fetch_peer_cobs(&git_dir, &req.peer_git_url).map_err(internal_err)?;
+        let listed = self.list_cobs(COBListRequest {
+            owner: req.owner.clone(),
+            name: req.name.clone(),
+            prefix: String::new(),
+        })?;
+        Ok(PeerSyncResponse {
+            fetched_refs: listed.cobs.len() as i64,
+            cobs: listed.cobs,
+        })
+    }
+
+    fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
+        let key = format!("{}/{}", req.owner, req.name);
+        let next = {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let cur = inner.epochs.get(&key).cloned().unwrap_or_default();
+            if req.cert.term <= cur.epoch {
+                return Err(RpcError::StaleEpoch(format!(
+                    "failover term {} <= current persisted {}",
+                    req.cert.term, cur.epoch
+                )));
+            }
+            let next = PersistedEpoch {
+                epoch: req.cert.term,
+                node_id: req.cert.node_id.clone(),
+                boot_id: req.cert.boot_id.clone(),
+                leader_pub_key: req.cert.leader_pub_key.clone(),
+            };
+            self.save_epoch_locked(&req.owner, &req.name, &next)
+                .map_err(RpcError::Internal)?;
+            inner.epochs.insert(key, next.clone());
+            next
+        };
+        let raw_cert = serde_json::to_vec(&req.cert).map_err(internal_err)?;
+        let _ = gitexec::write_blob_ref(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &format!("refs/graft/cob/quorum_cert/term-{}", req.cert.term),
+            &raw_cert,
+        );
+        Ok(FailoverResponse {
+            persisted_term: next.epoch,
+            node_id: next.node_id,
+            boot_id: next.boot_id,
+            leader_pub_key: next.leader_pub_key,
+        })
+    }
+
+    fn ingest_bundle(
+        &self,
+        req: SpawnBundleIngestDPRequest,
+    ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
+        self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&req.bundle_bytes);
+        let got = hex_encode(&hasher.finalize());
+        if !req.bundle_sha256.is_empty() && !got.eq_ignore_ascii_case(req.bundle_sha256.trim()) {
+            return Err(RpcError::BadRequest(format!(
+                "bundle sha256 mismatch: got {got} want {}",
+                req.bundle_sha256
+            )));
+        }
+        let head_oid = gitexec::unbundle_to_ref(
+            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &req.bundle_bytes,
+            &req.target_ref,
+        )
+        .map_err(internal_err)?;
+        Ok(SpawnBundleIngestDPResponse {
+            ref_name: req.target_ref,
+            head_oid,
+        })
+    }
+
+    fn put_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        data: &[u8],
+    ) -> Result<ArtifactMeta, RpcError> {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let digest = hex_encode(&hasher.finalize());
+        let art_dir = self.artifacts_dir(owner, name).join(&digest[..2]);
+        fs::create_dir_all(&art_dir).map_err(internal_err)?;
+        let blob_path = art_dir.join(&digest);
+        if !blob_path.exists() {
+            fs::write(&blob_path, data).map_err(internal_err)?;
+        }
+        let meta = ArtifactMeta {
+            digest: digest.clone(),
+            filename: filename.to_string(),
+            content_type: if content_type.is_empty() {
+                "application/octet-stream".to_string()
+            } else {
+                content_type.to_string()
+            },
+            size_bytes: data.len() as i64,
+            change_number: change_num,
+            created_at: Timestamp::now_utc(),
+        };
+        let raw_meta = serde_json::to_vec(&meta).map_err(internal_err)?;
+        let _ = fs::write(
+            blob_path.with_file_name(format!("{digest}.meta.json")),
+            raw_meta,
+        );
+        Ok(meta)
+    }
+
+    fn get_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+    ) -> Result<(Vec<u8>, ArtifactMeta), RpcError> {
+        if digest.len() != 64 {
+            return Err(RpcError::NotFound("artifact not found".into()));
+        }
+        let blob_path = self
+            .artifacts_dir(owner, name)
+            .join(&digest[..2])
+            .join(digest);
+        let data =
+            fs::read(&blob_path).map_err(|_| RpcError::NotFound("artifact not found".into()))?;
+        let mut meta = ArtifactMeta {
+            digest: digest.to_string(),
+            filename: String::new(),
+            content_type: "application/octet-stream".to_string(),
+            size_bytes: data.len() as i64,
+            change_number: 0,
+            created_at: Timestamp::now_utc(),
+        };
+        if let Ok(raw) = fs::read(blob_path.with_file_name(format!("{digest}.meta.json")))
+            && let Ok(m) = serde_json::from_slice::<ArtifactMeta>(&raw)
+        {
+            meta = m;
+        }
+        if meta.digest.is_empty() {
+            meta.digest = digest.to_string();
+        }
+        Ok((data, meta))
+    }
+}
+
+fn sweep_artifacts(root: &Path, cutoff: SystemTime, swept: &mut i64, swept_bytes: &mut i64) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sweep_artifacts(&path, cutoff, swept, swept_bytes);
+            continue;
+        }
+        let is_meta = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".meta.json"));
+        if is_meta {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= cutoff {
+            continue;
+        }
+        let size = meta.len() as i64;
+        if fs::remove_file(&path).is_ok() {
+            *swept += 1;
+            *swept_bytes += size;
+            let _ = fs::remove_file(format!("{}.meta.json", path.display()));
+        }
+    }
+}

@@ -1,0 +1,285 @@
+//! A scripted in-crate `DataPlaneClient` for integration tests. It never
+//! touches git; every RPC returns deterministic canned values.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use sha2::Digest;
+
+use graft_core::model::{ArtifactMeta, Timestamp};
+use graft_core::traits::{DataPlaneClient, RpcError};
+use graft_core::wire::{
+    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
+    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
+    LandRequest, LandResponse, MaintainRequest, MaintainResponse, MergeTreeResult, PeerSyncRequest,
+    PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest,
+    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+};
+
+#[derive(Default)]
+pub struct MockDp {
+    pub calls: Mutex<Vec<String>>,
+    pub artifacts: Mutex<HashMap<String, (Vec<u8>, ArtifactMeta)>>,
+    pub conflict: Mutex<bool>,
+}
+
+impl MockDp {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    fn record(&self, name: &str) {
+        self.calls.lock().unwrap().push(name.to_string());
+    }
+}
+
+fn rpc_not_found() -> RpcError {
+    RpcError::NotFound("mock".to_string())
+}
+
+impl DataPlaneClient for MockDp {
+    fn ensure_repo(&self, _req: EnsureRepoRequest) -> Result<(), RpcError> {
+        self.record("ensure_repo");
+        Ok(())
+    }
+
+    fn list_refs(&self, key: graft_core::wire::RepoKey) -> Result<Vec<Ref>, RpcError> {
+        self.record("list_refs");
+        Ok(vec![Ref {
+            name: format!("refs/heads/{}", key.name),
+            oid: "a".repeat(40),
+        }])
+    }
+
+    fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
+        self.record("resolve_ref");
+        if req.rev.ends_with("^{tree}") {
+            return Ok(ResolveRefResponse {
+                oid: "t".repeat(40),
+                found: true,
+            });
+        }
+        if req.rev.starts_with("refs/") || req.rev.len() == 40 {
+            return Ok(ResolveRefResponse {
+                oid: "b".repeat(40),
+                found: true,
+            });
+        }
+        Ok(ResolveRefResponse {
+            oid: String::new(),
+            found: false,
+        })
+    }
+
+    fn commit_info(&self, _req: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
+        self.record("commit_info");
+        Ok(CommitMeta {
+            oid: "h".repeat(40),
+            tree_oid: "t".repeat(40),
+            parents: vec!["b".repeat(40)],
+            author_name: "Ada".to_string(),
+            author_email: "ada@example.com".to_string(),
+            author_date: "2026-01-01T00:00:00Z".to_string(),
+            subject: "test subject".to_string(),
+            body: String::new(),
+        })
+    }
+
+    fn diff(&self, _req: DiffRequest) -> Result<DiffResponse, RpcError> {
+        self.record("diff");
+        Ok(DiffResponse {
+            merge_base: "b".repeat(40),
+            has_merge_base: true,
+            added: vec!["server/internal/x/a.go".to_string()],
+            modified: vec!["web/src/app.ts".to_string()],
+            deleted: Vec::new(),
+            all: vec![
+                "server/internal/x/a.go".to_string(),
+                "web/src/app.ts".to_string(),
+            ],
+        })
+    }
+
+    fn read_blob(&self, _req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
+        self.record("read_blob");
+        Ok(ReadBlobResponse {
+            content: String::new(),
+            found: false,
+        })
+    }
+
+    fn batch_merge_tree(
+        &self,
+        req: graft_core::wire::BatchMergeTreeRequest,
+    ) -> Result<graft_core::wire::BatchMergeTreeResponse, RpcError> {
+        self.record("batch_merge_tree");
+        let conflict = *self.conflict.lock().unwrap();
+        let results = req
+            .jobs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| MergeTreeResult {
+                clean: !conflict,
+                tree_oid: format!("{i:x}{}", "t".repeat(39)),
+                conflict_paths: if conflict {
+                    vec!["web/src/app.ts".to_string()]
+                } else {
+                    Vec::new()
+                },
+                error: String::new(),
+            })
+            .collect();
+        Ok(graft_core::wire::BatchMergeTreeResponse { results })
+    }
+
+    fn scan_quarantine(&self, _req: ScanRequest) -> Result<ScanResponse, RpcError> {
+        self.record("scan");
+        Ok(ScanResponse {
+            allowed: true,
+            code: String::new(),
+            rule_id: String::new(),
+            summary: String::new(),
+            paths: Vec::new(),
+        })
+    }
+
+    fn update_ref(&self, _req: UpdateRefRequest) -> Result<(), RpcError> {
+        self.record("update_ref");
+        Ok(())
+    }
+
+    fn land(&self, _req: LandRequest) -> Result<LandResponse, RpcError> {
+        self.record("land");
+        Ok(LandResponse {
+            clean: true,
+            commit_oid: "c".repeat(40),
+            tree_oid: "t".repeat(40),
+            conflict_paths: Vec::new(),
+        })
+    }
+
+    fn shadow_fetch(&self, _req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
+        self.record("shadow_fetch");
+        Ok(ShadowFetchResponse {
+            base_oid: "b".repeat(40),
+            upstream_ref_count: 3,
+            kept_ref_count: 2,
+            hidden_ref_count: 1,
+            hidden_prefix_counts: std::collections::BTreeMap::from([(
+                "refs/heads/artifacts/".to_string(),
+                1,
+            )]),
+            kept_refs: vec![Ref {
+                name: "refs/heads/main".to_string(),
+                oid: "b".repeat(40),
+            }],
+            pr_heads: std::collections::BTreeMap::new(),
+            pruned_pr_refs: 0,
+            pr_fetch_warnings: Vec::new(),
+            repo_disk_bytes: 1234,
+        })
+    }
+
+    fn maintain(&self, _req: MaintainRequest) -> Result<MaintainResponse, RpcError> {
+        self.record("maintain");
+        Ok(MaintainResponse {
+            disk_bytes_before: 1000,
+            disk_bytes_after: 800,
+            packs_before: 3,
+            packs_after: 2,
+            artifacts_swept: 1,
+            artifacts_bytes_swept: 100,
+            commit_graph_written: true,
+            bundle_bytes: 50,
+            bundle_uri: "bundle".to_string(),
+            duration_ms: 5,
+        })
+    }
+
+    fn write_cob(&self, _req: COBWriteRequest) -> Result<COBWriteResponse, RpcError> {
+        self.record("write_cob");
+        Ok(COBWriteResponse {
+            ref_name: "refs/graft/cob/change/x".to_string(),
+            blob_oid: "o".repeat(40),
+        })
+    }
+
+    fn list_cobs(&self, _req: COBListRequest) -> Result<COBListResponse, RpcError> {
+        self.record("list_cobs");
+        Ok(COBListResponse { cobs: Vec::new() })
+    }
+
+    fn sync_peer(&self, _req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
+        self.record("sync_peer");
+        Ok(PeerSyncResponse {
+            fetched_refs: 1,
+            cobs: Vec::new(),
+        })
+    }
+
+    fn apply_failover(&self, _req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
+        self.record("failover");
+        Ok(FailoverResponse {
+            persisted_term: 7,
+            node_id: "node".to_string(),
+            boot_id: "boot".to_string(),
+            leader_pub_key: "k".to_string(),
+        })
+    }
+
+    fn ingest_bundle(
+        &self,
+        _req: SpawnBundleIngestDPRequest,
+    ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
+        self.record("ingest_bundle");
+        Ok(SpawnBundleIngestDPResponse {
+            ref_name: "refs/changes/spawn-task/head".to_string(),
+            head_oid: "h".repeat(40),
+        })
+    }
+
+    fn put_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        data: &[u8],
+    ) -> Result<ArtifactMeta, RpcError> {
+        self.record("put_artifact");
+        let hash = sha2::Sha256::digest(data);
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let digest = format!("sha256:{hex}");
+        let meta = ArtifactMeta {
+            digest: digest.clone(),
+            filename: filename.to_string(),
+            content_type: content_type.to_string(),
+            size_bytes: data.len() as i64,
+            change_number: change_num,
+            created_at: Timestamp::now_utc(),
+        };
+        self.artifacts.lock().unwrap().insert(
+            format!("{owner}/{name}/{digest}"),
+            (data.to_vec(), meta.clone()),
+        );
+        Ok(meta)
+    }
+
+    fn get_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+    ) -> Result<(Vec<u8>, ArtifactMeta), RpcError> {
+        self.record("get_artifact");
+        let key = format!("{owner}/{name}/{digest}");
+        self.artifacts
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or_else(rpc_not_found)
+    }
+}

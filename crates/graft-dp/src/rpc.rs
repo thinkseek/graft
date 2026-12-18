@@ -1,0 +1,891 @@
+//! Internal JSON-RPC clients and the Data Plane HTTP front door.
+//!
+//! [`RemoteDataPlaneClient`] / [`RemoteControlPlaneClient`] implement the
+//! `graft_core` boundary traits over HTTP/1.1 JSON. The server side serves
+//! health, internal DP RPC, artifact CAS, static bundle-uri files and Git
+//! Smart HTTP v2 (reusing the proven [`crate::httpdcompat::smart`] engine).
+
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use graft_core::model::ArtifactMeta;
+use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
+use graft_core::wire::{
+    AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
+    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
+    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
+    HookRequest, HookResponse, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest,
+    MaintainResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref,
+    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+};
+
+use crate::dataplane::DataPlane;
+use crate::httpc;
+use crate::httpdcompat::smart::{self, SmartFlags, SmartGitOptions};
+use crate::httpmod::{ConnReader, Request, read_request, write_response};
+use crate::reply::{Kind, Reply, h};
+
+/// Alias matching the task's `HttpRequest` naming.
+pub type HttpRequest = Request;
+
+// ---------------------------------------------------------------------------
+// Error / status mapping
+// ---------------------------------------------------------------------------
+
+#[must_use]
+pub fn rpc_status(e: &RpcError) -> u16 {
+    match e {
+        RpcError::NotFound(_) => 404,
+        RpcError::StaleEpoch(_) => 409,
+        RpcError::Forbidden(_) => 403,
+        RpcError::Conflict(_) => 409,
+        RpcError::BadRequest(_) => 400,
+        RpcError::BadGateway(_) => 502,
+        RpcError::Internal(_) => 500,
+    }
+}
+
+fn map_http_error(status: u16, body: &[u8], path: &str) -> RpcError {
+    let msg = String::from_utf8_lossy(body).trim().to_string();
+    let detail = if msg.is_empty() {
+        format!("{path}: HTTP {status}")
+    } else {
+        format!("{path}: HTTP {status}: {msg}")
+    };
+    match status {
+        400 => RpcError::BadRequest(detail),
+        401 | 403 => RpcError::Forbidden(detail),
+        404 => RpcError::NotFound(detail),
+        409 => {
+            if detail.to_ascii_lowercase().contains("stale fencing epoch") {
+                RpcError::StaleEpoch(detail)
+            } else {
+                RpcError::Conflict(detail)
+            }
+        }
+        502..=504 => RpcError::BadGateway(detail),
+        _ => RpcError::Internal(detail),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote DataPlane client
+// ---------------------------------------------------------------------------
+
+/// HTTP/JSON client implementing [`DataPlaneClient`].
+#[derive(Debug, Clone)]
+pub struct RemoteDataPlaneClient {
+    base_url: String,
+    token: String,
+}
+
+impl RemoteDataPlaneClient {
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, internal_token: impl Into<String>) -> Self {
+        RemoteDataPlaneClient {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token: internal_token.into(),
+        }
+    }
+
+    fn post<T: Serialize, O: DeserializeOwned>(&self, path: &str, req: &T) -> Result<O, RpcError> {
+        let url = format!("{}{path}", self.base_url);
+        let payload = serde_json::to_vec(req).map_err(|e| RpcError::Internal(e.to_string()))?;
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !self.token.is_empty() {
+            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
+        }
+        let resp = httpc::request("POST", &url, &headers, Some(&payload), 300)
+            .map_err(RpcError::Internal)?;
+        if resp.status >= 400 {
+            return Err(map_http_error(resp.status, &resp.body, path));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| RpcError::Internal(format!("decode {path}: {e}")))
+    }
+
+    fn post_unit<T: Serialize>(&self, path: &str, req: &T) -> Result<(), RpcError> {
+        self.post::<T, serde_json::Value>(path, req).map(|_| ())
+    }
+}
+
+impl DataPlaneClient for RemoteDataPlaneClient {
+    fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError> {
+        self.post_unit("/internal/dp/repos/ensure", &req)
+    }
+    fn list_refs(&self, key: RepoKey) -> Result<Vec<Ref>, RpcError> {
+        self.post("/internal/dp/git/refs", &key)
+    }
+    fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
+        self.post("/internal/dp/git/resolve", &req)
+    }
+    fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
+        self.post("/internal/dp/git/commit", &req)
+    }
+    fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
+        self.post("/internal/dp/git/diff", &req)
+    }
+    fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
+        self.post("/internal/dp/git/blob", &req)
+    }
+    fn batch_merge_tree(
+        &self,
+        req: BatchMergeTreeRequest,
+    ) -> Result<BatchMergeTreeResponse, RpcError> {
+        self.post("/internal/dp/git/merge-tree", &req)
+    }
+    fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
+        self.post("/internal/dp/git/scan", &req)
+    }
+    fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
+        self.post_unit("/internal/dp/git/update-ref", &req)
+    }
+    fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
+        self.post("/internal/dp/git/land", &req)
+    }
+    fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
+        self.post("/internal/dp/shadow/fetch", &req)
+    }
+    fn maintain(&self, req: MaintainRequest) -> Result<MaintainResponse, RpcError> {
+        self.post("/internal/dp/maintenance", &req)
+    }
+    fn write_cob(&self, req: COBWriteRequest) -> Result<COBWriteResponse, RpcError> {
+        self.post("/internal/dp/cob/write", &req)
+    }
+    fn list_cobs(&self, req: COBListRequest) -> Result<COBListResponse, RpcError> {
+        self.post("/internal/dp/cob/list", &req)
+    }
+    fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
+        self.post("/internal/dp/federation/sync", &req)
+    }
+    fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
+        self.post("/internal/dp/federation/failover", &req)
+    }
+    fn ingest_bundle(
+        &self,
+        req: SpawnBundleIngestDPRequest,
+    ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
+        self.post("/internal/dp/spawn/ingest-bundle", &req)
+    }
+
+    fn put_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        data: &[u8],
+    ) -> Result<ArtifactMeta, RpcError> {
+        let url = format!(
+            "{}/internal/dp/artifacts/{}/{name}?filename={}&change={change_num}",
+            self.base_url,
+            urlencode(owner),
+            urlencode(filename)
+        );
+        let mut headers = vec![("Content-Type".to_string(), content_type.to_string())];
+        if !self.token.is_empty() {
+            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
+        }
+        let resp =
+            httpc::request("PUT", &url, &headers, Some(data), 300).map_err(RpcError::Internal)?;
+        if resp.status >= 400 {
+            return Err(map_http_error(resp.status, &resp.body, "artifact put"));
+        }
+        serde_json::from_slice(&resp.body).map_err(|e| RpcError::Internal(e.to_string()))
+    }
+
+    fn get_artifact(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+    ) -> Result<(Vec<u8>, ArtifactMeta), RpcError> {
+        let url = format!(
+            "{}/internal/dp/artifacts/{}/{name}/{digest}",
+            self.base_url,
+            urlencode(owner)
+        );
+        let mut headers = Vec::new();
+        if !self.token.is_empty() {
+            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
+        }
+        let resp = httpc::request("GET", &url, &headers, None, 300).map_err(RpcError::Internal)?;
+        if resp.status == 404 {
+            return Err(RpcError::NotFound("artifact not found".into()));
+        }
+        if resp.status >= 400 {
+            return Err(map_http_error(resp.status, &resp.body, "artifact get"));
+        }
+        let meta = ArtifactMeta {
+            digest: digest.to_string(),
+            filename: resp.header("X-Graft-Filename").unwrap_or("").to_string(),
+            content_type: resp
+                .header("Content-Type")
+                .unwrap_or("application/octet-stream")
+                .to_string(),
+            size_bytes: resp.body.len() as i64,
+            change_number: 0,
+            created_at: graft_core::model::Timestamp::now_utc(),
+        };
+        Ok((resp.body, meta))
+    }
+}
+
+/// Minimal percent-encoding for path/query components.
+pub fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Remote ControlPlane client
+// ---------------------------------------------------------------------------
+
+/// HTTP/JSON client implementing [`ControlPlaneClient`].
+#[derive(Debug, Clone)]
+pub struct RemoteControlPlaneClient {
+    base_url: String,
+    token: String,
+}
+
+impl RemoteControlPlaneClient {
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, internal_token: impl Into<String>) -> Self {
+        RemoteControlPlaneClient {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token: internal_token.into(),
+        }
+    }
+
+    fn post<T: Serialize, O: DeserializeOwned>(&self, path: &str, req: &T) -> Result<O, RpcError> {
+        let url = format!("{}{path}", self.base_url);
+        let payload = serde_json::to_vec(req).map_err(|e| RpcError::Internal(e.to_string()))?;
+        let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !self.token.is_empty() {
+            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
+        }
+        let resp = httpc::request("POST", &url, &headers, Some(&payload), 300)
+            .map_err(RpcError::Internal)?;
+        if resp.status >= 400 {
+            return Err(map_http_error(resp.status, &resp.body, path));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| RpcError::Internal(format!("decode {path}: {e}")))
+    }
+}
+
+impl ControlPlaneClient for RemoteControlPlaneClient {
+    fn authorize_git(&self, req: AuthorizeGitRequest) -> Result<AuthorizeGitResponse, RpcError> {
+        self.post("/internal/cp/authorize", &req)
+    }
+    fn handle_hook(&self, req: HookRequest) -> Result<HookResponse, RpcError> {
+        self.post("/internal/cp/hook", &req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+/// Serve the Data Plane HTTP front door on `addr` until the listener errors.
+pub fn serve_http(addr: &str, dp: Arc<DataPlane>) -> Result<(), String> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    serve_listener(listener, dp)
+}
+
+/// Serve on an already-bound listener (useful for tests with an ephemeral port).
+pub fn serve_listener(listener: TcpListener, dp: Arc<DataPlane>) -> Result<(), String> {
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let dp = Arc::clone(&dp);
+                std::thread::spawn(move || {
+                    let _ = handle_connection(stream, dp);
+                });
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn handle_connection(stream: TcpStream, dp: Arc<DataPlane>) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_nodelay(true);
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "127.0.0.1:0".to_string());
+    let mut reader = ConnReader::new(stream);
+    let req = match read_request(&mut reader, &peer) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
+        Err(_) => return Ok(()),
+    };
+    let _ = dp.handle_raw_request(reader.stream_mut(), &req);
+    Ok(())
+}
+
+fn write_reply(stream: &mut TcpStream, reply: Reply) {
+    match reply.kind {
+        Kind::Raw(bytes) => {
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+        }
+        Kind::Buf(b) => {
+            let _ = write_response(stream, b.status, b.reason.as_deref(), &b.headers, &b.body);
+        }
+    }
+}
+
+fn json_reply(status: u16, value: &impl Serialize) -> Reply {
+    let body = serde_json::to_vec(value).unwrap_or_default();
+    Reply::buf(status, vec![h("Content-Type", "application/json")], body)
+}
+
+fn error_reply(status: u16, msg: &str) -> Reply {
+    json_reply(status, &serde_json::json!({"error": msg}))
+}
+
+fn rpc_error_reply(e: RpcError) -> Reply {
+    let status = rpc_status(&e);
+    error_reply(status, &e.to_string())
+}
+
+fn decode_json<T: DeserializeOwned>(req: &HttpRequest) -> Result<T, Reply> {
+    serde_json::from_slice(&req.body).map_err(|e| error_reply(400, &format!("bad JSON: {e}")))
+}
+
+/// Extract an `owner/repo` prefix from a smart-HTTP path prefix.
+fn parse_owner_repo(prefix: &str) -> Option<(String, String)> {
+    let trimmed = prefix.trim_start_matches('/');
+    let mut segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() != 2 {
+        return None;
+    }
+    let owner = segs.remove(0);
+    let mut repo = segs.remove(0);
+    if let Some(stripped) = repo.strip_suffix(".git") {
+        repo = stripped;
+    }
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((owner.to_string(), repo.to_string()))
+}
+
+/// Virtual ref view selected by the `/all/` prefix (or `view=all`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ViewMode {
+    #[default]
+    Default,
+    All,
+}
+
+impl ViewMode {
+    fn is_all(self) -> bool {
+        matches!(self, Self::All)
+    }
+}
+
+/// Result of classifying a Git Smart HTTP / bundle path.
+#[derive(Debug)]
+enum GitPath {
+    InfoRefs {
+        owner: String,
+        repo: String,
+        view: ViewMode,
+    },
+    Rpc {
+        owner: String,
+        repo: String,
+        service: String,
+        view: ViewMode,
+    },
+    Bundle {
+        owner: String,
+        repo: String,
+        file: String,
+    },
+}
+
+fn classify_git_path(path: &str) -> Option<GitPath> {
+    let mut p = path;
+    let mut view = ViewMode::Default;
+    if let Some(rest) = p.strip_prefix("/all/") {
+        view = ViewMode::All;
+        p = rest;
+    }
+    // p now starts with '/'.
+    if let Some(rest) = p.strip_suffix("/info/refs") {
+        let (o, r) = parse_owner_repo(rest)?;
+        return Some(GitPath::InfoRefs {
+            owner: o,
+            repo: r,
+            view,
+        });
+    }
+    for service in ["git-upload-pack", "git-receive-pack", "git-upload-archive"] {
+        if let Some(rest) = p.strip_suffix(&format!("/{service}")) {
+            let (o, r) = parse_owner_repo(rest)?;
+            return Some(GitPath::Rpc {
+                owner: o,
+                repo: r,
+                service: service.to_string(),
+                view,
+            });
+        }
+    }
+    if let Some(rest) = p.strip_suffix("/bundles/list") {
+        let (o, r) = parse_owner_repo(rest)?;
+        return Some(GitPath::Bundle {
+            owner: o,
+            repo: r,
+            file: "list".into(),
+        });
+    }
+    if let Some(rest) = p.strip_suffix("/bundles/base.bundle") {
+        let (o, r) = parse_owner_repo(rest)?;
+        return Some(GitPath::Bundle {
+            owner: o,
+            repo: r,
+            file: "base.bundle".into(),
+        });
+    }
+    None
+}
+
+impl DataPlane {
+    /// Handle one parsed HTTP request, writing the full response to `stream`.
+    /// Returns `true` when a response was produced.
+    pub fn handle_raw_request(&self, stream: &mut TcpStream, req: &HttpRequest) -> bool {
+        let reply = self.dispatch_request(req);
+        write_reply(stream, reply);
+        true
+    }
+
+    fn dispatch_request(&self, req: &HttpRequest) -> Reply {
+        let path = &req.path;
+        let method = req.method.to_uppercase();
+
+        if path == "/healthz" && method == "GET" {
+            return json_reply(200, &serde_json::json!({"ok": true, "role": "data-plane"}));
+        }
+
+        if path == "/internal/dp/hook-bridge" && method == "POST" {
+            return self.handle_hook_bridge_http(req);
+        }
+
+        if path.starts_with("/internal/dp/") {
+            return self.handle_internal_rpc(req);
+        }
+
+        if let Some(gp) = classify_git_path(path) {
+            return self.handle_git_or_bundle(req, gp);
+        }
+
+        error_reply(404, "404 page not found")
+    }
+
+    fn authorized_internal(&self, req: &HttpRequest) -> bool {
+        if self.internal_token().is_empty() {
+            return true;
+        }
+        req.header(INTERNAL_TOKEN_HEADER) == Some(self.internal_token())
+    }
+
+    fn handle_internal_rpc(&self, req: &HttpRequest) -> Reply {
+        if !self.authorized_internal(req) {
+            return error_reply(403, "invalid internal token");
+        }
+        let path = req.path.as_str();
+        let method = req.method.to_uppercase();
+
+        // Artifact routes (raw bytes).
+        if path.starts_with("/internal/dp/artifacts/") {
+            return self.handle_artifact_route(req, path, &method);
+        }
+
+        // JSON RPC endpoints.
+        match (method.as_str(), path) {
+            ("POST", "/internal/dp/repos/ensure") => {
+                let r: EnsureRepoRequest = match decode_json(req) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                match self.ensure_repo(r) {
+                    Ok(()) => json_reply(200, &serde_json::json!({"ok": true})),
+                    Err(e) => rpc_error_reply(e),
+                }
+            }
+            ("POST", "/internal/dp/git/refs") => {
+                let r: RepoKey = match decode_json(req) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                match self.list_refs(r) {
+                    Ok(v) => json_reply(200, &v),
+                    Err(e) => rpc_error_reply(e),
+                }
+            }
+            ("POST", "/internal/dp/git/resolve") => {
+                self.rpc_json(req, DataPlaneClient::resolve_ref)
+            }
+            ("POST", "/internal/dp/git/commit") => self.rpc_json(req, DataPlaneClient::commit_info),
+            ("POST", "/internal/dp/git/diff") => self.rpc_json(req, DataPlaneClient::diff),
+            ("POST", "/internal/dp/git/blob") => self.rpc_json(req, DataPlaneClient::read_blob),
+            ("POST", "/internal/dp/git/merge-tree") => {
+                self.rpc_json(req, DataPlaneClient::batch_merge_tree)
+            }
+            ("POST", "/internal/dp/git/scan") => {
+                self.rpc_json(req, DataPlaneClient::scan_quarantine)
+            }
+            ("POST", "/internal/dp/git/update-ref") => {
+                let r: UpdateRefRequest = match decode_json(req) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                match self.update_ref(r) {
+                    Ok(()) => json_reply(200, &serde_json::json!({"ok": true})),
+                    Err(e) => rpc_error_reply(e),
+                }
+            }
+            ("POST", "/internal/dp/git/land") => self.rpc_json(req, DataPlaneClient::land),
+            ("POST", "/internal/dp/shadow/fetch") => {
+                self.rpc_json(req, DataPlaneClient::shadow_fetch)
+            }
+            ("POST", "/internal/dp/maintenance") => self.rpc_json(req, DataPlaneClient::maintain),
+            ("POST", "/internal/dp/cob/write") => self.rpc_json(req, DataPlaneClient::write_cob),
+            ("POST", "/internal/dp/cob/list") => self.rpc_json(req, DataPlaneClient::list_cobs),
+            ("POST", "/internal/dp/federation/sync") => {
+                self.rpc_json(req, DataPlaneClient::sync_peer)
+            }
+            ("POST", "/internal/dp/federation/failover") => {
+                self.rpc_json(req, DataPlaneClient::apply_failover)
+            }
+            ("POST", "/internal/dp/spawn/ingest-bundle") => {
+                self.rpc_json(req, DataPlaneClient::ingest_bundle)
+            }
+            _ => error_reply(404, "unknown dp rpc endpoint"),
+        }
+    }
+
+    /// Generic JSON request → trait method that returns a serializable response.
+    fn rpc_json<Req, Resp>(
+        &self,
+        req: &HttpRequest,
+        f: impl Fn(&DataPlane, Req) -> Result<Resp, RpcError>,
+    ) -> Reply
+    where
+        Req: DeserializeOwned,
+        Resp: Serialize,
+    {
+        let parsed: Req = match decode_json(req) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        match f(self, parsed) {
+            Ok(v) => json_reply(200, &v),
+            Err(e) => rpc_error_reply(e),
+        }
+    }
+
+    fn handle_artifact_route(&self, req: &HttpRequest, path: &str, method: &str) -> Reply {
+        let prefix = "/internal/dp/artifacts/";
+        let rest = match path.strip_prefix(prefix) {
+            Some(r) => r,
+            None => return error_reply(404, "bad artifact path"),
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 2 && method == "PUT" {
+            let owner = parts[0];
+            let repo = parts[1];
+            let query = req.raw_query.clone();
+            let filename = query_value(&query, "filename").unwrap_or("artifact.bin");
+            let change_num: i64 = query_value(&query, "change")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let ct = req
+                .header("Content-Type")
+                .unwrap_or("application/octet-stream");
+            match self.put_artifact(owner, repo, filename, ct, change_num, &req.body) {
+                Ok(meta) => json_reply(201, &meta),
+                Err(e) => rpc_error_reply(e),
+            }
+        } else if parts.len() == 3 && method == "GET" {
+            let (owner, repo, digest) = (parts[0], parts[1], parts[2]);
+            match self.get_artifact(owner, repo, digest) {
+                Ok((data, meta)) => Reply::buf(
+                    200,
+                    vec![
+                        h("Content-Type", meta.content_type.as_str()),
+                        h("X-Graft-Digest", meta.digest.as_str()),
+                        h("X-Graft-Filename", meta.filename.as_str()),
+                    ],
+                    data,
+                ),
+                Err(e) => rpc_error_reply(e),
+            }
+        } else {
+            error_reply(404, "artifact route not found")
+        }
+    }
+
+    fn handle_hook_bridge_http(&self, req: &HttpRequest) -> Reply {
+        if req.header("X-Graft-Hook-Token") != Some(self.hook_token()) {
+            return error_reply(403, "unauthorized hook bridge");
+        }
+        let hook_req: HookRequest = match decode_json(req) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        match self.handle_hook_bridge(hook_req) {
+            Ok(resp) => json_reply(200, &resp),
+            Err(e) => rpc_error_reply(e),
+        }
+    }
+
+    fn handle_git_or_bundle(&self, req: &HttpRequest, gp: GitPath) -> Reply {
+        match gp {
+            GitPath::Bundle { owner, repo, file } => self.handle_bundle(req, &owner, &repo, &file),
+            GitPath::InfoRefs { owner, repo, view } => {
+                self.handle_git_info_refs(req, &owner, &repo, view.is_all())
+            }
+            GitPath::Rpc {
+                owner,
+                repo,
+                service,
+                view,
+            } => self.handle_git_rpc(req, &owner, &repo, &service, view.is_all()),
+        }
+    }
+
+    fn git_authorization(
+        &self,
+        owner: &str,
+        repo: &str,
+        service: &str,
+        actor: &str,
+        view: &str,
+    ) -> Result<AuthorizeGitResponse, RpcError> {
+        // With no control plane installed the data plane runs standalone and
+        // serves a permissive local view. When a CP is configured, its verdict
+        // (or an upstream error) is authoritative and we fail closed.
+        if !self.has_control_plane() {
+            return Ok(AuthorizeGitResponse {
+                allowed: true,
+                reason: String::new(),
+                default_branch: "main".to_string(),
+                mode: graft_core::model::RepoModeKind::Primary,
+                hide_ref_prefixes: Vec::new(),
+                bundle_uri: String::new(),
+            });
+        }
+        self.authorize_git(owner, repo, service, actor, view)
+    }
+
+    fn smart_options(
+        &self,
+        owner: &str,
+        repo: &str,
+        actor: &str,
+        all: bool,
+        auth: &AuthorizeGitResponse,
+    ) -> SmartGitOptions {
+        let mut flags = SmartFlags::default();
+        if all {
+            flags = flags.with(SmartFlags::SHOW_ALL);
+        }
+        // Production DP uses standard header ordering (not the compat raw mode).
+        let mut hide = auth.hide_ref_prefixes.clone();
+        hide.insert(0, "refs/graft/".to_string());
+        let bundle_uri = if !auth.bundle_uri.is_empty() {
+            auth.bundle_uri.clone()
+        } else {
+            self.default_bundle_uri(owner, repo)
+        };
+        let extra_env = self
+            .dphook_env(owner, repo, actor)
+            .into_iter()
+            .filter_map(|kv| {
+                kv.split_once('=')
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+            })
+            .collect();
+        SmartGitOptions {
+            flags,
+            namespace: String::new(),
+            extra_env,
+            cookies: Vec::new(),
+            hide_ref_prefixes: hide,
+            bundle_uri,
+        }
+    }
+
+    fn handle_git_info_refs(&self, req: &HttpRequest, owner: &str, repo: &str, all: bool) -> Reply {
+        let service = query_value(&req.raw_query, "service").unwrap_or("");
+        if !matches!(
+            service,
+            "git-upload-pack" | "git-receive-pack" | "git-upload-archive"
+        ) {
+            return error_reply(400, "unsupported git service");
+        }
+        let actor = actor_from_request(req);
+        let view = if all
+            || query_value(&req.raw_query, "view") == Some("all")
+            || req.header("X-Graft-View") == Some("all")
+        {
+            "all"
+        } else {
+            "default"
+        };
+        let auth = match self.git_authorization(owner, repo, service, &actor, view) {
+            Ok(a) => a,
+            Err(e) => return rpc_error_reply(e),
+        };
+        if !auth.allowed {
+            return error_reply(404, &auth.reason);
+        }
+        let opts = self.smart_options(owner, repo, &actor, view == "all", &auth);
+        let git_dir = self.git_dir(owner, repo);
+        smart::serve_info_refs(req, &git_dir, &opts)
+    }
+
+    fn handle_git_rpc(
+        &self,
+        req: &HttpRequest,
+        owner: &str,
+        repo: &str,
+        service: &str,
+        all: bool,
+    ) -> Reply {
+        let actor = actor_from_request(req);
+        let view = if all
+            || query_value(&req.raw_query, "view") == Some("all")
+            || req.header("X-Graft-View") == Some("all")
+        {
+            "all"
+        } else {
+            "default"
+        };
+        let auth = match self.git_authorization(owner, repo, service, &actor, view) {
+            Ok(a) => a,
+            Err(e) => return rpc_error_reply(e),
+        };
+        if !auth.allowed {
+            return error_reply(404, &auth.reason);
+        }
+        let opts = self.smart_options(owner, repo, &actor, view == "all", &auth);
+        let git_dir = self.git_dir(owner, repo);
+        smart::serve_rpc(req, &git_dir, service, &opts)
+    }
+
+    fn handle_bundle(&self, req: &HttpRequest, owner: &str, repo: &str, file: &str) -> Reply {
+        let actor = actor_from_request(req);
+        let auth = match self.git_authorization(owner, repo, "git-upload-pack", &actor, "default") {
+            Ok(a) => a,
+            Err(e) => return rpc_error_reply(e),
+        };
+        if !auth.allowed {
+            return error_reply(404, "not found");
+        }
+        let Some(path) = self.static_bundle_path(owner, repo, file) else {
+            return error_reply(404, "bundle not found");
+        };
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(_) => return error_reply(404, "bundle not found"),
+        };
+        let ct = if file == "list" {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/x-git-bundle"
+        };
+        let _ = actor;
+        Reply::buf(200, vec![h("Content-Type", ct)], data)
+    }
+}
+
+fn actor_from_request(req: &HttpRequest) -> String {
+    if let Some(a) = req.header("X-Graft-Actor")
+        && !a.is_empty()
+    {
+        return a.to_string();
+    }
+    if let Some((u, _)) = req.basic_auth()
+        && !u.is_empty()
+    {
+        return u;
+    }
+    "anonymous".to_string()
+}
+
+fn query_value<'a>(raw_query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        } else if pair == key {
+            return Some("");
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_smart_paths_and_views() {
+        match classify_git_path(
+            "/acme/widgets/info/refs?service=x"
+                .split('?')
+                .next()
+                .unwrap(),
+        ) {
+            Some(GitPath::InfoRefs { owner, repo, view }) => {
+                assert_eq!(owner, "acme");
+                assert_eq!(repo, "widgets");
+                assert_eq!(view, ViewMode::Default);
+            }
+            other => panic!("expected info refs, got {other:?}"),
+        }
+        let p = classify_git_path("/all/acme/widgets.git/git-receive-pack").unwrap();
+        match p {
+            GitPath::Rpc {
+                owner,
+                repo,
+                service,
+                view,
+            } => {
+                assert_eq!(owner, "acme");
+                assert_eq!(repo, "widgets");
+                assert_eq!(service, "git-receive-pack");
+                assert_eq!(view, ViewMode::All);
+            }
+            other => panic!("expected rpc, got {other:?}"),
+        }
+        let b = classify_git_path("/acme/widgets/bundles/base.bundle").unwrap();
+        assert!(matches!(b, GitPath::Bundle { file, .. } if file == "base.bundle"));
+        assert!(classify_git_path("/healthz").is_none());
+        assert!(parse_owner_repo("/o/r.git").is_some());
+        assert!(parse_owner_repo("/o").is_none());
+    }
+}

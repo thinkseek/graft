@@ -1,0 +1,464 @@
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use graft_cp::{ControlPlane, RawHttpRequest, Store, serve};
+
+use common::MockDp;
+
+struct Harness {
+    addr: SocketAddr,
+    _server: graft_cp::BoundServer,
+    dp: Arc<MockDp>,
+    dir: PathBuf,
+}
+
+impl Harness {
+    fn start(token: &str, fallback: Option<graft_cp::FallbackHandler>) -> Self {
+        let mut dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        dir.push(format!("graft-cp-e2e-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let dp = MockDp::new();
+        let cp = Arc::new(ControlPlane::new(store, dp.clone(), token, "control-plane"));
+        let server = serve(cp, "127.0.0.1:0", fallback).unwrap();
+        let addr = server.addr;
+        Self {
+            addr,
+            _server: server,
+            dp,
+            dir,
+        }
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> RawResponse {
+        raw_request(self.addr, method, path, headers, body)
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct RawResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+fn raw_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> RawResponse {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body_start = if head_end < raw.len() {
+        head_end + 4
+    } else {
+        raw.len()
+    };
+    RawResponse {
+        status,
+        body: raw[body_start..].to_vec(),
+    }
+}
+
+fn json_body(resp: &RawResponse) -> serde_json::Value {
+    serde_json::from_slice(&resp.body).unwrap()
+}
+
+#[test]
+fn healthz_and_repo_crud() {
+    let h = Harness::start("secret", None);
+    let r = h.request("GET", "/healthz", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r)["role"], "control-plane");
+
+    let r = h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r","mode":"primary"}"#,
+    );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+
+    let r = h.request("GET", "/api/v1/repos/o/r", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r)["owner"], "o");
+
+    let r = h.request("GET", "/api/v1/repos", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r).as_array().unwrap().len(), 1);
+
+    // Duplicate create -> 409.
+    let r = h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r"}"#,
+    );
+    assert_eq!(r.status, 409);
+}
+
+#[test]
+fn change_radar_train_land_flow() {
+    let h = Harness::start("", None);
+    h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r","mode":"primary"}"#,
+    );
+    let body = br#"{"title":"first","source_ref":"refs/heads/a","head_oid":"h1"}"#;
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/changes",
+        &[("Content-Type", "application/json")],
+        body,
+    );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let num = json_body(&r)["number"].as_i64().unwrap();
+    assert_eq!(num, 1);
+
+    let r = h.request("GET", "/api/v1/repos/o/r/changes", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r).as_array().unwrap().len(), 1);
+
+    let r = h.request("GET", "/api/v1/repos/o/r/changes/1", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert!(json_body(&r)["change"]["number"].is_i64());
+
+    let r = h.request("GET", "/api/v1/repos/o/r/radar", &[], &[]);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json_body(&r)["repo"], "o/r");
+
+    let r = h.request("GET", "/api/v1/repos/o/r/train", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert!(json_body(&r)["entries"].is_array());
+
+    // Land with actor header.
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/changes/1/land",
+        &[("X-Graft-Actor", "tester")],
+        &[],
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json_body(&r)["state"], "merged");
+
+    // Persona adapter.
+    let r = h.request("GET", "/api/v1/persona/repos/o/r/pulls/1", &[], &[]);
+    assert_eq!(r.status, 200);
+    let p = json_body(&r);
+    assert_eq!(p["number"], "1");
+    assert_eq!(p["state"], "merged");
+    assert_eq!(p["mergeable"], "clean");
+
+    // Persona collection endpoint.
+    let r = h.request("GET", "/api/v1/persona/repos/o/r/pulls", &[], &[]);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json_body(&r).as_array().unwrap().len(), 1);
+
+    // Every Git operation was delegated to the Data Plane client (no git in CP).
+    let calls = h.dp.calls.lock().unwrap().clone();
+    assert!(calls.contains(&"ensure_repo".to_string()));
+    assert!(calls.contains(&"batch_merge_tree".to_string()));
+    assert!(calls.contains(&"land".to_string()));
+}
+
+#[test]
+fn lease_conflict_and_release() {
+    let h = Harness::start("", None);
+    h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r"}"#,
+    );
+    let lease = br#"{"scope_kind":"issue","scope_value":"42","holder":{"kind":"human","login":"a"},"ttl_seconds":3600}"#;
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/leases",
+        &[("Content-Type", "application/json")],
+        lease,
+    );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let id = json_body(&r)["id"].as_str().unwrap().to_string();
+
+    let conflict =
+        br#"{"scope_kind":"issue","scope_value":"42","holder":{"kind":"human","login":"b"}}"#;
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/leases",
+        &[("Content-Type", "application/json")],
+        conflict,
+    );
+    assert_eq!(r.status, 409);
+    assert!(json_body(&r)["holder"].is_object());
+
+    // Same holder renews.
+    let renew =
+        br#"{"scope_kind":"issue","scope_value":"42","holder":{"kind":"human","login":"a"}}"#;
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/leases",
+        &[("Content-Type", "application/json")],
+        renew,
+    );
+    assert_eq!(r.status, 201);
+
+    let r = h.request("GET", "/api/v1/repos/o/r/leases", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r).as_array().unwrap().len(), 1);
+
+    let r = h.request(
+        "DELETE",
+        &format!("/api/v1/repos/o/r/leases/{id}"),
+        &[],
+        &[],
+    );
+    assert_eq!(r.status, 200);
+}
+
+#[test]
+fn artifact_put_get_and_attestation() {
+    let h = Harness::start("", None);
+    h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r"}"#,
+    );
+    let data = b"hello artifact bytes";
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/artifacts?filename=a.txt",
+        &[("Content-Type", "text/plain")],
+        data,
+    );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let digest = json_body(&r)["digest"].as_str().unwrap().to_string();
+
+    let path = format!("/api/v1/repos/o/r/artifacts/{digest}");
+    let r = h.request("GET", &path, &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, data);
+
+    let r = h.request("GET", "/api/v1/repos/o/r/artifacts", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r).as_array().unwrap().len(), 1);
+
+    // Attestation via check-runs.
+    let att =
+        br#"{"check_id":"ci","head_oid":"h1","base_oid":"b","verdict":"pass","policy_hash":"p"}"#;
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/commits/h1/check-runs",
+        &[("Content-Type", "application/json")],
+        att,
+    );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let r = h.request("GET", "/api/v1/repos/o/r/commits/h1/check-runs", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r)["check_runs"].as_array().unwrap().len(), 1);
+
+    // Collection endpoint returns the raw attestation list.
+    let r = h.request("GET", "/api/v1/repos/o/r/attestations", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn shadow_sync_status_report_and_maintenance() {
+    let h = Harness::start("", None);
+    h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r","upstream_url":"https://github.com/o/r.git","mode":"shadow_read_only"}"#,
+    );
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/shadow/sync",
+        &[("Content-Type", "application/json")],
+        br#"{"skip_github_api":true,"max_prs":5}"#,
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(json_body(&r)["base_oid"], "b".repeat(40));
+
+    let r = h.request("GET", "/api/v1/repos/o/r/shadow/status", &[], &[]);
+    assert_eq!(r.status, 200);
+    let r = h.request("GET", "/api/v1/repos/o/r/shadow/report", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert!(json_body(&r)["samples_count"].as_i64().unwrap() >= 1);
+
+    let r = h.request(
+        "POST",
+        "/api/v1/repos/o/r/maintenance",
+        &[("Content-Type", "application/json")],
+        br#"{"artifact_max_age_seconds":3600,"refresh_bundle":true}"#,
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+}
+
+#[test]
+fn internal_routes_require_token() {
+    let h = Harness::start("tok", None);
+    let body = br#"{"owner":"o","name":"r","service":"git","actor":"a","view":"read"}"#;
+    let r = h.request(
+        "POST",
+        "/internal/cp/authorize",
+        &[("Content-Type", "application/json")],
+        body,
+    );
+    assert_eq!(r.status, 403);
+    let r = h.request(
+        "POST",
+        "/internal/cp/authorize",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Graft-Internal-Token", "tok"),
+        ],
+        body,
+    );
+    // Repo does not exist -> allowed false but HTTP 200.
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r)["allowed"], false);
+
+    h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r"}"#,
+    );
+    let r = h.request(
+        "POST",
+        "/internal/cp/authorize",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Graft-Internal-Token", "tok"),
+        ],
+        body,
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r)["allowed"], true);
+
+    let hook = br#"{"kind":"post-receive","repo":"o/r","actor":"a","updates":[]}"#;
+    let r = h.request(
+        "POST",
+        "/internal/cp/hook",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Graft-Internal-Token", "tok"),
+        ],
+        hook,
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(json_body(&r)["allowed"], true);
+}
+
+#[test]
+fn sse_streams_connected_and_events() {
+    let h = Harness::start("", None);
+    h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r"}"#,
+    );
+    let mut stream = TcpStream::connect(h.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let req = "GET /api/v1/repos/o/r/events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if String::from_utf8_lossy(&buf).contains("connected") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    assert!(text.contains("200 OK"), "{text}");
+    assert!(text.contains("text/event-stream"), "{text}");
+    assert!(text.contains("connected to o/r"), "{text}");
+}
+
+#[test]
+fn fallback_handler_mounts_dp_routes_and_unknown_404() {
+    let fallback: graft_cp::FallbackHandler = Arc::new(|stream, req: &RawHttpRequest| {
+        if req.method == "GET" && req.target == "/dp/hello" {
+            let body = b"pong";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            true
+        } else {
+            false
+        }
+    });
+    let h = Harness::start("tok", Some(fallback));
+    let r = h.request("GET", "/dp/hello", &[], &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, b"pong");
+
+    let r = h.request("GET", "/no/such/route", &[], &[]);
+    assert_eq!(r.status, 404);
+
+    // CP route still wins.
+    let r = h.request("GET", "/healthz", &[], &[]);
+    assert_eq!(r.status, 200);
+}

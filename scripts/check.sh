@@ -4,32 +4,38 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-if ! command -v go >/dev/null 2>&1 && [ -x /data00/spawn-toolchain/bin/go ]; then
-  export PATH="/data00/spawn-toolchain/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+  for d in \
+    /data00/spawn-toolchain/rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin \
+    /data00/spawn-toolchain/cargo/bin \
+    /data00/spawn-toolchain/bin \
+    "$HOME/.cargo/bin"; do
+    if [ -x "$d/cargo" ]; then
+      export PATH="$d:$PATH"
+    fi
+  done
 fi
 
-echo "==> [G1] gofmt + go vet"
-unformatted="$(gofmt -l .)"
-if [ -n "$unformatted" ]; then
-  echo "unformatted Go files:" >&2
-  echo "$unformatted" >&2
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data01/cargo-target-graft-check}"
+
+echo "==> [G1] cargo fmt + cargo clippy (--all-targets -D warnings)"
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> [G2] ADT / zero-unsafe / CP-zero-DP compile-time architecture guard"
+python3 -I scripts/check-adt.py
+if cargo tree -p graft-cp -e normal | grep -q 'graft-dp'; then
+  echo "ARCHITECTURE VIOLATION: graft-cp must never depend on graft-dp" >&2
   exit 1
 fi
-go vet ./...
-
-echo "==> [G2] zero-dependency check + static build"
-if grep -q '^require ' go.mod; then
-  echo "unexpected external dependency in go.mod; review against SPINE zero-bloat rule" >&2
+if grep -rn 'Command::new("git")' crates/graft-cp/src/; then
+  echo "ARCHITECTURE VIOLATION: graft-cp must never spawn git subprocesses" >&2
   exit 1
 fi
-tmpbin="$(mktemp -d "${TMPDIR:-/data01/tmp}/graft-check-XXXXXX")"
-trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tmpbin"' EXIT
-CGO_ENABLED=0 go build -o "$tmpbin/graftd" ./cmd/graftd
-CGO_ENABLED=0 go build -o "$tmpbin/graft" ./cmd/graft
-CGO_ENABLED=0 go build -o "$tmpbin/graft-git" ./cmd/graft-git
 
-echo "==> [G3] unit + real Git Smart HTTP E2E tests (-race -count=1)"
-go test -race -count=1 ./...
+echo "==> [G3] workspace unit + V2 E2E tests + native release build"
+cargo test --workspace
+cargo build --release --workspace
 
 echo "==> [G4] hygiene & zero-trailer guard"
 if git rev-parse --verify HEAD >/dev/null 2>&1; then

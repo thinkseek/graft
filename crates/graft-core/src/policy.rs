@@ -1,0 +1,946 @@
+//! Trusted policy: `.graft/policy.json` overlay parsing, glob/prefix matching,
+//! blast-radius classification, content scanning and the 16-hex-char
+//! `policy_hash`.
+//!
+//! Port of `internal/policy/policy.go`. The hash preimage reproduces Go's
+//! `json.Marshal(TrustedPolicy)` exactly (capitalized keys, `null` for empty
+//! slices) and is cross-checked against a Go golden vector.
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::federation::hex_encode;
+use crate::model::{PolicyVerdict, PolicyVerdictKind, RepoConfig};
+
+/// Policy parsing error.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PolicyError {
+    #[error("invalid policy.json: {0}")]
+    InvalidPolicy(String),
+}
+
+// ---------------------------------------------------------------------------
+// Secret / content rules (hand-rolled; the Go reference uses regexp)
+// ---------------------------------------------------------------------------
+
+const SECRET_RULE_IDS: &[&str] = &[
+    "github-pat",
+    "anthropic-key",
+    "openai-key",
+    "aws-access-key",
+    "private-key-pem",
+];
+
+/// Default secret patterns, evaluated in the same order as Go's
+/// `defaultSecretRules`.
+fn default_secret_rule_id(text: &str) -> Option<&'static str> {
+    // github-pat: gh[pousr]_<20+> or github_pat_<20+>
+    if has_token(
+        text,
+        &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"],
+        20,
+        |c| c.is_ascii_alphanumeric() || c == b'_',
+    ) {
+        return Some(SECRET_RULE_IDS[0]);
+    }
+    // anthropic-key: sk-ant-<20+>
+    if has_token(text, &["sk-ant-"], 20, |c| {
+        c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+    }) {
+        return Some(SECRET_RULE_IDS[1]);
+    }
+    // openai-key: sk-proj- / sk-live- <20+>
+    if has_token(text, &["sk-proj-", "sk-live-"], 20, |c| {
+        c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+    }) {
+        return Some(SECRET_RULE_IDS[2]);
+    }
+    // aws-access-key: AKIA<16 upper/digit>
+    if has_aws_key(text.as_bytes()) {
+        return Some(SECRET_RULE_IDS[3]);
+    }
+    // private-key-pem
+    if has_pem(text) {
+        return Some(SECRET_RULE_IDS[4]);
+    }
+    None
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// Find any of `prefixes`, then `min_len` chars accepted by `token_char`,
+/// bounded by word boundaries (mirrors the leading/trailing `\b`).
+fn has_token<F>(text: &str, prefixes: &[&str], min_len: usize, token_char: F) -> bool
+where
+    F: Fn(u8) -> bool,
+{
+    let bytes = text.as_bytes();
+    for prefix in prefixes {
+        let pb = prefix.as_bytes();
+        let mut start = 0;
+        while start + pb.len() <= bytes.len() {
+            if &bytes[start..start + pb.len()] == pb {
+                let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+                let mut i = start + pb.len();
+                let token_start = i;
+                while i < bytes.len() && token_char(bytes[i]) {
+                    i += 1;
+                }
+                let run_len = i - token_start;
+                let after_ok = i == bytes.len() || !is_word_byte(bytes[i]);
+                if before_ok && run_len >= min_len && after_ok {
+                    return true;
+                }
+                start += 1;
+            } else {
+                start += 1;
+            }
+        }
+    }
+    false
+}
+
+fn has_aws_key(bytes: &[u8]) -> bool {
+    let needle = b"AKIA";
+    let mut start = 0;
+    while start + needle.len() <= bytes.len() {
+        if &bytes[start..start + 4] == needle {
+            let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+            let mut i = start + 4;
+            let token_start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_uppercase() || bytes[i].is_ascii_digit()) {
+                i += 1;
+            }
+            let run = i - token_start;
+            let after_ok = i == bytes.len() || !is_word_byte(bytes[i]);
+            // Pattern is exactly 16 then a word boundary.
+            if before_ok && run == 16 && after_ok {
+                return true;
+            }
+            start += 1;
+        } else {
+            start += 1;
+        }
+    }
+    false
+}
+
+fn has_pem(text: &str) -> bool {
+    let marker = "-----BEGIN ";
+    let mut rest = text;
+    while let Some(pos) = rest.find(marker) {
+        let after = &rest[pos + marker.len()..];
+        for kind in ["RSA ", "EC ", "OPENSSH ", "DSA "] {
+            if let Some(tail) = after.strip_prefix(kind)
+                && tail.starts_with("PRIVATE KEY-----")
+            {
+                return true;
+            }
+        }
+        if after.starts_with("PRIVATE KEY-----") {
+            return true;
+        }
+        rest = &rest[pos + marker.len()..];
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// TrustedPolicy
+// ---------------------------------------------------------------------------
+
+/// Pure data + logic trusted policy (zero IO).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPolicy {
+    pub core_paths: Vec<String>,
+    pub protected_paths: Vec<String>,
+    pub hotspot_paths: Vec<String>,
+    pub generated_globs: Vec<String>,
+    pub privacy_literals: Vec<String>,
+    pub reject_ai_trailer: bool,
+    pub policy_hash: String,
+}
+
+/// The `.graft/policy.json` overlay. Accepts both the Go field names
+/// (`hotspot_paths`) and the spike-facing `hotspots` alias, plus `core_paths`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PolicyFile {
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default, alias = "hotspots")]
+    pub hotspot_paths: Vec<String>,
+    #[serde(default)]
+    pub core_paths: Vec<String>,
+    #[serde(default)]
+    pub generated_globs: Vec<String>,
+    #[serde(default)]
+    pub privacy_literals: Vec<String>,
+}
+
+/// Parse `.graft/policy.json`. Unknown fields are ignored (Go's overlay
+/// `json.Unmarshal` is not `DisallowUnknownFields`).
+pub fn parse_policy_file(raw: &str) -> Result<PolicyFile, PolicyError> {
+    serde_json::from_str(raw).map_err(|e| PolicyError::InvalidPolicy(e.to_string()))
+}
+
+/// Build the trusted policy from repo config + trusted-base blobs.
+///
+/// Mirrors `policy.BuildTrustedPolicy`. The `core_paths` carried inside the
+/// JSON overlay are additionally honoured (a superset of the Go overlay,
+/// which only reads `schema/core-paths.txt`); Go golden inputs contain no
+/// `core_paths` key so hashes remain identical.
+#[must_use]
+pub fn build_trusted_policy(
+    cfg: &RepoConfig,
+    core_paths_raw: &str,
+    git_attrs_raw: &str,
+    overlay_raw: &str,
+) -> TrustedPolicy {
+    let mut tp = TrustedPolicy {
+        core_paths: Vec::new(),
+        protected_paths: cfg.protected_paths.clone(),
+        hotspot_paths: cfg.hotspot_paths.clone(),
+        privacy_literals: cfg.privacy_literals.clone(),
+        reject_ai_trailer: cfg.reject_ai_trailer,
+        generated_globs: vec![
+            "*_gen.go".to_string(),
+            "*.pb.go".to_string(),
+            "package-lock.json".to_string(),
+            "pnpm-lock.yaml".to_string(),
+            "Cargo.lock".to_string(),
+            "*_baseline.json".to_string(),
+        ],
+        policy_hash: String::new(),
+    };
+
+    if !core_paths_raw.is_empty() {
+        tp.core_paths = parse_line_list(core_paths_raw);
+    }
+    if !git_attrs_raw.is_empty() {
+        tp.generated_globs
+            .extend(parse_generated_attrs(git_attrs_raw));
+    }
+    if !overlay_raw.is_empty()
+        && let Ok(ov) = parse_policy_file(overlay_raw)
+    {
+        tp.protected_paths.extend(ov.protected_paths);
+        tp.hotspot_paths.extend(ov.hotspot_paths);
+        tp.generated_globs.extend(ov.generated_globs);
+        tp.privacy_literals.extend(ov.privacy_literals);
+        tp.core_paths.extend(ov.core_paths);
+    }
+
+    tp.core_paths = dedup_sort(tp.core_paths);
+    tp.protected_paths = dedup_sort(tp.protected_paths);
+    tp.hotspot_paths = dedup_sort(tp.hotspot_paths);
+    tp.generated_globs = dedup_sort(tp.generated_globs);
+    tp.policy_hash = hash_policy(&tp);
+    tp
+}
+
+/// Build a policy directly from a parsed `.graft/policy.json` plus config.
+#[must_use]
+pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedPolicy {
+    let mut tp = TrustedPolicy {
+        core_paths: file.core_paths.clone(),
+        protected_paths: {
+            let mut v = cfg.protected_paths.clone();
+            v.extend(file.protected_paths.iter().cloned());
+            v
+        },
+        hotspot_paths: {
+            let mut v = cfg.hotspot_paths.clone();
+            v.extend(file.hotspot_paths.iter().cloned());
+            v
+        },
+        privacy_literals: {
+            let mut v = cfg.privacy_literals.clone();
+            v.extend(file.privacy_literals.iter().cloned());
+            v
+        },
+        reject_ai_trailer: cfg.reject_ai_trailer,
+        generated_globs: {
+            let mut v = vec![
+                "*_gen.go".to_string(),
+                "*.pb.go".to_string(),
+                "package-lock.json".to_string(),
+                "pnpm-lock.yaml".to_string(),
+                "Cargo.lock".to_string(),
+                "*_baseline.json".to_string(),
+            ];
+            v.extend(file.generated_globs.iter().cloned());
+            v
+        },
+        policy_hash: String::new(),
+    };
+    tp.core_paths = dedup_sort(tp.core_paths);
+    tp.protected_paths = dedup_sort(tp.protected_paths);
+    tp.hotspot_paths = dedup_sort(tp.hotspot_paths);
+    tp.generated_globs = dedup_sort(tp.generated_globs);
+    tp.privacy_literals = dedup_sort(tp.privacy_literals);
+    tp.policy_hash = hash_policy(&tp);
+    tp
+}
+
+/// Exact Go `json.Marshal(TrustedPolicy)` preimage then SHA-256[:16].
+#[must_use]
+pub fn hash_policy(tp: &TrustedPolicy) -> String {
+    let preimage = go_policy_preimage(tp);
+    let digest = Sha256::digest(preimage.as_bytes());
+    hex_encode(&digest)[..16].to_string()
+}
+
+/// The exact JSON byte string Go hashes (`PolicyHash` is still empty).
+#[must_use]
+pub fn go_policy_preimage(tp: &TrustedPolicy) -> String {
+    format!(
+        "{{\"CorePaths\":{},\"ProtectedPaths\":{},\"HotspotPaths\":{},\"GeneratedGlobs\":{},\"PrivacyLiterals\":{},\"RejectAITrailer\":{},\"PolicyHash\":\"\"}}",
+        json_string_slice_or_null(&tp.core_paths),
+        json_string_slice_or_null(&tp.protected_paths),
+        json_string_slice_or_null(&tp.hotspot_paths),
+        json_string_slice_or_null(&tp.generated_globs),
+        json_string_slice_or_null(&tp.privacy_literals),
+        tp.reject_ai_trailer
+    )
+}
+
+fn json_string_slice_or_null(items: &[String]) -> String {
+    if items.is_empty() {
+        return "null".to_string();
+    }
+    let mut out = String::from("[");
+    for (i, s) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&crate::federation::go_json_string(s));
+    }
+    out.push(']');
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Blast analysis / evaluation
+// ---------------------------------------------------------------------------
+
+/// Blast-radius summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlastSummary {
+    pub modules: Vec<String>,
+    pub core_paths: Vec<String>,
+    pub protected_paths: Vec<String>,
+    pub hotspot_hits: Vec<String>,
+}
+
+/// Classify one changed path into a blast module.
+#[must_use]
+pub fn classify_module(p: &str) -> String {
+    let trimmed = p.strip_prefix("./").unwrap_or(p);
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 1 {
+        return "(root)".to_string();
+    }
+    if parts.len() >= 3 && parts[0] == "server" && parts[1] == "internal" {
+        return format!("server/internal/{}", parts[2]);
+    }
+    if parts.len() >= 3 && parts[0] == "web" && parts[1] == "src" {
+        return format!("web/src/{}", parts[2]);
+    }
+    if parts.len() >= 2 {
+        return format!("{}/{}", parts[0], parts[1]);
+    }
+    parts[0].to_string()
+}
+
+/// Analyze blast radius for a set of touched paths.
+#[must_use]
+pub fn analyze_blast(tp: &TrustedPolicy, paths: &[String]) -> BlastSummary {
+    let mut bs = BlastSummary::default();
+    let mut mod_set = std::collections::BTreeSet::new();
+    for p in paths {
+        mod_set.insert(classify_module(p));
+        if matches_any_prefix_or_glob(p, &tp.core_paths) {
+            bs.core_paths.push(p.clone());
+        }
+        if matches_any_prefix_or_glob(p, &tp.protected_paths) {
+            bs.protected_paths.push(p.clone());
+        }
+        if matches_any_prefix_or_glob(p, &tp.hotspot_paths) {
+            bs.hotspot_hits.push(p.clone());
+        }
+    }
+    bs.modules = mod_set.into_iter().collect();
+    bs.core_paths = dedup_sort(bs.core_paths);
+    bs.protected_paths = dedup_sort(bs.protected_paths);
+    bs.hotspot_hits = dedup_sort(bs.hotspot_hits);
+    bs
+}
+
+/// True only when every path is a generated glob.
+#[must_use]
+pub fn is_mechanical_only(tp: &TrustedPolicy, paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    paths
+        .iter()
+        .all(|p| matches_any_prefix_or_glob(p, &tp.generated_globs))
+}
+
+/// CP path-policy evaluation.
+#[must_use]
+pub fn evaluate_path_policy(
+    tp: &TrustedPolicy,
+    touched_paths: &[String],
+    allow_protected: bool,
+) -> PolicyVerdict {
+    let blast = analyze_blast(tp, touched_paths);
+    if !blast.protected_paths.is_empty() && !allow_protected {
+        return PolicyVerdict {
+            kind: PolicyVerdictKind::Reject,
+            code: "protected_path".to_string(),
+            rule_id: "trusted-base-guard".to_string(),
+            summary: format!(
+                "push modifies protected gate/constitution paths without -o allow-protected=true: {}",
+                blast.protected_paths.join(", ")
+            ),
+            paths: blast.protected_paths,
+            warnings: Vec::new(),
+            core_paths: Vec::new(),
+            blast_modules: Vec::new(),
+            hotspot_hits: Vec::new(),
+            policy_hash: tp.policy_hash.clone(),
+        };
+    }
+    let mut v = PolicyVerdict {
+        kind: PolicyVerdictKind::Allow,
+        core_paths: blast.core_paths,
+        blast_modules: blast.modules,
+        hotspot_hits: blast.hotspot_hits,
+        policy_hash: tp.policy_hash.clone(),
+        ..PolicyVerdict::empty()
+    };
+    if !v.core_paths.is_empty() {
+        v.warnings.push(format!(
+            "core-paths touched ({}): strict core review required",
+            v.core_paths.join(", ")
+        ));
+    }
+    if !v.hotspot_hits.is_empty() {
+        v.warnings.push(format!(
+            "shared budget/ratchet hotspots touched: {}",
+            v.hotspot_hits.join(", ")
+        ));
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Content scanning
+// ---------------------------------------------------------------------------
+
+/// Content scan finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentFinding {
+    pub allowed: bool,
+    pub code: String,
+    pub rule_id: String,
+    pub summary: String,
+    pub paths: Vec<String>,
+}
+
+impl ContentFinding {
+    fn allow() -> Self {
+        Self {
+            allowed: true,
+            code: String::new(),
+            rule_id: String::new(),
+            summary: String::new(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+/// Scan commit messages and added diff lines.
+#[must_use]
+pub fn scan_content(
+    commit_msgs: &str,
+    unified_diff: &str,
+    privacy_literals: &[String],
+    reject_ai_trailer: bool,
+) -> ContentFinding {
+    if !commit_msgs.is_empty() {
+        if let Some(rule_id) = match_secret(commit_msgs, privacy_literals) {
+            return ContentFinding {
+                allowed: false,
+                code: "privacy_violation".to_string(),
+                rule_id: rule_id.to_string(),
+                summary: format!("commit message matched secret/privacy rule: {rule_id}"),
+                paths: Vec::new(),
+            };
+        }
+        if reject_ai_trailer && ai_trailer_matches(commit_msgs) {
+            return ContentFinding {
+                allowed: false,
+                code: "ai_trailer".to_string(),
+                rule_id: "zero-co-author-trailer".to_string(),
+                summary:
+                    "commit message contains forbidden AI attribution / Co-Authored-By trailer"
+                        .to_string(),
+                paths: Vec::new(),
+            };
+        }
+    }
+
+    let mut cur_file = String::new();
+    for line in unified_diff.split('\n') {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            cur_file = rest.to_string();
+            continue;
+        }
+        if !line.starts_with('+') || line.starts_with("+++") {
+            continue;
+        }
+        let added = &line[1..];
+        if let Some(rule_id) = match_secret(added, privacy_literals) {
+            return ContentFinding {
+                allowed: false,
+                code: "privacy_violation".to_string(),
+                rule_id: rule_id.to_string(),
+                summary: format!(
+                    "added content matched secret/privacy rule {rule_id} in {cur_file}"
+                ),
+                paths: vec![cur_file],
+            };
+        }
+    }
+    ContentFinding::allow()
+}
+
+fn match_secret(text: &str, literals: &[String]) -> Option<&'static str> {
+    if let Some(id) = default_secret_rule_id(text) {
+        return Some(id);
+    }
+    for lit in literals {
+        if !lit.is_empty() && text.contains(lit) {
+            return Some("private-literal");
+        }
+    }
+    None
+}
+
+fn ai_trailer_matches(text: &str) -> bool {
+    const VENDORS: &[&str] = &[
+        "claude",
+        "anthropic",
+        "openai",
+        "codex",
+        "gemini",
+        "copilot",
+        "cursor",
+        "antigravity",
+    ];
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_start();
+        let lower = line.to_lowercase();
+        if let Some(rest) = lower.strip_prefix("co-authored-by:")
+            && VENDORS.iter().any(|v| rest.contains(v))
+        {
+            return true;
+        }
+        if let Some(after) = lower.strip_prefix("generated with")
+            && after.bytes().next().is_none_or(|b| !is_word_byte(b))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers
+// ---------------------------------------------------------------------------
+
+/// Parse a line list (`path [extra...]` first field; `#` comments).
+#[must_use]
+pub fn parse_line_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.split('\n') {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(first) = line.split_whitespace().next() {
+            out.push(first.to_string());
+        }
+    }
+    out
+}
+
+/// Parse `.gitattributes` lines carrying `linguist-generated=true` /
+/// `linguist-generated `.
+#[must_use]
+pub fn parse_generated_attrs(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.split('\n') {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if (line.contains("linguist-generated=true") || line.contains("linguist-generated "))
+            && let Some(first) = line.split_whitespace().next()
+        {
+            out.push(first.to_string());
+        }
+    }
+    out
+}
+
+/// Dedup (keeping first) then sort; empty input yields an empty vec.
+#[must_use]
+pub fn dedup_sort(input: Vec<String>) -> Vec<String> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for s in input {
+        if s.is_empty() || !seen.insert(s.clone()) {
+            continue;
+        }
+        out.push(s);
+    }
+    out.sort();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Prefix / glob matching (Go `path` semantics, slash separator)
+// ---------------------------------------------------------------------------
+
+/// Match a path against prefix rules and globs.
+#[must_use]
+pub fn matches_any_prefix_or_glob(p: &str, rules: &[String]) -> bool {
+    let base = go_path_base(p);
+    for r in rules {
+        if r.is_empty() {
+            continue;
+        }
+        if r.ends_with('/') {
+            if p.starts_with(r.as_str()) {
+                return true;
+            }
+            continue;
+        }
+        if p == r || p.starts_with(&format!("{r}/")) {
+            return true;
+        }
+        if path_match(r, p) {
+            return true;
+        }
+        if path_match(r, &base) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Go `path.Base` (always slash-separated).
+#[must_use]
+pub fn go_path_base(p: &str) -> String {
+    if p.is_empty() {
+        return ".".to_string();
+    }
+    let mut s = p;
+    while s.len() > 1 && s.ends_with('/') {
+        s = &s[..s.len() - 1];
+    }
+    if s == "/" {
+        return "/".to_string();
+    }
+    match s.rfind('/') {
+        Some(i) => s[i + 1..].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Faithful subset of Go `path.Match`: `*` (no `/`), `?` (no `/`), `[...]`.
+#[must_use]
+pub fn path_match(pattern: &str, name: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    glob_rec(&p, 0, &n, 0)
+}
+
+fn glob_rec(p: &[char], pi: usize, n: &[char], ni: usize) -> bool {
+    if pi == p.len() {
+        return ni == n.len();
+    }
+    match p[pi] {
+        '*' => {
+            // Collapse consecutive stars implicitly via the recursion.
+            let mut k = ni;
+            loop {
+                if glob_rec(p, pi + 1, n, k) {
+                    return true;
+                }
+                if k < n.len() && n[k] != '/' {
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            false
+        }
+        '?' => ni < n.len() && n[ni] != '/' && glob_rec(p, pi + 1, n, ni + 1),
+        '[' => match_class(p, pi, n, ni),
+        pc => ni < n.len() && n[ni] == pc && glob_rec(p, pi + 1, n, ni + 1),
+    }
+}
+
+fn match_class(p: &[char], pi: usize, n: &[char], ni: usize) -> bool {
+    if ni >= n.len() || n[ni] == '/' {
+        return false;
+    }
+    // Parse the class from pi+1 to the closing ']'.
+    let mut j = pi + 1;
+    let mut negate = false;
+    if j < p.len() && (p[j] == '^' || p[j] == '!') {
+        negate = true;
+        j += 1;
+    }
+    let ch = n[ni];
+    let mut matched = false;
+    let mut closed = false;
+    while j < p.len() {
+        if p[j] == ']' {
+            closed = true;
+            j += 1;
+            break;
+        }
+        // Range a-z.
+        if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+            let lo = p[j];
+            let hi = p[j + 2];
+            if ch >= lo && ch <= hi {
+                matched = true;
+            }
+            j += 3;
+        } else {
+            if p[j] == ch {
+                matched = true;
+            }
+            j += 1;
+        }
+    }
+    if !closed {
+        return false;
+    }
+    let ok = if negate { !matched } else { matched };
+    ok && glob_rec(p, j, n, ni + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Small model constructor helpers (keep evaluate_path_policy readable)
+// ---------------------------------------------------------------------------
+
+impl PolicyVerdict {
+    fn empty() -> Self {
+        Self {
+            kind: PolicyVerdictKind::Allow,
+            code: String::new(),
+            rule_id: String::new(),
+            summary: String::new(),
+            paths: Vec::new(),
+            warnings: Vec::new(),
+            core_paths: Vec::new(),
+            blast_modules: Vec::new(),
+            hotspot_hits: Vec::new(),
+            policy_hash: String::new(),
+        }
+    }
+}
+
+// Re-exported Go-compatible string quoting lives in `federation::go_json_string`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{RepoConfig, RepoModeKind};
+
+    fn cfg() -> RepoConfig {
+        RepoConfig {
+            owner: "nwverse".into(),
+            name: "graft".into(),
+            default_branch: "main".into(),
+            mode: RepoModeKind::Primary,
+            upstream_url: String::new(),
+            mirror_url: String::new(),
+            bundle_uri: String::new(),
+            hide_ref_prefixes: Vec::new(),
+            protected_paths: vec!["docs/SUPER_RULES.md".into(), ".github/".into()],
+            hotspot_paths: vec!["web/package-lock.json".into()],
+            privacy_literals: vec!["literal-secret-XYZ".into()],
+            reject_ai_trailer: false,
+            created_at: crate::model::Timestamp::default(),
+        }
+    }
+
+    #[test]
+    fn go_policy_hash_min_vector_matches() {
+        // Go golden vector: zero-value config except RejectAITrailer=true,
+        // empty core/attrs/overlay -> empty slices hash as `null`.
+        let mut c = RepoConfig::new("nwverse", "graft", None);
+        c.reject_ai_trailer = true;
+        let tp = build_trusted_policy(&c, "", "", "");
+        assert_eq!(tp.policy_hash, "a6591081adbbbdfe");
+        assert_eq!(
+            go_policy_preimage(&tp),
+            "{\"CorePaths\":null,\"ProtectedPaths\":null,\"HotspotPaths\":null,\
+\"GeneratedGlobs\":[\"*.pb.go\",\"*_baseline.json\",\"*_gen.go\",\"Cargo.lock\",\
+\"package-lock.json\",\"pnpm-lock.yaml\"],\"PrivacyLiterals\":null,\
+\"RejectAITrailer\":true,\"PolicyHash\":\"\"}"
+        );
+    }
+
+    #[test]
+    fn go_policy_hash_rich_vector_matches() {
+        let c = cfg();
+        let core = "# comment\nschema/core-paths.txt\n\nserver/internal/foo\n";
+        let attrs = "*.pb.go linguist-generated=true\n*.go linguist-generated=false\n";
+        let overlay = r#"{"protected_paths":["scripts/hooks/"],"hotspot_paths":["docs/README.md"],"generated_globs":["zz_gen.go"],"privacy_literals":["ov-lit"]}"#;
+        let tp = build_trusted_policy(&c, core, attrs, overlay);
+        assert_eq!(tp.policy_hash, "3199d662392be8fb");
+        let expected = "{\"CorePaths\":[\"schema/core-paths.txt\",\"server/internal/foo\"],\
+\"ProtectedPaths\":[\".github/\",\"docs/SUPER_RULES.md\",\"scripts/hooks/\"],\
+\"HotspotPaths\":[\"docs/README.md\",\"web/package-lock.json\"],\
+\"GeneratedGlobs\":[\"*.pb.go\",\"*_baseline.json\",\"*_gen.go\",\"Cargo.lock\",\
+\"package-lock.json\",\"pnpm-lock.yaml\",\"zz_gen.go\"],\
+\"PrivacyLiterals\":[\"literal-secret-XYZ\",\"ov-lit\"],\
+\"RejectAITrailer\":false,\"PolicyHash\":\"\"}"
+            .replace('\n', "");
+        assert_eq!(go_policy_preimage(&tp), expected);
+    }
+
+    #[test]
+    fn glob_and_prefix_matching() {
+        let rules = vec![
+            ".github/".to_string(),
+            "schema/core-paths.txt".to_string(),
+            "*.pb.go".to_string(),
+            "web/src/".to_string(),
+        ];
+        assert!(matches_any_prefix_or_glob(
+            ".github/workflows/ci.yml",
+            &rules
+        ));
+        assert!(matches_any_prefix_or_glob("schema/core-paths.txt", &rules));
+        assert!(matches_any_prefix_or_glob("server/foo.pb.go", &rules)); // basename glob
+        assert!(matches_any_prefix_or_glob("web/src/x.ts", &rules));
+        assert!(!matches_any_prefix_or_glob("docs/README.md", &rules));
+        // Exact file rule does not prefix-match unrelated siblings oddly; it
+        // DOES match r+"/" under the file path (Go behavior).
+        assert!(path_match("*.go", "foo.go"));
+        assert!(!path_match("*.go", "a/b.go")); // star does not cross /
+        assert!(path_match("**".replace("**", "*").as_str(), "x")); // sanity
+    }
+
+    #[test]
+    fn classify_module_matches_go() {
+        assert_eq!(classify_module("README.md"), "(root)");
+        assert_eq!(
+            classify_module("./server/internal/foo/bar.go"),
+            "server/internal/foo"
+        );
+        assert_eq!(
+            classify_module("web/src/components/x.ts"),
+            "web/src/components"
+        );
+        assert_eq!(classify_module("cmd/graft/main.go"), "cmd/graft");
+    }
+
+    #[test]
+    fn evaluate_rejects_protected_and_warns() {
+        let c = cfg();
+        let tp = build_trusted_policy(&c, "schema/core-paths.txt\n", "", "");
+        let verdict = evaluate_path_policy(&tp, &["docs/SUPER_RULES.md".to_string()], false);
+        assert_eq!(verdict.kind, PolicyVerdictKind::Reject);
+        assert_eq!(verdict.code, "protected_path");
+        assert_eq!(verdict.rule_id, "trusted-base-guard");
+        assert_eq!(verdict.policy_hash, tp.policy_hash);
+
+        let allowed = evaluate_path_policy(&tp, &["docs/SUPER_RULES.md".to_string()], true);
+        assert_eq!(allowed.kind, PolicyVerdictKind::Allow);
+
+        let core = evaluate_path_policy(&tp, &["schema/core-paths.txt".to_string()], false);
+        assert_eq!(core.kind, PolicyVerdictKind::Allow);
+        assert!(core.warnings[0].contains("core-paths touched"));
+        assert_eq!(core.core_paths, vec!["schema/core-paths.txt".to_string()]);
+    }
+
+    #[test]
+    fn mechanical_only_detects_generated() {
+        let c = cfg();
+        let tp = build_trusted_policy(&c, "", "", "");
+        assert!(is_mechanical_only(&tp, &["foo.pb.go".to_string()]));
+        assert!(is_mechanical_only(&tp, &["Cargo.lock".to_string()]));
+        assert!(!is_mechanical_only(&tp, &["main.go".to_string()]));
+        assert!(!is_mechanical_only(&tp, &[]));
+    }
+
+    #[test]
+    fn policy_file_parses_hotspots_alias_and_core_paths() {
+        let raw = r#"{"protected_paths":["a.md"],"hotspots":["h.ts"],"core_paths":["c.txt"]}"#;
+        let pf = parse_policy_file(raw).unwrap();
+        assert_eq!(pf.hotspot_paths, vec!["h.ts".to_string()]);
+        assert_eq!(pf.core_paths, vec!["c.txt".to_string()]);
+        assert_eq!(pf.protected_paths, vec!["a.md".to_string()]);
+
+        let c = cfg();
+        let tp = trusted_policy_from_file(&c, &pf);
+        assert!(tp.core_paths.contains(&"c.txt".to_string()));
+        assert!(tp.hotspot_paths.contains(&"h.ts".to_string()));
+        assert_eq!(tp.policy_hash.len(), 16);
+    }
+
+    #[test]
+    fn secret_scanning_catches_real_shapes() {
+        let cases = [
+            "ghp_0123456789abcdef0123456789abcdef",
+            "github_pat_0123456789abcdef0123456789",
+            "sk-ant-api03-0123456789abcdef0123456789",
+            "sk-proj-0123456789abcdef0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN RSA PRIVATE KEY-----\nMII...",
+        ];
+        for c in cases {
+            assert!(default_secret_rule_id(c).is_some(), "missed: {c}");
+        }
+        assert!(default_secret_rule_id("just a normal sentence").is_none());
+        // AWS key must be exactly 16 chars after AKIA with boundary.
+        assert!(default_secret_rule_id("AKIAIOSFODNN7EXAMPLE").is_some());
+    }
+
+    #[test]
+    fn scan_content_detects_literal_and_ai_trailer_in_diff() {
+        let f = scan_content(
+            "commit",
+            "+++ b/x.go\n+password = \"literal-secret-XYZ\"\n",
+            &["literal-secret-XYZ".to_string()],
+            false,
+        );
+        assert!(!f.allowed);
+        assert_eq!(f.rule_id, "private-literal");
+        assert_eq!(f.paths, vec!["x.go".to_string()]);
+
+        let ai = scan_content("feat: thing\n\nCo-Authored-By: Claude <n@x>", "", &[], true);
+        assert!(!ai.allowed);
+        assert_eq!(ai.code, "ai_trailer");
+
+        let ok = scan_content("normal", "+++ b/a\n+hi\n", &[], true);
+        assert!(ok.allowed);
+    }
+}

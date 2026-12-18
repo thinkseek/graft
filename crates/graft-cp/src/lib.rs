@@ -1,0 +1,26 @@
+//! `graft-cp`: the production Rust Control Plane library for `nwverse/graft`.
+//!
+//! Architectural redline: this crate depends only on `graft-core` and the
+//! declared serde/crypto crates. It never depends on `graft-dp`, never invokes
+//! `git`, and performs every Git/ODB/CAS operation through
+//! [`graft_core::traits::DataPlaneClient`]. The sole subprocess it may spawn
+//! is `gh api -i` for GitHub Shadow Sync.
+
+#![forbid(unsafe_code)]
+
+pub mod compat;
+pub mod controlplane;
+pub mod error;
+pub mod federation;
+pub mod github;
+pub mod http;
+pub mod store;
+pub mod timex;
+
+pub use controlplane::{
+    ControlPlane, FetchAllKept, GitHubApiMode, LoopHandle, ShadowSyncOptions,
+    start_maintenance_loop, start_shadow_loop,
+};
+pub use error::{CpError, CpResult};
+pub use http::{BoundServer, FallbackHandler, RawHttpRequest, serve};
+pub use store::{RepoState, Store};

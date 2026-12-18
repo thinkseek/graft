@@ -1,0 +1,754 @@
+//! Smart/Dumb Git HTTP engine. Ports githttp.go's ServeSmartGit* functions:
+//! shells out to the real `git` (via PATH, which resolves through the
+//! graft-git overlay) exactly like the Go reference.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::httpmod::{Request, http_date};
+use crate::reply::{Reply, h};
+
+/// Closed capability bit set for the Smart/Dumb Git engine. Packed into a
+/// `u32` so option combinations never form a Cartesian product of booleans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmartFlags(u32);
+
+impl SmartFlags {
+    pub const SHOW_ALL: u32 = 1 << 0;
+    pub const ALLOW_DUMB: u32 = 1 << 1;
+    pub const ENFORCE_EXPORT_OK: u32 = 1 << 2;
+    pub const ENFORCE_REC_PACK: u32 = 1 << 3;
+    pub const FORCE_V0: u32 = 1 << 4;
+    pub const SET_DEFAULT_COMMITTER: u32 = 1 << 5;
+    pub const ORDERED_HEADERS: u32 = 1 << 6;
+
+    #[must_use]
+    pub const fn with(mut self, bit: u32) -> Self {
+        self.0 |= bit;
+        self
+    }
+
+    #[must_use]
+    pub const fn has(self, bit: u32) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct SmartGitOptions {
+    pub flags: SmartFlags,
+    pub namespace: String,
+    pub extra_env: Vec<(String, String)>,
+    /// Set-Cookie values emitted in the ordered response (smart_cookies).
+    pub cookies: Vec<String>,
+    /// Ref prefixes hidden from the advertisement when [`SmartFlags::SHOW_ALL`]
+    /// is absent (production virtual ref view).
+    pub hide_ref_prefixes: Vec<String>,
+    /// `bundle.default.uri` advertised to bundle-uri capable clients.
+    pub bundle_uri: String,
+}
+
+pub fn no_cache_headers() -> Vec<(String, String)> {
+    vec![
+        h("Expires", "Fri, 01 Jan 1980 00:00:00 GMT"),
+        h("Pragma", "no-cache"),
+        h("Cache-Control", "no-cache, max-age=0, must-revalidate"),
+    ]
+}
+
+pub fn repo_accessible(git_dir: &Path, enforce_export_ok: bool) -> bool {
+    if !git_dir.join("HEAD").exists() {
+        return false;
+    }
+    if enforce_export_ok && !git_dir.join("git-daemon-export-ok").exists() {
+        return false;
+    }
+    true
+}
+
+/// Run `git ...` inheriting the daemon environment; return stdout/status.
+struct GitOut {
+    status_ok: bool,
+    stdout: Vec<u8>,
+}
+
+fn run_git(args: &[String], stdin: Option<&[u8]>) -> GitOut {
+    let mut cmd = Command::new("git");
+    cmd.args(args);
+    match stdin {
+        Some(data) => {
+            cmd.stdin(Stdio::piped());
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    return GitOut {
+                        status_ok: false,
+                        stdout: Vec::new(),
+                    };
+                }
+            };
+            if let Some(mut sin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = sin.write_all(data);
+            }
+            let out = child.wait_with_output();
+            match out {
+                Ok(o) => GitOut {
+                    status_ok: o.status.success(),
+                    stdout: o.stdout,
+                },
+                Err(_) => GitOut {
+                    status_ok: false,
+                    stdout: Vec::new(),
+                },
+            }
+        }
+        None => match cmd.output() {
+            Ok(o) => GitOut {
+                status_ok: o.status.success(),
+                stdout: o.stdout,
+            },
+            Err(_) => GitOut {
+                status_ok: false,
+                stdout: Vec::new(),
+            },
+        },
+    }
+}
+
+/// Query a boolean git config; returns None when unset/error.
+pub fn config_bool(git_dir: &Path, key: &str) -> Option<bool> {
+    let out = run_git(
+        &[
+            "--git-dir".to_string(),
+            git_dir.display().to_string(),
+            "config".to_string(),
+            "--bool".to_string(),
+            key.to_string(),
+        ],
+        None,
+    );
+    if out.status_ok {
+        match String::from_utf8_lossy(&out.stdout).trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+pub fn get_any_file_enabled(git_dir: &Path) -> bool {
+    if config_bool(git_dir, "http.getanyfile") == Some(false) {
+        return false;
+    }
+    true
+}
+
+pub fn service_enabled(git_dir: &Path, service: &str, enforce_rec_pack: bool) -> bool {
+    match service {
+        "git-upload-pack" => config_bool(git_dir, "http.uploadpack") != Some(false),
+        "git-receive-pack" => match config_bool(git_dir, "http.receivepack") {
+            Some(v) => v,
+            None => !enforce_rec_pack,
+        },
+        "git-upload-archive" => match config_bool(git_dir, "http.uploadarchive") {
+            Some(v) => v,
+            None => !enforce_rec_pack,
+        },
+        _ => false,
+    }
+}
+
+/// Build the `git <subcmd> ...` argument prefix, mirroring
+/// `buildGitServiceArgs`: `-c` overrides precede the subcommand.
+fn build_service_args(subcmd: &str, opts: &SmartGitOptions) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if subcmd == "upload-pack" {
+        if !opts.flags.has(SmartFlags::SHOW_ALL) {
+            for p in &opts.hide_ref_prefixes {
+                if !p.is_empty() {
+                    args.push("-c".to_string());
+                    args.push(format!("uploadpack.hideRefs={p}"));
+                }
+            }
+        }
+        if !opts.bundle_uri.is_empty() {
+            args.extend([
+                "-c".to_string(),
+                "uploadpack.advertiseBundleURIs=true".to_string(),
+                "-c".to_string(),
+                "bundle.version=1".to_string(),
+                "-c".to_string(),
+                "bundle.mode=any".to_string(),
+                "-c".to_string(),
+                format!("bundle.default.uri={}", opts.bundle_uri),
+            ]);
+        }
+    }
+    args.push(subcmd.to_string());
+    args
+}
+
+fn host_from_remote(remote: &str) -> String {
+    // remote is `ip:port` or `[::1]:port`.
+    if let Some(rest) = remote.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return rest[..end].to_string();
+    }
+    if let Some((h, _)) = remote.rsplit_once(':')
+        && !h.is_empty()
+    {
+        return h.to_string();
+    }
+    "127.0.0.1".to_string()
+}
+
+/// Build the extra environment assignments for a smart git invocation (ports
+/// buildGitHTTPEnv). Keys that must be removed from the inherited environment
+/// are handled by [`apply_env`].
+pub fn build_http_env(req: &Request, opts: &SmartGitOptions) -> Vec<(String, String)> {
+    let mut set: Vec<(String, String)> = Vec::new();
+
+    if !opts.flags.has(SmartFlags::FORCE_V0)
+        && let Some(gp) = req.header("Git-Protocol")
+    {
+        set.push(("GIT_PROTOCOL".to_string(), gp.to_string()));
+    }
+    if let Some(al) = req.header("Accept-Language") {
+        set.push(("HTTP_ACCEPT_LANGUAGE".to_string(), al.to_string()));
+    }
+    if !opts.namespace.is_empty() {
+        set.push(("GIT_NAMESPACE".to_string(), opts.namespace.clone()));
+    }
+
+    let user = req.basic_auth().map(|(u, _)| u).unwrap_or_default();
+    if !user.is_empty() {
+        set.push(("REMOTE_USER".to_string(), user.clone()));
+    }
+    if opts.flags.has(SmartFlags::SET_DEFAULT_COMMITTER) {
+        let name = if user.is_empty() {
+            "anonymous".to_string()
+        } else {
+            user
+        };
+        let host = host_from_remote(&req.remote);
+        set.push(("GIT_COMMITTER_NAME".to_string(), name.clone()));
+        set.push((
+            "GIT_COMMITTER_EMAIL".to_string(),
+            format!("{name}@http.{host}"),
+        ));
+    }
+    set.extend(opts.extra_env.iter().cloned());
+    set
+}
+
+/// Apply HTTP env customizations to a Command inheriting the parent env.
+fn apply_env(cmd: &mut Command, req: &Request, opts: &SmartGitOptions) {
+    if opts.flags.has(SmartFlags::FORCE_V0) {
+        cmd.env_remove("GIT_PROTOCOL");
+    }
+    if opts.flags.has(SmartFlags::SET_DEFAULT_COMMITTER) {
+        cmd.env_remove("GIT_COMMITTER_NAME");
+        cmd.env_remove("GIT_COMMITTER_EMAIL");
+    }
+    for (k, v) in build_http_env(req, opts) {
+        cmd.env(k, v);
+    }
+}
+
+/// Exact git-http-backend.c wire ordering for smart responses.
+fn ordered_smart(content_type: &str, body: &[u8], cookies: &[String]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(body.len() + 256);
+    out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    out.extend_from_slice(b"Expires: Fri, 01 Jan 1980 00:00:00 GMT\r\n");
+    out.extend_from_slice(b"Pragma: no-cache\r\n");
+    out.extend_from_slice(b"Cache-Control: no-cache, max-age=0, must-revalidate\r\n");
+    for c in cookies {
+        out.extend_from_slice(format!("Set-Cookie: {c}\r\n").as_bytes());
+    }
+    out.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+/// Build the final 200 smart reply, either as an exact ordered raw response
+/// (compat conformance) or as a structured buffered reply (production DP).
+fn smart_reply(content_type: &str, body: &[u8], opts: &SmartGitOptions) -> Reply {
+    if opts.flags.has(SmartFlags::ORDERED_HEADERS) {
+        let raw = ordered_smart(content_type, body, &opts.cookies);
+        return Reply::raw(raw, 200, body.len());
+    }
+    let mut headers = no_cache_headers();
+    headers.push(h("Content-Type", content_type));
+    Reply::buf(200, headers, body.to_vec())
+}
+
+fn query_value<'a>(raw_query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        } else if pair == key {
+            return Some("");
+        }
+    }
+    None
+}
+
+fn http_error(message: &str) -> Reply {
+    let body = format!("{message}\n");
+    let mut headers = vec![
+        h("Content-Type", "text/plain; charset=utf-8"),
+        h("X-Content-Type-Options", "nosniff"),
+    ];
+    headers.extend(no_cache_headers());
+    Reply::buf(500, headers, body.into_bytes())
+}
+
+/// GET /.../info/refs.
+pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) -> Reply {
+    if !repo_accessible(git_dir, opts.flags.has(SmartFlags::ENFORCE_EXPORT_OK)) {
+        let headers = no_cache_headers();
+        return Reply::buf(404, headers, Vec::new());
+    }
+
+    let service = query_value(&req.raw_query, "service").unwrap_or("");
+    if service.is_empty() {
+        if opts.flags.has(SmartFlags::ALLOW_DUMB) {
+            return serve_dumb_info_refs(req, git_dir, opts);
+        }
+        let mut headers = vec![
+            h("Content-Type", "text/plain; charset=utf-8"),
+            h("X-Content-Type-Options", "nosniff"),
+        ];
+        headers.extend(no_cache_headers());
+        return Reply::buf(
+            403,
+            headers,
+            "missing service parameter\n".as_bytes().to_vec(),
+        );
+    }
+    if !matches!(
+        service,
+        "git-upload-pack" | "git-receive-pack" | "git-upload-archive"
+    ) {
+        let mut headers = vec![
+            h("Content-Type", "text/plain; charset=utf-8"),
+            h("X-Content-Type-Options", "nosniff"),
+        ];
+        headers.extend(no_cache_headers());
+        return Reply::buf(
+            403,
+            headers,
+            "unsupported git service\n".as_bytes().to_vec(),
+        );
+    }
+    if !service_enabled(
+        git_dir,
+        service,
+        opts.flags.has(SmartFlags::ENFORCE_REC_PACK),
+    ) {
+        return Reply::buf(403, no_cache_headers(), Vec::new());
+    }
+
+    let subcmd = service.trim_start_matches("git-");
+    let mut args = build_service_args(subcmd, opts);
+    if subcmd == "upload-archive" {
+        args.push(git_dir.display().to_string());
+    } else {
+        args.push("--http-backend-info-refs".to_string());
+        args.push(git_dir.display().to_string());
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.args(&args);
+    apply_env(&mut cmd, req, opts);
+    let out = match cmd.output() {
+        Ok(o) => GitOut {
+            status_ok: o.status.success(),
+            stdout: o.stdout,
+        },
+        Err(_) => GitOut {
+            status_ok: false,
+            stdout: Vec::new(),
+        },
+    };
+
+    let git_out = if out.status_ok {
+        out.stdout
+    } else {
+        // Fallback to --stateless-rpc --advertise-refs.
+        let mut fb = build_service_args(subcmd, opts);
+        fb.push("--stateless-rpc".to_string());
+        fb.push("--advertise-refs".to_string());
+        fb.push(git_dir.display().to_string());
+        let mut cmd2 = Command::new("git");
+        cmd2.args(&fb);
+        apply_env(&mut cmd2, req, opts);
+        match cmd2.output() {
+            Ok(o) if o.status.success() => o.stdout,
+            Ok(o) => {
+                return http_error(&format!(
+                    "git {subcmd} failed: {}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ));
+            }
+            Err(e) => return http_error(&format!("git {subcmd} failed: {e}")),
+        }
+    };
+
+    let content_type = format!("application/x-{service}-advertisement");
+    let preamble = format!("# service={service}\n");
+    let mut body: Vec<u8> = Vec::with_capacity(git_out.len() + preamble.len() + 8);
+    let len_field = preamble.len() + 4;
+    body.extend_from_slice(format!("{len_field:04x}").as_bytes());
+    body.extend_from_slice(preamble.as_bytes());
+    body.extend_from_slice(b"0000");
+    body.extend_from_slice(&git_out);
+
+    smart_reply(&content_type, &body, opts)
+}
+
+/// POST /.../git-{upload-pack,receive-pack,upload-archive}.
+pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOptions) -> Reply {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        let mut headers = vec![
+            h("Content-Type", "text/plain; charset=utf-8"),
+            h("X-Content-Type-Options", "nosniff"),
+        ];
+        headers.extend(no_cache_headers());
+        return Reply::buf(405, headers, "method not allowed\n".as_bytes().to_vec());
+    }
+    if !repo_accessible(git_dir, opts.flags.has(SmartFlags::ENFORCE_EXPORT_OK)) {
+        return Reply::buf(404, no_cache_headers(), Vec::new());
+    }
+    if !service_enabled(
+        git_dir,
+        service,
+        opts.flags.has(SmartFlags::ENFORCE_REC_PACK),
+    ) {
+        return Reply::buf(403, no_cache_headers(), Vec::new());
+    }
+
+    // Optional gzip request decompression.
+    let mut body: Vec<u8> = req.body.clone();
+    if req
+        .header("Content-Encoding")
+        .map(|v| v.eq_ignore_ascii_case("gzip"))
+        .unwrap_or(false)
+    {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+        let mut dec = GzDecoder::new(&req.body[..]);
+        let mut decoded = Vec::new();
+        if dec.read_to_end(&mut decoded).is_err() {
+            let mut headers = vec![
+                h("Content-Type", "text/plain; charset=utf-8"),
+                h("X-Content-Type-Options", "nosniff"),
+            ];
+            headers.extend(no_cache_headers());
+            return Reply::buf(400, headers, "invalid gzip body\n".as_bytes().to_vec());
+        }
+        body = decoded;
+    }
+
+    let subcmd = service.trim_start_matches("git-");
+    let mut args = build_service_args(subcmd, opts);
+    if service != "git-upload-archive" {
+        args.push("--stateless-rpc".to_string());
+    }
+    args.push(git_dir.display().to_string());
+
+    let mut cmd = Command::new("git");
+    cmd.args(&args);
+    apply_env(&mut cmd, req, opts);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return http_error(&e.to_string()),
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = sin.write_all(&body);
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => return http_error(&e.to_string()),
+    };
+    // The reference ignores the exit status and relays whatever git emitted;
+    // protocol-level errors are carried in the pkt-line stream.
+    let stdout = output.stdout;
+
+    let content_type = format!("application/x-{service}-result");
+    smart_reply(&content_type, &stdout, opts)
+}
+
+fn expand_namespace_prefix(ns: &str) -> String {
+    let mut b = String::new();
+    for part in ns.trim_matches('/').split('/') {
+        if !part.is_empty() {
+            b.push_str("refs/namespaces/");
+            b.push_str(part);
+            b.push('/');
+        }
+    }
+    b
+}
+
+/// Dynamic dumb `info/refs` via `git for-each-ref`.
+pub fn serve_dumb_info_refs(_req: &Request, git_dir: &Path, opts: &SmartGitOptions) -> Reply {
+    if !get_any_file_enabled(git_dir) {
+        return Reply::buf(403, no_cache_headers(), Vec::new());
+    }
+    let mut prefix = "refs/".to_string();
+    let mut strip = String::new();
+    if !opts.namespace.is_empty() {
+        let ns = expand_namespace_prefix(&opts.namespace);
+        prefix = format!("{ns}refs/");
+        strip = ns;
+    }
+    let format = "%(objectname)\t%(refname)\n%(*objectname)\t%(refname)^{}";
+    let out = run_git(
+        &[
+            "--git-dir".to_string(),
+            git_dir.display().to_string(),
+            "for-each-ref".to_string(),
+            "--format=".to_string() + format,
+            prefix,
+        ],
+        None,
+    );
+    if !out.status_ok {
+        return Reply::buf(404, no_cache_headers(), Vec::new());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut buf = String::new();
+    for line in raw.split('\n') {
+        if line.is_empty() || line.starts_with('\t') {
+            continue;
+        }
+        let line = if !strip.is_empty() {
+            if let Some((oid, refname)) = line.split_once('\t') {
+                format!("{oid}\t{}", refname.trim_start_matches(&strip))
+            } else {
+                line.to_string()
+            }
+        } else {
+            line.to_string()
+        };
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    let mut headers = no_cache_headers();
+    headers.push(h("Content-Type", "text/plain; charset=utf-8"));
+    Reply::buf(200, headers, buf.into_bytes())
+}
+
+/// Dumb `HEAD` (with optional namespace rewriting).
+pub fn serve_dumb_head(req: &Request, git_dir: &Path, opts: &SmartGitOptions) -> Reply {
+    if !repo_accessible(git_dir, opts.flags.has(SmartFlags::ENFORCE_EXPORT_OK)) {
+        return Reply::buf(404, no_cache_headers(), Vec::new());
+    }
+    if !get_any_file_enabled(git_dir) {
+        return Reply::buf(403, no_cache_headers(), Vec::new());
+    }
+    if !opts.namespace.is_empty() {
+        let ns = expand_namespace_prefix(&opts.namespace);
+        let head_ref = format!("{ns}HEAD");
+        let sym = run_git(
+            &[
+                "--git-dir".to_string(),
+                git_dir.display().to_string(),
+                "symbolic-ref".to_string(),
+                head_ref.clone(),
+            ],
+            None,
+        );
+        if sym.status_ok {
+            let target = String::from_utf8_lossy(&sym.stdout)
+                .trim()
+                .trim_start_matches(&ns)
+                .to_string();
+            let mut headers = no_cache_headers();
+            headers.push(h("Content-Type", "text/plain"));
+            return Reply::buf(200, headers, format!("ref: {target}\n").into_bytes());
+        }
+        let oid = run_git(
+            &[
+                "--git-dir".to_string(),
+                git_dir.display().to_string(),
+                "rev-parse".to_string(),
+                "--verify".to_string(),
+                head_ref,
+            ],
+            None,
+        );
+        if oid.status_ok {
+            let mut headers = no_cache_headers();
+            headers.push(h("Content-Type", "text/plain"));
+            return Reply::buf(200, headers, oid.stdout);
+        }
+    }
+    serve_dumb_file(req, &git_dir.join("HEAD"), "text/plain", false)
+}
+
+/// Serve a raw git object/file with explicit content type and ServeContent
+/// semantics (Last-Modified, ranges, conditional GET).
+pub fn serve_dumb_file(
+    req: &Request,
+    file_path: &Path,
+    content_type: &str,
+    cache_forever: bool,
+) -> Reply {
+    let file = match std::fs::File::open(file_path) {
+        Ok(f) => f,
+        Err(_) => return Reply::buf(404, no_cache_headers(), Vec::new()),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return Reply::buf(404, no_cache_headers(), Vec::new()),
+    };
+    if meta.is_dir() {
+        return Reply::buf(404, no_cache_headers(), Vec::new());
+    }
+    let len = meta.len();
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    if cache_forever {
+        headers.push(h("Cache-Control", "public, max-age=31536000"));
+    } else {
+        headers.extend(no_cache_headers());
+    }
+    headers.push(h("Content-Type", content_type));
+    headers.push(h("Last-Modified", http_date(mtime)));
+    headers.push(h("Accept-Ranges", "bytes"));
+
+    // Conditional GET.
+    if let Some(ims) = req.header("If-Modified-Since")
+        && let Some(ims_time) = parse_http_date(ims)
+        && mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            <= ims_time
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+    {
+        headers.push(h("Content-Length", "0"));
+        return Reply::buf(304, headers, Vec::new());
+    }
+
+    let mut data = Vec::new();
+    if std::io::Read::read_to_end(&mut std::io::BufReader::new(file), &mut data).is_err() {
+        return Reply::buf(404, no_cache_headers(), Vec::new());
+    }
+
+    // Range support.
+    if let Some(range) = req.header("Range")
+        && let Some((start, end)) = parse_range(range, len)
+    {
+        let slice = data[start as usize..=end as usize].to_vec();
+        headers.push(h("Content-Range", format!("bytes {start}-{end}/{len}")));
+        headers.push(h("Content-Length", slice.len().to_string()));
+        let is_head = req.method.eq_ignore_ascii_case("HEAD");
+        let body = if is_head { Vec::new() } else { slice };
+        return Reply::buf(206, headers, body);
+    }
+
+    headers.push(h("Content-Length", len.to_string()));
+    let is_head = req.method.eq_ignore_ascii_case("HEAD");
+    let body = if is_head { Vec::new() } else { data };
+    Reply::buf(200, headers, body)
+}
+
+pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
+    // Very small RFC1123 parser sufficient for If-Modified-Since.
+    // e.g. "Fri, 18 Dec 2026 09:42:26 GMT"
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let s = s.trim();
+    let parts: Vec<&str> = s.split([',', ' ']).filter(|p| !p.is_empty()).collect();
+    // Expected: Day, DD Mon YYYY HH:MM:SS GMT
+    if parts.len() < 6 {
+        return None;
+    }
+    let day: u64 = parts[1].parse().ok()?;
+    let mon = months.iter().position(|m| *m == parts[2])? as u64 + 1;
+    let year: u64 = parts[3].parse().ok()?;
+    let hmsp: Vec<&str> = parts[4].split(':').collect();
+    let hh: u64 = hmsp[0].parse().ok()?;
+    let mm: u64 = hmsp[1].parse().ok()?;
+    let ss: u64 = hmsp[2].parse().ok()?;
+    // days since epoch via simple leap-year count.
+    let mut days: u64 = 0;
+    for y in 1970..year {
+        days += if is_leap(y) { 366 } else { 365 };
+    }
+    let mdays = [31u64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for m in 1..mon {
+        days += mdays[(m - 1) as usize];
+        if m == 2 && is_leap(year) {
+            days += 1;
+        }
+    }
+    days += day - 1;
+    Some(UNIX_EPOCH + std::time::Duration::from_secs(days * 86400 + hh * 3600 + mm * 60 + ss))
+}
+
+fn is_leap(y: u64) -> bool {
+    (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+}
+
+pub(crate) fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let h = header.trim();
+    let spec = h.strip_prefix("bytes=")?;
+    let (a, b) = spec.split_once('-')?;
+    if a.is_empty() {
+        // suffix range -N
+        let n: u64 = b.parse().ok()?;
+        if n == 0 || len == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(n);
+        return Some((start, len - 1));
+    }
+    let start: u64 = a.parse().ok()?;
+    let end = if b.is_empty() {
+        len - 1
+    } else {
+        b.parse().ok()?
+    };
+    if start >= len || end < start {
+        return None;
+    }
+    Some((start, std::cmp::min(end, len - 1)))
+}
+
+/// Resolve a repo-relative path to a git directory, matching resolveGitDir.
+pub fn resolve_git_dir(www_dir: &Path, repo_rel: &str) -> PathBuf {
+    let trimmed = repo_rel.trim_matches('/');
+    let cand = www_dir.join(Path::new(trimmed));
+    if cand.join("HEAD").exists() {
+        return cand;
+    }
+    let cand_git = PathBuf::from(format!("{}.git", cand.display()));
+    if cand_git.join("HEAD").exists() {
+        return cand_git;
+    }
+    let cand_dotgit = cand.join(".git");
+    if cand_dotgit.join("HEAD").exists() {
+        return cand_dotgit;
+    }
+    cand
+}

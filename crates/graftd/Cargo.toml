@@ -1,0 +1,22 @@
+[package]
+name = "graftd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "graftd"
+path = "src/main.rs"
+
+[dependencies]
+graft-core.workspace = true
+graft-dp.workspace = true
+graft-cp.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
