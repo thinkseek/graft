@@ -22,6 +22,7 @@ Graft 的核心策略：**所有现有 Agent 与工具继续讲标准 Git（Prot
 - [docs/GIT-CONFORMANCE.tree.md](docs/GIT-CONFORMANCE.tree.md) — **Git 全量测试套件一致性参考 (`ref`)**：锁定上游 `git/git@v2.52.0` 测试基线、`graftd httpd-compat` + `cmd/graft-git` 接入与实跑成绩单。
 - [docs/VERIFICATION.tree.md](docs/VERIFICATION.tree.md) — **唯一验证公式共识**：`Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)` 收敛公理与认领/结案规约。
 - [docs/BACKLOG.tree.md](docs/BACKLOG.tree.md) — **全量 Open Issue 关系图与证据链索引**：8 大 Epic × 37 个 Sub-Issue 的父子关系、前置依赖与并行认领入口。
+- [docs/rfcs/RFC-001-decentralized-graft.md](docs/rfcs/RFC-001-decentralized-graft.md) — **RFC-001 讨论稿**：Graft 去中心化可行性、CAP/CRDT 边界拆分与联邦演进路线。
 - [AGENTS.md](AGENTS.md) — 面向代理的最小执行与验证守则。
 
 ## 快速开始
