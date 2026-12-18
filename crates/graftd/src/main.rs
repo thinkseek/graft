@@ -1,7 +1,9 @@
 //! `graftd`: unified AI-native Git platform daemon (`all-in-one` | `control-plane` |
-//! `data-plane` | `httpd-compat` | `hook`).
+//! `data-plane` | `init` | `httpd-compat` | `hook`).
 
 #![forbid(unsafe_code)]
+
+mod home;
 
 use std::env;
 use std::net::{TcpListener, TcpStream};
@@ -51,6 +53,13 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if let Some(sub) = args.get(1).map(String::as_str) {
         match sub {
+            "init" => {
+                if let Err(e) = home::run_init(&args[2..]) {
+                    eprintln!("graftd init: {e}");
+                    process::exit(2);
+                }
+                return;
+            }
             "hook" => process::exit(graft_dp::hooks::run_hook(&args[1..])),
             "httpd-compat" => process::exit(graft_dp::httpdcompat::run_cli(&args[2..])),
             "-h" | "--help" | "help" => {
@@ -77,11 +86,15 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Usage: graftd [hook ... | httpd-compat ... | --role <all-in-one|control-plane|data-plane> --data-dir <dir> ...]\n\
-         \nFlags:\n\
+        "Usage: graftd [init --home <dir> ... | hook ... | httpd-compat ... | --home <dir> ...]\n\
+         \nSingle-directory deployment (recommended):\n\
+         \x20 graftd init --home /data01/graft [--listen 127.0.0.1:8420]\n\
+         \x20 GRAFT_HOME=/data01/graft graftd\n\
+         \nFlags (precedence: CLI flags > env overrides > <GRAFT_HOME>/config/graftd.json > defaults):\n\
+         \x20 --home <dir>                     canonical host dir (env: GRAFT_HOME); resolves data/, config/graftd.json, config/tokens.json\n\
          \x20 --role <role>                    all-in-one | control-plane | data-plane (default: all-in-one)\n\
          \x20 --listen <addr>                  HTTP listen address (default: 127.0.0.1:8420)\n\
-         \x20 --data-dir <dir>                 data directory for CP state and/or DP ODB (required)\n\
+         \x20 --data-dir <dir>                 data directory for CP state and/or DP ODB (required unless --home/GRAFT_HOME is set)\n\
          \x20 --dp-url <url>                   remote Data Plane URL (--role control-plane)\n\
          \x20 --cp-url <url>                   remote Control Plane URL (--role data-plane)\n\
          \x20 --internal-token <tok>           shared CP <-> DP secret (env: GRAFT_INTERNAL_TOKEN)\n\
@@ -97,27 +110,27 @@ fn print_usage() {
     );
 }
 
-fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
-    let mut role_raw = "all-in-one".to_string();
-    let mut listen = "127.0.0.1:8420".to_string();
-    let mut data_dir = String::new();
-    let mut dp_url = String::new();
-    let mut cp_url = String::new();
-    let mut internal_token = env::var("GRAFT_INTERNAL_TOKEN").unwrap_or_default();
-    // Production CLI defaults to strict auth (#16); tests/developers opt into
-    // dev-open explicitly via --auth-mode or GRAFT_AUTH_MODE.
-    let mut auth_mode =
-        AuthMode::parse(&env::var("GRAFT_AUTH_MODE").unwrap_or_else(|_| "strict".to_string()))
-            .unwrap_or(AuthMode::Strict {});
-    let mut tokens_file = env::var("GRAFT_TOKENS_FILE").ok().filter(|s| !s.is_empty());
-    let admin_token = env::var("GRAFT_ADMIN_TOKEN").ok().filter(|s| !s.is_empty());
-    let mut shadow_interval = Duration::ZERO;
-    let mut shadow_start = ShadowStartPolicy::OnStart {};
-    let mut shadow_depth: i64 = 300;
-    let mut shadow_max_prs: i64 = 30;
-    let mut maint_interval = Duration::from_secs(30 * 60);
-    let mut artifact_ttl_secs: i64 = 7 * 24 * 3600;
+#[derive(Default)]
+struct CliOverrides {
+    home: Option<String>,
+    role: Option<String>,
+    listen: Option<String>,
+    data_dir: Option<String>,
+    dp_url: Option<String>,
+    cp_url: Option<String>,
+    internal_token: Option<String>,
+    auth_mode: Option<AuthMode>,
+    tokens_file: Option<String>,
+    shadow_interval: Option<Duration>,
+    shadow_start: Option<ShadowStartPolicy>,
+    shadow_depth: Option<i64>,
+    shadow_max_prs: Option<i64>,
+    maint_interval: Option<Duration>,
+    artifact_ttl_secs: Option<i64>,
+}
 
+fn parse_cli_overrides(args: &[String]) -> Result<CliOverrides, String> {
+    let mut ov = CliOverrides::default();
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
@@ -139,19 +152,21 @@ fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
                 .ok_or_else(|| format!("flag --{key} requires a value"))
         };
         match key {
-            "role" => role_raw = next_val(&mut i)?,
-            "listen" => listen = next_val(&mut i)?,
-            "data-dir" => data_dir = next_val(&mut i)?,
-            "dp-url" => dp_url = next_val(&mut i)?,
-            "cp-url" => cp_url = next_val(&mut i)?,
-            "internal-token" => internal_token = next_val(&mut i)?,
+            "home" => ov.home = Some(next_val(&mut i)?),
+            "role" => ov.role = Some(next_val(&mut i)?),
+            "listen" => ov.listen = Some(next_val(&mut i)?),
+            "data-dir" => ov.data_dir = Some(next_val(&mut i)?),
+            "dp-url" => ov.dp_url = Some(next_val(&mut i)?),
+            "cp-url" => ov.cp_url = Some(next_val(&mut i)?),
+            "internal-token" => ov.internal_token = Some(next_val(&mut i)?),
             "auth-mode" => {
                 let raw = next_val(&mut i)?;
-                auth_mode = AuthMode::parse(&raw)
-                    .ok_or_else(|| format!("invalid --auth-mode {raw:?} (want strict|dev-open)"))?;
+                ov.auth_mode = Some(AuthMode::parse(&raw).ok_or_else(|| {
+                    format!("invalid --auth-mode {raw:?} (want strict|dev-open)")
+                })?);
             }
-            "tokens-file" => tokens_file = Some(next_val(&mut i)?),
-            "shadow-interval" => shadow_interval = parse_go_duration(&next_val(&mut i)?)?,
+            "tokens-file" => ov.tokens_file = Some(next_val(&mut i)?),
+            "shadow-interval" => ov.shadow_interval = Some(parse_go_duration(&next_val(&mut i)?)?),
             "shadow-sync-on-start" => {
                 let b = match inline_val {
                     Some(v) => parse_bool(v)?,
@@ -163,33 +178,195 @@ fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
                         _ => true,
                     },
                 };
-                shadow_start = if b {
+                ov.shadow_start = Some(if b {
                     ShadowStartPolicy::OnStart {}
                 } else {
                     ShadowStartPolicy::WaitInterval {}
-                };
+                });
             }
             "shadow-depth" => {
-                shadow_depth = next_val(&mut i)?
-                    .parse::<i64>()
-                    .map_err(|e| format!("invalid --shadow-depth: {e}"))?;
+                ov.shadow_depth = Some(
+                    next_val(&mut i)?
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid --shadow-depth: {e}"))?,
+                );
             }
             "shadow-max-prs" => {
-                shadow_max_prs = next_val(&mut i)?
-                    .parse::<i64>()
-                    .map_err(|e| format!("invalid --shadow-max-prs: {e}"))?;
+                ov.shadow_max_prs = Some(
+                    next_val(&mut i)?
+                        .parse::<i64>()
+                        .map_err(|e| format!("invalid --shadow-max-prs: {e}"))?,
+                );
             }
-            "maintenance-interval" => maint_interval = parse_go_duration(&next_val(&mut i)?)?,
+            "maintenance-interval" => {
+                ov.maint_interval = Some(parse_go_duration(&next_val(&mut i)?)?);
+            }
             "artifact-ttl" => {
                 let d = parse_go_duration(&next_val(&mut i)?)?;
-                artifact_ttl_secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+                ov.artifact_ttl_secs = Some(i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
             }
             other => return Err(format!("unknown flag: --{other}")),
         }
         i += 1;
     }
+    Ok(ov)
+}
 
-    let role = match role_raw.as_str() {
+fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
+    parse_args_with(args, |k| env::var(k).ok())
+}
+
+fn apply_home_file(
+    home_dir: &std::path::Path,
+    file: home::GraftdFileConfig,
+    role_raw: &mut String,
+    cfg: &mut DaemonConfig,
+) -> Result<(), String> {
+    if let Some(r) = file.role {
+        *role_raw = r;
+    }
+    if let Some(l) = file.listen {
+        cfg.listen = l;
+    }
+    if let Some(d) = file.data_dir {
+        cfg.data_dir = home::resolve_home_path(home_dir, &d);
+    }
+    if let Some(u) = file.dp_url {
+        cfg.dp_url = u;
+    }
+    if let Some(u) = file.cp_url {
+        cfg.cp_url = u;
+    }
+    if let Some(m) = file.auth_mode {
+        cfg.auth_mode = AuthMode::parse(&m).ok_or_else(|| {
+            format!("invalid auth_mode {m:?} in graftd.json (want strict|dev-open)")
+        })?;
+    }
+    if let Some(t) = file.tokens_file {
+        cfg.tokens_file = Some(home::resolve_home_path(home_dir, &t).display().to_string());
+    }
+    if let Some(s) = file.shadow_interval {
+        cfg.shadow_interval = parse_go_duration(&s)?;
+    }
+    if let Some(b) = file.shadow_sync_on_start {
+        cfg.shadow_start = if b {
+            ShadowStartPolicy::OnStart {}
+        } else {
+            ShadowStartPolicy::WaitInterval {}
+        };
+    }
+    if let Some(d) = file.shadow_depth {
+        cfg.shadow_depth = d;
+    }
+    if let Some(m) = file.shadow_max_prs {
+        cfg.shadow_max_prs = m;
+    }
+    if let Some(s) = file.maintenance_interval {
+        cfg.maint_interval = parse_go_duration(&s)?;
+    }
+    if let Some(s) = file.artifact_ttl {
+        let d = parse_go_duration(&s)?;
+        cfg.artifact_ttl_secs = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
+    }
+    Ok(())
+}
+
+fn parse_args_with(
+    args: &[String],
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Result<DaemonConfig, String> {
+    let ov = parse_cli_overrides(args)?;
+    let env_nonempty = |k: &str| env_get(k).filter(|s| !s.trim().is_empty());
+
+    let mut role_raw = "all-in-one".to_string();
+    let mut cfg = DaemonConfig {
+        role: NodeRole::AllInOne,
+        listen: "127.0.0.1:8420".to_string(),
+        data_dir: PathBuf::new(),
+        dp_url: String::new(),
+        cp_url: String::new(),
+        internal_token: String::new(),
+        // Production CLI defaults to strict auth (#16); tests/developers opt into
+        // dev-open explicitly via --auth-mode or GRAFT_AUTH_MODE.
+        auth_mode: AuthMode::Strict {},
+        tokens_file: None,
+        admin_token: env_nonempty("GRAFT_ADMIN_TOKEN"),
+        shadow_interval: Duration::ZERO,
+        shadow_start: ShadowStartPolicy::OnStart {},
+        shadow_depth: 300,
+        shadow_max_prs: 30,
+        maint_interval: Duration::from_secs(30 * 60),
+        artifact_ttl_secs: 7 * 24 * 3600,
+    };
+
+    if let Some(home_raw) = ov.home.or_else(|| env_nonempty(home::GRAFT_HOME_ENV)) {
+        let home_dir = PathBuf::from(home_raw);
+        cfg.data_dir = home_dir.join("data");
+        let default_tokens = home_dir.join("config").join("tokens.json");
+        if default_tokens.is_file() {
+            cfg.tokens_file = Some(default_tokens.display().to_string());
+        }
+        if let Some(file_cfg) = home::load_home_config(&home_dir)? {
+            apply_home_file(&home_dir, file_cfg, &mut role_raw, &mut cfg)?;
+        }
+    }
+
+    if let Some(tok) = env_nonempty("GRAFT_INTERNAL_TOKEN") {
+        cfg.internal_token = tok;
+    }
+    if let Some(raw_mode) = env_nonempty("GRAFT_AUTH_MODE") {
+        cfg.auth_mode = AuthMode::parse(&raw_mode).ok_or_else(|| {
+            format!("invalid GRAFT_AUTH_MODE {raw_mode:?} (want strict|dev-open)")
+        })?;
+    }
+    if let Some(tf) = env_nonempty("GRAFT_TOKENS_FILE") {
+        cfg.tokens_file = Some(tf);
+    }
+
+    if let Some(r) = ov.role {
+        role_raw = r;
+    }
+    if let Some(l) = ov.listen {
+        cfg.listen = l;
+    }
+    if let Some(d) = ov.data_dir {
+        cfg.data_dir = PathBuf::from(d);
+    }
+    if let Some(u) = ov.dp_url {
+        cfg.dp_url = u;
+    }
+    if let Some(u) = ov.cp_url {
+        cfg.cp_url = u;
+    }
+    if let Some(t) = ov.internal_token {
+        cfg.internal_token = t;
+    }
+    if let Some(m) = ov.auth_mode {
+        cfg.auth_mode = m;
+    }
+    if let Some(tf) = ov.tokens_file {
+        cfg.tokens_file = Some(tf);
+    }
+    if let Some(d) = ov.shadow_interval {
+        cfg.shadow_interval = d;
+    }
+    if let Some(s) = ov.shadow_start {
+        cfg.shadow_start = s;
+    }
+    if let Some(d) = ov.shadow_depth {
+        cfg.shadow_depth = d;
+    }
+    if let Some(m) = ov.shadow_max_prs {
+        cfg.shadow_max_prs = m;
+    }
+    if let Some(d) = ov.maint_interval {
+        cfg.maint_interval = d;
+    }
+    if let Some(ttl) = ov.artifact_ttl_secs {
+        cfg.artifact_ttl_secs = ttl;
+    }
+
+    cfg.role = match role_raw.as_str() {
         "all-in-one" => NodeRole::AllInOne,
         "control-plane" => NodeRole::ControlPlane,
         "data-plane" => NodeRole::DataPlane,
@@ -199,32 +376,16 @@ fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
             ));
         }
     };
-    if data_dir.is_empty() {
-        return Err("--data-dir is required".to_string());
+    if cfg.data_dir.as_os_str().is_empty() {
+        return Err("--data-dir (or --home / GRAFT_HOME) is required".to_string());
     }
-    if role == NodeRole::ControlPlane && dp_url.is_empty() {
+    if cfg.role == NodeRole::ControlPlane && cfg.dp_url.is_empty() {
         return Err("--dp-url is required in control-plane role".to_string());
     }
-    if role == NodeRole::DataPlane && cp_url.is_empty() {
+    if cfg.role == NodeRole::DataPlane && cfg.cp_url.is_empty() {
         return Err("--cp-url is required in data-plane role".to_string());
     }
-    Ok(DaemonConfig {
-        role,
-        listen,
-        data_dir: PathBuf::from(data_dir),
-        dp_url,
-        cp_url,
-        internal_token,
-        auth_mode,
-        tokens_file,
-        admin_token,
-        shadow_interval,
-        shadow_start,
-        shadow_depth,
-        shadow_max_prs,
-        maint_interval,
-        artifact_ttl_secs,
-    })
+    Ok(cfg)
 }
 
 fn parse_bool(raw: &str) -> Result<bool, String> {
@@ -512,5 +673,50 @@ mod tests {
         assert_eq!(cfg.shadow_interval, Duration::from_secs(120));
         assert_eq!(cfg.shadow_depth, 200);
         assert_eq!(cfg.shadow_max_prs, 40);
+    }
+
+    #[test]
+    fn home_config_and_precedence_cli_over_env_over_file() {
+        let dir = std::env::temp_dir().join(format!("graftd-home-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config/tokens.json"), "[]").unwrap();
+        std::fs::write(
+            dir.join("config/graftd.json"),
+            r#"{"listen":"127.0.0.1:9420","shadow_interval":"2m","shadow_depth":200,"shadow_max_prs":40}"#,
+        )
+        .unwrap();
+
+        let home_str = dir.display().to_string();
+        let cfg = parse_args_with(&[], |k| (k == "GRAFT_HOME").then(|| home_str.clone())).unwrap();
+        assert_eq!(cfg.listen, "127.0.0.1:9420");
+        assert_eq!(cfg.data_dir, dir.join("data"));
+        assert_eq!(cfg.auth_mode, AuthMode::Strict {});
+        assert_eq!(
+            cfg.tokens_file.as_deref(),
+            Some(dir.join("config/tokens.json").to_string_lossy().as_ref())
+        );
+        assert_eq!(cfg.shadow_interval, Duration::from_secs(120));
+        assert_eq!(cfg.shadow_depth, 200);
+        assert_eq!(cfg.shadow_max_prs, 40);
+
+        // CLI overrides env and file cleanly.
+        let cli: Vec<String> = ["--listen", "127.0.0.1:9999", "--auth-mode", "strict"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfg2 = parse_args_with(&cli, |k| match k {
+            "GRAFT_HOME" => Some(home_str.clone()),
+            "GRAFT_AUTH_MODE" => Some("dev-open".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg2.listen, "127.0.0.1:9999");
+        assert_eq!(cfg2.auth_mode, AuthMode::Strict {});
+
+        // Unknown field in graftd.json fails closed.
+        std::fs::write(dir.join("config/graftd.json"), r#"{"bogus":1}"#).unwrap();
+        assert!(parse_args_with(&[], |k| (k == "GRAFT_HOME").then(|| home_str.clone())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
