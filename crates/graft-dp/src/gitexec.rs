@@ -1344,7 +1344,64 @@ pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
-/// Fetch PR heads in one batch, bisecting on failure to isolate bad refs.
+/// Top-level bare repository lockfiles that a killed `git fetch`/`gc` process can orphan.
+const STALE_BARE_LOCKS: &[&str] = &[
+    "shallow.lock",
+    "packed-refs.lock",
+    "config.lock",
+    "HEAD.lock",
+];
+
+/// Remove orphaned top-level bare Git lockfiles older than `max_age`.
+///
+/// Only touches the fixed `STALE_BARE_LOCKS` whitelist in `git_dir` (never recursive).
+/// Returns the filenames removed so callers can log/surface recovery.
+pub fn clean_stale_locks(git_dir: &str, max_age: std::time::Duration) -> Vec<String> {
+    let dir = Path::new(git_dir);
+    let now = SystemTime::now();
+    let mut removed = Vec::new();
+    for name in STALE_BARE_LOCKS {
+        let p = dir.join(name);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale && fs::remove_file(&p).is_ok() {
+            removed.push((*name).to_string());
+        }
+    }
+    removed
+}
+
+fn is_systemic_git_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "unable to create '",
+        ".lock': file exists",
+        "could not resolve host",
+        "authentication failed",
+        "could not read from remote repository",
+        "failed to connect",
+        "connection timed out",
+        "connection refused",
+        "unable to access",
+        "ssl certificate",
+        "the requested url returned error: 5",
+        "not a git repository",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Fetch PR heads in one batch, bisecting on per-ref failures while aborting
+/// immediately on systemic (lock / network / auth) errors.
 #[must_use]
 pub fn fetch_pr_refs_bisect(
     git_dir: &str,
@@ -1363,17 +1420,34 @@ pub fn fetch_pr_refs_bisect(
     for n in nums {
         args.push(format!("+refs/pull/{n}/head:refs/graft/upstream-pr/{n}"));
     }
-    let ok = run(git_dir, &[], &args)
-        .map(|o| o.code == 0)
-        .unwrap_or(false);
-    if ok {
-        return Vec::new();
-    }
+    let detail = match run(git_dir, &[], &args) {
+        Ok(o) if o.code == 0 => return Vec::new(),
+        Ok(o) => {
+            let stderr = o.stderr_lossy();
+            let err = stderr.trim();
+            if !err.is_empty() {
+                err.to_string()
+            } else {
+                let stdout = o.stdout_lossy();
+                let out = stdout.trim();
+                if !out.is_empty() {
+                    out.to_string()
+                } else {
+                    format!("git fetch exited with status {}", o.code)
+                }
+            }
+        }
+        Err(e) => e,
+    };
     if nums.len() == 1 {
-        let detail = run(git_dir, &[], &args)
-            .map(|o| o.stderr_lossy())
-            .unwrap_or_else(|e| e);
         return vec![format!("PR #{} fetch failed: {}", nums[0], detail)];
+    }
+    if is_systemic_git_error(&detail) {
+        return vec![format!(
+            "PR batch fetch aborted (systemic error across {} PRs): {}",
+            nums.len(),
+            detail
+        )];
     }
     let mid = nums.len() / 2;
     let mut warnings = fetch_pr_refs_bisect(git_dir, upstream_url, depth, &nums[..mid]);
@@ -1474,5 +1548,122 @@ pub fn shell_quote(path: &OsStr) -> String {
         s.into_owned()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn mk_tmp(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "graft-gitexec-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn clean_stale_locks_removes_old_lock_and_preserves_fresh_lock() {
+        let dir = mk_tmp("locks");
+        let shallow = dir.join("shallow.lock");
+        fs::write(&shallow, b"dead").unwrap();
+        assert!(clean_stale_locks(dir.to_str().unwrap(), Duration::from_secs(60)).is_empty());
+        assert!(shallow.exists());
+
+        let removed = clean_stale_locks(dir.to_str().unwrap(), Duration::ZERO);
+        assert_eq!(removed, vec!["shallow.lock".to_string()]);
+        assert!(!shallow.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_pr_refs_bisect_aborts_on_systemic_error_without_amplifying() {
+        let dir = mk_tmp("systemic");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        // Force a systemic error by pointing at a non-existent remote path.
+        let bad_remote = dir.join("does-not-exist.git").display().to_string();
+        let warnings = fetch_pr_refs_bisect(bare.to_str().unwrap(), &bad_remote, 0, &[1, 2, 3, 4]);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "must abort on systemic error: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("systemic error across 4 PRs"),
+            "unexpected warning: {}",
+            warnings[0]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_pr_refs_bisect_isolates_missing_pr_ref_with_nonempty_detail() {
+        let dir = mk_tmp("bisect");
+        let upstream = dir.join("upstream.git");
+        let local = dir.join("local.git");
+        init_bare(upstream.to_str().unwrap(), "main", "", "").unwrap();
+        init_bare(local.to_str().unwrap(), "main", "", "").unwrap();
+        let tree = write_blob_tree(upstream.to_str().unwrap());
+        let commit = commit_tree(
+            upstream.to_str().unwrap(),
+            &tree,
+            "",
+            "t",
+            "t@example.com",
+            "init",
+            &[],
+        )
+        .unwrap();
+        update_ref(upstream.to_str().unwrap(), "refs/pull/10/head", &commit, "").unwrap();
+        update_ref(upstream.to_str().unwrap(), "refs/pull/30/head", &commit, "").unwrap();
+
+        let warnings = fetch_pr_refs_bisect(
+            local.to_str().unwrap(),
+            upstream.to_str().unwrap(),
+            0,
+            &[10, 20, 30],
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("PR #20 fetch failed: "),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].len() > "PR #20 fetch failed: ".len(),
+            "error detail must never be empty: {}",
+            warnings[0]
+        );
+        assert!(
+            resolve_ref(local.to_str().unwrap(), &[], "refs/graft/upstream-pr/10")
+                .unwrap()
+                .1
+        );
+        assert!(
+            resolve_ref(local.to_str().unwrap(), &[], "refs/graft/upstream-pr/30")
+                .unwrap()
+                .1
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_blob_tree(git_dir: &str) -> String {
+        let out = run_with_stdin(
+            git_dir,
+            &[],
+            &["hash-object".into(), "-w".into(), "--stdin".into()],
+            Some(b"hi\n"),
+        )
+        .unwrap();
+        let blob = out.stdout_lossy().trim().to_string();
+        let entry = format!("100644 blob {blob}\tREADME.md\n");
+        let t = run_with_stdin(git_dir, &[], &["mktree".into()], Some(entry.as_bytes())).unwrap();
+        t.stdout_lossy().trim().to_string()
     }
 }
