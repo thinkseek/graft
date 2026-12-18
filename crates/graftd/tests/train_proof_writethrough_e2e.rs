@@ -1,0 +1,1338 @@
+//! Mandatory deterministic V2/V3 E2E proofs for Graft Wave 2:
+//!
+//! * #32 exact `(base_oid, head_oid, policy_hash)` proof gate on LandChange
+//!   and Persona status, including policy-hash rotation / stale proofs.
+//! * #25 zero-worktree speculative merge-train controller (materialize /
+//!   execute / evict / atomic land / re-materialize).
+//! * #34 `ModeShadowWriteThrough` quarantine pre-check -> upstream push +
+//!   idempotent GitHub PR sync with a local mock REST server.
+//!
+//! Every test drives the REAL compiled `graftd` binary, the REAL `git` CLI and
+//! REAL HTTP endpoints. Only the GitHub side is a local loopback mock.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+fn graftd_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_graftd"))
+}
+
+fn free_addr() -> SocketAddr {
+    let ln = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    ln.local_addr().expect("local_addr")
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(prefix: &str) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "graftd-w2-{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&base).expect("create scratch dir");
+        Self(base)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct DaemonGuard {
+    child: Child,
+}
+
+impl DaemonGuard {
+    fn spawn(args: &[&str], addr: SocketAddr, log: &Path) -> Self {
+        let log_file = fs::File::create(log).expect("create daemon log");
+        let child = Command::new(graftd_bin())
+            .args(args)
+            .env_remove("GRAFT_AUTH_MODE")
+            .stdout(Stdio::from(log_file.try_clone().unwrap()))
+            .stderr(Stdio::from(log_file))
+            .spawn()
+            .expect("spawn graftd");
+        let guard = Self { child };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
+                return guard;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("graftd failed healthz on {addr}; see {}", log.display());
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn http_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    authorization: Option<&str>,
+    body: &[u8],
+) -> Result<RawResponse, String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(auth) = authorization {
+        head.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| format!("write: {e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read: {e}"))?;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let hdr = String::from_utf8_lossy(&buf[..split]);
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut headers = Vec::new();
+    for line in hdr.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    Ok((status, headers, buf[split + 4..].to_vec()))
+}
+
+fn bearer(token: &str) -> String {
+    format!("Bearer {token}")
+}
+
+fn api_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    value: Option<&Value>,
+) -> (u16, Value) {
+    let body = value
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let auth = token.map(bearer);
+    let (code, _, raw) = http_call(
+        addr,
+        method,
+        path,
+        &[("Content-Type", "application/json")],
+        auth.as_deref(),
+        &body,
+    )
+    .expect("http call");
+    let parsed = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw)}));
+    (code, parsed)
+}
+
+fn sha256_hex(raw: &str) -> String {
+    let d = Sha256::digest(raw.as_bytes());
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Clone)]
+struct TokenSet {
+    reader: String,
+    writer: String,
+    maintainer: String,
+    admin: String,
+}
+
+impl TokenSet {
+    fn write_tokens_file(&self, dir: &Path) -> PathBuf {
+        let now = "2026-01-01T00:00:00Z";
+        let record = |id: &str, raw: &str, login: &str, role: &str| {
+            json!({
+                "id": id,
+                "token_sha256": sha256_hex(raw),
+                "principal": {"kind": "human", "login": login, "role": role},
+                "role": role,
+                "repos": [],
+                "status": "active",
+                "created_at": now,
+            })
+        };
+        let tokens = json!([
+            record("tok-reader", &self.reader, "reader-bot", "read"),
+            record("tok-writer", &self.writer, "writer-agent", "write"),
+            record("tok-maint", &self.maintainer, "maint-bot", "maintainer"),
+            record("tok-admin", &self.admin, "root-admin", "admin"),
+        ]);
+        let path = dir.join("tokens.json");
+        fs::write(&path, serde_json::to_vec_pretty(&tokens).unwrap()).unwrap();
+        path
+    }
+}
+
+fn spawn_strict(scratch: &ScratchDir, tokens: &TokenSet) -> (SocketAddr, DaemonGuard, PathBuf) {
+    let addr = free_addr();
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let tokens_file = tokens.write_tokens_file(scratch.path());
+    let log = scratch.path().join("graftd.log");
+    let guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_file.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        addr,
+        &log,
+    );
+    (addr, guard, data_dir)
+}
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .args(args)
+        .output()
+        .expect("run git")
+}
+
+fn git_ok(cwd: &Path, args: &[&str]) -> String {
+    let out = git_cmd(cwd, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn git_stderr(cwd: &Path, args: &[&str]) -> String {
+    let out = git_cmd(cwd, args);
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn init_work(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    git_ok(dir, &["init", "-b", "main"]);
+    git_ok(dir, &["config", "user.name", "w2-e2e"]);
+    git_ok(dir, &["config", "user.email", "w2@localhost"]);
+    dir.to_path_buf()
+}
+
+fn auth_url(addr: SocketAddr, owner: &str, repo: &str, token: &str) -> String {
+    format!(
+        "http://{token}@127.0.0.1:{}/{owner}/{repo}.git",
+        addr.port()
+    )
+}
+
+fn bare_repo(data_dir: &Path, owner: &str, repo: &str) -> PathBuf {
+    data_dir
+        .join("dp-repos")
+        .join(owner)
+        .join(repo)
+        .join("repo.git")
+}
+
+fn bare_git(bare: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .arg("--git-dir")
+        .arg(bare)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("run bare git")
+}
+
+fn bare_ok(bare: &Path, args: &[&str]) -> String {
+    let out = bare_git(bare, args);
+    assert!(
+        out.status.success(),
+        "bare git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn create_repo(addr: SocketAddr, admin: &str, owner: &str, repo: &str, extra: Value) -> Value {
+    let mut body =
+        json!({"owner": owner, "name": repo, "default_branch": "main", "mode": "primary"});
+    if let Some(obj) = body.as_object_mut()
+        && let Some(add) = extra.as_object()
+    {
+        for (k, v) in add {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    let (code, value) = api_json(addr, "POST", "/api/v1/repos", Some(admin), Some(&body));
+    assert_eq!(code, 201, "create repo {owner}/{repo} failed: {value}");
+    value
+}
+
+fn seed_main(work: &Path, url: &str, file: &str, content: &str) {
+    fs::write(work.join("README.md"), "base\n").unwrap();
+    fs::write(work.join(file), content).unwrap();
+    git_ok(work, &["add", "."]);
+    git_ok(work, &["commit", "-m", "initial base"]);
+    git_ok(work, &["push", url, "main"]);
+}
+
+fn policy_triple(addr: SocketAddr, token: &str, owner: &str, repo: &str) -> (String, String) {
+    let (code, v) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{owner}/{repo}/policy"),
+        Some(token),
+        None,
+    );
+    assert_eq!(code, 200, "policy endpoint: {v}");
+    (
+        v["base_oid"].as_str().unwrap_or("").to_string(),
+        v["policy"]["policy_hash"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+#[derive(Debug)]
+struct AttArgs<'a> {
+    check: &'a str,
+    verdict: &'a str,
+    base_oid: &'a str,
+    head_oid: &'a str,
+    policy_hash: &'a str,
+    base_also_failed: Option<bool>,
+}
+
+fn post_attestation(
+    addr: SocketAddr,
+    token: &str,
+    owner: &str,
+    repo: &str,
+    a: &AttArgs<'_>,
+) -> (u16, Value) {
+    let mut body = json!({
+        "check_id": a.check,
+        "verdict": a.verdict,
+        "base_oid": a.base_oid,
+        "head_oid": a.head_oid,
+        "policy_hash": a.policy_hash,
+    });
+    if let Some(b) = a.base_also_failed {
+        body["base_also_failed"] = json!(b);
+    }
+    api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{owner}/{repo}/attestations"),
+        Some(token),
+        Some(&body),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Mock GitHub REST server (test #34)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct MockPr {
+    number: i64,
+    title: String,
+    body: String,
+    head: String,
+    base: String,
+    html_url: String,
+}
+
+#[derive(Default)]
+struct MockGhState {
+    prs: Mutex<Vec<MockPr>>,
+    next_number: Mutex<i64>,
+    posts: Mutex<usize>,
+    patches: Mutex<usize>,
+}
+
+struct MockGithub {
+    addr: SocketAddr,
+    state: Arc<MockGhState>,
+}
+
+impl MockGithub {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("mock github bind");
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(MockGhState::default());
+        let state_thread = Arc::clone(&state);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    continue;
+                }
+                let mut headers: HashMap<String, String> = HashMap::new();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let k = k.trim().to_ascii_lowercase();
+                        let v = v.trim().to_string();
+                        if k == "content-length" {
+                            content_length = v.parse().unwrap_or(0);
+                        }
+                        headers.insert(k, v);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 && reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                let (method, target) = (
+                    parts.first().copied().unwrap_or(""),
+                    parts.get(1).copied().unwrap_or("/"),
+                );
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let query_map: HashMap<String, String> = query
+                    .split('&')
+                    .filter_map(|kv| {
+                        kv.split_once('=')
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                    })
+                    .collect();
+
+                let response =
+                    handle_mock_route(&state_thread, method, path, &query_map, &body, addr);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        Self { addr, state }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    fn pr_count(&self) -> usize {
+        self.state.prs.lock().unwrap().len()
+    }
+
+    fn patch_count(&self) -> usize {
+        *self.state.patches.lock().unwrap()
+    }
+}
+
+fn http_response(status: u16, body: &[u8]) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        404 => "Not Found",
+        _ => "Status",
+    };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes()
+    .into_iter()
+    .chain(body.iter().copied())
+    .collect()
+}
+
+fn pr_json(pr: &MockPr) -> Value {
+    json!({
+        "number": pr.number,
+        "title": pr.title,
+        "body": pr.body,
+        "head": {"ref": pr.head, "sha": ""},
+        "base": {"ref": pr.base, "sha": ""},
+        "html_url": pr.html_url,
+        "state": "open",
+    })
+}
+
+fn handle_mock_route(
+    state: &Arc<MockGhState>,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &[u8],
+    addr: SocketAddr,
+) -> Vec<u8> {
+    // /repos/{owner}/{repo}/pulls[/{number}]
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segs.len() < 4 || segs[0] != "repos" || segs[3] != "pulls" {
+        return http_response(404, b"{\"message\":\"not found\"}");
+    }
+    let _owner = segs[1];
+    let _repo = segs[2];
+
+    if method == "GET" && segs.len() == 4 {
+        let head = query.get("head").cloned().unwrap_or_default();
+        let head_branch = head
+            .split_once(':')
+            .map(|(_, b)| b)
+            .unwrap_or(&head)
+            .to_string();
+        let base = query.get("base").cloned().unwrap_or_default();
+        let prs = state.prs.lock().unwrap();
+        let matched: Vec<Value> = prs
+            .iter()
+            .filter(|p| p.head == head_branch && (base.is_empty() || p.base == base))
+            .map(pr_json)
+            .collect();
+        return http_response(200, &serde_json::to_vec(&matched).unwrap());
+    }
+
+    if method == "POST" && segs.len() == 4 {
+        let incoming: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+        let mut nxt = state.next_number.lock().unwrap();
+        *nxt += 1;
+        let number = *nxt;
+        drop(nxt);
+        let head = incoming["head"].as_str().unwrap_or("").to_string();
+        let base = incoming["base"].as_str().unwrap_or("main").to_string();
+        let title = incoming["title"].as_str().unwrap_or("").to_string();
+        let pr_body = incoming["body"].as_str().unwrap_or("").to_string();
+        let html_url = format!(
+            "http://127.0.0.1:{}/nwverse/wt-demo/pull/{number}",
+            addr.port()
+        );
+        let pr = MockPr {
+            number,
+            title,
+            body: pr_body,
+            head,
+            base,
+            html_url: html_url.clone(),
+        };
+        state.prs.lock().unwrap().push(pr.clone());
+        *state.posts.lock().unwrap() += 1;
+        return http_response(201, &serde_json::to_vec(&pr_json(&pr)).unwrap());
+    }
+
+    if method == "PATCH" && segs.len() == 5 {
+        let number: i64 = segs[4].parse().unwrap_or(0);
+        let incoming: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+        let mut prs = state.prs.lock().unwrap();
+        if let Some(pr) = prs.iter_mut().find(|p| p.number == number) {
+            if let Some(t) = incoming["title"].as_str() {
+                pr.title = t.to_string();
+            }
+            if let Some(b) = incoming["body"].as_str() {
+                pr.body = b.to_string();
+            }
+            *state.patches.lock().unwrap() += 1;
+            return http_response(200, &serde_json::to_vec(&pr_json(pr)).unwrap());
+        }
+        return http_response(404, b"{\"message\":\"no such pr\"}");
+    }
+
+    http_response(404, b"{\"message\":\"route not handled\"}")
+}
+
+// ---------------------------------------------------------------------------
+// #32
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
+    let scratch = ScratchDir::new("i32");
+    let tokens = TokenSet {
+        reader: "w2-i32-reader-0001".into(),
+        writer: "w2-i32-writer-0002".into(),
+        maintainer: "w2-i32-maint-0003".into(),
+        admin: "w2-i32-admin-0004".into(),
+    };
+    let (addr, _guard, _data) = spawn_strict(&scratch, &tokens);
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "proof",
+        json!({"required_checks": ["unit", "lint"]}),
+    );
+
+    let work = init_work(&scratch.path().join("work"));
+    let url = auth_url(addr, "nwverse", "proof", &tokens.writer);
+    seed_main(&work, &url, "keep.txt", "keep\n");
+    let (base0, hash0) = policy_triple(addr, &tokens.reader, "nwverse", "proof");
+    assert_eq!(base0.len(), 40);
+    assert_eq!(hash0.len(), 16);
+
+    // PR #1.
+    git_ok(&work, &["checkout", "-b", "feat/one"]);
+    fs::write(work.join("one.txt"), "one\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "one"]);
+    let head1 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", url.as_str(), "feat/one"]);
+
+    // Land without attestations -> 412 missing checks.
+    let (code, body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/proof/changes/1/land",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 412, "missing attestations must be 412: {body}");
+    let msg = body["error"].as_str().unwrap_or("");
+    assert!(msg.contains("unit") && msg.contains("lint"), "{msg}");
+    assert!(
+        msg.contains(&base0) && msg.contains(&head1) && msg.contains(&hash0),
+        "{msg}"
+    );
+
+    // unit pass + lint fail(base_also_failed=true) -> 412 naming base flag.
+    let (c1, _) = post_attestation(
+        addr,
+        &tokens.writer,
+        "nwverse",
+        "proof",
+        &AttArgs {
+            check: "unit",
+            verdict: "pass",
+            base_oid: &base0,
+            head_oid: &head1,
+            policy_hash: &hash0,
+            base_also_failed: None,
+        },
+    );
+    assert_eq!(c1, 201);
+    let (c2, _) = post_attestation(
+        addr,
+        &tokens.writer,
+        "nwverse",
+        "proof",
+        &AttArgs {
+            check: "lint",
+            verdict: "fail",
+            base_oid: &base0,
+            head_oid: &head1,
+            policy_hash: &hash0,
+            base_also_failed: Some(true),
+        },
+    );
+    assert_eq!(c2, 201);
+    let (code, body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/proof/changes/1/land",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 412, "failing lint must be 412: {body}");
+    let msg = body["error"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("base_also_failed=true"),
+        "must report base flag: {msg}"
+    );
+
+    // Persona status reflects failure + reason.
+    let (pc, persona) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/nwverse/proof/pulls/1",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(pc, 200);
+    assert_eq!(persona["ci_state"], "failed", "{persona}");
+    assert!(
+        persona["gate_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("base_also_failed=true"),
+        "{persona}"
+    );
+    assert_eq!(persona["policy_hash"], hash0);
+
+    // lint now passes -> persona passed and land succeeds.
+    let (c3, _) = post_attestation(
+        addr,
+        &tokens.writer,
+        "nwverse",
+        "proof",
+        &AttArgs {
+            check: "lint",
+            verdict: "pass",
+            base_oid: &base0,
+            head_oid: &head1,
+            policy_hash: &hash0,
+            base_also_failed: None,
+        },
+    );
+    assert_eq!(c3, 201);
+    let (pc, persona) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/nwverse/proof/pulls/1",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(pc, 200);
+    assert_eq!(persona["ci_state"], "passed", "{persona}");
+    let (code, body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/proof/changes/1/land",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 200, "all-pass land must succeed: {body}");
+    assert_eq!(body["state"], "merged");
+
+    // ---- Second PR attested under hash_1, then policy rotates -----------
+    git_ok(&work, &["checkout", "main"]);
+    git_ok(&work, &["fetch", url.as_str(), "main"]);
+    git_ok(&work, &["merge", "--ff-only", "FETCH_HEAD"]);
+    git_ok(&work, &["checkout", "-b", "feat/two"]);
+    fs::write(work.join("two.txt"), "two\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "two"]);
+    let head2 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", url.as_str(), "feat/two"]);
+
+    let (base1, hash1) = policy_triple(addr, &tokens.reader, "nwverse", "proof");
+    assert_eq!(
+        hash1, hash0,
+        "policy hash stable without policy file change"
+    );
+    for check in ["unit", "lint"] {
+        let (c, _) = post_attestation(
+            addr,
+            &tokens.writer,
+            "nwverse",
+            "proof",
+            &AttArgs {
+                check,
+                verdict: "pass",
+                base_oid: &base1,
+                head_oid: &head2,
+                policy_hash: &hash1,
+                base_also_failed: None,
+            },
+        );
+        assert_eq!(c, 201);
+    }
+
+    // Rotate policy on main via a fresh clone.
+    let rot_dir = scratch.path().join("rotate-clone");
+    let clone_out = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .args(["clone", url.as_str(), rot_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        clone_out.status.success(),
+        "clone: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    git_ok(&rot_dir, &["config", "user.name", "w2-rot"]);
+    git_ok(&rot_dir, &["config", "user.email", "rot@localhost"]);
+    fs::create_dir_all(rot_dir.join(".graft")).unwrap();
+    fs::write(
+        rot_dir.join(".graft/policy.json"),
+        r#"{"privacy_literals":["rotated-policy-marker-7f3"]}"#,
+    )
+    .unwrap();
+    git_ok(&rot_dir, &["add", "."]);
+    git_ok(&rot_dir, &["commit", "-m", "rotate policy"]);
+    git_ok(&rot_dir, &["push", url.as_str(), "main"]);
+
+    let (base2, hash2) = policy_triple(addr, &tokens.reader, "nwverse", "proof");
+    assert_ne!(hash2, hash1, "policy file change must rotate hash");
+    assert_ne!(base2, base1);
+
+    // Stale proof (old base/hash) rejected with 412.
+    let (code, body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/proof/changes/2/land",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 412, "stale proof must be 412: {body}");
+    let msg = body["error"].as_str().unwrap_or("");
+    assert!(msg.contains(&hash2), "must name expected new hash: {msg}");
+
+    // Fresh attestations under the rotated triple -> land succeeds.
+    for check in ["unit", "lint"] {
+        let (c, _) = post_attestation(
+            addr,
+            &tokens.writer,
+            "nwverse",
+            "proof",
+            &AttArgs {
+                check,
+                verdict: "pass",
+                base_oid: &base2,
+                head_oid: &head2,
+                policy_hash: &hash2,
+                base_also_failed: None,
+            },
+        );
+        assert_eq!(c, 201);
+    }
+    let (code, body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/proof/changes/2/land",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 200, "fresh proof land must succeed: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// #25
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_issue25_speculative_merge_train_execution_controller() {
+    let scratch = ScratchDir::new("i25");
+    let tokens = TokenSet {
+        reader: "w2-i25-reader-0001".into(),
+        writer: "w2-i25-writer-0002".into(),
+        maintainer: "w2-i25-maint-0003".into(),
+        admin: "w2-i25-admin-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "train",
+        json!({"required_checks": ["train-ci"]}),
+    );
+    let work = init_work(&scratch.path().join("work"));
+    let url = auth_url(addr, "nwverse", "train", &tokens.writer);
+    seed_main(&work, &url, "base.txt", "base\n");
+    let (base_oid, policy_hash) = policy_triple(addr, &tokens.reader, "nwverse", "train");
+
+    // Five concurrent PRs via refs/for/main, each adding a distinct file.
+    for i in 1..=5u32 {
+        git_ok(&work, &["checkout", "main"]);
+        git_ok(&work, &["checkout", "-b", &format!("pr{i}")]);
+        fs::write(work.join(format!("pr{i}.txt")), format!("pr{i}\n")).unwrap();
+        git_ok(&work, &["add", "."]);
+        git_ok(&work, &["commit", "-m", &format!("pr{i}")]);
+        git_ok(&work, &["push", url.as_str(), "HEAD:refs/for/main"]);
+    }
+
+    // Materialize.
+    let (code, mat) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/train/train/materialize",
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(code, 200, "materialize: {mat}");
+    let entries = mat["entries"].as_array().expect("entries");
+    let mut slot: HashMap<i64, Value> = HashMap::new();
+    for e in entries {
+        if e["status"].as_str() == Some("clean") {
+            slot.insert(e["change_number"].as_i64().unwrap(), e.clone());
+        }
+    }
+    assert_eq!(slot.len(), 5, "expected 5 clean slots: {mat}");
+
+    let bare = bare_repo(&data_dir, "nwverse", "train");
+    for pos in 1..=5i64 {
+        let oid = bare_ok(
+            &bare,
+            &["rev-parse", &format!("refs/graft/train/main/{pos}")],
+        );
+        assert_eq!(oid.len(), 40, "train ref {pos} missing");
+        let typ = bare_ok(&bare, &["cat-file", "-t", &oid]);
+        assert_eq!(typ, "commit");
+    }
+
+    // Default `git ls-remote` view hides refs/graft/train/*.
+    let ls = git_cmd(&scratch.path().join("."), &["ls-remote", url.as_str()]);
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        !ls_out.contains("refs/graft/train"),
+        "train refs must be hidden from default view: {ls_out}"
+    );
+
+    // Attest slots 1,2 pass; slot 3 fails (not base-related).
+    let s1 = slot[&1]["speculative_commit_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s2 = slot[&2]["speculative_commit_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s3 = slot[&3]["speculative_commit_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (head, verdict, baf) in [
+        (s1.as_str(), "pass", None),
+        (s2.as_str(), "pass", None),
+        (s3.as_str(), "fail", Some(false)),
+    ] {
+        let (c, v) = post_attestation(
+            addr,
+            &tokens.writer,
+            "nwverse",
+            "train",
+            &AttArgs {
+                check: "train-ci",
+                verdict,
+                base_oid: &base_oid,
+                head_oid: head,
+                policy_hash: &policy_hash,
+                base_also_failed: baf,
+            },
+        );
+        assert_eq!(c, 201, "attest {verdict}: {v}");
+    }
+
+    // Execute #1: land 1,2; evict 3; re-materialize 4,5.
+    let (code, exec) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/train/train/execute",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 200, "execute: {exec}");
+    assert_eq!(exec["landed_numbers"], json!([1, 2]), "{exec}");
+    assert_eq!(exec["evicted_numbers"], json!([3]), "{exec}");
+    let new_base = exec["new_base_oid"].as_str().unwrap().to_string();
+    assert_ne!(new_base, base_oid);
+    let main_oid = bare_ok(&bare, &["rev-parse", "refs/heads/main"]);
+    assert_eq!(main_oid, s2, "main must advance atomically to slot2 commit");
+
+    // PR1/PR2 present, PR3 absent from main.
+    assert!(
+        bare_git(&bare, &["cat-file", "-e", "main:pr1.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        bare_git(&bare, &["cat-file", "-e", "main:pr2.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        !bare_git(&bare, &["cat-file", "-e", "main:pr3.txt"])
+            .status
+            .success()
+    );
+
+    // Re-materialized slots for PR4/PR5 are in the report.
+    let remat = exec["entries"].as_array().unwrap();
+    let mut remat_slot: HashMap<i64, String> = HashMap::new();
+    for e in remat {
+        if e["status"].as_str() == Some("clean") {
+            remat_slot.insert(
+                e["change_number"].as_i64().unwrap(),
+                e["speculative_commit_oid"].as_str().unwrap().to_string(),
+            );
+        }
+    }
+    assert_eq!(remat_slot.len(), 2, "expected re-materialized 4,5: {exec}");
+    let s4 = remat_slot[&4].clone();
+    let s5 = remat_slot[&5].clone();
+    assert_ne!(s4, slot[&4]["speculative_commit_oid"].as_str().unwrap());
+
+    // Trailing refs beyond the new k=2 were pruned: old slot 3/4/5 gone and
+    // positions 1/2 now point at the re-materialized commits.
+    let refs_after_evict = bare_ok(
+        &bare,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/graft/train/main",
+        ],
+    );
+    let mut pos_after: Vec<i64> = refs_after_evict
+        .lines()
+        .filter_map(|l| l.rsplit('/').next().and_then(|p| p.parse().ok()))
+        .collect();
+    pos_after.sort();
+    assert_eq!(
+        pos_after,
+        vec![1, 2],
+        "only re-materialized slots remain: {pos_after:?}"
+    );
+    assert_eq!(
+        bare_ok(&bare, &["rev-parse", "refs/graft/train/main/1"]),
+        s4
+    );
+    assert_eq!(
+        bare_ok(&bare, &["rev-parse", "refs/graft/train/main/2"]),
+        s5
+    );
+    assert!(
+        !bare_git(
+            &bare,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "refs/graft/train/main/3"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // PR3 carries the eviction marker at its current head.
+    let (gc, c3) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/nwverse/train/changes/3",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(gc, 200);
+    let c3obj = c3.get("change").cloned().unwrap_or(c3);
+    assert_eq!(
+        c3obj["train_evicted_head_oid"].as_str().unwrap_or("").len(),
+        40
+    );
+    assert_eq!(c3obj["train_position"].as_i64().unwrap_or(0), 0);
+    assert!(
+        c3obj["speculative_commit_oid"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    // Pass attestations for re-materialized PR4/PR5 against the new base.
+    for head in [&s4, &s5] {
+        let (c, v) = post_attestation(
+            addr,
+            &tokens.writer,
+            "nwverse",
+            "train",
+            &AttArgs {
+                check: "train-ci",
+                verdict: "pass",
+                base_oid: &new_base,
+                head_oid: head,
+                policy_hash: &policy_hash,
+                base_also_failed: None,
+            },
+        );
+        assert_eq!(c, 201, "remat pass: {v}");
+    }
+
+    // Execute #2: land 4,5.
+    let (code, exec2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/train/train/execute",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 200, "execute2: {exec2}");
+    assert_eq!(exec2["landed_numbers"], json!([4, 5]), "{exec2}");
+    assert!(
+        exec2["evicted_numbers"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{exec2}"
+    );
+
+    // Final main contains 1,2,4,5 and not 3.
+    for i in [1, 2, 4, 5] {
+        assert!(
+            bare_git(&bare, &["cat-file", "-e", &format!("main:pr{i}.txt")])
+                .status
+                .success(),
+            "pr{i} must be on final main"
+        );
+    }
+    assert!(
+        !bare_git(&bare, &["cat-file", "-e", "main:pr3.txt"])
+            .status
+            .success(),
+        "pr3 must be evicted from final main"
+    );
+    // After the queue fully drains, materialize removes every train slot ref.
+    let refs = bare_ok(
+        &bare,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/graft/train/main",
+        ],
+    );
+    let positions: Vec<i64> = refs
+        .lines()
+        .filter_map(|l| l.rsplit('/').next().and_then(|p| p.parse().ok()))
+        .collect();
+    assert!(
+        positions.is_empty(),
+        "drained train refs must be removed: {positions:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #34
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_issue34_shadow_write_through_upstream_push_and_pr_sync() {
+    let scratch = ScratchDir::new("i34");
+    let tokens = TokenSet {
+        reader: "w2-i34-reader-0001".into(),
+        writer: "w2-i34-writer-0002".into(),
+        maintainer: "w2-i34-maint-0003".into(),
+        admin: "w2-i34-admin-0004".into(),
+    };
+    let mock = MockGithub::start();
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+
+    // Local bare upstream.
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    let init_up = Command::new("git")
+        .args(["init", "--bare", "-b", "main", upstream.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(init_up.status.success());
+
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "wt-demo",
+        json!({
+            "mode": "shadow_write_through",
+            "upstream_url": upstream.to_str().unwrap(),
+            "github_repo": "nwverse/wt-demo",
+            "github_api_base": mock.url(),
+        }),
+    );
+    let graft_bare = bare_repo(&data_dir, "nwverse", "wt-demo");
+
+    // Bootstrap graft main via real git plumbing (fetch into the bare, no
+    // receive hook): the SWT guard intentionally forbids HTTP main pushes.
+    let seed = init_work(&scratch.path().join("seed"));
+    fs::write(seed.join("README.md"), "wt base\n").unwrap();
+    fs::write(seed.join("shared.txt"), "shared base\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "base"]);
+    let seed_oid = git_ok(&seed, &["rev-parse", "HEAD"]);
+    let fetch = Command::new("git")
+        .arg("--git-dir")
+        .arg(&graft_bare)
+        .args(["fetch", seed.to_str().unwrap(), "main:refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(
+        fetch.status.success(),
+        "bootstrap fetch: {}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    assert_eq!(
+        bare_ok(&graft_bare, &["rev-parse", "refs/heads/main"]),
+        seed_oid
+    );
+
+    let url = auth_url(addr, "nwverse", "wt-demo", &tokens.writer);
+
+    // (a) Direct push of a NEW main commit -> rejected; upstream main untouched.
+    fs::write(seed.join("README.md"), "wt base\nattempt direct main\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "attempt direct main push"]);
+    let main_push = git_stderr(&seed, &["push", url.as_str(), "main"]);
+    assert!(
+        main_push.contains("shadow_write_through") && main_push.contains("default branch"),
+        "direct main push must be hard rejected: {main_push}"
+    );
+    let upstream_refs = bare_ok(&upstream, &["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        !upstream_refs.contains("refs/heads/main"),
+        "upstream main must not be created"
+    );
+
+    // (b) Forbidden secret commit on a feature branch -> quarantine reject,
+    //     nothing reaches upstream or mock GitHub.
+    let bad = init_work(&scratch.path().join("bad"));
+    git_ok(&bad, &["checkout", "-b", "bad/secret"]);
+    fs::write(
+        bad.join("leak.txt"),
+        "token ghp_0123456789abcdef0123456789abcdef\n",
+    )
+    .unwrap();
+    git_ok(&bad, &["add", "."]);
+    git_ok(&bad, &["commit", "-m", "add leak"]);
+    let bad_head = git_ok(&bad, &["rev-parse", "HEAD"]);
+    let bad_err = git_stderr(&bad, &["push", url.as_str(), "bad/secret"]);
+    assert!(
+        bad_err.contains("REJECT"),
+        "quarantine must reject secret: {bad_err}"
+    );
+    assert!(
+        bad_err.contains("github-pat") || bad_err.contains("privacy_violation"),
+        "must name the secret rule: {bad_err}"
+    );
+    assert!(
+        !bare_git(&upstream, &["cat-file", "-e", &bad_head])
+            .status
+            .success(),
+        "forbidden object must not reach upstream"
+    );
+    assert_eq!(mock.pr_count(), 0, "no PR for quarantined push");
+
+    // (c) Create an overlapping open change on shared.txt via API, then push a
+    //     compliant feature branch touching shared.txt.
+    let (oc, overlap) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/wt-demo/changes",
+        Some(&tokens.writer),
+        Some(&json!({
+            "title": "other shared edit",
+            "source_ref": "refs/heads/other/shared",
+            "head_oid": "1111111111111111111111111111111111111111",
+            "touched_paths": ["shared.txt"],
+            "state": "open"
+        })),
+    );
+    assert_eq!(oc, 201, "overlap change: {overlap}");
+
+    let feat = init_work(&scratch.path().join("feat"));
+    // Base the feature on the seeded main content.
+    fs::write(feat.join("README.md"), "wt base\n").unwrap();
+    fs::write(feat.join("shared.txt"), "shared base\n").unwrap();
+    git_ok(&feat, &["add", "."]);
+    git_ok(&feat, &["commit", "-m", "base"]);
+    git_ok(&feat, &["checkout", "-b", "feat/shared"]);
+    fs::write(feat.join("shared.txt"), "shared base\nfeature edit\n").unwrap();
+    git_ok(&feat, &["add", "."]);
+    git_ok(&feat, &["commit", "-m", "feature shared edit"]);
+    let feat_head = git_ok(&feat, &["rev-parse", "HEAD"]);
+    let push_err = git_stderr(&feat, &["push", url.as_str(), "feat/shared"]);
+    assert!(
+        !push_err.contains("REJECT"),
+        "compliant push must succeed: {push_err}"
+    );
+    assert!(
+        push_err.contains("[graft] RADAR overlap"),
+        "radar warning missing: {push_err}"
+    );
+    assert!(
+        push_err.contains("[graft] upstream pushed: feat/shared"),
+        "{push_err}"
+    );
+    assert!(
+        push_err.contains("pull/1"),
+        "PR URL must be in sideband: {push_err}"
+    );
+
+    // Upstream receives the exact branch commit OID.
+    let up_oid = bare_ok(&upstream, &["rev-parse", "refs/heads/feat/shared"]);
+    assert_eq!(up_oid, feat_head, "upstream branch must equal pushed head");
+    assert!(
+        bare_git(&upstream, &["cat-file", "-e", &feat_head])
+            .status
+            .success()
+    );
+
+    // Mock GitHub created exactly PR #1.
+    assert_eq!(mock.pr_count(), 1);
+    let prs = mock.state.prs.lock().unwrap();
+    assert_eq!(prs[0].number, 1);
+    assert_eq!(prs[0].head, "feat/shared");
+    assert_eq!(prs[0].base, "main");
+    assert!(prs[0].html_url.contains("/pull/1"));
+    drop(prs);
+
+    // (d) Second commit on the same branch -> upstream advances, PR updated
+    //     idempotently (PATCH, no duplicate PR).
+    fs::write(
+        feat.join("shared.txt"),
+        "shared base\nfeature edit\nsecond\n",
+    )
+    .unwrap();
+    git_ok(&feat, &["add", "."]);
+    git_ok(&feat, &["commit", "-m", "second feature commit"]);
+    let feat_head2 = git_ok(&feat, &["rev-parse", "HEAD"]);
+    let push_err2 = git_stderr(&feat, &["push", url.as_str(), "feat/shared"]);
+    assert!(!push_err2.contains("REJECT"), "{push_err2}");
+    assert!(push_err2.contains("pull/1"), "{push_err2}");
+    let up_oid2 = bare_ok(&upstream, &["rev-parse", "refs/heads/feat/shared"]);
+    assert_eq!(up_oid2, feat_head2);
+    assert_ne!(up_oid2, feat_head);
+    assert_eq!(mock.pr_count(), 1, "must not create a duplicate PR");
+    assert!(mock.patch_count() >= 1, "existing PR must be PATCHed");
+}

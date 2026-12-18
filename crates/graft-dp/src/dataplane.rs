@@ -20,11 +20,13 @@ use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
-    HookRequest, HookResponse, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
-    MergeTreeJob, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, RepoKey,
-    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
+    EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
+    LandResponse, MaintainRequest, MaintainResponse, MergeTreeJob, PeerSyncRequest,
+    PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, RepoKey, ResolveRefRequest,
+    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
+    UpstreamPushResponse,
 };
 
 use crate::gitexec::{self, ZERO_OID};
@@ -595,6 +597,39 @@ impl DataPlaneClient for DataPlane {
         .map_err(internal_err)
     }
 
+    fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let commit_oid = gitexec::commit_tree(
+            &git_dir,
+            &req.tree_oid,
+            &req.parent_oid,
+            &req.author_name,
+            &req.author_email,
+            &req.message,
+            &req.git_env,
+        )
+        .map_err(internal_err)?;
+        Ok(CommitTreeResponse { commit_oid })
+    }
+
+    fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        match gitexec::push_upstream(
+            &git_dir,
+            &req.upstream_url,
+            &req.source_ref,
+            &req.dest_ref,
+            &req.default_branch,
+        ) {
+            Ok(message) => Ok(UpstreamPushResponse {
+                pushed: true,
+                message,
+            }),
+            // Upstream git failures must reach the CP sideband verbatim.
+            Err(e) => Err(RpcError::BadGateway(e)),
+        }
+    }
+
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
         self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
@@ -628,6 +663,7 @@ impl DataPlaneClient for DataPlane {
             &actor,
             &format!("{actor}@nwverse.local"),
             &req.commit_message,
+            &[],
         )
         .map_err(internal_err)?;
         if let Err(e) = gitexec::update_ref(

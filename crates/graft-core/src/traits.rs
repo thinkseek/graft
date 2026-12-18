@@ -9,11 +9,12 @@ use crate::model::ArtifactMeta;
 use crate::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
-    HookRequest, HookResponse, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
-    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
-    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
+    EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
+    LandResponse, MaintainRequest, MaintainResponse, PeerSyncRequest, PeerSyncResponse,
+    ReadBlobRequest, ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse,
+    ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
 /// Closed error sum type across CP <-> DP boundaries.
@@ -49,6 +50,8 @@ pub trait DataPlaneClient: Send + Sync {
     ) -> Result<BatchMergeTreeResponse, RpcError>;
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError>;
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError>;
+    fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError>;
+    fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError>;
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError>;
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError>;
     fn maintain(&self, req: MaintainRequest) -> Result<MaintainResponse, RpcError>;

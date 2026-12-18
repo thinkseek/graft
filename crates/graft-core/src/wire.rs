@@ -226,6 +226,46 @@ pub struct UpdateRefRequest {
     pub fencing_epoch: u64,
 }
 
+/// Zero-worktree `git commit-tree` RPC used by the speculative train (#25).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitTreeRequest {
+    pub owner: String,
+    pub name: String,
+    pub tree_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_oid: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_env: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitTreeResponse {
+    pub commit_oid: String,
+}
+
+/// Push one ref to an upstream remote (shadow write-through, #34).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamPushRequest {
+    pub owner: String,
+    pub name: String,
+    pub upstream_url: String,
+    /// Full local source ref (e.g. `refs/heads/feat/x`).
+    pub source_ref: String,
+    /// Full destination ref (e.g. `refs/heads/feat/x`).
+    pub dest_ref: String,
+    pub default_branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamPushResponse {
+    pub pushed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandRequest {
     pub owner: String,
@@ -406,6 +446,13 @@ pub struct PersonaPRStatus {
     pub merge_commit: String,
     pub mergeable: String,
     pub ci_state: String,
+    /// Live policy hash the status was evaluated against (#32).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_hash: String,
+    /// Human-readable gate verdict detail (missing/failed checks, stale proof,
+    /// `base_also_failed=true`). Empty when the gate is satisfied/unspecified.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gate_reason: String,
     pub author: String,
     #[serde(default, skip_serializing_if = "crate::model::is_default")]
     pub train_position: i64,
@@ -639,8 +686,11 @@ mod tests {
             mergeability,
             train_position: 0,
             speculative_tree_oid: String::new(),
+            speculative_commit_oid: String::new(),
+            train_evicted_head_oid: String::new(),
             merged_commit_oid: String::new(),
             upstream_url: String::new(),
+            upstream_pr_number: 0,
             updated_at: Timestamp::default(),
         };
         let resp = SpawnBundleIngestResponse {

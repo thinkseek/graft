@@ -307,6 +307,10 @@ fn run_proc_receive_hook(bridge_url: &str, token: &str, repo: &str, actor: &str)
         let _ = write_pkt_line(&mut out, "version=1\n");
     }
     let _ = out.write_all(b"0000");
+    // The version section terminator has no trailing newline, so stdout's
+    // line buffering would otherwise hold it back and deadlock git, which waits
+    // for the flush before sending the command section.
+    let _ = out.flush();
 
     let cmd_lines = match read_pkt_section(&mut reader) {
         Ok(c) => c,

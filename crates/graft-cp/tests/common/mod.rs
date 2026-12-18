@@ -10,11 +10,12 @@ use graft_core::model::{ArtifactMeta, Timestamp};
 use graft_core::traits::{DataPlaneClient, RpcError};
 use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
-    LandRequest, LandResponse, MaintainRequest, MaintainResponse, MergeTreeResult, PeerSyncRequest,
-    PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest,
-    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
-    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
+    EnsureRepoRequest, FailoverRequest, FailoverResponse, LandRequest, LandResponse,
+    MaintainRequest, MaintainResponse, MergeTreeResult, PeerSyncRequest, PeerSyncResponse,
+    ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest, ResolveRefResponse, ScanRequest,
+    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
 #[derive(Default)]
@@ -147,6 +148,21 @@ impl DataPlaneClient for MockDp {
     fn update_ref(&self, _req: UpdateRefRequest) -> Result<(), RpcError> {
         self.record("update_ref");
         Ok(())
+    }
+
+    fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {
+        self.record("commit_tree");
+        Ok(CommitTreeResponse {
+            commit_oid: format!("{:040x}", req.tree_oid.len() + 7),
+        })
+    }
+
+    fn push_upstream(&self, _req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
+        self.record("push_upstream");
+        Ok(UpstreamPushResponse {
+            pushed: true,
+            message: "mock push ok".to_string(),
+        })
     }
 
     fn land(&self, _req: LandRequest) -> Result<LandResponse, RpcError> {

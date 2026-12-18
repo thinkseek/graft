@@ -675,6 +675,42 @@ impl Store {
         Ok(st.attestations.clone())
     }
 
+    /// Latest attestation per `check_id` matching ALL THREE of
+    /// `(head_oid, base_oid, policy_hash)` exactly (#32 proof gate).
+    ///
+    /// Attestations bound to any other base, head or policy hash are ignored,
+    /// so a stale proof can never satisfy the live gate.
+    pub fn latest_attestations_exact(
+        &self,
+        owner: &str,
+        name: &str,
+        head_oid: &str,
+        base_oid: &str,
+        policy_hash: &str,
+    ) -> CpResult<Vec<Attestation>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let mut by_check: HashMap<String, Attestation> = HashMap::new();
+        for a in &st.attestations {
+            if a.head_oid != head_oid || a.base_oid != base_oid || a.policy_hash != policy_hash {
+                continue;
+            }
+            match by_check.get(&a.check_id) {
+                Some(prev) if timex::after(&prev.recorded_at, &a.recorded_at) => {}
+                _ => {
+                    by_check.insert(a.check_id.clone(), a.clone());
+                }
+            }
+        }
+        let mut out: Vec<Attestation> = by_check.into_values().collect();
+        out.sort_by(|a, b| a.check_id.cmp(&b.check_id));
+        Ok(out)
+    }
+
     // -- artifacts ---------------------------------------------------------
 
     /// Record artifact metadata (the byte blob lives in the Data Plane CAS).
@@ -1172,8 +1208,11 @@ mod tests {
             },
             train_position: 0,
             speculative_tree_oid: String::new(),
+            speculative_commit_oid: String::new(),
+            train_evicted_head_oid: String::new(),
             merged_commit_oid: String::new(),
             upstream_url: String::new(),
+            upstream_pr_number: 0,
             updated_at: graft_core::model::Timestamp::default(),
         };
         let saved = store.upsert_change("o", "r", c.clone()).unwrap();

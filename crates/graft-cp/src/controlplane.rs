@@ -12,10 +12,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use graft_core::model::{
-    AuthMode, Change, ChangeStateKind, HotspotContention, Mergeability, MergeabilityKind,
-    OverlapConflict, OverlapPair, Principal, PrincipalKind, ProtectedApproval, RadarReport,
-    RepoConfig, Role, ShadowSnapshot, ShadowStatus, Timestamp, TokenRecord, TrainEntry,
-    TrainEntryStatus, TrainReport,
+    Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, HotspotContention,
+    Mergeability, MergeabilityKind, OverlapConflict, OverlapPair, Principal, PrincipalKind,
+    ProtectedApproval, RadarReport, RepoConfig, Role, ShadowSnapshot, ShadowStatus, Timestamp,
+    TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
@@ -24,9 +24,9 @@ use graft_core::policy::{
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
-    DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest, HookResponse,
-    LandRequest, MaintainRequest, MergeTreeJob, ReadBlobRequest, Ref, ResolveRefRequest,
-    ScanRequest, ShadowFetchRequest, UpdateRefRequest,
+    CommitTreeRequest, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest,
+    HookResponse, LandRequest, MaintainRequest, MergeTreeJob, ReadBlobRequest, Ref, RepoKey,
+    ResolveRefRequest, ScanRequest, ShadowFetchRequest, UpdateRefRequest, UpstreamPushRequest,
 };
 
 use crate::auth::{
@@ -803,6 +803,7 @@ impl ControlPlane {
                     head_oid: c.head_oid.clone(),
                     status: TrainEntryStatus::Skipped,
                     cumulative_tree_oid: String::new(),
+                    speculative_commit_oid: String::new(),
                     conflict_paths: Vec::new(),
                     mechanical_only: false,
                     hotspot_hits: Vec::new(),
@@ -880,6 +881,7 @@ impl ControlPlane {
                     head_oid: c.head_oid.clone(),
                     status: TrainEntryStatus::Blocked,
                     cumulative_tree_oid: String::new(),
+                    speculative_commit_oid: String::new(),
                     conflict_paths: mr.conflict_paths,
                     mechanical_only: mechanical,
                     hotspot_hits: c.hotspot_hits.clone(),
@@ -906,6 +908,7 @@ impl ControlPlane {
                 head_oid: c.head_oid.clone(),
                 status: TrainEntryStatus::Clean,
                 cumulative_tree_oid: cur_tree.clone(),
+                speculative_commit_oid: String::new(),
                 conflict_paths: Vec::new(),
                 mechanical_only: false,
                 hotspot_hits: c.hotspot_hits.clone(),
@@ -914,6 +917,526 @@ impl ControlPlane {
         }
         report.final_tree_oid = cur_tree;
         Ok(report)
+    }
+
+    // -- #32 exact proof gate ---------------------------------------------
+
+    /// Live policy triple + Persona-facing gate evaluation for one change.
+    pub fn persona_gate(&self, owner: &str, name: &str, c: &Change) -> CpResult<PersonaGate> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let target = if c.target_branch.is_empty() {
+            cfg.default_branch.clone()
+        } else {
+            c.target_branch.clone()
+        };
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{target}"),
+            git_env: Vec::new(),
+        });
+        let base_oid = base_res.map(|r| r.oid).unwrap_or_default();
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+        let exact = if base_oid.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .latest_attestations_exact(owner, name, &c.head_oid, &base_oid, &tp.policy_hash)
+                .unwrap_or_default()
+        };
+        Ok(persona_gate_from(
+            &tp.required_checks,
+            &exact,
+            &tp.policy_hash,
+        ))
+    }
+
+    /// Resolve the live base OID + trusted policy for a repo (policy endpoint).
+    pub fn live_policy(&self, owner: &str, name: &str) -> CpResult<(String, TrustedPolicy)> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_oid = self
+            .dp
+            .resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{}", cfg.default_branch),
+                git_env: Vec::new(),
+            })
+            .map(|r| r.oid)
+            .unwrap_or_default();
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+        Ok((base_oid, tp))
+    }
+
+    // -- #25 speculative train execution controller ------------------------
+
+    /// Materialize the speculative merge-tree chain onto
+    /// `refs/graft/train/<branch>/<pos>` without a worktree.
+    ///
+    /// Clean candidates are chained with `git merge-tree --write-tree` and
+    /// minted via `commit-tree` + CAS `update-ref`. A slot's commit OID is
+    /// preserved across calls whenever its `(parent, tree)` is unchanged so
+    /// attestations bound to the speculative commit stay valid.
+    pub fn materialize_train(&self, owner: &str, name: &str) -> CpResult<TrainReport> {
+        self.materialize_train_as(owner, name, "graft-train")
+    }
+
+    fn materialize_train_as(&self, owner: &str, name: &str, author: &str) -> CpResult<TrainReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        let mut report = TrainReport {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: base_res.oid.clone(),
+            final_tree_oid: String::new(),
+            clean_count: 0,
+            blocked_count: 0,
+            cumulative_hotspots: BTreeMap::new(),
+            entries: Vec::new(),
+            generated_at: timex::now(),
+        };
+        if !base_res.found || base_res.oid.is_empty() {
+            return Ok(report);
+        }
+        let base_oid = base_res.oid;
+        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("{base_oid}^{{tree}}"),
+            git_env: Vec::new(),
+        });
+        let mut cur_tree = match tree_res {
+            Ok(r) if r.found => r.oid,
+            _ => {
+                return Err(CpError::invalid(format!(
+                    "cannot resolve base tree for {base_oid}"
+                )));
+            }
+        };
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+
+        let mut changes = self.active_changes(owner, name)?;
+        changes.sort_by(|a, b| {
+            let qa = a.state == ChangeStateKind::Queued;
+            let qb = b.state == ChangeStateKind::Queued;
+            match (qa, qb) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.number.cmp(&b.number),
+            }
+        });
+
+        let train_prefix = format!("refs/graft/train/{}/", cfg.default_branch);
+        let existing = self
+            .dp
+            .list_refs(RepoKey {
+                owner: owner.to_string(),
+                name: name.to_string(),
+            })
+            .unwrap_or_default();
+        let mut existing_positions: HashMap<i64, String> = HashMap::new();
+        for r in &existing {
+            if let Some(suffix) = r.name.strip_prefix(&train_prefix)
+                && let Ok(pos) = suffix.parse::<i64>()
+            {
+                existing_positions.insert(pos, r.oid.clone());
+            }
+        }
+
+        let mut prev_commit = base_oid.clone();
+        let mut pos: i64 = 0;
+        for c in &changes {
+            if c.draft {
+                report.entries.push(TrainEntry {
+                    position: 0,
+                    change_number: c.number,
+                    change_id: c.change_id.clone(),
+                    title: c.title.clone(),
+                    base_oid: base_oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    status: TrainEntryStatus::Skipped,
+                    cumulative_tree_oid: String::new(),
+                    speculative_commit_oid: String::new(),
+                    conflict_paths: Vec::new(),
+                    mechanical_only: false,
+                    hotspot_hits: Vec::new(),
+                    reason: "draft".to_string(),
+                });
+                continue;
+            }
+            // Evicted at this exact head: excluded until a new commit lands.
+            if !c.train_evicted_head_oid.is_empty() && c.train_evicted_head_oid == c.head_oid {
+                report.entries.push(TrainEntry {
+                    position: 0,
+                    change_number: c.number,
+                    change_id: c.change_id.clone(),
+                    title: c.title.clone(),
+                    base_oid: base_oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    status: TrainEntryStatus::Skipped,
+                    cumulative_tree_oid: String::new(),
+                    speculative_commit_oid: String::new(),
+                    conflict_paths: Vec::new(),
+                    mechanical_only: false,
+                    hotspot_hits: c.hotspot_hits.clone(),
+                    reason: "evicted from speculative train".to_string(),
+                });
+                continue;
+            }
+
+            let diff = self.dp.diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: base_oid.clone(),
+                head: c.head_oid.clone(),
+                git_env: Vec::new(),
+            });
+            let diff = match diff {
+                Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
+                Ok(_) => {
+                    report.blocked_count += 1;
+                    report.entries.push(blocked_entry(
+                        c,
+                        &base_oid,
+                        "no common merge-base with ".to_string() + &cfg.default_branch,
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    report.blocked_count += 1;
+                    report
+                        .entries
+                        .push(blocked_entry(c, &base_oid, e.to_string()));
+                    continue;
+                }
+            };
+            let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                git_env: Vec::new(),
+                jobs: vec![MergeTreeJob {
+                    merge_base: diff.merge_base,
+                    tree_a: cur_tree.clone(),
+                    tree_b: c.head_oid.clone(),
+                }],
+            });
+            let mr = match batch {
+                Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => {
+                    b.results[0].clone()
+                }
+                Ok(b) => {
+                    let reason = b
+                        .results
+                        .first()
+                        .map(|r| r.error.clone())
+                        .unwrap_or_default();
+                    report.blocked_count += 1;
+                    report.entries.push(blocked_entry(c, &base_oid, reason));
+                    continue;
+                }
+                Err(e) => {
+                    report.blocked_count += 1;
+                    report
+                        .entries
+                        .push(blocked_entry(c, &base_oid, e.to_string()));
+                    continue;
+                }
+            };
+            if !mr.clean {
+                report.blocked_count += 1;
+                let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
+                report.entries.push(TrainEntry {
+                    position: 0,
+                    change_number: c.number,
+                    change_id: c.change_id.clone(),
+                    title: c.title.clone(),
+                    base_oid: base_oid.clone(),
+                    head_oid: c.head_oid.clone(),
+                    status: TrainEntryStatus::Blocked,
+                    cumulative_tree_oid: String::new(),
+                    speculative_commit_oid: String::new(),
+                    conflict_paths: mr.conflict_paths,
+                    mechanical_only: mechanical,
+                    hotspot_hits: c.hotspot_hits.clone(),
+                    reason: "conflicts with speculative train tree".to_string(),
+                });
+                continue;
+            }
+
+            pos += 1;
+            let new_tree = mr.tree_oid.clone();
+            let slot_ref = format!("{train_prefix}{pos}");
+            let spec_commit =
+                self.reuse_or_mint_commit(owner, name, c, &new_tree, &prev_commit, author)?;
+            let epoch = self.store.next_ref_epoch(owner, name)?;
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: slot_ref.clone(),
+                new_oid: spec_commit.clone(),
+                expected_old_oid: existing_positions.get(&pos).cloned().unwrap_or_default(),
+                fencing_epoch: epoch,
+            })?;
+            existing_positions.insert(pos, spec_commit.clone());
+
+            let mut updated = c.clone();
+            updated.train_position = pos;
+            updated.speculative_tree_oid = new_tree.clone();
+            updated.speculative_commit_oid = spec_commit.clone();
+            // A new head invalidates any prior eviction marker.
+            updated.train_evicted_head_oid.clear();
+            updated.updated_at = timex::now();
+            self.store.upsert_change(owner, name, updated)?;
+
+            cur_tree = new_tree;
+            prev_commit = spec_commit.clone();
+            report.clean_count += 1;
+            for h in &c.hotspot_hits {
+                report
+                    .cumulative_hotspots
+                    .entry(h.clone())
+                    .or_default()
+                    .push(c.number);
+            }
+            report.entries.push(TrainEntry {
+                position: pos,
+                change_number: c.number,
+                change_id: c.change_id.clone(),
+                title: c.title.clone(),
+                base_oid: base_oid.clone(),
+                head_oid: c.head_oid.clone(),
+                status: TrainEntryStatus::Clean,
+                cumulative_tree_oid: cur_tree.clone(),
+                speculative_commit_oid: spec_commit,
+                conflict_paths: Vec::new(),
+                mechanical_only: false,
+                hotspot_hits: c.hotspot_hits.clone(),
+                reason: String::new(),
+            });
+        }
+
+        // Delete leftover trailing slot refs beyond k.
+        let stale: Vec<i64> = existing_positions
+            .keys()
+            .copied()
+            .filter(|p| *p > pos)
+            .collect();
+        for stale_pos in stale {
+            let ref_name = format!("{train_prefix}{stale_pos}");
+            let epoch = self.store.next_ref_epoch(owner, name)?;
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: ref_name,
+                new_oid: ZERO_OID.to_string(),
+                expected_old_oid: existing_positions
+                    .get(&stale_pos)
+                    .cloned()
+                    .unwrap_or_default(),
+                fencing_epoch: epoch,
+            })?;
+        }
+
+        report.final_tree_oid = cur_tree;
+        Ok(report)
+    }
+
+    /// Reuse a persisted speculative commit when its `(parent, tree)` still
+    /// match; otherwise mint a fresh `commit-tree` commit.
+    fn reuse_or_mint_commit(
+        &self,
+        owner: &str,
+        name: &str,
+        c: &Change,
+        tree_oid: &str,
+        parent_oid: &str,
+        author: &str,
+    ) -> CpResult<String> {
+        if !c.speculative_commit_oid.is_empty()
+            && c.speculative_tree_oid == tree_oid
+            && let Ok(meta) = self.dp.commit_info(CommitInfoRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: c.speculative_commit_oid.clone(),
+                git_env: Vec::new(),
+            })
+            && meta.tree_oid == tree_oid
+            && meta.parents.first().is_some_and(|p| p == parent_oid)
+        {
+            return Ok(c.speculative_commit_oid.clone());
+        }
+        let author_email = format!("{author}@nwverse.local");
+        let message = format!(
+            "graft speculative train slot for #{} ({})\n\nChange-Id: {}",
+            c.number, c.title, c.change_id
+        );
+        let resp = self.dp.commit_tree(CommitTreeRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            tree_oid: tree_oid.to_string(),
+            parent_oid: parent_oid.to_string(),
+            author_name: author.to_string(),
+            author_email,
+            message,
+            git_env: Vec::new(),
+        })?;
+        Ok(resp.commit_oid)
+    }
+
+    /// Execute one train pass: evict the first failing slot, land the longest
+    /// passing contiguous prefix atomically, then re-materialize.
+    pub fn execute_train(
+        &self,
+        owner: &str,
+        name: &str,
+        actor: &str,
+    ) -> CpResult<TrainExecutionReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_oid = self
+            .dp
+            .resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{}", cfg.default_branch),
+                git_env: Vec::new(),
+            })
+            .map(|r| r.oid)
+            .unwrap_or_default();
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+
+        let materialized = self.materialize_train(owner, name)?;
+        let mut slots: Vec<&TrainEntry> = materialized
+            .entries
+            .iter()
+            .filter(|e| e.status == TrainEntryStatus::Clean && e.position > 0)
+            .collect();
+        slots.sort_by_key(|e| e.position);
+
+        let key = format!("{owner}/{name}");
+        let mut evicted_numbers: Vec<i64> = Vec::new();
+        let mut landed_numbers: Vec<i64> = Vec::new();
+
+        // 1) Find the first slot with a non-base failure and evict it.
+        let mut evict: Option<(i64, String)> = None;
+        for e in &slots {
+            let exact = self.store.latest_attestations_exact(
+                owner,
+                name,
+                &e.speculative_commit_oid,
+                &base_oid,
+                &tp.policy_hash,
+            )?;
+            if let Some(check) = first_eviction_failure(&tp.required_checks, &exact) {
+                evict = Some((e.change_number, check));
+                break;
+            }
+        }
+        if let Some((number, check)) = evict {
+            let mut c = self.store.get_change(owner, name, number)?;
+            c.train_evicted_head_oid = c.head_oid.clone();
+            c.train_position = 0;
+            c.speculative_tree_oid.clear();
+            c.speculative_commit_oid.clear();
+            c.mergeability.reason = format!("evicted from speculative train: {check} failed");
+            c.updated_at = timex::now();
+            self.store.upsert_change(owner, name, c)?;
+            evicted_numbers.push(number);
+            self.store.emit(
+                &key,
+                "train.evicted",
+                serde_json::json!({"number": number, "check": check, "actor": actor}),
+            );
+        }
+
+        // 2) Longest contiguous passing prefix.
+        let mut passing: Vec<&TrainEntry> = Vec::new();
+        for e in &slots {
+            let exact = self.store.latest_attestations_exact(
+                owner,
+                name,
+                &e.speculative_commit_oid,
+                &base_oid,
+                &tp.policy_hash,
+            )?;
+            if slot_passes(&tp.required_checks, &exact) {
+                passing.push(e);
+            } else {
+                break;
+            }
+        }
+
+        if !passing.is_empty() {
+            let tip = passing
+                .last()
+                .expect("non-empty prefix")
+                .speculative_commit_oid
+                .clone();
+            let epoch = self.store.next_ref_epoch(owner, name)?;
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: format!("refs/heads/{}", cfg.default_branch),
+                new_oid: tip.clone(),
+                expected_old_oid: base_oid.clone(),
+                fencing_epoch: epoch,
+            })?;
+            for e in &passing {
+                let mut c = self.store.get_change(owner, name, e.change_number)?;
+                c.state = ChangeStateKind::Merged;
+                c.base_oid = base_oid.clone();
+                c.merged_commit_oid = e.speculative_commit_oid.clone();
+                c.train_position = 0;
+                c.speculative_tree_oid.clear();
+                c.speculative_commit_oid.clear();
+                c.updated_at = timex::now();
+                self.store.upsert_change(owner, name, c)?;
+                landed_numbers.push(e.change_number);
+                self.store.emit(
+                    &key,
+                    "train.landed",
+                    serde_json::json!({
+                        "number": e.change_number,
+                        "commit": e.speculative_commit_oid,
+                        "base_oid": base_oid,
+                        "actor": actor,
+                    }),
+                );
+            }
+        }
+
+        // 3) Re-materialize after any land/eviction onto the new base.
+        let mut entries = materialized.entries;
+        let mut new_base_oid = base_oid.clone();
+        if !landed_numbers.is_empty() || !evicted_numbers.is_empty() {
+            let rematerialized = self.materialize_train(owner, name)?;
+            entries = rematerialized.entries;
+            new_base_oid = self
+                .dp
+                .resolve_ref(ResolveRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: format!("refs/heads/{}", cfg.default_branch),
+                    git_env: Vec::new(),
+                })
+                .map(|r| r.oid)
+                .unwrap_or(base_oid.clone());
+        }
+
+        Ok(TrainExecutionReport {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch,
+            old_base_oid: base_oid,
+            new_base_oid,
+            policy_hash: tp.policy_hash,
+            landed_numbers,
+            evicted_numbers,
+            entries,
+        })
     }
 
     // -- land --------------------------------------------------------------
@@ -953,6 +1476,31 @@ impl ControlPlane {
             return Err(CpError::invalid(format!(
                 "target branch {target} does not exist"
             )));
+        }
+        // #32 exact `(base_oid, head_oid, policy_hash)` proof gate. Only
+        // repositories that declare required checks enforce it; the legacy
+        // path (empty required_checks) is untouched.
+        let tp = self.load_trusted_policy(&cfg, &base_res.oid, &[]);
+        if !tp.required_checks.is_empty() {
+            let exact = self.store.latest_attestations_exact(
+                owner,
+                name,
+                &c.head_oid,
+                &base_res.oid,
+                &tp.policy_hash,
+            )?;
+            let gate = evaluate_required_gate(&tp.required_checks, &exact);
+            if !gate.passed {
+                return Err(CpError::PreconditionFailed(proof_gate_message(
+                    &cfg.full_name(),
+                    c.number,
+                    &tp.required_checks,
+                    &gate,
+                    &base_res.oid,
+                    &c.head_oid,
+                    &tp.policy_hash,
+                )));
+            }
         }
         let epoch = self.store.next_ref_epoch(owner, name)?;
         let msg = format!("{} (#{})\n\nChange-Id: {}", c.title, c.number, c.change_id);
@@ -1069,6 +1617,22 @@ impl ControlPlane {
                     messages: vec![format!(
                         "[graft] REJECT {}: repo is in shadow_read_only mode; push to a feature branch or refs/for/{}",
                         u.ref_name, cfg.default_branch
+                    )],
+                    results: Vec::new(),
+                };
+            }
+            // #34 ModeShadowWriteThrough: the protected default branch is owned
+            // by the upstream; direct pushes are hard rejected. All quarantine
+            // checks below still gate every feature branch before any upstream
+            // push happens in post-receive.
+            if cfg.mode == graft_core::model::RepoModeKind::ShadowWriteThrough
+                && u.ref_name == format!("refs/heads/{}", cfg.default_branch)
+            {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec![format!(
+                        "[graft] REJECT {}: shadow_write_through forbids direct push to the protected default branch; push a feature branch and it will be forwarded upstream",
+                        u.ref_name
                     )],
                     results: Vec::new(),
                 };
@@ -1434,7 +1998,7 @@ impl ControlPlane {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let saved = match self.store.upsert_change(owner, name, evaluated) {
+            let mut saved = match self.store.upsert_change(owner, name, evaluated) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -1446,11 +2010,148 @@ impl ControlPlane {
                 saved.touched_paths.len(),
                 saved.blast_modules
             ));
+
+            // #34 Phase 1 ModeShadowWriteThrough: forward every accepted
+            // non-default feature branch to the upstream and sync the GitHub PR.
+            if cfg.mode == graft_core::model::RepoModeKind::ShadowWriteThrough
+                && u.ref_name.starts_with("refs/heads/")
+            {
+                self.write_through_feature(owner, name, &cfg, &mut saved, &u.ref_name, &mut msgs);
+            }
         }
         HookResponse {
             allowed: true,
             messages: msgs,
             results: Vec::new(),
+        }
+    }
+
+    /// #34 push one accepted feature branch upstream and upsert its GitHub PR.
+    ///
+    /// All errors are surfaced as sideband messages; the Graft push itself has
+    /// already been accepted and is idempotent on retry.
+    fn write_through_feature(
+        &self,
+        owner: &str,
+        name: &str,
+        cfg: &RepoConfig,
+        saved: &mut Change,
+        ref_name: &str,
+        msgs: &mut Vec<String>,
+    ) {
+        let branch = ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_name)
+            .to_string();
+
+        // Radar overlap warnings against other active changes.
+        if let Ok(active) = self.store.list_changes(owner, name, None) {
+            let pushed: HashSet<&String> = saved.touched_paths.iter().collect();
+            for ex in &active {
+                if !matches!(ex.state, ChangeStateKind::Open | ChangeStateKind::Queued)
+                    || ex.number == saved.number
+                    || ex.source_ref == ref_name
+                {
+                    continue;
+                }
+                let shared: Vec<&String> = ex
+                    .touched_paths
+                    .iter()
+                    .filter(|p| pushed.contains(p))
+                    .collect();
+                if !shared.is_empty() {
+                    let joined = shared
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    msgs.push(format!(
+                        "[graft] RADAR overlap with #{} ({}): {joined}",
+                        ex.number, ex.title
+                    ));
+                }
+            }
+        }
+
+        let push = self.dp.push_upstream(UpstreamPushRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            upstream_url: cfg.upstream_url.clone(),
+            source_ref: ref_name.to_string(),
+            dest_ref: ref_name.to_string(),
+            default_branch: cfg.default_branch.clone(),
+        });
+        match push {
+            Ok(resp) => {
+                msgs.push(format!("[graft] upstream pushed: {branch}"));
+                if !resp.message.trim().is_empty() {
+                    for line in resp.message.lines().take(6) {
+                        if !line.trim().is_empty() {
+                            msgs.push(format!("[graft] upstream: {}", line.trim()));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                msgs.push(format!("[graft] ERROR upstream push failed: {e}"));
+                return;
+            }
+        }
+
+        let slug = if !cfg.github_repo.is_empty() {
+            Some(cfg.github_repo.clone())
+        } else {
+            github::parse_github_repo(&cfg.upstream_url).map(|(o, r)| format!("{o}/{r}"))
+        };
+        let Some(slug) = slug else {
+            return;
+        };
+        let Some((gh_owner, gh_repo)) = slug.split_once('/') else {
+            return;
+        };
+        let api_base = if !cfg.github_api_base.is_empty() {
+            cfg.github_api_base.clone()
+        } else if !self.github_api_base.is_empty() {
+            self.github_api_base.clone()
+        } else {
+            std::env::var("GRAFT_GITHUB_API_BASE").unwrap_or_default()
+        };
+        let token = github::github_token();
+        let title = if saved.title.is_empty() {
+            format!("{branch} (#{})", saved.number)
+        } else {
+            saved.title.clone()
+        };
+        let body = format!(
+            "Synced by graft shadow_write_through from {owner}/{name} change #{}\n\nHead: `{}`",
+            saved.number, saved.head_oid
+        );
+        match github::upsert_pull_request(&github::UpsertPrRequest {
+            api_base: &api_base,
+            auth_token: &token,
+            owner: gh_owner,
+            repo: gh_repo,
+            head_branch: &branch,
+            base_branch: &cfg.default_branch,
+            title: &title,
+            body: &body,
+        }) {
+            Ok(pr) => {
+                if !pr.html_url.is_empty() {
+                    saved.upstream_url = pr.html_url.clone();
+                }
+                if pr.number > 0 {
+                    saved.upstream_pr_number = pr.number;
+                }
+                saved.updated_at = timex::now();
+                let _ = self.store.upsert_change(owner, name, saved.clone());
+                if !pr.html_url.is_empty() {
+                    msgs.push(format!("[graft] upstream PR: {}", pr.html_url));
+                }
+            }
+            Err(e) => {
+                msgs.push(format!("[graft] WARNING github PR sync failed: {e}"));
+            }
         }
     }
 
@@ -2229,10 +2930,206 @@ fn blocked_entry(c: &Change, base_oid: &str, reason: String) -> TrainEntry {
         head_oid: c.head_oid.clone(),
         status: TrainEntryStatus::Blocked,
         cumulative_tree_oid: String::new(),
+        speculative_commit_oid: String::new(),
         conflict_paths: Vec::new(),
         mechanical_only: false,
         hotspot_hits: c.hotspot_hits.clone(),
         reason,
+    }
+}
+
+/// Persona-facing live gate evaluation (#32).
+#[derive(Debug, Clone, Default)]
+pub struct PersonaGate {
+    pub policy_hash: String,
+    pub ci_state: String,
+    pub gate_reason: String,
+}
+
+/// One failed required check in a proof gate.
+#[derive(Debug, Clone)]
+struct GateFailure {
+    check: String,
+    base_also_failed: bool,
+}
+
+/// Outcome of evaluating [`TrustedPolicy::required_checks`] against the latest
+/// exact-triple attestations.
+#[derive(Debug, Default)]
+struct RequiredGate {
+    passed: bool,
+    missing: Vec<String>,
+    failed: Vec<GateFailure>,
+    base_also_failed: bool,
+}
+
+fn evaluate_required_gate(required: &[String], exact: &[Attestation]) -> RequiredGate {
+    let mut by_check: HashMap<String, Attestation> = HashMap::new();
+    for a in exact {
+        by_check.insert(a.check_id.clone(), a.clone());
+    }
+    let mut gate = RequiredGate {
+        passed: true,
+        ..RequiredGate::default()
+    };
+    for req in required {
+        match by_check.get(req) {
+            None => {
+                gate.passed = false;
+                gate.missing.push(req.clone());
+            }
+            Some(a) if a.verdict == AttestationVerdictKind::Pass => {}
+            Some(a) => {
+                gate.passed = false;
+                gate.failed.push(GateFailure {
+                    check: req.clone(),
+                    base_also_failed: a.base_also_failed,
+                });
+                if a.base_also_failed {
+                    gate.base_also_failed = true;
+                }
+            }
+        }
+    }
+    gate
+}
+
+fn proof_gate_message(
+    repo: &str,
+    number: i64,
+    required: &[String],
+    gate: &RequiredGate,
+    base_oid: &str,
+    head_oid: &str,
+    policy_hash: &str,
+) -> String {
+    let mut parts = vec![format!("repo={repo} change=#{number}")];
+    parts.push(format!("required_checks=[{}]", required.join(",")));
+    if !gate.missing.is_empty() {
+        parts.push(format!("missing=[{}]", gate.missing.join(",")));
+    }
+    if !gate.failed.is_empty() {
+        let failed = gate
+            .failed
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}:non_pass(base_also_failed={})",
+                    f.check, f.base_also_failed
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("failed=[{failed}]"));
+    }
+    parts.push(format!(
+        "expected=(base_oid={base_oid},head_oid={head_oid},policy_hash={policy_hash})"
+    ));
+    parts.push(format!("base_also_failed={}", gate.base_also_failed));
+    format!("exact proof gate not satisfied: {}", parts.join("; "))
+}
+
+/// First check whose latest exact attestation is a non-base failure.
+fn first_eviction_failure(required: &[String], exact: &[Attestation]) -> Option<String> {
+    for a in exact {
+        if a.verdict == AttestationVerdictKind::Fail
+            && !a.base_also_failed
+            && (required.is_empty() || required.iter().any(|r| r == &a.check_id))
+        {
+            return Some(a.check_id.clone());
+        }
+    }
+    None
+}
+
+/// Whether a train slot may land: every required check passes; with no
+/// required checks, at least one Pass and zero Fail exact attestations.
+fn slot_passes(required: &[String], exact: &[Attestation]) -> bool {
+    if required.is_empty() {
+        let mut saw_pass = false;
+        for a in exact {
+            match a.verdict {
+                AttestationVerdictKind::Fail => return false,
+                AttestationVerdictKind::Pass => saw_pass = true,
+                AttestationVerdictKind::InfraError => {}
+            }
+        }
+        saw_pass
+    } else {
+        evaluate_required_gate(required, exact).passed
+    }
+}
+
+/// Build the Persona CI state + reason from live exact-triple attestations.
+fn persona_gate_from(required: &[String], exact: &[Attestation], policy_hash: &str) -> PersonaGate {
+    let mut by_check: HashMap<&str, &Attestation> = HashMap::new();
+    for a in exact {
+        by_check.insert(a.check_id.as_str(), a);
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    let mut ci_state;
+
+    if required.is_empty() {
+        if exact.is_empty() {
+            ci_state = "unknown".to_string();
+        } else {
+            ci_state = "passed".to_string();
+            for a in exact {
+                if a.verdict == AttestationVerdictKind::Fail && !a.base_also_failed {
+                    ci_state = "failed".to_string();
+                }
+                if a.verdict == AttestationVerdictKind::InfraError {
+                    ci_state = "pending".to_string();
+                }
+            }
+            for a in exact
+                .iter()
+                .filter(|a| a.verdict == AttestationVerdictKind::Fail)
+            {
+                reasons.push(format!(
+                    "{}=fail(base_also_failed={})",
+                    a.check_id, a.base_also_failed
+                ));
+            }
+        }
+    } else {
+        let mut missing: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        let mut base_also_failed = false;
+        for req in required {
+            match by_check.get(req.as_str()) {
+                None => missing.push(req.clone()),
+                Some(a) if a.verdict == AttestationVerdictKind::Pass => {}
+                Some(a) => {
+                    failed.push(format!("{}={}", req, a.verdict.as_str()));
+                    if a.base_also_failed {
+                        base_also_failed = true;
+                    }
+                }
+            }
+        }
+        ci_state = if !failed.is_empty() {
+            "failed".to_string()
+        } else if !missing.is_empty() {
+            "pending".to_string()
+        } else {
+            "passed".to_string()
+        };
+        if !missing.is_empty() {
+            reasons.push(format!("missing=[{}]", missing.join(",")));
+        }
+        if !failed.is_empty() {
+            reasons.push(format!("failed=[{}]", failed.join(",")));
+        }
+        if base_also_failed {
+            reasons.push("base_also_failed=true".to_string());
+        }
+    }
+
+    PersonaGate {
+        policy_hash: policy_hash.to_string(),
+        ci_state,
+        gate_reason: reasons.join("; "),
     }
 }
 
@@ -2287,8 +3184,11 @@ pub fn zero_change() -> Change {
         mergeability: zero_mergeability(),
         train_position: 0,
         speculative_tree_oid: String::new(),
+        speculative_commit_oid: String::new(),
+        train_evicted_head_oid: String::new(),
         merged_commit_oid: String::new(),
         upstream_url: String::new(),
+        upstream_pr_number: 0,
         updated_at: timex::now(),
     }
 }
