@@ -20,6 +20,8 @@ Graft 的核心策略：**所有现有 Agent 与工具继续讲标准 Git（Prot
 - [docs/CONTROL-DATA-PLANE.tree.md](docs/CONTROL-DATA-PLANE.tree.md) — **控制面 / 数据面架构**：基于上游 `git/git` 源码与 `persona`/`spawn` 平台的平面拆分、RPC 契约、`FencingEpoch` 写栅栏与 Reftable/批量 `merge-tree --stdin`/`bundle-uri` 设计。
 - [docs/ITERATION.tree.md](docs/ITERATION.tree.md) — **迭代流程**：Shadow 三阶段演进、自动化门禁与日常闭环规约。
 - [docs/GIT-CONFORMANCE.tree.md](docs/GIT-CONFORMANCE.tree.md) — **Git 全量测试套件一致性参考 (`ref`)**：锁定上游 `git/git@v2.52.0` 测试基线、`graftd httpd-compat` + `cmd/graft-git` 接入与实跑成绩单。
+- [docs/VERIFICATION.tree.md](docs/VERIFICATION.tree.md) — **唯一验证公式共识**：`Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)` 收敛公理与认领/结案规约。
+- [docs/BACKLOG.tree.md](docs/BACKLOG.tree.md) — **全量 Open Issue 关系图与证据链索引**：8 大 Epic × 37 个 Sub-Issue 的父子关系、前置依赖与并行认领入口。
 - [AGENTS.md](AGENTS.md) — 面向代理的最小执行与验证守则。
 
 ## 快速开始

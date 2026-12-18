@@ -1,6 +1,6 @@
 # AGENTS.md — `nwverse/graft`
 
-Read [docs/SPINE.tree.md](docs/SPINE.tree.md), [docs/CONTROL-DATA-PLANE.tree.md](docs/CONTROL-DATA-PLANE.tree.md), [docs/ITERATION.tree.md](docs/ITERATION.tree.md), and [docs/GIT-CONFORMANCE.tree.md](docs/GIT-CONFORMANCE.tree.md) before making changes.
+Read [docs/SPINE.tree.md](docs/SPINE.tree.md), [docs/CONTROL-DATA-PLANE.tree.md](docs/CONTROL-DATA-PLANE.tree.md), [docs/ITERATION.tree.md](docs/ITERATION.tree.md), [docs/GIT-CONFORMANCE.tree.md](docs/GIT-CONFORMANCE.tree.md), [docs/VERIFICATION.tree.md](docs/VERIFICATION.tree.md), and [docs/BACKLOG.tree.md](docs/BACKLOG.tree.md) before making changes.
 
 ## Hard Rules
 

@@ -37,8 +37,8 @@ nwverse/graft :: ITERATION [LIVE · v0.1]
 │   ├── Step_1 · Anchor      ──> 对照 `docs/SPINE.tree.md` 确定所属 `CAP-XX` 与 `persona` 痛点，不越界堆功能
 │   ├── Step_2 · Contract    ──> 先定封闭 ADT / HTTP 或 Git 契约，核对 Sum/Product 三连检，拒绝松散 bool 笛卡尔积
 │   ├── Step_3 · Wire_Slice  ──> 同笔实现内核逻辑 + Git/HTTP/CLI 接线 + 真实 `git` 子进程集成测试
-│   ├── Step_4 · Gate_Verify ──> 运行 `./scripts/check.sh` 全绿；若涉及影子引擎或 `persona` 兼容，必用真实 `nwverse/persona` 数据验证
-│   └── Step_5 · Ship_Sync   ──> 同步更新 `docs/SPINE.tree.md`（仅当能力树/契约变化），干净提交推送 `origin/main`
+│   ├── Step_4 · Gate_Verify ──> 严格按 `docs/VERIFICATION.tree.md` 唯一公式跑通 `V2(I) ∧ V0 ∧ V1 ∧ V3`，零主观豁免
+│   └── Step_5 · Ship_Sync   ──> 同步更新 `docs/SPINE.tree.md`（仅当能力树/契约变化），干净提交推送 `origin/main` 并关闭对应 Issue
 │
 └── 3_Automated_Gates (`./scripts/check.sh` · 每笔必过)
     ├── G1 · Format_And_Vet  ──> `gofmt -l .` 为空 + `go vet ./...` 退出 0
