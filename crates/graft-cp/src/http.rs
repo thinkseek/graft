@@ -122,6 +122,115 @@ fn handle_connection(
     Ok(())
 }
 
+/// Recognize the Git Smart HTTP surface that the Control Plane may transparently
+/// forward to a Data Plane in split role (#9):
+/// `/{owner}/{repo}[.git]/info/refs` and
+/// `/{owner}/{repo}[.git]/git-{upload-pack,receive-pack,upload-archive}`,
+/// optionally prefixed by `/all/` for the unfiltered view.
+#[must_use]
+pub fn is_git_smart_http_path(path: &str) -> bool {
+    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first().is_some_and(|s| *s == "all") {
+        segs.remove(0);
+    }
+    if segs.len() == 4 && segs[2] == "info" && segs[3] == "refs" {
+        return !segs[0].is_empty() && !segs[1].is_empty();
+    }
+    if segs.len() == 3
+        && matches!(
+            segs[2],
+            "git-upload-pack" | "git-receive-pack" | "git-upload-archive"
+        )
+    {
+        return !segs[0].is_empty() && !segs[1].is_empty();
+    }
+    false
+}
+
+/// Forward a Git Smart HTTP request to the configured Data Plane base.
+/// Returns `true` when the target was a Git path and a response (or a 502)
+/// was written. Returns `false` when this CP has no DP base (all-in-one uses
+/// its in-process fallback) or the target is not a Git Smart HTTP path.
+fn proxy_git_smart_http(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> bool {
+    if cp.dp_http_base.is_empty() {
+        return false;
+    }
+    let (path, _query) = split_target(&req.target);
+    if !is_git_smart_http_path(path) {
+        return false;
+    }
+    match forward_http_to_dp(&cp.dp_http_base, req) {
+        Ok(response) => {
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        }
+        Err(err) => {
+            let body = format!("graft control-plane: data-plane upstream unavailable: {err}\n");
+            let response = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    }
+    true
+}
+
+/// Minimal HTTP/1.1 reverse proxy over plain TCP (no new crates, no `git`).
+/// The request body is already fully buffered by the CP parser; hop-by-hop and
+/// framing headers are rewritten so the forwarded request has an exact
+/// `Content-Length`. The DP answers `Connection: close`, so reading to EOF
+/// yields the complete response.
+fn forward_http_to_dp(base: &str, req: &RawHttpRequest) -> Result<Vec<u8>, String> {
+    let base = base.trim_end_matches('/');
+    let authority = base
+        .strip_prefix("http://")
+        .or_else(|| base.strip_prefix("https://"))
+        .ok_or_else(|| "data-plane base must be http://host:port".to_string())?;
+    // Internal CP<->DP links are plain HTTP; HTTPS is terminated upstream.
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let mut upstream =
+        TcpStream::connect(authority).map_err(|e| format!("connect {authority}: {e}"))?;
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
+
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        req.method,
+        req.target,
+        req.body.len()
+    );
+    for (key, value) in &req.headers {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "keep-alive"
+                | "proxy-connection"
+                | "upgrade"
+                | "expect"
+        ) {
+            continue;
+        }
+        head.push_str(&format!("{key}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    upstream
+        .write_all(head.as_bytes())
+        .and_then(|()| upstream.write_all(&req.body))
+        .map_err(|e| format!("write upstream: {e}"))?;
+    let mut response = Vec::new();
+    upstream
+        .read_to_end(&mut response)
+        .map_err(|e| format!("read upstream: {e}"))?;
+    Ok(response)
+}
+
 // ---------------------------------------------------------------------------
 // HTTP parsing
 // ---------------------------------------------------------------------------
@@ -432,6 +541,17 @@ fn dispatch(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> 
                 Err(e) => send_error(stream, 500, &e.to_string()),
             }
         }
+        return true;
+    }
+
+    // -- Git Smart HTTP parity in split control-plane role (#9, ADR-015) ----
+    // The CP never serves Git data itself (no graft-dp link, no git spawn);
+    // when a Data Plane base URL is configured it transparently forwards the
+    // smart-HTTP archive/pack/receive routes (including the `/all/` view) to
+    // the DP, which performs AuthorizeGit (Read for upload-archive). In
+    // all-in-one `dp_http_base` is empty and the in-process fallback handles
+    // the same paths below.
+    if proxy_git_smart_http(cp, stream, req) {
         return true;
     }
 
@@ -1993,4 +2113,34 @@ fn write_sse_event(stream: &mut TcpStream, ev: &graft_core::model::Event) -> std
     let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
     stream.write_all(format!("id: {}\nevent: {}\ndata: {data}\n\n", ev.seq, ev.kind).as_bytes())?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod link1_route_tests {
+    use super::is_git_smart_http_path;
+
+    #[test]
+    fn classifies_archive_and_pack_routes_with_and_without_all() {
+        assert!(is_git_smart_http_path("/acme/widgets/git-upload-archive"));
+        assert!(is_git_smart_http_path(
+            "/acme/widgets.git/git-upload-archive"
+        ));
+        assert!(is_git_smart_http_path(
+            "/all/acme/widgets/git-upload-archive"
+        ));
+        assert!(is_git_smart_http_path(
+            "/all/acme/widgets.git/git-upload-archive"
+        ));
+        assert!(is_git_smart_http_path("/acme/widgets/git-upload-pack"));
+        assert!(is_git_smart_http_path("/acme/widgets/git-receive-pack"));
+        assert!(is_git_smart_http_path("/acme/widgets/info/refs"));
+        assert!(is_git_smart_http_path("/all/acme/widgets/info/refs"));
+
+        // Non-git API and malformed paths must not be proxied.
+        assert!(!is_git_smart_http_path("/api/v1/repos/acme/widgets/leases"));
+        assert!(!is_git_smart_http_path("/acme/widgets"));
+        assert!(!is_git_smart_http_path("/acme/widgets/info"));
+        assert!(!is_git_smart_http_path("/acme/widgets/git-foo"));
+        assert!(!is_git_smart_http_path("/all/acme/widgets"));
+    }
 }

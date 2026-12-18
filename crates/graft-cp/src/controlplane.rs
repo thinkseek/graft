@@ -27,6 +27,7 @@ use graft_core::wire::{
     CommitTreeRequest, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest,
     HookResponse, LandRequest, MaintainRequest, MergeTreeJob, ReadBlobRequest, Ref, RepoKey,
     ResolveRefRequest, ScanRequest, ShadowFetchRequest, UpdateRefRequest, UpstreamPushRequest,
+    lease_id_from_push_options, strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -114,6 +115,12 @@ pub struct ControlPlane {
     /// library constructor defaults to [`AuthMode::DevOpen`] for embedded
     /// backward compatibility.
     pub auth_mode: AuthMode,
+    /// Optional plain-HTTP base URL of the co-located/remote Data Plane for
+    /// transparent reverse-proxying of Git smart-HTTP paths (e.g.
+    /// `http://127.0.0.1:9000`). Empty in all-in-one/embedded use, where the
+    /// HTTP server's in-process fallback handles Git paths directly. The CP
+    /// never links `graft-dp` and never spawns git; this is only a TCP forward.
+    pub dp_http_base: String,
     /// Token registry (records hold only SHA-256 digests).
     pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
@@ -141,6 +148,7 @@ impl ControlPlane {
             github_api_base: String::new(),
             auth_mode: AuthMode::DevOpen {},
             tokens: Arc::new(TokenRegistry::new()),
+            dp_http_base: String::new(),
             pr_cache: Mutex::new(HashMap::new()),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
@@ -220,6 +228,14 @@ impl ControlPlane {
     #[must_use]
     pub fn with_github_api_base(mut self, base: impl Into<String>) -> Self {
         self.github_api_base = base.into();
+        self
+    }
+
+    /// Set the Data Plane HTTP base used to transparently forward Git
+    /// smart-HTTP requests in split control-plane role (#9 route parity).
+    #[must_use]
+    pub fn with_dp_http_base(mut self, base: impl Into<String>) -> Self {
+        self.dp_http_base = base.into();
         self
     }
 
@@ -1609,6 +1625,75 @@ impl ControlPlane {
         Ok(resp)
     }
 
+    /// Enforce a canonical `lease=<id>` push option (#13 / ADR-015 Link 1).
+    ///
+    /// No lease option means the push is not lease-fenced and is admitted to
+    /// the legacy claim/strict-lease contention path unchanged. When a lease
+    /// id is present it must (1) exist for this repo, (2) still be active, and
+    /// (3) be held by the server-bound effective principal. Any failure is a
+    /// hard reject with an operator-actionable message. Ownership/contention
+    /// against *other* holders' leases is evaluated later by
+    /// [`Store::check_lease_contention`], which already skips the owner.
+    fn validate_push_lease(
+        &self,
+        owner: &str,
+        name: &str,
+        lease_id: &str,
+        principal: &Principal,
+    ) -> Result<(), String> {
+        let lease = match self.store.get_lease(owner, name, lease_id) {
+            Ok(lease) => lease,
+            Err(_) => {
+                return Err(format!(
+                    "[graft] REJECT lease {lease_id}: no active lease with this id for \
+                     {owner}/{name}; acquire a lease via \
+                     POST /api/v1/repos/{owner}/{name}/leases before pushing with -o lease={lease_id}"
+                ));
+            }
+        };
+        let now = timex::now();
+        if !timex::after(&lease.expires_at, &now) {
+            return Err(format!(
+                "[graft] REJECT lease {lease_id} expired at {}; renew or re-acquire it before pushing",
+                lease.expires_at.to_rfc3339_nano_display()
+            ));
+        }
+        if !crate::store::same_holder(&lease.holder, principal) {
+            return Err(format!(
+                "[graft] REJECT lease {lease_id} holder mismatch: lease is held by \
+                 {} (agent={}, session={}), but the authenticated push identity is \
+                 {} (agent={}, session={})",
+                lease.holder.login,
+                lease.holder.agent_id,
+                lease.holder.session_id,
+                principal.login,
+                principal.agent_id,
+                principal.session_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Extract and enforce the canonical lease option for a hook request.
+    /// Returns `Some(HookResponse)` when the lease must hard-reject the push.
+    fn reject_on_invalid_lease(
+        &self,
+        owner: &str,
+        name: &str,
+        req: &HookRequest,
+        principal: &Principal,
+    ) -> Option<HookResponse> {
+        let lease_id = lease_id_from_push_options(&req.push_options)?;
+        if let Err(message) = self.validate_push_lease(owner, name, &lease_id, principal) {
+            return Some(HookResponse {
+                allowed: false,
+                messages: vec![message],
+                results: Vec::new(),
+            });
+        }
+        None
+    }
+
     fn eval_pre_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
         let cfg = match self.store.get_repo(owner, name) {
             Ok(cfg) => cfg,
@@ -1625,6 +1710,11 @@ impl ControlPlane {
         // principal; never trust the client `actor`/push-option identity.
         let principal = principal_for_hook(req, &opts);
         let principal_role = principal.role.unwrap_or(Role::Write);
+        // Canonical lease fence (#13): missing/expired/wrong-holder leases
+        // hard-reject before any diff/scan work.
+        if let Some(reject) = self.reject_on_invalid_lease(owner, name, req, &principal) {
+            return reject;
+        }
         // `-o allow-protected=true` is deliberately ignored (#29). Protected
         // paths require a Maintainer+ principal or a one-time exact-head
         // approval token consumed below.
@@ -1795,7 +1885,7 @@ impl ControlPlane {
                 .check_lease_contention(owner, name, &claim, &diff.all, &principal)
                 .unwrap_or_default();
             for l in conflicts {
-                if opts.get("strict-lease").map(String::as_str) == Some("true") {
+                if strict_lease_enabled(&req.push_options) {
                     return HookResponse {
                         allowed: false,
                         messages: vec![format!(
@@ -1854,6 +1944,9 @@ impl ControlPlane {
     fn eval_proc_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
         let opts = parse_push_options(&req.push_options);
         let principal = principal_for_hook(req, &opts);
+        if let Some(reject) = self.reject_on_invalid_lease(owner, name, req, &principal) {
+            return reject;
+        }
         let mut msgs: Vec<String> = Vec::new();
         let mut results: Vec<HookRefResult> = Vec::new();
 

@@ -9,6 +9,7 @@ name = "graft-git"
 path = "src/main.rs"
 
 [dependencies]
+graft-core.workspace = true
 serde_json.workspace = true
 
 [lints]
