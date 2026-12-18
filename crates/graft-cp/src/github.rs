@@ -18,7 +18,7 @@ use graft_core::model::Timestamp;
 use crate::error::{CpError, CpResult};
 
 /// One open pull request as returned by the GitHub REST API.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct GithubPR {
     pub number: i64,
     #[serde(default)]
@@ -327,6 +327,237 @@ pub fn github_token() -> String {
     std::env::var("GH_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
         .unwrap_or_default()
+}
+
+/// Parameters for [`upsert_pull_request`]. Bundled because the workspace
+/// lints `too_many_arguments` as deny and the ADT gate forbids allow attributes.
+#[derive(Debug, Clone)]
+pub struct UpsertPrRequest<'a> {
+    /// Empty means "use `gh api` / the global GitHub base"; an `http://` URL
+    /// drives the in-process stdlib client (mock servers / LAN proxies).
+    pub api_base: &'a str,
+    pub auth_token: &'a str,
+    pub owner: &'a str,
+    pub repo: &'a str,
+    pub head_branch: &'a str,
+    pub base_branch: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+}
+
+/// Create a PR or update the existing open PR for `head={owner}:{head_branch}`
+/// + `base={base_branch}` (#34 idempotent PR sync).
+///
+/// Works against plain `http://` API bases via the stdlib client (tests/LAN)
+/// and real GitHub through `gh api -X POST/PATCH`.
+pub fn upsert_pull_request(req: &UpsertPrRequest<'_>) -> CpResult<GithubPR> {
+    let base = req.api_base.trim_end_matches('/');
+    let list_path = format!(
+        "repos/{}/{}/pulls?head={}:{}&base={}&state=open",
+        req.owner, req.repo, req.owner, req.head_branch, req.base_branch
+    );
+
+    let list_resp = if base.starts_with("http://") {
+        let url = format!("{base}/{list_path}");
+        http_request_json("GET", &url, req.auth_token, &[])?
+    } else {
+        fetch_via_gh(&list_path, "")?
+    };
+    if !(200..300).contains(&list_resp.status) {
+        return Err(CpError::Upstream(format!(
+            "list open PRs HTTP {}: {}",
+            list_resp.status,
+            String::from_utf8_lossy(&list_resp.body).trim()
+        )));
+    }
+    let open: Vec<serde_json::Value> = serde_json::from_slice(&list_resp.body)
+        .map_err(|e| CpError::Upstream(format!("decode PR list: {e}")))?;
+
+    let pr_payload = serde_json::json!({"title": req.title, "body": req.body});
+    if let Some(existing) = open.first() {
+        let number = existing
+            .get("number")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| CpError::Upstream("existing PR missing number".into()))?;
+        let patch_path = format!("repos/{}/{}/pulls/{number}", req.owner, req.repo);
+        let resp = if base.starts_with("http://") {
+            let url = format!("{base}/{patch_path}");
+            let body = serde_json::to_vec(&pr_payload)?;
+            http_request_json("PATCH", &url, req.auth_token, &body)?
+        } else {
+            mutate_via_gh(
+                "PATCH",
+                &patch_path,
+                &[("title", req.title), ("body", req.body)],
+            )?
+        };
+        if !(200..300).contains(&resp.status) {
+            return Err(CpError::Upstream(format!(
+                "PATCH PR #{number} HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body).trim()
+            )));
+        }
+        return parse_pr(&resp.body, number);
+    }
+
+    let create_path = format!("repos/{}/{}/pulls", req.owner, req.repo);
+    let create_payload = serde_json::json!({
+        "title": req.title,
+        "head": req.head_branch,
+        "base": req.base_branch,
+        "body": req.body,
+    });
+    let resp = if base.starts_with("http://") {
+        let url = format!("{base}/{create_path}");
+        let body = serde_json::to_vec(&create_payload)?;
+        http_request_json("POST", &url, req.auth_token, &body)?
+    } else {
+        mutate_via_gh(
+            "POST",
+            &create_path,
+            &[
+                ("title", req.title),
+                ("head", req.head_branch),
+                ("base", req.base_branch),
+                ("body", req.body),
+            ],
+        )?
+    };
+    if !(200..300).contains(&resp.status) {
+        return Err(CpError::Upstream(format!(
+            "create PR HTTP {}: {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body).trim()
+        )));
+    }
+    let pr: GithubPR = serde_json::from_slice(&resp.body)
+        .map_err(|e| CpError::Upstream(format!("decode created PR: {e}")))?;
+    Ok(pr)
+}
+
+fn parse_pr(body: &[u8], number: i64) -> CpResult<GithubPR> {
+    match serde_json::from_slice::<GithubPR>(body) {
+        Ok(pr) => Ok(pr),
+        Err(_) => Ok(GithubPR {
+            number,
+            ..GithubPR::default()
+        }),
+    }
+}
+
+/// Minimal blocking HTTP/1.1 JSON request for `http://` bases (any method).
+/// Mirrors [`fetch_via_http`]'s framing but supports a request body.
+pub fn http_request_json(
+    method: &str,
+    url: &str,
+    auth_token: &str,
+    body: &[u8],
+) -> CpResult<RawHttpResponse> {
+    let parsed = parse_http_url(url)?;
+    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
+        .map_err(|e| CpError::Upstream(format!("connect {url}: {e}")))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut req = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        parsed.request_target,
+        parsed.host_header,
+        body.len()
+    );
+    if !auth_token.is_empty() {
+        req.push_str(&format!("Authorization: Bearer {auth_token}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| CpError::Upstream(format!("write request: {e}")))?;
+
+    let mut reader = std::io::BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| CpError::Upstream(format!("read status: {e}")))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| CpError::Upstream("malformed status line".into()))?;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| CpError::Upstream(format!("read header: {e}")))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = v.trim().parse().ok(),
+                "transfer-encoding" if v.to_ascii_lowercase().contains("chunked") => {
+                    chunked = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let resp_body = if chunked {
+        read_chunked_body(&mut reader)?
+    } else if let Some(len) = content_length {
+        if len > 16 << 20 {
+            return Err(CpError::Upstream("github response too large".into()));
+        }
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
+        buf
+    };
+    Ok(RawHttpResponse {
+        status,
+        etag: String::new(),
+        link: String::new(),
+        body: resp_body,
+    })
+}
+
+/// Mutating GitHub call through `gh api` (real HTTPS GitHub). Fields are
+/// passed as `-f key=value` string fields; `gh` builds the JSON body.
+fn mutate_via_gh(
+    method: &str,
+    endpoint: &str,
+    fields: &[(&str, &str)],
+) -> CpResult<RawHttpResponse> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.arg("api").arg("-i").arg("-X").arg(method).arg(endpoint);
+    for (k, v) in fields {
+        cmd.arg("-f").arg(format!("{k}={v}"));
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
+    let mut combined = out.stdout.clone();
+    combined.extend_from_slice(&out.stderr);
+    match parse_raw_http_response(&combined) {
+        Some(resp) => Ok(resp),
+        None if !out.status.success() => Err(CpError::Upstream(format!(
+            "gh api {endpoint}: {}",
+            String::from_utf8_lossy(&combined).trim()
+        ))),
+        None => Err(CpError::Upstream(format!(
+            "gh api {endpoint}: unparseable HTTP response"
+        ))),
+    }
 }
 
 #[cfg(test)]

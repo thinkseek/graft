@@ -18,11 +18,13 @@ use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
-    HookRequest, HookResponse, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest,
-    MaintainResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref,
-    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
+    EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
+    INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
+    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
+    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
     ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::dataplane::DataPlane;
@@ -145,6 +147,12 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     }
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
         self.post_unit("/internal/dp/git/update-ref", &req)
+    }
+    fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {
+        self.post("/internal/dp/commit-tree", &req)
+    }
+    fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
+        self.post("/internal/dp/push-upstream", &req)
     }
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
         self.post("/internal/dp/git/land", &req)
@@ -566,6 +574,12 @@ impl DataPlane {
                 }
             }
             ("POST", "/internal/dp/git/land") => self.rpc_json(req, DataPlaneClient::land),
+            ("POST", "/internal/dp/commit-tree") => {
+                self.rpc_json(req, DataPlaneClient::commit_tree)
+            }
+            ("POST", "/internal/dp/push-upstream") => {
+                self.rpc_json(req, DataPlaneClient::push_upstream)
+            }
             ("POST", "/internal/dp/shadow/fetch") => {
                 self.rpc_json(req, DataPlaneClient::shadow_fetch)
             }

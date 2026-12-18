@@ -340,10 +340,17 @@ pub fn list_refs_by_prefix(git_dir: &str, prefix: &str) -> Result<Vec<Ref>, Stri
 /// Read commit metadata via a unit-separated `show -s` format.
 pub fn commit_info(git_dir: &str, extra_env: &[String], rev: &str) -> Result<CommitMeta, String> {
     let format = "%H\x1f%T\x1f%P\x1f%an\x1f%ae\x1f%aI\x1f%s\x1f%b";
+    // The format MUST be passed as `--format=...`; a bare `%H…` positional is
+    // interpreted by `git show` as a revision and fails (exit 128).
     let out = must_run(
         git_dir,
         extra_env,
-        &["show".into(), "-s".into(), format.into(), rev.into()],
+        &[
+            "show".into(),
+            "-s".into(),
+            format!("--format={format}"),
+            rev.into(),
+        ],
     )?;
     let parts: Vec<&str> = out.split('\x1f').collect();
     if parts.len() < 8 {
@@ -1081,6 +1088,7 @@ pub fn commit_tree(
     author_name: &str,
     author_email: &str,
     message: &str,
+    extra_env: &[String],
 ) -> Result<String, String> {
     let mut args = vec!["commit-tree".to_string(), tree_oid.to_string()];
     if !parent_oid.is_empty() && parent_oid != ZERO_OID {
@@ -1089,14 +1097,106 @@ pub fn commit_tree(
     }
     args.push("-m".to_string());
     args.push(message.to_string());
-    let env = vec![
+    let mut env = vec![
         format!("GIT_AUTHOR_NAME={author_name}"),
         format!("GIT_AUTHOR_EMAIL={author_email}"),
         format!("GIT_COMMITTER_NAME={author_name}"),
         format!("GIT_COMMITTER_EMAIL={author_email}"),
     ];
+    env.extend(extra_env.iter().cloned());
     let out = must_run(git_dir, &env, &args)?;
     Ok(out.trim().to_string())
+}
+
+/// Validate a full ref name for an upstream push refspec (#34).
+///
+/// Rejects empty/non-`refs/` names, force (`+`) prefixes and the usual
+/// character sequences that can escape the ref namespace.
+pub fn valid_push_ref(ref_name: &str) -> bool {
+    if ref_name.is_empty() || !ref_name.starts_with("refs/") || ref_name.len() > 250 {
+        return false;
+    }
+    if ref_name.contains('+')
+        || ref_name.contains("..")
+        || ref_name.contains("@{")
+        || ref_name.contains("//")
+        || ref_name.ends_with(".lock")
+        || ref_name.ends_with('/')
+        || ref_name.contains(char::is_whitespace)
+    {
+        return false;
+    }
+    for c in ref_name.chars() {
+        if matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\0') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Push `source_ref` to `dest_ref` on `upstream_url` using the isolated bare
+/// repo as the source. Never uses `--force`; rejects force refspecs and direct
+/// pushes to the protected default branch.
+///
+/// Bearer auth is attached via `-c http.extraHeader=...` (never embedded in
+/// the URL or logged) when `GRAFT_UPSTREAM_TOKEN`/`GITHUB_TOKEN` is present
+/// and the URL is plain HTTP(S).
+pub fn push_upstream(
+    git_dir: &str,
+    upstream_url: &str,
+    source_ref: &str,
+    dest_ref: &str,
+    default_branch: &str,
+) -> Result<String, String> {
+    if upstream_url.trim().is_empty() {
+        return Err("upstream_url is empty".to_string());
+    }
+    if !valid_push_ref(source_ref) || !valid_push_ref(dest_ref) {
+        return Err(format!(
+            "invalid upstream refspec {source_ref}:{dest_ref} (refs must be full refs/ names and must not contain a '+' force prefix)"
+        ));
+    }
+    if dest_ref.contains('+') || source_ref.contains('+') {
+        return Err("force-push ('+') refspecs are forbidden".to_string());
+    }
+    let default_ref = format!("refs/heads/{default_branch}");
+    if !default_branch.is_empty() && dest_ref == default_ref {
+        return Err(format!(
+            "shadow_write_through forbids pushing directly to the protected default branch {default_ref}"
+        ));
+    }
+
+    let token = std::env::var("GRAFT_UPSTREAM_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .unwrap_or_default();
+    let http_url = upstream_url.starts_with("http://") || upstream_url.starts_with("https://");
+
+    let mut env: Vec<String> = Vec::new();
+    if http_url && !token.is_empty() {
+        env.push("GIT_CONFIG_COUNT=1".to_string());
+        env.push("GIT_CONFIG_KEY_0=http.extraHeader".to_string());
+        env.push(format!("GIT_CONFIG_VALUE_0=Authorization: Bearer {token}"));
+    }
+    let args = vec![
+        "push".to_string(),
+        "--porcelain".to_string(),
+        "--".to_string(),
+        upstream_url.to_string(),
+        format!("{source_ref}:{dest_ref}"),
+    ];
+
+    let out = run(git_dir, &env, &args)?;
+    if out.code != 0 {
+        // Deliberately do not echo `args` (it may carry the Authorization
+        // header value); only relay git's own stdout/stderr.
+        let stdout = out.stdout_lossy();
+        let stderr = out.stderr_lossy();
+        return Err(format!(
+            "git push --porcelain {source_ref}:{dest_ref} to {upstream_url} failed (exit {}): {stderr}{stdout}",
+            out.code
+        ));
+    }
+    Ok(format!("{}{}", out.stdout_lossy(), out.stderr_lossy()))
 }
 
 // ---------------------------------------------------------------------------

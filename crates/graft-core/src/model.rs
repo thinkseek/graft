@@ -906,6 +906,19 @@ pub struct RepoConfig {
     /// Glob whitelist of paths skipped during diff content scanning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scan_exclude_globs: Vec<String>,
+    /// Required exact-head checks for the #32 proof gate. Empty means the
+    /// legacy gate behaviour (no mandatory checks). Merged with the
+    /// `.graft/policy.json` overlay and folded into `policy_hash`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_checks: Vec<String>,
+    /// Optional `owner/repo` GitHub slug for shadow write-through PR sync when
+    /// `upstream_url` is a local bare path or custom remote.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub github_repo: String,
+    /// Optional GitHub REST API base (mock servers / LAN proxies). Empty means
+    /// the CP global override / `GRAFT_GITHUB_API_BASE` / `gh`/api.github.com.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub github_api_base: String,
     pub created_at: Timestamp,
 }
 
@@ -987,6 +1000,9 @@ impl RepoConfig {
             max_scan_bytes: 0,
             custom_rules: Vec::new(),
             scan_exclude_globs: Vec::new(),
+            required_checks: Vec::new(),
+            github_repo: String::new(),
+            github_api_base: String::new(),
             created_at: Timestamp::default(),
         }
     }
@@ -1060,10 +1076,23 @@ pub struct Change {
     pub train_position: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub speculative_tree_oid: String,
+    /// Minted speculative train commit OID for the current materialization.
+    /// Preserved across repeated materialize/execute calls while the
+    /// `(parent, tree)` pair is unchanged so attestations stay valid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative_commit_oid: String,
+    /// Head OID at which this change was evicted from the speculative train.
+    /// The change stays `open`/`queued`; it is excluded until a new commit is
+    /// pushed (which changes `head_oid` and clears the stale eviction marker).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub train_evicted_head_oid: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub merged_commit_oid: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub upstream_url: String,
+    /// GitHub PR number synced by shadow write-through (#34).
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub upstream_pr_number: i64,
     pub updated_at: Timestamp,
 }
 
@@ -1223,6 +1252,9 @@ pub struct TrainEntry {
     pub status: TrainEntryStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cumulative_tree_oid: String,
+    /// Minted speculative commit OID at this slot (zero-worktree train).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative_commit_oid: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflict_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::model::is_default")]
@@ -1246,6 +1278,25 @@ pub struct TrainReport {
     pub cumulative_hotspots: std::collections::BTreeMap<String, Vec<i64>>,
     pub entries: Vec<TrainEntry>,
     pub generated_at: Timestamp,
+}
+
+/// Result of one `execute_train` pass: the atomic landing prefix, evicted
+/// changes and the policy triple they were judged against (#25).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainExecutionReport {
+    pub repo: String,
+    pub base_branch: String,
+    /// Live base OID the pass started from.
+    pub old_base_oid: String,
+    /// Live base OID after the atomic land (unchanged if nothing landed).
+    pub new_base_oid: String,
+    pub policy_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed_numbers: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_numbers: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<TrainEntry>,
 }
 
 /// Compact shadow-sync status.

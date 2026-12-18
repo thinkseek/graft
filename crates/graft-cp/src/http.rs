@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use graft_core::model::{Attestation, ChangeStateKind, Principal, Role};
+use graft_core::model::{ChangeStateKind, Principal, Role};
 use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
 
 use crate::auth::HttpAuth;
 use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
-use crate::controlplane::{ControlPlane, ShadowSyncOptions, parse_change_state};
+use crate::controlplane::{ControlPlane, PersonaGate, ShadowSyncOptions, parse_change_state};
 use crate::error::CpError;
 
 /// Parsed HTTP request handed to CP handlers and to the all-in-one fallback.
@@ -255,6 +255,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
@@ -597,6 +598,17 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
+    // POST .../train/execute -> Maintainer (#25). Materialize stays Write.
+    if segs.len() == 7
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "train"
+        && segs[6] == "execute"
+        && method == "POST"
+    {
+        return Some(Role::Maintainer);
+    }
     let write = matches!(method, "POST" | "PUT" | "PATCH" | "DELETE");
     if segs.first().is_some_and(|s| s == "api" || s == "persona") {
         if write {
@@ -744,6 +756,19 @@ fn dispatch_repo(
         return true;
     }
 
+    // policy view (#32): exact live base_oid + TrustedPolicy (policy_hash/required_checks)
+    if tail.len() == 1 && tail[0] == "policy" && m == "GET" {
+        match cp.live_policy(owner, repo) {
+            Ok((base_oid, policy)) => send_json_value(
+                stream,
+                200,
+                serde_json::json!({"base_oid": base_oid, "policy": policy}),
+            ),
+            Err(e) => send_store_error(stream, &e),
+        }
+        return true;
+    }
+
     // radar / train
     if tail.len() == 1 && tail[0] == "radar" && m == "GET" {
         match cp.build_radar(owner, repo) {
@@ -756,6 +781,26 @@ fn dispatch_repo(
         match cp.simulate_train(owner, repo) {
             Ok(r) => send_json(stream, 200, &r),
             Err(e) => send_store_error(stream, &e),
+        }
+        return true;
+    }
+    if tail.len() == 2 && tail[0] == "train" {
+        match tail[1].as_str() {
+            "materialize" if m == "POST" => match cp.materialize_train(owner, repo) {
+                Ok(r) => send_json(stream, 200, &r),
+                Err(e) => send_cp_error(stream, &e),
+            },
+            "execute" if m == "POST" => {
+                let actor = token_principal
+                    .as_ref()
+                    .map(|p| p.login.clone())
+                    .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
+                match cp.execute_train(owner, repo, &actor) {
+                    Ok(r) => send_json(stream, 200, &r),
+                    Err(e) => send_cp_error(stream, &e),
+                }
+            }
+            _ => send_error(stream, 404, "not found"),
         }
         return true;
     }
@@ -829,15 +874,8 @@ fn dispatch_persona(
                 let statuses: Vec<PersonaPRStatus> = changes
                     .iter()
                     .map(|c| {
-                        persona_status(
-                            c,
-                            &cp.store
-                                .list_attestations(owner, repo, &c.head_oid, &c.base_oid)
-                                .unwrap_or_default(),
-                            host,
-                            owner,
-                            repo,
-                        )
+                        let gate = cp.persona_gate(owner, repo, c).unwrap_or_default();
+                        persona_status(c, host, owner, repo, &gate)
                     })
                     .collect();
                 send_json(stream, 200, &statuses);
@@ -855,11 +893,8 @@ fn dispatch_persona(
         };
         match cp.store.get_change(owner, repo, number) {
             Ok(c) => {
-                let atts = cp
-                    .store
-                    .list_attestations(owner, repo, &c.head_oid, &c.base_oid)
-                    .unwrap_or_default();
-                send_json(stream, 200, &persona_status(&c, &atts, host, owner, repo));
+                let gate = cp.persona_gate(owner, repo, &c).unwrap_or_default();
+                send_json(stream, 200, &persona_status(&c, host, owner, repo, &gate));
             }
             Err(e) => send_store_error(stream, &e),
         }
@@ -1277,6 +1312,7 @@ fn handle_land(
     };
     match cp.land_change(owner, repo, num, actor) {
         Ok(merged) => send_json(stream, 200, &merged),
+        Err(e @ CpError::PreconditionFailed(_)) => send_cp_error(stream, &e),
         Err(e) => send_error(stream, 409, &e.to_string()),
     }
 }
@@ -1499,6 +1535,7 @@ fn handle_list_attestations(
         .cloned()
         .unwrap_or_default();
     let base = q.get("base_oid").cloned().unwrap_or_default();
+    let policy_hash = q.get("policy_hash").cloned().unwrap_or_default();
     // No head filter: expose the full append-only collection. A head filter
     // yields the latest attestation per check for that exact head.
     let result = if head.is_empty() {
@@ -1507,7 +1544,12 @@ fn handle_list_attestations(
         cp.store.list_attestations(owner, repo, &head, &base)
     };
     match result {
-        Ok(atts) => send_json(stream, 200, &atts),
+        Ok(mut atts) => {
+            if !policy_hash.is_empty() {
+                atts.retain(|a| a.policy_hash == policy_hash);
+            }
+            send_json(stream, 200, &atts)
+        }
         Err(e) => send_store_error(stream, &e),
     }
 }
@@ -1697,24 +1739,11 @@ fn handle_get_artifact(
 
 fn persona_status(
     c: &graft_core::model::Change,
-    atts: &[Attestation],
     host: &str,
     owner: &str,
     repo: &str,
+    gate: &PersonaGate,
 ) -> PersonaPRStatus {
-    let mut ci_state = "unknown".to_string();
-    if !atts.is_empty() {
-        ci_state = "passed".to_string();
-        for a in atts {
-            if a.verdict == graft_core::model::AttestationVerdictKind::Fail && !a.base_also_failed {
-                ci_state = "failed".to_string();
-                break;
-            }
-            if a.verdict == graft_core::model::AttestationVerdictKind::InfraError {
-                ci_state = "pending".to_string();
-            }
-        }
-    }
     let state = if c.state == ChangeStateKind::Queued {
         "open"
     } else {
@@ -1741,7 +1770,9 @@ fn persona_status(
         base_sha: c.base_oid.clone(),
         merge_commit: c.merged_commit_oid.clone(),
         mergeable: c.mergeability.kind.as_str().to_string(),
-        ci_state,
+        ci_state: gate.ci_state.clone(),
+        policy_hash: gate.policy_hash.clone(),
+        gate_reason: gate.gate_reason.clone(),
         author: c.author.login.clone(),
         train_position: c.train_position,
         blast_modules: c.blast_modules.clone(),

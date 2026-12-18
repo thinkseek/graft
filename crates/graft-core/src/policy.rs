@@ -6,7 +6,7 @@
 //! `json.Marshal(TrustedPolicy)` exactly (capitalized keys, `null` for empty
 //! slices) and is cross-checked against a Go golden vector.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -157,7 +157,7 @@ fn has_pem(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Pure data + logic trusted policy (zero IO).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrustedPolicy {
     pub core_paths: Vec<String>,
     pub protected_paths: Vec<String>,
@@ -172,6 +172,9 @@ pub struct TrustedPolicy {
     pub max_scan_bytes: u64,
     pub custom_rules: Vec<CustomScanRule>,
     pub scan_exclude_globs: Vec<String>,
+    /// Merged, dedup-sorted mandatory check names (#32). Empty preserves the
+    /// legacy hash preimage byte-for-byte.
+    pub required_checks: Vec<String>,
 }
 
 impl TrustedPolicy {
@@ -238,6 +241,9 @@ pub struct PolicyFile {
     pub custom_rules: Vec<CustomScanRule>,
     #[serde(default)]
     pub scan_exclude_globs: Vec<String>,
+    /// Mandatory exact-head checks (#32). Merged with `RepoConfig.required_checks`.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
 }
 
 /// Parse `.graft/policy.json`. Unknown fields are ignored (Go's overlay
@@ -278,6 +284,7 @@ pub fn build_trusted_policy(
         max_scan_bytes: cfg.max_scan_bytes,
         custom_rules: cfg.custom_rules.clone(),
         scan_exclude_globs: cfg.scan_exclude_globs.clone(),
+        required_checks: cfg.required_checks.clone(),
     };
 
     if !core_paths_raw.is_empty() {
@@ -303,6 +310,7 @@ pub fn build_trusted_policy(
         }
         tp.custom_rules.extend(ov.custom_rules);
         tp.scan_exclude_globs.extend(ov.scan_exclude_globs);
+        tp.required_checks.extend(ov.required_checks);
     }
 
     tp.core_paths = dedup_sort(tp.core_paths);
@@ -310,6 +318,7 @@ pub fn build_trusted_policy(
     tp.hotspot_paths = dedup_sort(tp.hotspot_paths);
     tp.generated_globs = dedup_sort(tp.generated_globs);
     tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
+    tp.required_checks = dedup_sort(tp.required_checks);
     tp.policy_hash = hash_policy(&tp);
     tp.normalize_budgets();
     tp
@@ -369,6 +378,11 @@ pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedP
             v.extend(file.scan_exclude_globs.iter().cloned());
             v
         },
+        required_checks: {
+            let mut v = cfg.required_checks.clone();
+            v.extend(file.required_checks.iter().cloned());
+            v
+        },
     };
     tp.core_paths = dedup_sort(tp.core_paths);
     tp.protected_paths = dedup_sort(tp.protected_paths);
@@ -376,6 +390,7 @@ pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedP
     tp.generated_globs = dedup_sort(tp.generated_globs);
     tp.privacy_literals = dedup_sort(tp.privacy_literals);
     tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
+    tp.required_checks = dedup_sort(tp.required_checks);
     tp.policy_hash = hash_policy(&tp);
     tp.normalize_budgets();
     tp
@@ -390,17 +405,29 @@ pub fn hash_policy(tp: &TrustedPolicy) -> String {
 }
 
 /// The exact JSON byte string Go hashes (`PolicyHash` is still empty).
+///
+/// When `required_checks` is empty the preimage is byte-for-byte the original
+/// Go golden form (the field is omitted entirely). When non-empty,
+/// `,"RequiredChecks":[...]` is appended inside the object, so ANY change to
+/// the required-check set (or to any other hashed field) rotates the hash and
+/// invalidates prior attestations.
 #[must_use]
 pub fn go_policy_preimage(tp: &TrustedPolicy) -> String {
-    format!(
-        "{{\"CorePaths\":{},\"ProtectedPaths\":{},\"HotspotPaths\":{},\"GeneratedGlobs\":{},\"PrivacyLiterals\":{},\"RejectAITrailer\":{},\"PolicyHash\":\"\"}}",
+    let mut preimage = format!(
+        "{{\"CorePaths\":{},\"ProtectedPaths\":{},\"HotspotPaths\":{},\"GeneratedGlobs\":{},\"PrivacyLiterals\":{},\"RejectAITrailer\":{},\"PolicyHash\":\"\"",
         json_string_slice_or_null(&tp.core_paths),
         json_string_slice_or_null(&tp.protected_paths),
         json_string_slice_or_null(&tp.hotspot_paths),
         json_string_slice_or_null(&tp.generated_globs),
         json_string_slice_or_null(&tp.privacy_literals),
         tp.reject_ai_trailer
-    )
+    );
+    if !tp.required_checks.is_empty() {
+        preimage.push_str(",\"RequiredChecks\":");
+        preimage.push_str(&json_string_slice_or_null(&tp.required_checks));
+    }
+    preimage.push('}');
+    preimage
 }
 
 fn json_string_slice_or_null(items: &[String]) -> String {
@@ -907,6 +934,9 @@ mod tests {
             max_scan_bytes: 0,
             custom_rules: Vec::new(),
             scan_exclude_globs: Vec::new(),
+            required_checks: Vec::new(),
+            github_repo: String::new(),
+            github_api_base: String::new(),
             created_at: crate::model::Timestamp::default(),
         }
     }
@@ -945,6 +975,32 @@ mod tests {
 \"RejectAITrailer\":false,\"PolicyHash\":\"\"}"
             .replace('\n', "");
         assert_eq!(go_policy_preimage(&tp), expected);
+    }
+
+    #[test]
+    fn required_checks_merge_dedup_and_invalidate_hash() {
+        let mut c = cfg();
+        c.required_checks = vec!["lint".into(), "unit".into(), "unit".into()];
+        let tp_cfg = build_trusted_policy(&c, "", "", "");
+        // Dedup + sort.
+        assert_eq!(tp_cfg.required_checks, vec!["lint", "unit"]);
+        let pre = go_policy_preimage(&tp_cfg);
+        assert!(
+            pre.ends_with(",\"PolicyHash\":\"\",\"RequiredChecks\":[\"lint\",\"unit\"]}"),
+            "unexpected preimage tail: {pre}"
+        );
+
+        // Adding the same checks via the overlay merges (no duplicates).
+        let overlay = r#"{"required_checks":["unit","build"]}"#;
+        let tp_ov = build_trusted_policy(&c, "", "", overlay);
+        assert_eq!(tp_ov.required_checks, vec!["build", "lint", "unit"]);
+        assert_ne!(tp_ov.policy_hash, tp_cfg.policy_hash);
+
+        // Any required-check change rotates the hash.
+        let mut c2 = cfg();
+        c2.required_checks = vec!["unit".into()];
+        let tp2 = build_trusted_policy(&c2, "", "", "");
+        assert_ne!(tp2.policy_hash, tp_cfg.policy_hash);
     }
 
     #[test]
