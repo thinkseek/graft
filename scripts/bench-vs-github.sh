@@ -46,6 +46,11 @@ NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost git clone --quiet --de
 t1=$(now_ms)
 gr_clone_ms=$((t1 - t0))
 
+t0=$(now_ms)
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost git -c transfer.bundleURI=true clone --quiet "${GRAFT_SERVER}/${REPO}.git" "$TMP_DIR/gr-bundle"
+t1=$(now_ms)
+gr_bundle_clone_ms=$((t1 - t0))
+
 # 3) Batch Mergeability (GitHub N+1 REST vs Graft 1 REST)
 t0=$(now_ms)
 pr_nums=$(gh api "repos/${REPO}/pulls?state=open&per_page=${PR_SAMPLE}" --jq '.[].number')
@@ -81,13 +86,13 @@ curl -fsS --noproxy '*' "${GRAFT_SERVER}/api/v1/repos/${REPO}/shadow/status" > "
 gh_size_mib=$(gh api "repos/${REPO}" --jq '(.size / 1024) | floor')
 
 python3 - "$TMP_DIR" "$gh_ls_ms" "$gh_ref_cnt" "$gh_garbage_cnt" "$gr_ls_ms" "$gr_ref_cnt" "$gr_garbage_cnt" \
-  "$gh_clone_ms" "$gr_clone_ms" "$gh_merge_ms" "$gh_calls" "$gh_null_cnt" "$gr_merge_ms" \
+  "$gh_clone_ms" "$gr_clone_ms" "$gr_bundle_clone_ms" "$gh_merge_ms" "$gh_calls" "$gh_null_cnt" "$gr_merge_ms" \
   "$gr_radar_ms" "$gr_train_ms" "$gh_size_mib" "$PR_SAMPLE" <<'PY'
 import json, sys
 
 d = sys.argv[1]
 (gh_ls, gh_refs, gh_garb, gr_ls, gr_refs, gr_garb,
- gh_clone, gr_clone, gh_merge, gh_calls, gh_null, gr_merge,
+ gh_clone, gr_clone, gr_bclone, gh_merge, gh_calls, gh_null, gr_merge,
  gr_radar, gr_train, gh_mib, pr_sample) = map(int, sys.argv[2:])
 
 pulls = json.load(open(f"{d}/pulls.json"))
@@ -105,6 +110,7 @@ print("| :--- | ---: | ---: | ---: |")
 print(f"| `ls-remote --heads` latency | {gh_ls} ms | {gr_ls} ms | {gh_ls / max(gr_ls, 1):.1f}x faster |")
 print(f"| Advertised garbage branches | {gh_garb} / {gh_refs} | {gr_garb} / {gr_refs} | -100% |")
 print(f"| `git clone --depth=1` latency | {gh_clone / 1000:.2f} s | {gr_clone / 1000:.2f} s | {gh_clone / max(gr_clone, 1):.2f}x faster |")
+print(f"| `bundle-uri` cold clone (200 commits) | N/A | {gr_bclone / 1000:.2f} s | {gh_clone / max(gr_bclone, 1):.2f}x faster than GH depth=1 |")
 print(f"| Repo storage size | {gh_mib} MiB | {gr_mib} MiB | {(1 - gr_mib / max(gh_mib, 1)) * 100:.1f}% smaller |")
 print(f"| Batch PR mergeability | {gh_merge} ms ({gh_calls} calls, {pr_sample} PRs, null={gh_null}) | {gr_merge} ms (1 call, {len(pulls)} PRs, unchecked={gr_unchecked}) | {gh_merge / max(gr_merge, 1):.0f}x faster |")
 print(f"| Pre-merge pairwise conflict radar | 0 (not supported) | {gr_radar} ms ({len(radar.get('pair_overlaps', []))} overlaps, {pair_conflicts} conflicts, {len(radar.get('hotspot_contention', []))} hotspots) | net-new |")

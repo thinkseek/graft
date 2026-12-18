@@ -24,14 +24,17 @@ var (
 
 // RepoState is pure Control Plane coordination state (zero .git objects, zero binary artifact blobs).
 type RepoState struct {
-	Config           model.RepoConfig     `json:"config"`
-	RefEpoch         uint64               `json:"ref_epoch"`
-	NextChangeNumber int                  `json:"next_change_number"`
-	Changes          []model.Change       `json:"changes,omitempty"`
-	Leases           []model.Lease        `json:"leases,omitempty"`
-	Attestations     []model.Attestation  `json:"attestations,omitempty"`
-	Artifacts        []model.ArtifactMeta `json:"artifacts,omitempty"`
-	Shadow           *model.ShadowStatus  `json:"shadow,omitempty"`
+	Config           model.RepoConfig       `json:"config"`
+	RefEpoch         uint64                 `json:"ref_epoch"`
+	NextChangeNumber int                    `json:"next_change_number"`
+	Changes          []model.Change         `json:"changes,omitempty"`
+	Leases           []model.Lease          `json:"leases,omitempty"`
+	Attestations     []model.Attestation    `json:"attestations,omitempty"`
+	Artifacts        []model.ArtifactMeta   `json:"artifacts,omitempty"`
+	Shadow           *model.ShadowStatus    `json:"shadow,omitempty"`
+	ShadowHistory    []model.ShadowSnapshot `json:"shadow_history,omitempty"`
+	DriftLedger      []model.DriftHitRecord `json:"drift_ledger,omitempty"`
+	AlertedPRNotes   map[int][]string       `json:"alerted_pr_notes,omitempty"`
 }
 
 type Store struct {
@@ -494,6 +497,99 @@ func (s *Store) GetShadowStatus(owner, name string) (model.ShadowStatus, error) 
 		}, nil
 	}
 	return *st.Shadow, nil
+}
+
+// AppendShadowSample records a bounded telemetry snapshot and updates the drift-prediction follow-up ledger (#37).
+func (s *Store) AppendShadowSample(owner, name string, snap model.ShadowSnapshot, activeAlerts map[int][]string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := owner + "/" + name
+	st, ok := s.repos[key]
+	if !ok {
+		return ErrNotFound
+	}
+	if st.AlertedPRNotes == nil {
+		st.AlertedPRNotes = map[int][]string{}
+	}
+	openSet := map[int]bool{}
+	for _, c := range st.Changes {
+		if c.State == model.ChangeOpen || c.State == model.ChangeQueued {
+			openSet[c.Number] = true
+		}
+	}
+	for prNum, prevAlerts := range st.AlertedPRNotes {
+		if _, stillAlerted := activeAlerts[prNum]; stillAlerted {
+			continue
+		}
+		outcome := "conflict_resolved"
+		if !openSet[prNum] {
+			outcome = "closed_or_merged_after_alert"
+		}
+		st.DriftLedger = append(st.DriftLedger, model.DriftHitRecord{
+			ObservedAt:     snap.SyncedAt,
+			PRNumber:       prNum,
+			BaseOID:        snap.BaseOID,
+			PreviousAlerts: prevAlerts,
+			Outcome:        outcome,
+		})
+		delete(st.AlertedPRNotes, prNum)
+	}
+	for prNum, notes := range activeAlerts {
+		st.AlertedPRNotes[prNum] = notes
+	}
+	st.ShadowHistory = append(st.ShadowHistory, snap)
+	if len(st.ShadowHistory) > 500 {
+		st.ShadowHistory = st.ShadowHistory[len(st.ShadowHistory)-500:]
+	}
+	if len(st.DriftLedger) > 500 {
+		st.DriftLedger = st.DriftLedger[len(st.DriftLedger)-500:]
+	}
+	return s.persistLocked(st)
+}
+
+func (s *Store) BuildShadowReport(owner, name string) (model.ShadowReport, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.repos[owner+"/"+name]
+	if !ok {
+		return model.ShadowReport{}, ErrNotFound
+	}
+	rep := model.ShadowReport{
+		Repo:               st.Config.FullName(),
+		SamplesCount:       len(st.ShadowHistory),
+		ConfirmedFollowups: len(st.DriftLedger),
+		DriftLedger:        append([]model.DriftHitRecord(nil), st.DriftLedger...),
+	}
+	if len(st.ShadowHistory) == 0 {
+		return rep, nil
+	}
+	rep.WindowStart = st.ShadowHistory[0].SyncedAt
+	rep.WindowEnd = st.ShadowHistory[len(st.ShadowHistory)-1].SyncedAt
+	last := st.ShadowHistory[len(st.ShadowHistory)-1]
+	rep.LatestDiskBytes = last.RepoDiskBytes
+	rep.HiddenRefCount = last.HiddenRefCount
+
+	var totalDur int64
+	alertedUnique := map[int]bool{}
+	for _, snap := range st.ShadowHistory {
+		totalDur += snap.SyncDurationMS
+		if snap.ETagHit {
+			rep.ETagHitCount++
+		}
+		for _, pr := range snap.AlertedPRs {
+			alertedUnique[pr] = true
+		}
+	}
+	rep.AvgSyncDurationMS = totalDur / int64(len(st.ShadowHistory))
+	rep.ETagHitRate = float64(rep.ETagHitCount) / float64(len(st.ShadowHistory))
+	rep.TotalAlertedPRs = len(alertedUnique)
+
+	startIdx := 0
+	if len(st.ShadowHistory) > 30 {
+		startIdx = len(st.ShadowHistory) - 30
+	}
+	rep.RecentSnapshots = append([]model.ShadowSnapshot(nil), st.ShadowHistory[startIdx:]...)
+	return rep, nil
 }
 
 func (s *Store) Subscribe(owner, name string) (<-chan model.Event, func()) {

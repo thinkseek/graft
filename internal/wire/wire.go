@@ -177,7 +177,30 @@ type ShadowFetchResponse struct {
 	HiddenPrefixCounts map[string]int `json:"hidden_prefix_counts,omitempty"`
 	KeptRefs           []Ref          `json:"kept_refs,omitempty"`
 	PRHeads            map[int]string `json:"pr_heads,omitempty"`
+	PrunedPRRefs       int            `json:"pruned_pr_refs,omitempty"`
+	PRFetchWarnings    []string       `json:"pr_fetch_warnings,omitempty"`
 	RepoDiskBytes      int64          `json:"repo_disk_bytes"`
+}
+
+type MaintainRequest struct {
+	Owner                 string `json:"owner"`
+	Name                  string `json:"name"`
+	DefaultBranch         string `json:"default_branch,omitempty"`
+	ArtifactMaxAgeSeconds int64  `json:"artifact_max_age_seconds,omitempty"`
+	RefreshBundle         bool   `json:"refresh_bundle,omitempty"`
+}
+
+type MaintainResponse struct {
+	DiskBytesBefore     int64  `json:"disk_bytes_before"`
+	DiskBytesAfter      int64  `json:"disk_bytes_after"`
+	PacksBefore         int    `json:"packs_before"`
+	PacksAfter          int    `json:"packs_after"`
+	ArtifactsSwept      int    `json:"artifacts_swept"`
+	ArtifactsBytesSwept int64  `json:"artifacts_bytes_swept"`
+	CommitGraphWritten  bool   `json:"commit_graph_written"`
+	BundleBytes         int64  `json:"bundle_bytes,omitempty"`
+	BundleURI           string `json:"bundle_uri,omitempty"`
+	DurationMS          int64  `json:"duration_ms"`
 }
 
 // AuthorizeGitRequest is sent by Data Plane to Control Plane on every Git Smart HTTP discovery/RPC.
@@ -240,6 +263,7 @@ type DataPlaneClient interface {
 	UpdateRef(ctx context.Context, req UpdateRefRequest) error
 	Land(ctx context.Context, req LandRequest) (LandResponse, error)
 	ShadowFetch(ctx context.Context, req ShadowFetchRequest) (ShadowFetchResponse, error)
+	Maintain(ctx context.Context, req MaintainRequest) (MaintainResponse, error)
 	PutArtifact(ctx context.Context, owner, name, filename, contentType string, changeNum int, data []byte) (model.ArtifactMeta, error)
 	GetArtifact(ctx context.Context, owner, name, digest string) ([]byte, model.ArtifactMeta, error)
 }

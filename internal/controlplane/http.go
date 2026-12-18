@@ -38,6 +38,7 @@ func (cp *ControlPlane) registerRoutes() {
 		cp.mux.Handle("POST /{owner}/{repo}/git-receive-pack", cp.GitHandler)
 		cp.mux.Handle("GET /all/{owner}/{repo}/info/refs", cp.GitHandler)
 		cp.mux.Handle("POST /all/{owner}/{repo}/git-upload-pack", cp.GitHandler)
+		cp.mux.Handle("GET /{owner}/{repo}/bundles/{file}", cp.GitHandler)
 		cp.mux.Handle("POST /internal/dp/hook-bridge", cp.GitHandler)
 	}
 
@@ -67,7 +68,9 @@ func (cp *ControlPlane) registerRoutes() {
 	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/radar", cp.handleRadar)
 	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/train", cp.handleTrain)
 	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/shadow/status", cp.handleShadowStatus)
+	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/shadow/report", cp.handleShadowReport)
 	cp.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/shadow/sync", cp.handleShadowSync)
+	cp.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/maintenance", cp.handleMaintenance)
 	cp.mux.HandleFunc("POST /api/v1/repos/{owner}/{repo}/artifacts", cp.handlePutArtifact)
 	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/artifacts/{digest}", cp.handleGetArtifact)
 	cp.mux.HandleFunc("GET /api/v1/repos/{owner}/{repo}/events", cp.handleEventsSSE)
@@ -445,6 +448,15 @@ func (cp *ControlPlane) handleShadowStatus(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, st)
 }
 
+func (cp *ControlPlane) handleShadowReport(w http.ResponseWriter, r *http.Request) {
+	rep, err := cp.Store.BuildShadowReport(r.PathValue("owner"), r.PathValue("repo"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
 func (cp *ControlPlane) handleShadowSync(w http.ResponseWriter, r *http.Request) {
 	var opts ShadowSyncOptions
 	_ = json.NewDecoder(r.Body).Decode(&opts)
@@ -454,6 +466,20 @@ func (cp *ControlPlane) handleShadowSync(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (cp *ControlPlane) handleMaintenance(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ArtifactMaxAgeSeconds int64 `json:"artifact_max_age_seconds"`
+		RefreshBundle         bool  `json:"refresh_bundle"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	res, err := cp.MaintainRepo(r.Context(), r.PathValue("owner"), r.PathValue("repo"), body.ArtifactMaxAgeSeconds, body.RefreshBundle)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (cp *ControlPlane) handlePutArtifact(w http.ResponseWriter, r *http.Request) {

@@ -39,6 +39,8 @@ func main() {
 	shadowOnStart := flag.Bool("shadow-sync-on-start", true, "run initial background shadow sync immediately on startup when --shadow-interval > 0")
 	shadowDepth := flag.Int("shadow-depth", 300, "shallow fetch depth for background shadow sync (0 = full)")
 	shadowMaxPRs := flag.Int("shadow-max-prs", 30, "max open PRs to shadow-evaluate per repo")
+	maintInterval := flag.Duration("maintenance-interval", 30*time.Minute, "background ODB geometric repack & CAS GC interval (0 to disable)")
+	artifactTTL := flag.Duration("artifact-ttl", 7*24*time.Hour, "CAS artifact retention TTL for background maintenance (0 to keep forever)")
 	flag.Parse()
 
 	role := model.NodeRole(*roleFlag)
@@ -112,6 +114,9 @@ func main() {
 			MaxPRs:       *shadowMaxPRs,
 		})
 	}
+	if cp != nil && *maintInterval > 0 {
+		go runMaintenanceLoop(ctx, cp, *maintInterval, int64((*artifactTTL).Seconds()))
+	}
 
 	httpSrv := &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second}
 	go func() {
@@ -142,8 +147,8 @@ func runShadowLoop(ctx context.Context, cp *controlplane.ControlPlane, interval 
 			if err != nil {
 				log.Printf("shadow sync %s failed: %v", cfg.FullName(), err)
 			} else {
-				log.Printf("shadow sync %s ok: refs=%d (hidden=%d) prs=%d clean=%d conflict=%d overlaps=%d train_clean=%d/%d",
-					cfg.FullName(), st.UpstreamRefCount, st.HiddenRefCount, st.OpenPRCount,
+				log.Printf("shadow sync %s ok: refs=%d (hidden=%d pruned_prs=%d etag=%v) prs=%d clean=%d conflict=%d overlaps=%d train_clean=%d/%d",
+					cfg.FullName(), st.UpstreamRefCount, st.HiddenRefCount, st.PrunedPRRefs, st.ETagHit, st.OpenPRCount,
 					st.CleanPRCount, st.ConflictPRCount, st.OverlapPairCount, st.TrainCleanCount, st.TrainCleanCount+st.TrainBlockedCount)
 			}
 		}
@@ -159,6 +164,34 @@ func runShadowLoop(ctx context.Context, cp *controlplane.ControlPlane, interval 
 			return
 		case <-ticker.C:
 			runOnce()
+		}
+	}
+}
+
+func runMaintenanceLoop(ctx context.Context, cp *controlplane.ControlPlane, interval time.Duration, artifactMaxAgeSec int64) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, cfg := range cp.Store.ListRepos() {
+				if ctx.Err() != nil {
+					return
+				}
+				mCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+				res, err := cp.MaintainRepo(mCtx, cfg.Owner, cfg.Name, artifactMaxAgeSec, true)
+				cancel()
+				if err != nil {
+					log.Printf("maintenance %s failed: %v", cfg.FullName(), err)
+				} else {
+					log.Printf("maintenance %s ok: packs=%d->%d disk=%.1fMiB->%.1fMiB bundle=%.1fMiB artifacts_swept=%d duration=%dms",
+						cfg.FullName(), res.PacksBefore, res.PacksAfter,
+						float64(res.DiskBytesBefore)/1024/1024, float64(res.DiskBytesAfter)/1024/1024,
+						float64(res.BundleBytes)/1024/1024, res.ArtifactsSwept, res.DurationMS)
+				}
+			}
 		}
 	}
 }
