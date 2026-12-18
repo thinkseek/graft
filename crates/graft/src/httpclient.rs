@@ -111,6 +111,27 @@ impl HttpClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<Response, HttpError> {
+        self.request_with_type(method, path, body, "application/json")
+    }
+
+    /// Perform a request with an explicit `Content-Type` (raw artifact bytes).
+    pub fn request_bytes(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        content_type: &str,
+    ) -> Result<Response, HttpError> {
+        self.request_with_type(method, path, Some(body), content_type)
+    }
+
+    fn request_with_type(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        content_type: &str,
+    ) -> Result<Response, HttpError> {
         let target = format!("{}{}", self.origin.prefix, path);
         let mut stream = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
             .map_err(|e| HttpError::Connect(e.to_string()))?;
@@ -134,7 +155,7 @@ impl HttpClient {
         write!(request, "Accept: application/json\r\n").map_err(io_err)?;
         write!(request, "Connection: close\r\n").map_err(io_err)?;
         if let Some(payload) = body {
-            write!(request, "Content-Type: application/json\r\n").map_err(io_err)?;
+            write!(request, "Content-Type: {content_type}\r\n").map_err(io_err)?;
             write!(request, "Content-Length: {}\r\n", payload.len()).map_err(io_err)?;
         }
         if !self.actor.is_empty() {
@@ -151,54 +172,122 @@ impl HttpClient {
         stream.flush().map_err(io_err)?;
 
         let mut reader = BufReader::new(stream);
-        let status_line = read_line(&mut reader)?;
-        let status = parse_status_line(&status_line)?;
-
-        let mut content_length: Option<usize> = None;
-        let mut chunked = false;
-        loop {
-            let line = read_line(&mut reader)?;
-            if line.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = parse_header_line(&line) {
-                match name.as_str() {
-                    "content-length" => {
-                        content_length = Some(value.parse::<usize>().map_err(|_| {
-                            HttpError::BadResponse(format!("invalid Content-Length {value:?}"))
-                        })?);
-                    }
-                    "transfer-encoding" => {
-                        chunked = value
-                            .split(',')
-                            .map(str::trim)
-                            .any(|coding| coding.eq_ignore_ascii_case("chunked"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let payload = if chunked {
-            read_chunked(&mut reader)?
-        } else if let Some(length) = content_length {
-            let mut buffer = vec![0_u8; length];
-            reader
-                .read_exact(&mut buffer)
-                .map_err(|e| HttpError::Io(e.to_string()))?;
-            buffer
-        } else {
-            let mut buffer = Vec::new();
-            reader
-                .read_to_end(&mut buffer)
-                .map_err(|e| HttpError::Io(e.to_string()))?;
-            buffer
-        };
+        let status = read_response_head(&mut reader)?;
+        let payload = read_response_body(&mut reader, status.chunked, status.content_length)?;
 
         Ok(Response {
-            status,
+            status: status.code,
             body: payload,
         })
+    }
+
+    /// Open a streaming SSE `GET` and return the status plus a buffered reader
+    /// positioned at the event stream body. The caller drives line framing and
+    /// deadline handling. A short read timeout lets the watch loop honor its
+    /// `--timeout` budget instead of blocking forever on a quiet stream.
+    pub fn open_sse(&self, path: &str) -> Result<SseConnection, HttpError> {
+        let target = format!("{}{}", self.origin.prefix, path);
+        let stream = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
+            .map_err(|e| HttpError::Connect(e.to_string()))?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|e| HttpError::Io(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(30)))
+            .map_err(|e| HttpError::Io(e.to_string()))?;
+        let host_header = format!(
+            "{}{}",
+            format_host(&self.origin.host),
+            port_suffix(self.origin.port)
+        );
+        let mut request = Vec::with_capacity(256);
+        write!(request, "GET {target} HTTP/1.1\r\n").map_err(io_err)?;
+        write!(request, "Host: {host_header}\r\n").map_err(io_err)?;
+        write!(request, "Accept: text/event-stream\r\n").map_err(io_err)?;
+        write!(request, "Connection: close\r\n").map_err(io_err)?;
+        if !self.actor.is_empty() {
+            write!(request, "X-Graft-Actor: {}\r\n", self.actor).map_err(io_err)?;
+        }
+        if !self.token.is_empty() {
+            write!(request, "Authorization: Bearer {}\r\n", self.token).map_err(io_err)?;
+        }
+        request.extend_from_slice(b"\r\n");
+        let mut stream = stream;
+        stream.write_all(&request).map_err(io_err)?;
+        stream.flush().map_err(io_err)?;
+        let mut reader = BufReader::new(stream);
+        let head = read_response_head(&mut reader)?;
+        Ok(SseConnection {
+            status: head.code,
+            reader,
+        })
+    }
+}
+
+/// An open SSE response: HTTP status and a line reader over the event body.
+pub struct SseConnection {
+    /// HTTP status code (200 for a live stream).
+    pub status: u16,
+    /// Buffered body reader.
+    pub reader: BufReader<TcpStream>,
+}
+
+#[derive(Debug)]
+struct ResponseHead {
+    code: u16,
+    content_length: Option<usize>,
+    chunked: bool,
+}
+
+fn read_response_head<R: BufRead>(reader: &mut R) -> Result<ResponseHead, HttpError> {
+    let status_line = read_line(reader)?;
+    let code = parse_status_line(&status_line)?;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let line = read_line(reader)?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = parse_header_line(&line) {
+            match name.as_str() {
+                "content-length" => {
+                    content_length = Some(value.parse::<usize>().map_err(|_| {
+                        HttpError::BadResponse(format!("invalid Content-Length {value:?}"))
+                    })?);
+                }
+                "transfer-encoding" => {
+                    chunked = value
+                        .split(',')
+                        .map(str::trim)
+                        .any(|coding| coding.eq_ignore_ascii_case("chunked"));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(ResponseHead {
+        code,
+        content_length,
+        chunked,
+    })
+}
+
+fn read_response_body<R: BufRead>(
+    reader: &mut R,
+    chunked: bool,
+    content_length: Option<usize>,
+) -> Result<Vec<u8>, HttpError> {
+    if chunked {
+        read_chunked(reader)
+    } else if let Some(length) = content_length {
+        let mut buffer = vec![0_u8; length];
+        Read::read_exact(reader, &mut buffer).map_err(|e| HttpError::Io(e.to_string()))?;
+        Ok(buffer)
+    } else {
+        let mut buffer = Vec::new();
+        Read::read_to_end(reader, &mut buffer).map_err(|e| HttpError::Io(e.to_string()))?;
+        Ok(buffer)
     }
 }
 

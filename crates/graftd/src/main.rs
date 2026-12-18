@@ -114,6 +114,10 @@ fn main() {
             "hook" => process::exit(graft_dp::hooks::run_hook(&args[1..])),
             "ssh-serve" => process::exit(sshserve::run(&args[2..])),
             "httpd-compat" => process::exit(graft_dp::httpdcompat::run_cli(&args[2..])),
+            "-V" | "--version" | "version" => {
+                println!("{}", graft_core::version_banner("graftd"));
+                return;
+            }
             "-h" | "--help" | "help" => {
                 print_usage();
                 return;

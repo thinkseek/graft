@@ -91,10 +91,14 @@ fn env_nonempty(key: &str) -> Option<String> {
 }
 
 fn graft_version_line(git: Result<&Path, &str>) -> String {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = graft_core::BUILD_VERSION;
+    let sha = graft_core::BUILD_GIT_SHA;
     match git {
-        Ok(path) => format!("graft-git {version} (underlying git: {})", path.display()),
-        Err(err) => format!("graft-git {version} (underlying git unresolved: {err})"),
+        Ok(path) => format!(
+            "graft-git {version} ({sha}) (underlying git: {})",
+            path.display()
+        ),
+        Err(err) => format!("graft-git {version} ({sha}) (underlying git unresolved: {err})"),
     }
 }
 

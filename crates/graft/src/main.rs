@@ -13,12 +13,14 @@ mod render;
 #[cfg(test)]
 mod test_support;
 
+use std::io::Write as _;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let raw_argv: Vec<String> = std::env::args().skip(1).collect();
-    // Seamless AI-agent drop-in: inside a cloned repo, `graft radar` (and other
-    // repo-scoped reads) may omit `--repo`; infer owner/name from `origin`.
+    // Seamless AI-agent drop-in: inside a cloned repo, repo-scoped commands may
+    // omit `--repo`; infer owner/name from `origin`. `--repo` and `GRAFT_REPO`
+    // take precedence and suppress the git probe.
     let argv = infer_repo_from_origin(&raw_argv);
     let environment = args::Env::from_process();
 
@@ -36,6 +38,10 @@ fn main() -> ExitCode {
         print!("{}", args::usage());
         return ExitCode::SUCCESS;
     }
+    if matches!(command, args::Command::Version) {
+        println!("{}", graft_core::version_banner("graft"));
+        return ExitCode::SUCCESS;
+    }
 
     let global = command
         .global()
@@ -50,7 +56,16 @@ fn main() -> ExitCode {
 
     match api.execute(&command) {
         Ok(outcome) => {
-            print!("{}", outcome.text);
+            if let Some(bytes) = outcome.raw {
+                let stdout = std::io::stdout();
+                let mut handle = stdout.lock();
+                if handle.write_all(&bytes).is_err() {
+                    return ExitCode::from(1);
+                }
+                let _ = handle.flush();
+            } else {
+                print!("{}", outcome.text);
+            }
             if outcome.ok {
                 ExitCode::SUCCESS
             } else {
@@ -64,12 +79,42 @@ fn main() -> ExitCode {
     }
 }
 
+/// Repo-scoped command families that can benefit from `origin` inference.
+fn is_repo_scoped_invocation(argv: &[String]) -> bool {
+    // Locate the top-level command token (global flags may precede it).
+    let heads = [
+        "repo", "lease", "check", "artifact", "events", "shadow", "radar", "train", "changes",
+        "pulls", "change", "land", "maintain",
+    ];
+    let Some(idx) = argv.iter().position(|a| heads.contains(&a.as_str())) else {
+        return false;
+    };
+    let head = argv[idx].as_str();
+    let sub = argv.get(idx + 1).map(String::as_str);
+    match head {
+        "radar" | "train" | "changes" | "pulls" | "change" | "land" | "maintain" => true,
+        "repo" => matches!(sub, Some("create" | "update")),
+        "lease" => matches!(
+            sub,
+            Some("claim" | "acquire" | "list" | "renew" | "release")
+        ),
+        "check" => matches!(sub, Some("record" | "list")),
+        "artifact" => matches!(sub, Some("put" | "list" | "get")),
+        "events" => matches!(sub, Some("watch")),
+        "shadow" => matches!(sub, Some("sync" | "status" | "report")),
+        _ => false,
+    }
+}
+
 /// Append the `owner/name` inferred from the current git `origin` remote for
-/// repo-scoped commands when the caller supplied neither `--repo` nor a
-/// positional ref. An explicit positional ref (if any) remains first and wins.
+/// repo-scoped commands when the caller supplied neither `--repo` nor
+/// `GRAFT_REPO`. An explicit positional ref (if any) wins because the parser
+/// selects the first `owner/name` positional.
 fn infer_repo_from_origin(argv: &[String]) -> Vec<String> {
-    let needs_repo = argv.iter().any(|a| a == "radar");
-    if !needs_repo || explicit_repo_flag(argv) {
+    if !is_repo_scoped_invocation(argv) {
+        return argv.to_vec();
+    }
+    if explicit_repo_flag(argv) || std::env::var("GRAFT_REPO").is_ok_and(|v| !v.trim().is_empty()) {
         return argv.to_vec();
     }
     let Some(repo) = origin_repo_ref() else {

@@ -291,12 +291,13 @@ pub fn init_bare(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("mkdir parent: {e}"))?;
 
+    let branch = if default_branch.is_empty() {
+        "main"
+    } else {
+        default_branch
+    };
+
     if !Path::new(git_dir).join("HEAD").exists() {
-        let branch = if default_branch.is_empty() {
-            "main"
-        } else {
-            default_branch
-        };
         let primary = vec![
             "init".to_string(),
             "--bare".to_string(),
@@ -354,6 +355,19 @@ pub fn init_bare(
     }
     for (k, v) in &configs {
         must_run(git_dir, &[], &["config".into(), k.clone(), v.clone()])?;
+    }
+    // Reconcile the advertised default branch on every ensure_repo call so a
+    // PATCHed default_branch takes effect immediately on an existing bare ODB.
+    if !branch.is_empty() {
+        must_run(
+            git_dir,
+            &[],
+            &[
+                "symbolic-ref".into(),
+                "HEAD".into(),
+                format!("refs/heads/{branch}"),
+            ],
+        )?;
     }
     Ok(())
 }

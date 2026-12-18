@@ -571,7 +571,12 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
         send_json_value(
             stream,
             200,
-            serde_json::json!({"ok": true, "role": cp.role}),
+            serde_json::json!({
+                "ok": true,
+                "role": cp.role,
+                "version": graft_core::BUILD_VERSION,
+                "commit": graft_core::BUILD_GIT_SHA,
+            }),
         );
         return true;
     }
@@ -949,6 +954,20 @@ fn dispatch_repo(
                 Ok(cfg) => send_json(stream, 200, &cfg),
                 Err(e) => send_store_error(stream, &e),
             },
+            "PATCH" => {
+                let patch: graft_core::model::RepoPatch = match serde_json::from_slice(&req.body) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        send_error(stream, 400, &format!("invalid repo patch: {e}"));
+                        return true;
+                    }
+                };
+                match cp.update_repo(owner, repo, &patch) {
+                    Ok(cfg) => send_json(stream, 200, &cfg),
+                    Err(CpError::NotFound(_)) => send_error(stream, 404, "repository not found"),
+                    Err(e) => send_cp_error(stream, &e),
+                }
+            }
             _ => send_error(stream, 405, "method not allowed"),
         }
         return true;
@@ -2094,7 +2113,8 @@ fn handle_put_artifact(
         return;
     }
     let filename = q
-        .get("filename")
+        .get("name")
+        .or_else(|| q.get("filename"))
         .cloned()
         .unwrap_or_else(|| "artifact.bin".to_string());
     let change_num = parse_i64(q.get("change")).unwrap_or(0);
@@ -2190,7 +2210,10 @@ fn handle_events_sse(
         send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
         return;
     }
-    let since = parse_i64(q.get("since")).unwrap_or(0);
+    // `?since=<id>` replays history with seq > id. When `since` is omitted the
+    // stream is a pure live tail: only events emitted after subscription are
+    // delivered (the CLI `events watch` default).
+    let explicit_since = q.get("since").map(|v| v.parse::<i64>().unwrap_or(0));
 
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
@@ -2210,13 +2233,16 @@ fn handle_events_sse(
     }
     let _ = stream.flush();
 
-    let mut last_seq = since;
-    let replay = cp.store.events_since(owner, repo, since);
-    for ev in &replay {
-        last_seq = last_seq.max(ev.seq);
-        if write_sse_event(stream, ev).is_err() {
-            cp.store.unsubscribe(owner, repo, sub_id);
-            return;
+    let mut last_seq = 0_i64;
+    if let Some(since) = explicit_since {
+        last_seq = since;
+        let replay = cp.store.events_since(owner, repo, since);
+        for ev in &replay {
+            last_seq = last_seq.max(ev.seq);
+            if write_sse_event(stream, ev).is_err() {
+                cp.store.unsubscribe(owner, repo, sub_id);
+                return;
+            }
         }
     }
 

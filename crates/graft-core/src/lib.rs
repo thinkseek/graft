@@ -12,6 +12,20 @@
 
 #![forbid(unsafe_code)]
 
+/// Semantic version embedded at build time (`GRAFT_BUILD_VERSION` or the
+/// crate version). Single source of truth for every Graft binary.
+pub const BUILD_VERSION: &str = env!("GRAFT_BUILD_VERSION");
+/// Short (12-char) commit SHA embedded at build time (`GRAFT_BUILD_SHA` or
+/// `git rev-parse --short=12 HEAD`, falling back to `unknown`).
+pub const BUILD_GIT_SHA: &str = env!("GRAFT_BUILD_SHA");
+
+/// One-line version banner shared by `graft`, `graftd`, and the `--graft-version`
+/// introspection flag of `graft-git`, e.g. `graft 0.1.0 (327576566b97)`.
+#[must_use]
+pub fn version_banner(bin: &str) -> String {
+    format!("{bin} {BUILD_VERSION} ({BUILD_GIT_SHA})")
+}
+
 pub mod federation;
 pub mod model;
 pub mod pattern;
@@ -29,8 +43,8 @@ pub use federation::{
     parse_delegates_config, state_digest, verify_cob, verify_cob_authorized, verify_quorum_cert,
 };
 pub use model::{
-    Change, DataPlaneNode, DataPlaneNodeStatus, OverlapConflict, RepoConfig, Timestamp,
-    valid_segment,
+    Change, DataPlaneNode, DataPlaneNodeStatus, OverlapConflict, RepoConfig, RepoPatch, Timestamp,
+    valid_segment, validate_repo_mode_transition,
 };
 pub use policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, evaluate_path_policy, parse_policy_file,
