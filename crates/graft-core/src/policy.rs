@@ -11,7 +11,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::federation::hex_encode;
-use crate::model::{PolicyVerdict, PolicyVerdictKind, RepoConfig};
+use crate::model::{
+    CustomScanRule, DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_SCAN_BYTES, PolicyVerdict,
+    PolicyVerdictKind, RepoConfig,
+};
+use crate::pattern::Regex;
 
 /// Policy parsing error.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -162,6 +166,54 @@ pub struct TrustedPolicy {
     pub privacy_literals: Vec<String>,
     pub reject_ai_trailer: bool,
     pub policy_hash: String,
+    /// Resolved blob size limit (never zero after [`TrustedPolicy::normalized`]).
+    pub max_blob_bytes: u64,
+    /// Resolved scan byte budget (never zero after normalization).
+    pub max_scan_bytes: u64,
+    pub custom_rules: Vec<CustomScanRule>,
+    pub scan_exclude_globs: Vec<String>,
+}
+
+impl TrustedPolicy {
+    /// Fill zero budgets with the documented defaults.
+    pub fn normalize_budgets(&mut self) {
+        if self.max_blob_bytes == 0 {
+            self.max_blob_bytes = DEFAULT_MAX_BLOB_BYTES;
+        }
+        if self.max_scan_bytes == 0 {
+            self.max_scan_bytes = DEFAULT_MAX_SCAN_BYTES;
+        }
+    }
+}
+
+/// A compiled custom scan rule (bounded NFA).
+#[derive(Debug, Clone)]
+pub struct CompiledCustomRule {
+    pub rule: CustomScanRule,
+    regex: Regex,
+}
+
+impl CompiledCustomRule {
+    /// Compile one rule; an invalid pattern returns an error carrying the id.
+    pub fn compile(rule: CustomScanRule) -> Result<Self, String> {
+        let regex =
+            Regex::compile(&rule.pattern).map_err(|e| format!("custom rule {}: {e}", rule.id))?;
+        Ok(Self { rule, regex })
+    }
+
+    #[must_use]
+    pub fn matches(&self, line: &str) -> bool {
+        self.regex.is_match(line)
+    }
+}
+
+/// Compile all custom rules, failing closed on the first invalid pattern.
+pub fn compile_custom_rules(rules: &[CustomScanRule]) -> Result<Vec<CompiledCustomRule>, String> {
+    rules
+        .iter()
+        .cloned()
+        .map(CompiledCustomRule::compile)
+        .collect()
 }
 
 /// The `.graft/policy.json` overlay. Accepts both the Go field names
@@ -178,6 +230,14 @@ pub struct PolicyFile {
     pub generated_globs: Vec<String>,
     #[serde(default)]
     pub privacy_literals: Vec<String>,
+    #[serde(default)]
+    pub max_blob_bytes: u64,
+    #[serde(default)]
+    pub max_scan_bytes: u64,
+    #[serde(default)]
+    pub custom_rules: Vec<CustomScanRule>,
+    #[serde(default)]
+    pub scan_exclude_globs: Vec<String>,
 }
 
 /// Parse `.graft/policy.json`. Unknown fields are ignored (Go's overlay
@@ -214,6 +274,10 @@ pub fn build_trusted_policy(
             "*_baseline.json".to_string(),
         ],
         policy_hash: String::new(),
+        max_blob_bytes: cfg.max_blob_bytes,
+        max_scan_bytes: cfg.max_scan_bytes,
+        custom_rules: cfg.custom_rules.clone(),
+        scan_exclude_globs: cfg.scan_exclude_globs.clone(),
     };
 
     if !core_paths_raw.is_empty() {
@@ -231,13 +295,23 @@ pub fn build_trusted_policy(
         tp.generated_globs.extend(ov.generated_globs);
         tp.privacy_literals.extend(ov.privacy_literals);
         tp.core_paths.extend(ov.core_paths);
+        if ov.max_blob_bytes > 0 {
+            tp.max_blob_bytes = ov.max_blob_bytes;
+        }
+        if ov.max_scan_bytes > 0 {
+            tp.max_scan_bytes = ov.max_scan_bytes;
+        }
+        tp.custom_rules.extend(ov.custom_rules);
+        tp.scan_exclude_globs.extend(ov.scan_exclude_globs);
     }
 
     tp.core_paths = dedup_sort(tp.core_paths);
     tp.protected_paths = dedup_sort(tp.protected_paths);
     tp.hotspot_paths = dedup_sort(tp.hotspot_paths);
     tp.generated_globs = dedup_sort(tp.generated_globs);
+    tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
     tp.policy_hash = hash_policy(&tp);
+    tp.normalize_budgets();
     tp
 }
 
@@ -275,13 +349,35 @@ pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedP
             v
         },
         policy_hash: String::new(),
+        max_blob_bytes: if file.max_blob_bytes > 0 {
+            file.max_blob_bytes
+        } else {
+            cfg.max_blob_bytes
+        },
+        max_scan_bytes: if file.max_scan_bytes > 0 {
+            file.max_scan_bytes
+        } else {
+            cfg.max_scan_bytes
+        },
+        custom_rules: {
+            let mut v = cfg.custom_rules.clone();
+            v.extend(file.custom_rules.iter().cloned());
+            v
+        },
+        scan_exclude_globs: {
+            let mut v = cfg.scan_exclude_globs.clone();
+            v.extend(file.scan_exclude_globs.iter().cloned());
+            v
+        },
     };
     tp.core_paths = dedup_sort(tp.core_paths);
     tp.protected_paths = dedup_sort(tp.protected_paths);
     tp.hotspot_paths = dedup_sort(tp.hotspot_paths);
     tp.generated_globs = dedup_sort(tp.generated_globs);
     tp.privacy_literals = dedup_sort(tp.privacy_literals);
+    tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
     tp.policy_hash = hash_policy(&tp);
+    tp.normalize_budgets();
     tp
 }
 
@@ -391,20 +487,29 @@ pub fn is_mechanical_only(tp: &TrustedPolicy, paths: &[String]) -> bool {
 }
 
 /// CP path-policy evaluation.
+///
+/// `protected_authorized` is true only when the server-authenticated principal
+/// holds `Role::Maintainer`+ or presented a valid one-time, exact-head approval
+/// token consumed by the Control Plane. The legacy `-o allow-protected=true`
+/// push option is intentionally never consulted here.
 #[must_use]
 pub fn evaluate_path_policy(
     tp: &TrustedPolicy,
     touched_paths: &[String],
-    allow_protected: bool,
+    protected_authorized: bool,
 ) -> PolicyVerdict {
     let blast = analyze_blast(tp, touched_paths);
-    if !blast.protected_paths.is_empty() && !allow_protected {
+    if !blast.protected_paths.is_empty() && !protected_authorized {
         return PolicyVerdict {
             kind: PolicyVerdictKind::Reject,
             code: "protected_path".to_string(),
             rule_id: "trusted-base-guard".to_string(),
             summary: format!(
-                "push modifies protected gate/constitution paths without -o allow-protected=true: {}",
+                "push modifies protected gate/constitution paths ({}); \
+                 this requires a server-authenticated maintainer/admin role or a \
+                 valid one-time approval token issued via \
+                 POST /api/v1/repos/{{owner}}/{{repo}}/approvals bound to the exact \
+                 ref and head_oid; -o allow-protected=true is no longer honored",
                 blast.protected_paths.join(", ")
             ),
             paths: blast.protected_paths,
@@ -530,6 +635,19 @@ fn match_secret(text: &str, literals: &[String]) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Public secret/privacy detection used by the streaming quarantine scanner.
+/// Returns the stable rule id (built-in rule name or `private-literal`).
+#[must_use]
+pub fn secret_rule_id(text: &str, literals: &[String]) -> Option<&'static str> {
+    match_secret(text, literals)
+}
+
+/// Public AI-trailer detection used by the streaming scanner.
+#[must_use]
+pub fn ai_trailer_present(text: &str) -> bool {
+    ai_trailer_matches(text)
 }
 
 fn ai_trailer_matches(text: &str) -> bool {
@@ -785,6 +903,10 @@ mod tests {
             hotspot_paths: vec!["web/package-lock.json".into()],
             privacy_literals: vec!["literal-secret-XYZ".into()],
             reject_ai_trailer: false,
+            max_blob_bytes: 0,
+            max_scan_bytes: 0,
+            custom_rules: Vec::new(),
+            scan_exclude_globs: Vec::new(),
             created_at: crate::model::Timestamp::default(),
         }
     }

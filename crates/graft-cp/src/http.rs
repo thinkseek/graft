@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use graft_core::model::{Attestation, ChangeStateKind};
+use graft_core::model::{Attestation, ChangeStateKind, Principal, Role};
 use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
 
+use crate::auth::HttpAuth;
 use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
 use crate::controlplane::{ControlPlane, ShadowSyncOptions, parse_change_state};
 use crate::error::CpError;
@@ -431,6 +432,44 @@ fn dispatch(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> 
         return true;
     }
 
+    // -- external API AuthN/AuthZ (#16) -------------------------------------
+    let auth = cp.authenticate_http(header(req, "Authorization"));
+    if segs.first().is_some_and(|s| s == "api" || s == "persona") {
+        let required = required_api_role(m, &segs);
+        if cp.auth_mode.is_strict() {
+            match &auth {
+                HttpAuth::Invalid => {
+                    send_auth_error(
+                        stream,
+                        401,
+                        "authentication required: Bearer token or Basic user:token",
+                    );
+                    return true;
+                }
+                HttpAuth::Token(rec) => {
+                    if let Some(need) = required
+                        && rec.role < need
+                    {
+                        send_error(
+                            stream,
+                            403,
+                            &format!(
+                                "role {} insufficient for this operation (requires {})",
+                                rec.role.as_str(),
+                                need.as_str()
+                            ),
+                        );
+                        return true;
+                    }
+                }
+                HttpAuth::Anonymous { .. } => {
+                    send_auth_error(stream, 401, "authentication required");
+                    return true;
+                }
+            }
+        }
+    }
+
     // -- top-level repo collection -----------------------------------------
     if segs == ["api", "v1", "repos"] {
         match m {
@@ -456,11 +495,18 @@ fn dispatch(cp: &ControlPlane, stream: &mut TcpStream, req: &RawHttpRequest) -> 
         return true;
     }
 
+    // -- auth token administration (#16) ----------------------------------
+    if segs == ["api", "v1", "auth", "tokens"] {
+        return dispatch_auth_tokens(cp, stream, req, m, &auth);
+    }
+
     // -- /api/v1/repos/{owner}/{repo}/... ----------------------------------
     if segs.len() >= 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "repos" {
-        let owner = &segs[3];
-        let repo = &segs[4];
-        return dispatch_repo(cp, stream, req, owner, repo, &segs[5..], &q);
+        let repo_ref = RepoRef {
+            owner: &segs[3],
+            name: &segs[4],
+        };
+        return dispatch_repo(cp, stream, req, repo_ref, &segs[5..], &q, &auth);
     }
 
     // -- persona code-host adapter ------------------------------------------
@@ -509,16 +555,84 @@ fn internal_authorized(cp: &ControlPlane, req: &RawHttpRequest) -> bool {
     header(req, INTERNAL_TOKEN_HEADER).is_some_and(|v| v == cp.internal_token)
 }
 
+fn send_auth_error(stream: &mut TcpStream, status: u16, msg: &str) {
+    let body = serde_json::json!({"error": msg});
+    let raw = serde_json::to_vec(&body).unwrap_or_default();
+    send_bytes(
+        stream,
+        status,
+        "application/json",
+        &[(
+            "WWW-Authenticate".to_string(),
+            "Basic realm=\"graft\"".to_string(),
+        )],
+        &raw,
+    );
+}
+
+/// Role required for an external API route. `None` means no RBAC gate (the
+/// route is not part of the authenticated API surface).
+fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
+    if segs == ["api", "v1", "auth", "tokens"] {
+        return Some(Role::Admin);
+    }
+    // POST .../repos/{o}/{r}/approvals -> Maintainer.
+    if segs.len() == 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "approvals"
+        && method == "POST"
+    {
+        return Some(Role::Maintainer);
+    }
+    // POST .../changes/{n}/land -> Maintainer.
+    if segs.len() == 8
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "changes"
+        && segs[7] == "land"
+        && method == "POST"
+    {
+        return Some(Role::Maintainer);
+    }
+    let write = matches!(method, "POST" | "PUT" | "PATCH" | "DELETE");
+    if segs.first().is_some_and(|s| s == "api" || s == "persona") {
+        if write {
+            Some(Role::Write)
+        } else {
+            Some(Role::Read)
+        }
+    } else {
+        None
+    }
+}
+
+/// Borrowed `owner/name` identity for one repo route.
+#[derive(Clone, Copy)]
+struct RepoRef<'a> {
+    owner: &'a str,
+    name: &'a str,
+}
+
 fn dispatch_repo(
     cp: &ControlPlane,
     stream: &mut TcpStream,
     req: &RawHttpRequest,
-    owner: &str,
-    repo: &str,
+    repo_ref: RepoRef<'_>,
     tail: &[String],
     q: &HashMap<String, String>,
+    auth: &HttpAuth,
 ) -> bool {
+    let owner = repo_ref.owner;
+    let repo = repo_ref.name;
     let m = req.method.as_str();
+    // A verified token always wins over any client-supplied actor header.
+    let token_principal = match auth {
+        HttpAuth::Token(rec) => Some(rec.principal.clone()),
+        _ => None,
+    };
 
     // Repo root.
     if tail.is_empty() {
@@ -559,7 +673,7 @@ fn dispatch_repo(
     if tail.len() == 1 && (tail[0] == "changes" || tail[0] == "pulls") {
         match m {
             "GET" => handle_list_changes(cp, stream, owner, repo, q),
-            "POST" => handle_create_change(cp, stream, req, owner, repo),
+            "POST" => handle_create_change(cp, stream, req, owner, repo, token_principal.as_ref()),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return true;
@@ -573,10 +687,19 @@ fn dispatch_repo(
             return true;
         }
         if tail.len() == 3 && tail[2] == "land" && m == "POST" {
-            let actor = header(req, "X-Graft-Actor").unwrap_or("");
-            handle_land(cp, stream, owner, repo, number, actor);
+            let actor = token_principal
+                .as_ref()
+                .map(|p| p.login.clone())
+                .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
+            handle_land(cp, stream, owner, repo, number, &actor);
             return true;
         }
+    }
+
+    // protected-path one-time approvals (#29)
+    if tail.len() == 1 && tail[0] == "approvals" && m == "POST" {
+        handle_create_approval(cp, stream, req, owner, repo, auth);
+        return true;
     }
 
     // check-runs under commits/{sha}
@@ -595,7 +718,9 @@ fn dispatch_repo(
         if tail.len() == 1 {
             match m {
                 "GET" => handle_list_leases(cp, stream, owner, repo),
-                "POST" => handle_acquire_lease(cp, stream, req, owner, repo),
+                "POST" => {
+                    handle_acquire_lease(cp, stream, req, owner, repo, token_principal.as_ref())
+                }
                 _ => send_error(stream, 405, "method not allowed"),
             }
             return true;
@@ -1075,6 +1200,7 @@ fn handle_create_change(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
+    token_principal: Option<&Principal>,
 ) {
     let mut c = match change_from_value(body_value(req)) {
         Ok(c) => c,
@@ -1083,6 +1209,10 @@ fn handle_create_change(
             return;
         }
     };
+    // Server-bound identity wins over any body/X-Graft-Actor spoofing.
+    if let Some(p) = token_principal {
+        c.author = p.clone();
+    }
     if c.head_oid.is_empty()
         && !c.source_ref.is_empty()
         && let Ok(res) = cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
@@ -1149,6 +1279,170 @@ fn handle_land(
         Ok(merged) => send_json(stream, 200, &merged),
         Err(e) => send_error(stream, 409, &e.to_string()),
     }
+}
+
+/// `POST /api/v1/repos/{o}/{r}/approvals` (#29).
+fn handle_create_approval(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    auth: &HttpAuth,
+) {
+    // Dev-open bootstrap rule: when no tokens are configured, allow the
+    // local developer; when tokens exist, a Maintainer+ token is required.
+    if !cp.auth_mode.is_strict() {
+        match auth {
+            HttpAuth::Token(rec) => {
+                if rec.role < Role::Maintainer {
+                    send_error(stream, 403, "approvals require maintainer or admin role");
+                    return;
+                }
+            }
+            HttpAuth::Anonymous { .. } | HttpAuth::Invalid => {
+                if cp.has_any_token() {
+                    send_auth_error(
+                        stream,
+                        401,
+                        "maintainer authentication required to issue approvals",
+                    );
+                    return;
+                }
+                // No tokens configured: clean local dev bootstrap.
+            }
+        }
+    }
+
+    let body = body_value(req);
+    let ref_name = body["ref"].as_str().unwrap_or("").to_string();
+    let head_oid = body["head_oid"].as_str().unwrap_or("").to_string();
+    if ref_name.is_empty() || head_oid.is_empty() {
+        send_error(stream, 400, "ref and head_oid are required");
+        return;
+    }
+    if head_oid.len() != 40 || !head_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        send_error(stream, 400, "head_oid must be a 40-char hex OID");
+        return;
+    }
+    let ttl_secs = body["ttl_secs"].as_i64().unwrap_or(300).clamp(1, 86_400);
+    let reason = body["reason"].as_str().unwrap_or("").to_string();
+
+    let issued_by = match auth {
+        HttpAuth::Token(rec) => rec.principal.clone(),
+        _ => Principal {
+            kind: graft_core::model::PrincipalKind::Human,
+            login: "dev".to_string(),
+            agent_id: String::new(),
+            machine_id: String::new(),
+            session_id: String::new(),
+            role: Some(Role::Maintainer),
+        },
+    };
+
+    let (raw_token, approval) = match cp.issue_approval(
+        owner,
+        repo,
+        crate::controlplane::ApprovalSpec {
+            ref_name: &ref_name,
+            head_oid: &head_oid,
+            ttl_secs,
+            reason: &reason,
+        },
+        issued_by,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    send_json_value(
+        stream,
+        201,
+        serde_json::json!({
+            "id": approval.id,
+            "token": raw_token,
+            "repo": approval.owner + "/" + &approval.name,
+            "ref": approval.ref_name,
+            "head_oid": approval.head_oid,
+            "expires_at": approval.expires_at.to_rfc3339_nano_display(),
+            "issued_by": approval.issued_by,
+        }),
+    );
+}
+
+/// `GET/POST /api/v1/auth/tokens` (#16). Admin-only; GET never returns
+/// plaintext tokens.
+fn dispatch_auth_tokens(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    method: &str,
+    auth: &HttpAuth,
+) -> bool {
+    // The strict role gate already enforced Admin. In dev-open, allow only
+    // when no tokens exist (bootstrap) or an admin token is presented.
+    if !cp.auth_mode.is_strict() {
+        match auth {
+            HttpAuth::Token(rec) if rec.role < Role::Admin => {
+                send_error(stream, 403, "token administration requires admin role");
+                return true;
+            }
+            HttpAuth::Anonymous { .. } | HttpAuth::Invalid if cp.has_any_token() => {
+                send_auth_error(stream, 401, "admin authentication required");
+                return true;
+            }
+            _ => {}
+        }
+    }
+    match method {
+        "GET" => {
+            let records = cp.tokens.list();
+            send_json(stream, 200, &records);
+        }
+        "POST" => {
+            let body = body_value(req);
+            let login = body["login"].as_str().unwrap_or("").to_string();
+            if login.is_empty() {
+                send_error(stream, 400, "login is required");
+                return true;
+            }
+            let role = body["role"]
+                .as_str()
+                .and_then(Role::parse)
+                .unwrap_or(Role::Write);
+            let repos = body["repos"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let kind = if body["kind"].as_str() == Some("agent") {
+                graft_core::model::PrincipalKind::Agent
+            } else {
+                graft_core::model::PrincipalKind::Human
+            };
+            let (raw, record) = cp.create_token(&login, role, repos, kind);
+            send_json_value(
+                stream,
+                201,
+                serde_json::json!({
+                    "id": record.id,
+                    "token": raw,
+                    "token_sha256": record.token_sha256,
+                    "principal": record.principal,
+                    "role": record.role,
+                    "repos": record.repos,
+                    "created_at": record.created_at,
+                }),
+            );
+        }
+        _ => send_error(stream, 405, "method not allowed"),
+    }
+    true
 }
 
 fn handle_list_check_runs(
@@ -1251,6 +1545,7 @@ fn handle_acquire_lease(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
+    token_principal: Option<&Principal>,
 ) {
     let body = body_value(req);
     let scope_kind = body["scope_kind"].as_str().unwrap_or("");
@@ -1259,7 +1554,11 @@ fn handle_acquire_lease(
         return;
     };
     let scope_value = body["scope_value"].as_str().unwrap_or("").to_string();
-    let holder = crate::compat::principal_from_value(body["holder"].clone());
+    let mut holder = crate::compat::principal_from_value(body["holder"].clone());
+    // A verified token identity is authoritative and cannot be spoofed.
+    if let Some(p) = token_principal {
+        holder = p.clone();
+    }
     let ttl_secs = body["ttl_seconds"].as_i64().unwrap_or(0);
     let lease = graft_core::model::Lease {
         id: String::new(),

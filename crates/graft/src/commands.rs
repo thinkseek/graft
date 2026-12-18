@@ -63,9 +63,8 @@ pub struct Api {
 impl Api {
     /// Construct an executor from global options, validating the server URL.
     pub fn new(global: &GlobalOpts) -> Result<Self, CliError> {
-        Ok(Self {
-            http: HttpClient::new(&global.server, &global.actor)?,
-        })
+        let http = HttpClient::new(&global.server, &global.actor)?.with_token(&global.token);
+        Ok(Self { http })
     }
 
     /// Execute a parsed command and produce its stdout outcome.

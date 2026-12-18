@@ -108,6 +108,24 @@ impl Timestamp {
         }
     }
 
+    /// Construct a UTC timestamp from whole Unix seconds (nanos zero).
+    #[must_use]
+    pub fn from_unix_seconds(secs: i64) -> Self {
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        Self {
+            year: y as i32,
+            month: m,
+            day: d,
+            hour: (sod / 3600) as u32,
+            minute: ((sod % 3600) / 60) as u32,
+            second: (sod % 60) as u32,
+            nano: 0,
+            offset_secs: 0,
+        }
+    }
+
     /// True for the Go zero time (`0001-01-01T00:00:00Z`).
     #[must_use]
     pub fn is_zero(&self) -> bool {
@@ -118,6 +136,21 @@ impl Timestamp {
             && self.minute == 0
             && self.second == 0
             && self.nano == 0
+    }
+
+    /// Whole seconds since the Unix epoch for the represented instant.
+    #[must_use]
+    pub fn unix_seconds(&self) -> i64 {
+        let days = days_from_civil(self.year as i64, self.month, self.day);
+        let sod =
+            i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        days * 86_400 + sod - i64::from(self.offset_secs)
+    }
+
+    /// True when this instant is strictly before `now_unix` seconds.
+    #[must_use]
+    pub fn is_expired_at(&self, now_unix: i64) -> bool {
+        self.unix_seconds() < now_unix
     }
 
     /// RFC3339Nano rendering in UTC with a trailing `Z`. This is the form
@@ -455,6 +488,197 @@ impl ChangeStateKind {
     }
 }
 
+/// Enforceable authorization role, ordered from least to most privileged.
+///
+/// `Read < Write < Maintainer < Admin`. The ordering is the source of truth
+/// for every RBAC decision (protected paths, land, approvals, token admin).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Read,
+    Write,
+    Maintainer,
+    Admin,
+}
+
+impl Role {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Maintainer => "maintainer",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Parse the wire/CLI token (accepts both snake_case and common aliases).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" | "r" | "reader" => Some(Self::Read),
+            "write" | "w" | "writer" => Some(Self::Write),
+            "maintainer" | "maint" | "m" => Some(Self::Maintainer),
+            "admin" | "administrator" | "a" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    /// True when this role is at least `required` in the privilege ordering.
+    #[must_use]
+    pub fn at_least(self, required: Self) -> bool {
+        self >= required
+    }
+}
+
+/// Authentication mode for the Control Plane.
+///
+/// `Strict` enforces tokens/RBAC for every API and Git operation. `DevOpen`
+/// preserves local developer compatibility: anonymous callers get a bounded
+/// developer principal, while a valid token still binds its real identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Strict {},
+    DevOpen {},
+}
+
+impl AuthMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict {} => "strict",
+            Self::DevOpen {} => "dev-open",
+        }
+    }
+
+    /// Parse a CLI/env value (`strict` | `dev-open` | `dev_open`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "strict" => Some(Self::Strict {}),
+            "dev_open" | "dev" | "open" => Some(Self::DevOpen {}),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_strict(self) -> bool {
+        matches!(self, Self::Strict {})
+    }
+}
+
+/// Lifecycle status of an API token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenStatus {
+    Active {},
+    Revoked {},
+}
+
+impl TokenStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active {} => "active",
+            Self::Revoked {} => "revoked",
+        }
+    }
+}
+
+impl Serialize for TokenStatus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TokenStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Accept both the clean snake_case string ("active") and the closed
+        // empty-struct-variant object form ({"active":{}}).
+        let value =
+            serde_json::Value::deserialize(deserializer).map_err(serde::de::Error::custom)?;
+        let token = match value {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Object(map) => map
+                .keys()
+                .next()
+                .cloned()
+                .ok_or_else(|| serde::de::Error::custom("empty TokenStatus object"))?,
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid TokenStatus: {other}"
+                )));
+            }
+        };
+        match token.as_str() {
+            "active" => Ok(Self::Active {}),
+            "revoked" => Ok(Self::Revoked {}),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown TokenStatus {other:?}"
+            ))),
+        }
+    }
+}
+
+/// A stored API token record.
+///
+/// Only the SHA-256 hex digest of the raw token is ever persisted or logged;
+/// the plaintext token is returned exactly once at creation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenRecord {
+    pub id: String,
+    /// Lowercase hex SHA-256 of the raw token (never the plaintext).
+    pub token_sha256: String,
+    pub principal: Principal,
+    pub role: Role,
+    /// Repo scopes: empty or `*` matches every repo; `owner/*` matches an
+    /// owner; `owner/name` matches one exact repo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<String>,
+    #[serde(default = "default_token_status")]
+    pub status: TokenStatus,
+    pub created_at: Timestamp,
+}
+
+fn default_token_status() -> TokenStatus {
+    TokenStatus::Active {}
+}
+
+/// A one-time, exact-head protected-path approval token.
+///
+/// Only the SHA-256 digest of the raw approval token is stored. The raw token
+/// is returned once on creation and is consumed atomically on first use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedApproval {
+    pub id: String,
+    pub owner: String,
+    pub name: String,
+    pub ref_name: String,
+    pub head_oid: String,
+    /// Lowercase hex SHA-256 of the raw approval token.
+    pub token_sha256: String,
+    pub issued_by: Principal,
+    pub created_at: Timestamp,
+    pub expires_at: Timestamp,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default)]
+    pub consumed: bool,
+}
+
+/// A user-defined content scan rule (safe bounded regex subset).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomScanRule {
+    pub id: String,
+    pub pattern: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
 /// Principal kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrincipalKind {
@@ -670,8 +894,25 @@ pub struct RepoConfig {
     pub privacy_literals: Vec<String>,
     #[serde(default)]
     pub reject_ai_trailer: bool,
+    /// Max single blob size in bytes; 0 means the 5 MiB default.
+    #[serde(default)]
+    pub max_blob_bytes: u64,
+    /// Max total bytes scanned per push; 0 means the 16 MiB default.
+    #[serde(default)]
+    pub max_scan_bytes: u64,
+    /// Additional bounded custom secret rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomScanRule>,
+    /// Glob whitelist of paths skipped during diff content scanning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_exclude_globs: Vec<String>,
     pub created_at: Timestamp,
 }
+
+/// Default maximum blob size (`5 MiB`) when `max_blob_bytes` is zero.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 5 * 1024 * 1024;
+/// Default maximum total scan budget (`16 MiB`) when `max_scan_bytes` is zero.
+pub const DEFAULT_MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
 fn default_main_branch() -> String {
     "main".to_string()
@@ -742,6 +983,10 @@ impl RepoConfig {
             hotspot_paths: Vec::new(),
             privacy_literals: Vec::new(),
             reject_ai_trailer: false,
+            max_blob_bytes: 0,
+            max_scan_bytes: 0,
+            custom_rules: Vec::new(),
+            scan_exclude_globs: Vec::new(),
             created_at: Timestamp::default(),
         }
     }
@@ -776,6 +1021,10 @@ pub struct Principal {
     pub machine_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
+    /// Server-bound RBAC role. Present only when the principal was resolved
+    /// from a verified token; client-supplied roles are never trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
 }
 
 /// One change / pull request.

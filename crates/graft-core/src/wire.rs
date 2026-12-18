@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::federation::{FencingToken, FencingVerdict, QuorumCert, SignedCOB};
-use crate::model::{ArtifactMeta, Change, RepoModeKind, Timestamp};
+use crate::model::{ArtifactMeta, Change, CustomScanRule, Principal, RepoModeKind, Timestamp};
 
 /// Shared internal token header name.
 pub const INTERNAL_TOKEN_HEADER: &str = "X-Graft-Internal-Token";
@@ -190,6 +190,16 @@ pub struct ScanRequest {
     pub reject_ai_trailer: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_env: Vec<String>,
+    /// Maximum single blob size in bytes (0 = CP/default 5 MiB).
+    #[serde(default)]
+    pub max_blob_bytes: u64,
+    /// Maximum total scanned byte budget (0 = CP/default 16 MiB).
+    #[serde(default)]
+    pub max_scan_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomScanRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_exclude_globs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +317,11 @@ pub struct AuthorizeGitRequest {
     pub service: String,
     pub actor: String,
     pub view: String,
+    /// Raw client `Authorization` header (`Bearer …` or `Basic …`), forwarded
+    /// by the data plane. The Control Plane authenticates it; `actor` is
+    /// never trusted for identity in strict mode.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub authorization: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +335,15 @@ pub struct AuthorizeGitResponse {
     pub hide_ref_prefixes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bundle_uri: String,
+    /// Server-authenticated principal bound to the verified token (or the
+    /// dev-open principal). Never derived from a client header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
+    /// HTTP-style auth status: 200 ok, 401 unauthorized, 403 forbidden,
+    /// 404 not found. `0` is the legacy default and is treated as 200 when
+    /// `allowed` is true / 404 when false.
+    #[serde(default)]
+    pub auth_status: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +363,11 @@ pub struct HookRequest {
     pub push_options: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_env: Vec<String>,
+    /// Server-authenticated principal forwarded by the data plane over the
+    /// internal, hook-token-protected bridge. The Control Plane prefers this
+    /// over the plain `actor` string and never trusts client headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +607,7 @@ mod tests {
             agent_id: String::new(),
             machine_id: String::new(),
             session_id: String::new(),
+            role: None,
         };
         let mergeability = crate::model::Mergeability {
             kind: crate::model::MergeabilityKind::Clean,

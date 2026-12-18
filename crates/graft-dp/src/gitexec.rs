@@ -7,16 +7,31 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use graft_core::model::CustomScanRule;
+use graft_core::pattern::path_excluded;
+use graft_core::policy::{
+    CompiledCustomRule, ai_trailer_present, compile_custom_rules, secret_rule_id,
+};
 use graft_core::wire::{CommitMeta, MergeTreeJob, MergeTreeResult, Ref};
 
 /// The all-zero object id used as the "no parent / empty tree boundary".
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Structured result of the streaming quarantine scanner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuarantineFinding {
+    pub allowed: bool,
+    pub code: String,
+    pub rule_id: String,
+    pub summary: String,
+    pub paths: Vec<String>,
+}
 
 /// Added/modified/deleted/all path summary from a name-status diff.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -476,14 +491,365 @@ pub fn commit_messages_in_range(
     must_run(
         git_dir,
         extra_env,
-        &[
-            "log".into(),
-            "--format=%B\x1e".into(),
-            "-n".into(),
-            "100".into(),
-            spec,
-        ],
+        &["log".into(), "--format=%B\x1e".into(), spec],
     )
+}
+
+fn range_spec(base: &str, head: &str) -> String {
+    if base.is_empty() || base == ZERO_OID {
+        head.to_string()
+    } else {
+        format!("{base}..{head}")
+    }
+}
+
+/// Spawn a git subcommand with stdout piped for incremental streaming.
+fn spawn_piped(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<Child, String> {
+    let mut full: Vec<String> = Vec::with_capacity(args.len() + 2);
+    if !git_dir.is_empty() {
+        full.push("--git-dir".to_string());
+        full.push(git_dir.to_string());
+    }
+    full.extend(args.iter().cloned());
+    let mut cmd = Command::new("git");
+    cmd.args(&full);
+    apply_env(&mut cmd, extra_env);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.spawn().map_err(|e| format!("failed to spawn git: {e}"))
+}
+
+fn kill_wait(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn reject(
+    code: &str,
+    rule_id: &str,
+    summary: impl Into<String>,
+    paths: Vec<String>,
+) -> QuarantineFinding {
+    QuarantineFinding {
+        allowed: false,
+        code: code.to_string(),
+        rule_id: rule_id.to_string(),
+        summary: summary.into(),
+        paths,
+    }
+}
+
+/// Parameters for a full streaming quarantine scan (#30).
+#[derive(Debug, Clone)]
+pub struct QuarantineScanParams<'a> {
+    pub git_dir: &'a str,
+    pub extra_env: &'a [String],
+    pub base: &'a str,
+    pub head: &'a str,
+    pub privacy_literals: &'a [String],
+    pub reject_ai_trailer: bool,
+    pub max_blob_bytes: u64,
+    pub max_scan_bytes: u64,
+    pub custom_rules: &'a [CustomScanRule],
+    pub exclude_globs: &'a [String],
+}
+
+/// Full streaming quarantine scan (#30).
+///
+/// Runs inside the caller's `extra_env` (which carries `GIT_QUARANTINE_PATH`),
+/// so rejected objects never migrate into the bare ODB. Every commit message
+/// is scanned with no commit-count cap; oversized blobs and over-budget
+/// streams fail closed with explicit codes.
+pub fn streaming_quarantine_scan(
+    params: &QuarantineScanParams<'_>,
+) -> Result<QuarantineFinding, String> {
+    let rules: Vec<CompiledCustomRule> = compile_custom_rules(params.custom_rules)?;
+    let spec = range_spec(params.base, params.head);
+
+    // Stage 1: every commit message in the range, streamed and budgeted.
+    let msg_finding = scan_commit_messages_stream(
+        params.git_dir,
+        params.extra_env,
+        &spec,
+        params.max_scan_bytes,
+        params.privacy_literals,
+        params.reject_ai_trailer,
+        &rules,
+    )?;
+    if let Some(f) = msg_finding {
+        return Ok(f);
+    }
+
+    // Stage 2: newly introduced blobs vs the configured size cap.
+    let blob_finding = scan_blob_sizes(
+        params.git_dir,
+        params.extra_env,
+        &spec,
+        params.max_blob_bytes,
+    )?;
+    if let Some(f) = blob_finding {
+        return Ok(f);
+    }
+
+    // Stage 3: streaming added-line diff content scan with excludes + budget.
+    let diff_finding = scan_diff_stream(params, &rules)?;
+    Ok(diff_finding.unwrap_or_else(|| QuarantineFinding {
+        allowed: true,
+        code: String::new(),
+        rule_id: String::new(),
+        summary: String::new(),
+        paths: Vec::new(),
+    }))
+}
+
+fn scan_commit_messages_stream(
+    git_dir: &str,
+    extra_env: &[String],
+    spec: &str,
+    max_scan_bytes: u64,
+    privacy_literals: &[String],
+    reject_ai_trailer: bool,
+    rules: &[CompiledCustomRule],
+) -> Result<Option<QuarantineFinding>, String> {
+    let mut child = spawn_piped(
+        git_dir,
+        extra_env,
+        &["log".into(), "--format=%B%x1e".into(), spec.into()],
+    )?;
+    let stdout = child.stdout.take().ok_or("git log stdout unavailable")?;
+    let mut reader = BufReader::new(stdout);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("read git log: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_scan_bytes {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "scan_budget_exceeded",
+                "max-scan-bytes",
+                format!(
+                    "commit-message stream exceeded max_scan_bytes={max_scan_bytes}; \
+                     aborting fail-closed (no silent truncation)"
+                ),
+                Vec::new(),
+            )));
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        if let Some(rule_id) = secret_rule_id(&line, privacy_literals) {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "privacy_violation",
+                rule_id,
+                format!("commit message matched secret/privacy rule {rule_id}"),
+                Vec::new(),
+            )));
+        }
+        if reject_ai_trailer && ai_trailer_present(&line) {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "ai_trailer",
+                "zero-co-author-trailer",
+                "commit message contains forbidden AI attribution / Co-Authored-By trailer",
+                Vec::new(),
+            )));
+        }
+        for rule in rules {
+            if rule.matches(&line) {
+                kill_wait(child);
+                return Ok(Some(reject(
+                    "custom_rule",
+                    &rule.rule.id,
+                    format!("commit message matched custom scan rule {}", rule.rule.id),
+                    Vec::new(),
+                )));
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("git log wait: {e}"))?;
+    if !status.success() {
+        return Err("git log failed while scanning commit messages".to_string());
+    }
+    Ok(None)
+}
+
+fn scan_blob_sizes(
+    git_dir: &str,
+    extra_env: &[String],
+    spec: &str,
+    max_blob_bytes: u64,
+) -> Result<Option<QuarantineFinding>, String> {
+    let listed = run(
+        git_dir,
+        extra_env,
+        &["rev-list".into(), "--objects".into(), spec.into()],
+    )?;
+    if listed.code != 0 {
+        return Err(format!(
+            "git rev-list --objects failed: {}",
+            listed.stderr_lossy()
+        ));
+    }
+    let mut oid_to_path: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut oids: Vec<String> = Vec::new();
+    for line in listed.stdout_lossy().split('\n') {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, ' ');
+        let oid = parts.next().unwrap_or("").trim();
+        let path = parts.next().unwrap_or("").trim().to_string();
+        if oid.len() == 40 && !oid_to_path.contains_key(oid) {
+            oids.push(oid.to_string());
+            oid_to_path.insert(oid.to_string(), path);
+        }
+    }
+    if oids.is_empty() {
+        return Ok(None);
+    }
+    let stdin = oids.join("\n");
+    let checked = run_with_stdin(
+        git_dir,
+        extra_env,
+        &["cat-file".into(), "--batch-check".into()],
+        Some(stdin.as_bytes()),
+    )?;
+    if checked.code != 0 {
+        return Err(format!(
+            "git cat-file --batch-check failed: {}",
+            checked.stderr_lossy()
+        ));
+    }
+    for line in checked.stdout_lossy().split('\n') {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 || fields[1] != "blob" {
+            continue;
+        }
+        let Ok(size) = fields[2].parse::<u64>() else {
+            continue;
+        };
+        if size > max_blob_bytes {
+            let oid = fields[0];
+            let path = oid_to_path.get(oid).cloned().unwrap_or_default();
+            let display = if path.is_empty() {
+                oid.to_string()
+            } else {
+                path.clone()
+            };
+            return Ok(Some(reject(
+                "blob_too_large",
+                "max-blob-bytes",
+                format!(
+                    "blob {display} is {size} bytes which exceeds max_blob_bytes={max_blob_bytes}; \
+                     upload large binaries via POST /api/v1/repos/{{owner}}/{{repo}}/artifacts"
+                ),
+                vec![path],
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn scan_diff_stream(
+    params: &QuarantineScanParams<'_>,
+    rules: &[CompiledCustomRule],
+) -> Result<Option<QuarantineFinding>, String> {
+    let root = params.base.is_empty() || params.base == ZERO_OID;
+    let args = if root {
+        vec![
+            "diff-tree".to_string(),
+            "-p".to_string(),
+            "-U0".to_string(),
+            "--no-color".to_string(),
+            "--root".to_string(),
+            params.head.to_string(),
+        ]
+    } else {
+        vec![
+            "diff".to_string(),
+            "-U0".to_string(),
+            "--no-color".to_string(),
+            params.base.to_string(),
+            params.head.to_string(),
+        ]
+    };
+    let mut child = spawn_piped(params.git_dir, params.extra_env, &args)?;
+    let stdout = child.stdout.take().ok_or("git diff stdout unavailable")?;
+    let mut reader = BufReader::new(stdout);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total: u64 = 0;
+    let mut cur_file = String::new();
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("read git diff: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > params.max_scan_bytes {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "scan_budget_exceeded",
+                "max-scan-bytes",
+                format!(
+                    "diff stream exceeded max_scan_bytes={}; \
+                     aborting fail-closed (no silent truncation)",
+                    params.max_scan_bytes
+                ),
+                vec![cur_file],
+            )));
+        }
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            cur_file = rest.trim_end_matches(['\n', '\r']).to_string();
+            continue;
+        }
+        if line.starts_with("+++ ") || !line.starts_with('+') || line.starts_with("+++") {
+            continue;
+        }
+        let added = &line[1..];
+        if !cur_file.is_empty() && path_excluded(&cur_file, params.exclude_globs) {
+            continue;
+        }
+        if let Some(rule_id) = secret_rule_id(added, params.privacy_literals) {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "privacy_violation",
+                rule_id,
+                format!("added content matched secret/privacy rule {rule_id} in {cur_file}"),
+                vec![cur_file],
+            )));
+        }
+        for rule in rules {
+            if rule.matches(added) {
+                kill_wait(child);
+                return Ok(Some(reject(
+                    "custom_rule",
+                    &rule.rule.id,
+                    format!(
+                        "added content matched custom scan rule {} in {cur_file}",
+                        rule.rule.id
+                    ),
+                    vec![cur_file],
+                )));
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| format!("git diff wait: {e}"))?;
+    if !status.success() {
+        return Err("git diff failed while scanning".to_string());
+    }
+    Ok(None)
 }
 
 /// Read a blob at `rev:path` as text.

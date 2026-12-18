@@ -458,6 +458,15 @@ impl ControlPlaneClient for MockCp {
             mode: graft_core::model::RepoModeKind::Primary,
             hide_ref_prefixes: vec!["refs/secret/".into()],
             bundle_uri: String::new(),
+            principal: Some(graft_core::model::Principal {
+                kind: graft_core::model::PrincipalKind::Human,
+                login: "alice".into(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: Some(graft_core::model::Role::Write),
+            }),
+            auth_status: 200,
         })
     }
 

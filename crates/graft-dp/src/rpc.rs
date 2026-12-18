@@ -682,6 +682,7 @@ impl DataPlane {
         service: &str,
         actor: &str,
         view: &str,
+        authorization: &str,
     ) -> Result<AuthorizeGitResponse, RpcError> {
         // With no control plane installed the data plane runs standalone and
         // serves a permissive local view. When a CP is configured, its verdict
@@ -694,16 +695,24 @@ impl DataPlane {
                 mode: graft_core::model::RepoModeKind::Primary,
                 hide_ref_prefixes: Vec::new(),
                 bundle_uri: String::new(),
+                principal: Some(graft_core::model::Principal {
+                    kind: graft_core::model::PrincipalKind::Human,
+                    login: actor.to_string(),
+                    agent_id: String::new(),
+                    machine_id: String::new(),
+                    session_id: String::new(),
+                    role: Some(graft_core::model::Role::Write),
+                }),
+                auth_status: 200,
             });
         }
-        self.authorize_git(owner, repo, service, actor, view)
+        self.authorize_git(owner, repo, service, actor, view, authorization)
     }
 
     fn smart_options(
         &self,
         owner: &str,
         repo: &str,
-        actor: &str,
         all: bool,
         auth: &AuthorizeGitResponse,
     ) -> SmartGitOptions {
@@ -719,8 +728,20 @@ impl DataPlane {
         } else {
             self.default_bundle_uri(owner, repo)
         };
+        // Bind hook identity strictly from the CP-verified principal.
+        let principal = auth
+            .principal
+            .clone()
+            .unwrap_or_else(|| graft_core::model::Principal {
+                kind: graft_core::model::PrincipalKind::Human,
+                login: "anonymous".to_string(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: Some(graft_core::model::Role::Write),
+            });
         let extra_env = self
-            .dphook_env(owner, repo, actor)
+            .dphook_env(owner, repo, &principal)
             .into_iter()
             .filter_map(|kv| {
                 kv.split_once('=')
@@ -737,6 +758,30 @@ impl DataPlane {
         }
     }
 
+    /// Render an auth failure reply from the CP verdict, emitting
+    /// `WWW-Authenticate: Basic` for 401.
+    fn auth_failure_reply(auth: &AuthorizeGitResponse) -> Reply {
+        let status = match auth.auth_status {
+            401 => 401,
+            403 => 403,
+            404 => 404,
+            other if (400..600).contains(&other) => other,
+            _ => 404,
+        };
+        let msg = if auth.reason.is_empty() {
+            "unauthorized".to_string()
+        } else {
+            auth.reason.clone()
+        };
+        let body = serde_json::to_vec(&serde_json::json!({"error": msg}))
+            .unwrap_or_else(|_| b"{\"error\":\"unauthorized\"}".to_vec());
+        let mut headers = vec![h("Content-Type", "application/json")];
+        if status == 401 {
+            headers.push(h("WWW-Authenticate", "Basic realm=\"graft\""));
+        }
+        Reply::buf(status, headers, body)
+    }
+
     fn handle_git_info_refs(&self, req: &HttpRequest, owner: &str, repo: &str, all: bool) -> Reply {
         let service = query_value(&req.raw_query, "service").unwrap_or("");
         if !matches!(
@@ -746,6 +791,7 @@ impl DataPlane {
             return error_reply(400, "unsupported git service");
         }
         let actor = actor_from_request(req);
+        let authorization = req.header("Authorization").unwrap_or("");
         let view = if all
             || query_value(&req.raw_query, "view") == Some("all")
             || req.header("X-Graft-View") == Some("all")
@@ -754,14 +800,14 @@ impl DataPlane {
         } else {
             "default"
         };
-        let auth = match self.git_authorization(owner, repo, service, &actor, view) {
+        let auth = match self.git_authorization(owner, repo, service, &actor, view, authorization) {
             Ok(a) => a,
             Err(e) => return rpc_error_reply(e),
         };
         if !auth.allowed {
-            return error_reply(404, &auth.reason);
+            return Self::auth_failure_reply(&auth);
         }
-        let opts = self.smart_options(owner, repo, &actor, view == "all", &auth);
+        let opts = self.smart_options(owner, repo, view == "all", &auth);
         let git_dir = self.git_dir(owner, repo);
         smart::serve_info_refs(req, &git_dir, &opts)
     }
@@ -775,6 +821,7 @@ impl DataPlane {
         all: bool,
     ) -> Reply {
         let actor = actor_from_request(req);
+        let authorization = req.header("Authorization").unwrap_or("");
         let view = if all
             || query_value(&req.raw_query, "view") == Some("all")
             || req.header("X-Graft-View") == Some("all")
@@ -783,26 +830,34 @@ impl DataPlane {
         } else {
             "default"
         };
-        let auth = match self.git_authorization(owner, repo, service, &actor, view) {
+        let auth = match self.git_authorization(owner, repo, service, &actor, view, authorization) {
             Ok(a) => a,
             Err(e) => return rpc_error_reply(e),
         };
         if !auth.allowed {
-            return error_reply(404, &auth.reason);
+            return Self::auth_failure_reply(&auth);
         }
-        let opts = self.smart_options(owner, repo, &actor, view == "all", &auth);
+        let opts = self.smart_options(owner, repo, view == "all", &auth);
         let git_dir = self.git_dir(owner, repo);
         smart::serve_rpc(req, &git_dir, service, &opts)
     }
 
     fn handle_bundle(&self, req: &HttpRequest, owner: &str, repo: &str, file: &str) -> Reply {
         let actor = actor_from_request(req);
-        let auth = match self.git_authorization(owner, repo, "git-upload-pack", &actor, "default") {
+        let authorization = req.header("Authorization").unwrap_or("");
+        let auth = match self.git_authorization(
+            owner,
+            repo,
+            "git-upload-pack",
+            &actor,
+            "default",
+            authorization,
+        ) {
             Ok(a) => a,
             Err(e) => return rpc_error_reply(e),
         };
         if !auth.allowed {
-            return error_reply(404, "not found");
+            return Self::auth_failure_reply(&auth);
         }
         let Some(path) = self.static_bundle_path(owner, repo, file) else {
             return error_reply(404, "bundle not found");
@@ -816,21 +871,25 @@ impl DataPlane {
         } else {
             "application/x-git-bundle"
         };
-        let _ = actor;
         Reply::buf(200, vec![h("Content-Type", ct)], data)
     }
 }
 
+/// Extract a non-authoritative actor label.
+///
+/// The `X-Graft-Actor` header is deliberately **not** trusted (anti-spoof
+/// #16); only the Basic-auth username is used as a fallback label. The
+/// authoritative identity always comes from the CP-verified principal.
 fn actor_from_request(req: &HttpRequest) -> String {
-    if let Some(a) = req.header("X-Graft-Actor")
-        && !a.is_empty()
-    {
-        return a.to_string();
-    }
-    if let Some((u, _)) = req.basic_auth()
+    if let Some((u, p)) = req.basic_auth()
         && !u.is_empty()
     {
-        return u;
+        // When password is empty, git clients often put the raw token in the
+        // username slot; never echo a potential secret as an actor label.
+        if !p.is_empty() {
+            return u;
+        }
+        return "token-auth".to_string();
     }
     "anonymous".to_string()
 }

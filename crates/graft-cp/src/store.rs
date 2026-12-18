@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 
 use graft_core::model::{
     ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
-    LeaseScopeKind, Principal, RepoConfig, ShadowReport, ShadowSnapshot, ShadowStatus,
+    LeaseScopeKind, Principal, ProtectedApproval, RepoConfig, ShadowReport, ShadowSnapshot,
+    ShadowStatus,
 };
 
 use crate::compat::normalize_go_json;
@@ -49,6 +50,9 @@ pub struct RepoState {
     pub drift_ledger: Vec<DriftHitRecord>,
     #[serde(default)]
     pub alerted_pr_notes: std::collections::BTreeMap<i64, Vec<String>>,
+    /// One-time exact-head protected-path approvals (only token digests).
+    #[serde(default)]
+    pub approvals: Vec<ProtectedApproval>,
 }
 
 /// In-memory subscription map for one repository.
@@ -157,6 +161,7 @@ impl Store {
             shadow_history: Vec::new(),
             drift_ledger: Vec::new(),
             alerted_pr_notes: std::collections::BTreeMap::new(),
+            approvals: Vec::new(),
         };
         self.persist(&st)?;
         inner.repos.insert(key.clone(), st);
@@ -187,6 +192,94 @@ impl Store {
         let mut out: Vec<RepoConfig> = inner.repos.values().map(|st| st.config.clone()).collect();
         out.sort_by_key(|a| a.full_name());
         out
+    }
+
+    // -- protected-path approvals (#29) ------------------------------------
+
+    /// Persist a newly issued one-time approval.
+    pub fn add_approval(&self, approval: ProtectedApproval) -> CpResult<()> {
+        let key = repo_key(&approval.owner, &approval.name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        st.approvals.push(approval);
+        self.persist(st)
+    }
+
+    /// Find a matching unconsumed, unexpired approval without consuming it.
+    #[must_use]
+    pub fn find_approval(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+        head_oid: &str,
+        token_sha256: &str,
+        now_unix: i64,
+    ) -> Option<ProtectedApproval> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner.repos.get(&key)?;
+        st.approvals
+            .iter()
+            .find(|a| {
+                !a.consumed
+                    && a.token_sha256 == token_sha256
+                    && a.ref_name == ref_name
+                    && a.head_oid == head_oid
+                    && !a.expires_at.is_expired_at(now_unix)
+            })
+            .cloned()
+    }
+
+    /// Atomically consume the matching approval so it can never be replayed.
+    /// Returns true exactly when a matching live approval was consumed.
+    pub fn consume_approval(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+        head_oid: &str,
+        token_sha256: &str,
+        now_unix: i64,
+    ) -> CpResult<bool> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let mut consumed = false;
+        for a in &mut st.approvals {
+            if !a.consumed
+                && a.token_sha256 == token_sha256
+                && a.ref_name == ref_name
+                && a.head_oid == head_oid
+                && !a.expires_at.is_expired_at(now_unix)
+            {
+                a.consumed = true;
+                consumed = true;
+                break;
+            }
+        }
+        if consumed {
+            self.persist(st)?;
+        }
+        Ok(consumed)
+    }
+
+    /// List approvals for a repo (metadata only; digests are not secrets).
+    #[must_use]
+    pub fn list_approvals(&self, owner: &str, name: &str) -> Vec<ProtectedApproval> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        inner
+            .repos
+            .get(&key)
+            .map(|st| st.approvals.clone())
+            .unwrap_or_default()
     }
 
     // -- ref epochs --------------------------------------------------------
@@ -1059,6 +1152,7 @@ mod tests {
                 agent_id: String::new(),
                 machine_id: String::new(),
                 session_id: String::new(),
+                role: None,
             },
             claim_issue: String::new(),
             touched_paths: vec![],

@@ -14,6 +14,7 @@
 
 pub mod federation;
 pub mod model;
+pub mod pattern;
 pub mod policy;
 pub mod traits;
 pub mod wire;
