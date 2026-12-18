@@ -11,8 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use graft_core::DataPlaneClient;
-use graft_core::model::NodeRole;
+use graft_core::model::{AuthMode, NodeRole};
 use graft_core::wire::EnsureRepoRequest;
+use graft_cp::auth::TokenRegistry;
 use graft_cp::controlplane::{
     ControlPlane, ShadowSyncOptions, start_maintenance_loop, start_shadow_loop,
 };
@@ -35,6 +36,9 @@ struct DaemonConfig {
     dp_url: String,
     cp_url: String,
     internal_token: String,
+    auth_mode: AuthMode,
+    tokens_file: Option<String>,
+    admin_token: Option<String>,
     shadow_interval: Duration,
     shadow_start: ShadowStartPolicy,
     shadow_depth: i64,
@@ -81,6 +85,9 @@ fn print_usage() {
          \x20 --dp-url <url>                   remote Data Plane URL (--role control-plane)\n\
          \x20 --cp-url <url>                   remote Control Plane URL (--role data-plane)\n\
          \x20 --internal-token <tok>           shared CP <-> DP secret (env: GRAFT_INTERNAL_TOKEN)\n\
+         \x20 --auth-mode <strict|dev-open>    AuthN/AuthZ mode (default: strict; env: GRAFT_AUTH_MODE)\n\
+         \x20 --tokens-file <path>             JSON token records (env: GRAFT_TOKENS_FILE)\n\
+         \x20                                  admin bootstrap via env GRAFT_ADMIN_TOKEN (hashed at once)\n\
          \x20 --shadow-interval <dur>          background shadow sync interval (e.g. 2m; 0 disables)\n\
          \x20 --shadow-sync-on-start=<bool>    sync immediately on start (default: true)\n\
          \x20 --shadow-depth <N>               shallow fetch depth (default: 300)\n\
@@ -97,6 +104,13 @@ fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
     let mut dp_url = String::new();
     let mut cp_url = String::new();
     let mut internal_token = env::var("GRAFT_INTERNAL_TOKEN").unwrap_or_default();
+    // Production CLI defaults to strict auth (#16); tests/developers opt into
+    // dev-open explicitly via --auth-mode or GRAFT_AUTH_MODE.
+    let mut auth_mode =
+        AuthMode::parse(&env::var("GRAFT_AUTH_MODE").unwrap_or_else(|_| "strict".to_string()))
+            .unwrap_or(AuthMode::Strict {});
+    let mut tokens_file = env::var("GRAFT_TOKENS_FILE").ok().filter(|s| !s.is_empty());
+    let admin_token = env::var("GRAFT_ADMIN_TOKEN").ok().filter(|s| !s.is_empty());
     let mut shadow_interval = Duration::ZERO;
     let mut shadow_start = ShadowStartPolicy::OnStart {};
     let mut shadow_depth: i64 = 300;
@@ -131,6 +145,12 @@ fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
             "dp-url" => dp_url = next_val(&mut i)?,
             "cp-url" => cp_url = next_val(&mut i)?,
             "internal-token" => internal_token = next_val(&mut i)?,
+            "auth-mode" => {
+                let raw = next_val(&mut i)?;
+                auth_mode = AuthMode::parse(&raw)
+                    .ok_or_else(|| format!("invalid --auth-mode {raw:?} (want strict|dev-open)"))?;
+            }
+            "tokens-file" => tokens_file = Some(next_val(&mut i)?),
             "shadow-interval" => shadow_interval = parse_go_duration(&next_val(&mut i)?)?,
             "shadow-sync-on-start" => {
                 let b = match inline_val {
@@ -195,6 +215,9 @@ fn parse_args(args: &[String]) -> Result<DaemonConfig, String> {
         dp_url,
         cp_url,
         internal_token,
+        auth_mode,
+        tokens_file,
+        admin_token,
         shadow_interval,
         shadow_start,
         shadow_depth,
@@ -250,10 +273,14 @@ fn parse_go_duration(raw: &str) -> Result<Duration, String> {
         if val < 0.0 {
             return Err(format!("negative duration not allowed: {raw:?}"));
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            total_ns = total_ns.saturating_add((val * mult_ns) as u128);
-        }
+        let scaled = (val * mult_ns).max(0.0);
+        // Saturate at u128::MAX; duration inputs are tiny in practice.
+        let whole = if scaled >= u128::MAX as f64 {
+            u128::MAX
+        } else {
+            scaled as u128
+        };
+        total_ns = total_ns.saturating_add(whole);
     }
     let secs = u64::try_from(total_ns / 1_000_000_000).unwrap_or(u64::MAX);
     let sub_ns = u32::try_from(total_ns % 1_000_000_000).unwrap_or(0);
@@ -283,6 +310,27 @@ fn dp_fallback_handler(dp: Arc<DataPlane>) -> FallbackHandler {
     })
 }
 
+fn build_token_registry(cfg: &DaemonConfig) -> Result<Arc<TokenRegistry>, String> {
+    let registry = Arc::new(TokenRegistry::new());
+    if let Some(path) = &cfg.tokens_file {
+        let records =
+            TokenRegistry::load_tokens_file(path).map_err(|e| format!("load tokens file: {e}"))?;
+        for rec in records {
+            registry.add(rec);
+        }
+        eprintln!(
+            "graftd: loaded {} token record(s) from {path}",
+            registry.list().len()
+        );
+    }
+    if let Some(raw) = &cfg.admin_token {
+        // Hashed immediately; the plaintext is never stored or logged.
+        registry.add(TokenRegistry::bootstrap_admin(raw));
+        eprintln!("graftd: GRAFT_ADMIN_TOKEN bootstrapped as admin (digest only)");
+    }
+    Ok(registry)
+}
+
 fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let self_bin = env::current_exe().ok();
     match cfg.role {
@@ -296,12 +344,17 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 None,
                 self_bin,
             )?);
-            let cp = Arc::new(ControlPlane::new(
-                Arc::clone(&store),
-                dp.clone(),
-                cfg.internal_token.clone(),
-                "all-in-one",
-            ));
+            let tokens = build_token_registry(&cfg)?;
+            let cp = Arc::new(
+                ControlPlane::new(
+                    Arc::clone(&store),
+                    dp.clone(),
+                    cfg.internal_token.clone(),
+                    "all-in-one",
+                )
+                .with_auth_mode(cfg.auth_mode)
+                .with_tokens(tokens),
+            );
             dp.set_cp(cp.clone());
             let srv = serve(
                 Arc::clone(&cp),
@@ -333,12 +386,17 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 cfg.dp_url.clone(),
                 cfg.internal_token.clone(),
             ));
-            let cp = Arc::new(ControlPlane::new(
-                store,
-                dp_client,
-                cfg.internal_token.clone(),
-                "control-plane",
-            ));
+            let tokens = build_token_registry(&cfg)?;
+            let cp = Arc::new(
+                ControlPlane::new(
+                    store,
+                    dp_client,
+                    cfg.internal_token.clone(),
+                    "control-plane",
+                )
+                .with_auth_mode(cfg.auth_mode)
+                .with_tokens(tokens),
+            );
             let srv = serve(Arc::clone(&cp), &cfg.listen, None)?;
             let _shadow = start_loops_if_enabled(&cfg, &cp);
             eprintln!(

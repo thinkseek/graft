@@ -15,8 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use graft_core::federation::verify_cob;
-use graft_core::model::{ArtifactMeta, Timestamp, valid_segment};
-use graft_core::policy::scan_content;
+use graft_core::model::{ArtifactMeta, Principal, Role, Timestamp, valid_segment};
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
@@ -180,15 +179,24 @@ impl DataPlane {
     }
 
     /// Environment assignments injected into spawned `git` Smart HTTP calls so
-    /// their hooks call back into this Data Plane.
+    /// their hooks call back into this Data Plane. Identity fields are bound
+    /// strictly from the Control Plane's authenticated principal — never from
+    /// client-supplied headers.
     #[must_use]
-    pub fn dphook_env(&self, owner: &str, name: &str, actor: &str) -> Vec<String> {
+    pub fn dphook_env(&self, owner: &str, name: &str, principal: &Principal) -> Vec<String> {
+        let role = principal
+            .role
+            .map(Role::as_str)
+            .unwrap_or_else(|| Role::Write.as_str());
         vec![
             format!("GRAFT_HOOK_URL={}", self.hook_bridge_url()),
             format!("GRAFT_HOOK_TOKEN={}", self.hook_token),
             format!("GRAFT_REPO={owner}/{name}"),
             format!("GRAFT_OWNER={owner}"),
-            format!("GRAFT_ACTOR={actor}"),
+            format!("GRAFT_ACTOR={}", principal.login),
+            format!("GRAFT_ACTOR_KIND={}", principal.kind.as_str()),
+            format!("GRAFT_ACTOR_ROLE={role}"),
+            format!("GRAFT_ACTOR_AGENT_ID={}", principal.agent_id),
             "GRAFT_HOOK_DISPATCH=1".to_string(),
         ]
     }
@@ -204,6 +212,10 @@ impl DataPlane {
     }
 
     /// Authorize a Git request through the configured control plane.
+    ///
+    /// `authorization` is the raw client `Authorization` header, forwarded
+    /// verbatim so the CP can verify the token. The `actor` label is only a
+    /// fallback and is never authoritative.
     pub fn authorize_git(
         &self,
         owner: &str,
@@ -211,6 +223,7 @@ impl DataPlane {
         service: &str,
         actor: &str,
         view: &str,
+        authorization: &str,
     ) -> Result<AuthorizeGitResponse, RpcError> {
         let cp = self
             .inner
@@ -227,6 +240,7 @@ impl DataPlane {
             service: service.to_string(),
             actor: actor.to_string(),
             view: view.to_string(),
+            authorization: authorization.to_string(),
         })
     }
 
@@ -548,12 +562,19 @@ impl DataPlaneClient for DataPlane {
 
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
-        let msgs =
-            gitexec::commit_messages_in_range(&git_dir, &req.git_env, &req.base_oid, &req.head_oid)
-                .unwrap_or_default();
-        let diff = gitexec::added_lines(&git_dir, &req.git_env, &req.base_oid, &req.head_oid)
-            .unwrap_or_default();
-        let finding = scan_content(&msgs, &diff, &req.privacy_literals, req.reject_ai_trailer);
+        let params = gitexec::QuarantineScanParams {
+            git_dir: &git_dir,
+            extra_env: &req.git_env,
+            base: &req.base_oid,
+            head: &req.head_oid,
+            privacy_literals: &req.privacy_literals,
+            reject_ai_trailer: req.reject_ai_trailer,
+            max_blob_bytes: req.max_blob_bytes,
+            max_scan_bytes: req.max_scan_bytes,
+            custom_rules: &req.custom_rules,
+            exclude_globs: &req.scan_exclude_globs,
+        };
+        let finding = gitexec::streaming_quarantine_scan(&params).map_err(internal_err)?;
         Ok(ScanResponse {
             allowed: finding.allowed,
             code: finding.code,

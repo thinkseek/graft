@@ -508,6 +508,7 @@ mod tests {
         GlobalOpts {
             server: "http://127.0.0.1:8420".to_owned(),
             actor: String::new(),
+            token: String::new(),
             json,
         }
     }

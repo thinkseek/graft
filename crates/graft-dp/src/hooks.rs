@@ -7,6 +7,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
+use graft_core::model::{Principal, PrincipalKind, Role};
 use graft_core::wire::{HookRefUpdate, HookRequest, HookResponse};
 
 use crate::httpc;
@@ -150,6 +151,25 @@ pub fn run_hook(args: &[String]) -> i32 {
     }
 }
 
+/// Build the server-bound [`Principal`] from the environment injected by the
+/// Data Plane (`GRAFT_ACTOR*`). These values originate from the CP-verified
+/// `AuthorizeGitResponse.principal`, never from the Git client.
+fn principal_from_env(actor: &str) -> Principal {
+    let kind = match env_or("GRAFT_ACTOR_KIND", "human").as_str() {
+        "agent" => PrincipalKind::Agent,
+        _ => PrincipalKind::Human,
+    };
+    let role = Role::parse(&env_or("GRAFT_ACTOR_ROLE", "write"));
+    Principal {
+        kind,
+        login: actor.to_string(),
+        agent_id: env_or("GRAFT_ACTOR_AGENT_ID", ""),
+        machine_id: env_or("GRAFT_ACTOR_MACHINE_ID", ""),
+        session_id: env_or("GRAFT_ACTOR_SESSION_ID", ""),
+        role,
+    }
+}
+
 fn read_env_push_options() -> Vec<String> {
     let n: i32 = std::env::var("GIT_PUSH_OPTION_COUNT")
         .ok()
@@ -207,6 +227,7 @@ fn run_line_hook(kind: &str, bridge_url: &str, token: &str, repo: &str, actor: &
             });
         }
     }
+    let principal = principal_from_env(actor);
     let req = HookRequest {
         kind: kind.to_string(),
         repo: repo.to_string(),
@@ -214,6 +235,7 @@ fn run_line_hook(kind: &str, bridge_url: &str, token: &str, repo: &str, actor: &
         updates,
         push_options: read_env_push_options(),
         git_env: collect_git_quarantine_env(),
+        principal: Some(principal),
     };
     match post_hook(bridge_url, token, &req) {
         Ok(resp) => {
@@ -311,6 +333,7 @@ fn run_proc_receive_hook(bridge_url: &str, token: &str, repo: &str, actor: &str)
         }
     }
 
+    let principal = principal_from_env(actor);
     let req = HookRequest {
         kind: "proc-receive".to_string(),
         repo: repo.to_string(),
@@ -318,6 +341,7 @@ fn run_proc_receive_hook(bridge_url: &str, token: &str, repo: &str, actor: &str)
         updates,
         push_options: push_opts,
         git_env: collect_git_quarantine_env(),
+        principal: Some(principal),
     };
     match post_hook(bridge_url, token, &req) {
         Ok(resp) => {

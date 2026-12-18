@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod compat;
 pub mod controlplane;
 pub mod error;
@@ -17,6 +18,10 @@ pub mod http;
 pub mod store;
 pub mod timex;
 
+pub use auth::{
+    DEV_OPEN_ROLE, HttpAuth, TokenRegistry, constant_time_eq_digest, generate_raw_token,
+    hash_token, parse_authorization, repo_scope_allows,
+};
 pub use controlplane::{
     ControlPlane, FetchAllKept, GitHubApiMode, LoopHandle, ShadowSyncOptions,
     start_maintenance_loop, start_shadow_loop,

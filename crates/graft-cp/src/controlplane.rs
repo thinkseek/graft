@@ -12,12 +12,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use graft_core::model::{
-    Change, ChangeStateKind, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict,
-    OverlapPair, Principal, PrincipalKind, RadarReport, RepoConfig, ShadowSnapshot, ShadowStatus,
-    TrainEntry, TrainEntryStatus, TrainReport,
+    AuthMode, Change, ChangeStateKind, HotspotContention, Mergeability, MergeabilityKind,
+    OverlapConflict, OverlapPair, Principal, PrincipalKind, ProtectedApproval, RadarReport,
+    RepoConfig, Role, ShadowSnapshot, ShadowStatus, Timestamp, TokenRecord, TrainEntry,
+    TrainEntryStatus, TrainReport,
 };
 use graft_core::policy::{
-    TrustedPolicy, analyze_blast, build_trusted_policy, evaluate_path_policy, is_mechanical_only,
+    TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
+    is_mechanical_only,
 };
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
@@ -27,6 +29,9 @@ use graft_core::wire::{
     ScanRequest, ShadowFetchRequest, UpdateRefRequest,
 };
 
+use crate::auth::{
+    DEV_OPEN_ROLE, HttpAuth, TokenRegistry, generate_raw_token, hash_token, repo_scope_allows,
+};
 use crate::error::{CpError, CpResult};
 use crate::github::{self, GithubPR, RawHttpResponse};
 use crate::store::Store;
@@ -83,6 +88,15 @@ struct Candidate {
     pair: OverlapPair,
 }
 
+/// Fields binding a one-time protected-path approval to one exact push update.
+#[derive(Debug, Clone)]
+pub struct ApprovalSpec<'a> {
+    pub ref_name: &'a str,
+    pub head_oid: &'a str,
+    pub ttl_secs: i64,
+    pub reason: &'a str,
+}
+
 /// The Control Plane. Coordination truth lives in [`Store`]; all Git work is
 /// delegated to the injected [`DataPlaneClient`].
 pub struct ControlPlane {
@@ -93,6 +107,12 @@ pub struct ControlPlane {
     /// Optional override for the GitHub API base (local fake servers). Empty
     /// means `gh api` when available, else `https://api.github.com`.
     pub github_api_base: String,
+    /// AuthN/AuthZ mode. The CLI defaults to [`AuthMode::Strict`]; the
+    /// library constructor defaults to [`AuthMode::DevOpen`] for embedded
+    /// backward compatibility.
+    pub auth_mode: AuthMode,
+    /// Token registry (records hold only SHA-256 digests).
+    pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
     shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -112,9 +132,71 @@ impl ControlPlane {
             internal_token: internal_token.into(),
             role: role.into(),
             github_api_base: String::new(),
+            auth_mode: AuthMode::DevOpen {},
+            tokens: Arc::new(TokenRegistry::new()),
             pr_cache: Mutex::new(HashMap::new()),
             shadow_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Override the auth mode (builder style).
+    #[must_use]
+    pub fn with_auth_mode(mut self, mode: AuthMode) -> Self {
+        self.auth_mode = mode;
+        self
+    }
+
+    /// Attach a shared token registry (builder style).
+    #[must_use]
+    pub fn with_tokens(mut self, tokens: Arc<TokenRegistry>) -> Self {
+        self.tokens = tokens;
+        self
+    }
+
+    /// Add a prebuilt token record (hashed) to the registry.
+    pub fn add_token(&self, record: TokenRecord) {
+        self.tokens.add(record);
+    }
+
+    /// Register a raw token, hashing it immediately.
+    pub fn register_token(
+        &self,
+        id: impl Into<String>,
+        raw_token: &str,
+        login: impl Into<String>,
+        principal_kind: PrincipalKind,
+        role: Role,
+        repos: Vec<String>,
+    ) -> TokenRecord {
+        self.tokens
+            .register_raw(id, raw_token, login, principal_kind, role, repos)
+    }
+
+    /// Authenticate an HTTP `Authorization` header according to the current
+    /// mode. In dev-open without credentials the caller receives an
+    /// anonymous developer identity.
+    #[must_use]
+    pub fn authenticate_http(&self, authorization: Option<&str>) -> HttpAuth {
+        if let Some(rec) = self.tokens.authenticate_header(authorization) {
+            return HttpAuth::Token(Box::new(rec));
+        }
+        if authorization.is_some() {
+            // A credential was presented but did not verify.
+            return HttpAuth::Invalid;
+        }
+        match self.auth_mode {
+            AuthMode::Strict {} => HttpAuth::Invalid,
+            AuthMode::DevOpen {} => HttpAuth::Anonymous {
+                dev_role: DEV_OPEN_ROLE,
+            },
+        }
+    }
+
+    /// True when the registry has at least one active token (used by the
+    /// dev-open approval bootstrap rule).
+    #[must_use]
+    pub fn has_any_token(&self) -> bool {
+        !self.tokens.list().is_empty()
     }
 
     /// Override the GitHub API base URL (builder style).
@@ -191,6 +273,11 @@ impl ControlPlane {
     }
 
     /// Authorize a Data Plane Git operation and build the virtual-ref view.
+    ///
+    /// The raw `Authorization` header in `req.authorization` is verified
+    /// against the token registry; the client-supplied `actor` string is never
+    /// trusted for identity. Returns `auth_status` 200/401/403/404 and the
+    /// server-bound [`Principal`] on success.
     pub fn authorize_git(&self, req: AuthorizeGitRequest) -> CpResult<AuthorizeGitResponse> {
         let cfg = match self.store.get_repo(&req.owner, &req.name) {
             Ok(cfg) => cfg,
@@ -202,18 +289,144 @@ impl ControlPlane {
                     mode: graft_core::model::RepoModeKind::Primary,
                     hide_ref_prefixes: Vec::new(),
                     bundle_uri: String::new(),
+                    principal: None,
+                    auth_status: 404,
                 });
             }
             Err(e) => return Err(e),
         };
-        Ok(AuthorizeGitResponse {
+
+        let required_role = match req.service.as_str() {
+            "git-receive-pack" => Role::Write,
+            // upload-pack / upload-archive and unknown read services need Read.
+            _ => Role::Read,
+        };
+
+        // Verify the presented credential (if any).
+        let presented = self
+            .tokens
+            .authenticate_header(Some(req.authorization.as_str()));
+        let base = AuthorizeGitResponse {
             allowed: true,
             reason: String::new(),
-            default_branch: cfg.default_branch,
+            default_branch: cfg.default_branch.clone(),
             mode: cfg.mode,
-            hide_ref_prefixes: cfg.hide_ref_prefixes,
-            bundle_uri: cfg.bundle_uri,
-        })
+            hide_ref_prefixes: cfg.hide_ref_prefixes.clone(),
+            bundle_uri: cfg.bundle_uri.clone(),
+            principal: None,
+            auth_status: 200,
+        };
+
+        match self.auth_mode {
+            AuthMode::Strict {} => {
+                let Some(rec) = presented else {
+                    return Ok(AuthorizeGitResponse {
+                        allowed: false,
+                        reason: "authentication required".to_string(),
+                        auth_status: 401,
+                        ..base
+                    });
+                };
+                if !repo_scope_allows(&rec.repos, &req.owner, &req.name) {
+                    return Ok(AuthorizeGitResponse {
+                        allowed: false,
+                        reason: format!(
+                            "token {} has no scope for {}/{}",
+                            rec.id, req.owner, req.name
+                        ),
+                        auth_status: 403,
+                        principal: Some(rec.principal.clone()),
+                        ..base
+                    });
+                }
+                if rec.role < required_role {
+                    return Ok(AuthorizeGitResponse {
+                        allowed: false,
+                        reason: format!(
+                            "role {:?} insufficient for {} (needs {:?})",
+                            rec.role, req.service, required_role
+                        ),
+                        auth_status: 403,
+                        principal: Some(rec.principal.clone()),
+                        ..base
+                    });
+                }
+                Ok(AuthorizeGitResponse {
+                    principal: Some(rec.principal),
+                    ..base
+                })
+            }
+            AuthMode::DevOpen {} => {
+                // A valid token always binds its real principal/role. With no
+                // (or an invalid-but-optional) credential, fall back to the
+                // bounded developer principal (Write, never Admin).
+                let principal = match presented {
+                    Some(rec) => rec.principal,
+                    None => Principal {
+                        kind: PrincipalKind::Human,
+                        login: "dev".to_string(),
+                        agent_id: String::new(),
+                        machine_id: String::new(),
+                        session_id: String::new(),
+                        role: Some(DEV_OPEN_ROLE),
+                    },
+                };
+                Ok(AuthorizeGitResponse {
+                    principal: Some(principal),
+                    ..base
+                })
+            }
+        }
+    }
+
+    // -- protected-path approvals (#29) -----------------------------------
+
+    /// Issue a one-time approval bound to `(owner, name, spec.ref, spec.head)`.
+    ///
+    /// Returns the raw token exactly once; only its SHA-256 digest is stored.
+    pub fn issue_approval(
+        &self,
+        owner: &str,
+        name: &str,
+        spec: ApprovalSpec<'_>,
+        issued_by: Principal,
+    ) -> CpResult<(String, ProtectedApproval)> {
+        if self.store.get_repo(owner, name).is_err() {
+            return Err(CpError::NotFound(format!("{owner}/{name}")));
+        }
+        let raw = generate_raw_token();
+        let now = Timestamp::now_utc();
+        let expires = timestamp_from_unix(now.unix_seconds() + spec.ttl_secs.max(1));
+        let id = format!("appr-{}-{}", std::process::id(), timex::unix_nanos());
+        let approval = ProtectedApproval {
+            id,
+            owner: owner.to_string(),
+            name: name.to_string(),
+            ref_name: spec.ref_name.to_string(),
+            head_oid: spec.head_oid.to_string(),
+            token_sha256: hash_token(&raw),
+            issued_by,
+            created_at: now,
+            expires_at: expires,
+            reason: spec.reason.to_string(),
+            consumed: false,
+        };
+        self.store.add_approval(approval.clone())?;
+        Ok((raw, approval))
+    }
+
+    /// Create a new token and return the raw secret exactly once.
+    pub fn create_token(
+        &self,
+        login: &str,
+        role: Role,
+        repos: Vec<String>,
+        kind: PrincipalKind,
+    ) -> (String, TokenRecord) {
+        let raw = generate_raw_token();
+        let id = format!("tok-{}", timex::unix_nanos());
+        let record = self.register_token(&id, &raw, login, kind, role, repos);
+        (raw, record)
     }
 
     // -- evaluation --------------------------------------------------------
@@ -805,8 +1018,14 @@ impl ControlPlane {
             }
         };
         let opts = parse_push_options(&req.push_options);
-        let principal = principal_from_hook(&req.actor, &opts);
-        let allow_protected = opts.get("allow-protected").map(String::as_str) == Some("true");
+        // Identity is server-bound: prefer the DP-forwarded verified
+        // principal; never trust the client `actor`/push-option identity.
+        let principal = principal_for_hook(req, &opts);
+        let principal_role = principal.role.unwrap_or(Role::Write);
+        // `-o allow-protected=true` is deliberately ignored (#29). Protected
+        // paths require a Maintainer+ principal or a one-time exact-head
+        // approval token consumed below.
+        let approval_token = opts.get("approval").cloned().unwrap_or_default();
         let base_oid = self
             .dp
             .resolve_ref(ResolveRefRequest {
@@ -818,6 +1037,14 @@ impl ControlPlane {
             .map(|r| r.oid)
             .unwrap_or_default();
         let tp = self.load_trusted_policy(&cfg, &base_oid, &req.git_env);
+        // Fail closed on an invalid custom rule rather than silently skipping.
+        if compile_custom_rules(&tp.custom_rules).is_err() {
+            return HookResponse {
+                allowed: false,
+                messages: vec!["[graft] REJECT: invalid custom scan rule in policy".to_string()],
+                results: Vec::new(),
+            };
+        }
 
         let mut msgs: Vec<String> = Vec::new();
         for u in &req.updates {
@@ -859,7 +1086,39 @@ impl ControlPlane {
                     git_env: req.git_env.clone(),
                 })
                 .unwrap_or_else(|_| empty_diff());
-            let path_verdict = evaluate_path_policy(&tp, &diff.all, allow_protected);
+            let touches_protected = !analyze_blast(&tp, &diff.all).protected_paths.is_empty();
+            let mut protected_authorized = principal_role.at_least(Role::Maintainer);
+            if touches_protected && !protected_authorized && !approval_token.is_empty() {
+                // Verify + atomically consume the one-time approval bound to
+                // this exact (repo, ref, head_oid).
+                let tok_hash = hash_token(&approval_token);
+                let now_unix = Timestamp::now_utc().unix_seconds();
+                match self.store.consume_approval(
+                    owner,
+                    name,
+                    &u.ref_name,
+                    &u.new_oid,
+                    &tok_hash,
+                    now_unix,
+                ) {
+                    Ok(true) => protected_authorized = true,
+                    Ok(false) => {
+                        msgs.push(
+                            "[graft] approval push-option did not match a live, unconsumed, \
+                             unexpired approval for this exact ref/head"
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => {
+                        return HookResponse {
+                            allowed: false,
+                            messages: vec![format!("[graft] approval store error: {e}")],
+                            results: Vec::new(),
+                        };
+                    }
+                }
+            }
+            let path_verdict = evaluate_path_policy(&tp, &diff.all, protected_authorized);
             if path_verdict.kind == graft_core::model::PolicyVerdictKind::Reject {
                 return HookResponse {
                     allowed: false,
@@ -883,6 +1142,10 @@ impl ControlPlane {
                 privacy_literals: tp.privacy_literals.clone(),
                 reject_ai_trailer: tp.reject_ai_trailer,
                 git_env: req.git_env.clone(),
+                max_blob_bytes: tp.max_blob_bytes,
+                max_scan_bytes: tp.max_scan_bytes,
+                custom_rules: tp.custom_rules.clone(),
+                scan_exclude_globs: tp.scan_exclude_globs.clone(),
             });
             match scan {
                 Ok(s) if !s.allowed => {
@@ -971,7 +1234,7 @@ impl ControlPlane {
 
     fn eval_proc_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
         let opts = parse_push_options(&req.push_options);
-        let principal = principal_from_hook(&req.actor, &opts);
+        let principal = principal_for_hook(req, &opts);
         let mut msgs: Vec<String> = Vec::new();
         let mut results: Vec<HookRefResult> = Vec::new();
 
@@ -1131,7 +1394,7 @@ impl ControlPlane {
             }
         };
         let opts = parse_push_options(&req.push_options);
-        let principal = principal_from_hook(&req.actor, &opts);
+        let principal = principal_for_hook(req, &opts);
         let mut msgs: Vec<String> = Vec::new();
         for u in &req.updates {
             if u.new_oid == ZERO_OID
@@ -1845,6 +2108,12 @@ pub fn start_maintenance_loop(
 // -- pure helpers ----------------------------------------------------------
 
 /// Parse a Go-style comma/space? push option list (`k=v` or bare flag).
+/// Build a UTC [`Timestamp`] from Unix seconds (approval expiry helper).
+#[must_use]
+pub fn timestamp_from_unix(secs: i64) -> graft_core::model::Timestamp {
+    graft_core::model::Timestamp::from_unix_seconds(secs)
+}
+
 #[must_use]
 pub fn parse_push_options(raw: &[String]) -> HashMap<String, String> {
     let mut m = HashMap::new();
@@ -1873,6 +2142,7 @@ pub fn principal_from_hook(actor: &str, opts: &HashMap<String, String>) -> Princ
             agent_id: agent.clone(),
             machine_id: opts.get("machine").cloned().unwrap_or_default(),
             session_id: opts.get("session").cloned().unwrap_or_default(),
+            role: None,
         };
     }
     Principal {
@@ -1880,6 +2150,17 @@ pub fn principal_from_hook(actor: &str, opts: &HashMap<String, String>) -> Princ
         login: actor.to_string(),
         ..zero_principal()
     }
+}
+
+/// Resolve the authoritative principal for a hook request: the data-plane
+/// forwarded server-authenticated [`Principal`] wins; otherwise fall back to the
+/// legacy actor/push-option derivation for direct in-process callers.
+#[must_use]
+pub fn principal_for_hook(req: &HookRequest, opts: &HashMap<String, String>) -> Principal {
+    if let Some(p) = &req.principal {
+        return p.clone();
+    }
+    principal_from_hook(&req.actor, opts)
 }
 
 #[must_use]
@@ -1964,6 +2245,7 @@ pub fn zero_principal() -> Principal {
         agent_id: String::new(),
         machine_id: String::new(),
         session_id: String::new(),
+        role: None,
     }
 }
 

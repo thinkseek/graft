@@ -64,6 +64,7 @@ struct Origin {
 pub struct HttpClient {
     origin: Origin,
     actor: String,
+    token: String,
 }
 
 impl HttpClient {
@@ -79,7 +80,15 @@ impl HttpClient {
         Ok(Self {
             origin,
             actor: actor.to_owned(),
+            token: String::new(),
         })
+    }
+
+    /// Attach a Bearer token (`Authorization: Bearer <token>`).
+    #[must_use]
+    pub fn with_token(mut self, token: &str) -> Self {
+        self.token = token.to_owned();
+        self
     }
 
     /// The configured base URL as supplied by the caller.
@@ -130,6 +139,9 @@ impl HttpClient {
         }
         if !self.actor.is_empty() {
             write!(request, "X-Graft-Actor: {}\r\n", self.actor).map_err(io_err)?;
+        }
+        if !self.token.is_empty() {
+            write!(request, "Authorization: Bearer {}\r\n", self.token).map_err(io_err)?;
         }
         request.extend_from_slice(b"\r\n");
         if let Some(payload) = body {

@@ -25,14 +25,17 @@ pub struct Env {
     pub server: Option<String>,
     /// `GRAFT_ACTOR`: principal forwarded as `X-Graft-Actor`.
     pub actor: Option<String>,
+    /// `GRAFT_TOKEN`: bearer token sent as `Authorization: Bearer …`.
+    pub token: Option<String>,
 }
 
 impl Env {
-    /// Read `GRAFT_SERVER` / `GRAFT_ACTOR` from the process environment.
+    /// Read `GRAFT_SERVER` / `GRAFT_ACTOR` / `GRAFT_TOKEN` from the process env.
     pub fn from_process() -> Self {
         Self {
             server: std::env::var("GRAFT_SERVER").ok().filter(|v| !v.is_empty()),
             actor: std::env::var("GRAFT_ACTOR").ok().filter(|v| !v.is_empty()),
+            token: std::env::var("GRAFT_TOKEN").ok().filter(|v| !v.is_empty()),
         }
     }
 
@@ -42,6 +45,7 @@ impl Env {
         Self {
             server: server.map(str::to_owned),
             actor: actor.map(str::to_owned),
+            token: None,
         }
     }
 }
@@ -69,6 +73,8 @@ pub struct GlobalOpts {
     pub server: String,
     /// Resolved actor identity sent as `X-Graft-Actor`.
     pub actor: String,
+    /// Resolved bearer token sent as `Authorization: Bearer …`.
+    pub token: String,
     /// Emit machine-readable JSON instead of the human report.
     pub json: bool,
 }
@@ -301,6 +307,10 @@ const FLAG_SPECS: &[FlagSpec] = &[
     },
     FlagSpec {
         name: "actor",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "token",
         kind: ValueKind::String,
     },
     FlagSpec {
@@ -552,10 +562,12 @@ fn resolve_global(bag: &FlagBag, env: Env) -> Result<GlobalOpts, ParseError> {
         .or(env.server)
         .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
     let actor = bag.string("actor").or(env.actor).unwrap_or_default();
+    let token = bag.string("token").or(env.token).unwrap_or_default();
     let json = bag.boolean("json", false)?;
     Ok(GlobalOpts {
         server,
         actor,
+        token,
         json,
     })
 }
