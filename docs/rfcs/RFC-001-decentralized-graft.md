@@ -1,114 +1,98 @@
-# RFC-001: Graft 能否做成去中心化架构？（讨论稿 · Draft）
+# RFC-001：Graft 去中心化架构讨论稿（全新代码管理，但不去 GitHub 化）
 
-- **状态**: `Draft / Open for Discussion`（锚定源码基线 `nwverse/graft@f9d2b43`）
-- **关联文档**: [docs/SPINE.tree.md](../SPINE.tree.md) · [docs/CONTROL-DATA-PLANE.tree.md](../CONTROL-DATA-PLANE.tree.md) · [docs/VERIFICATION.tree.md](../VERIFICATION.tree.md) · [docs/BACKLOG.tree.md](../BACKLOG.tree.md)
-- **核心问题**: 在不破坏 `nwverse/persona` 高并发多 Agent 协作（~240 PR/天、零漂移投机合并列车、强租约防踩踏）的前提下，Graft 能否以及应该做到什么程度的**去中心化（Decentralized）**？
-
----
-
-## 1. 一句话结论
-
-**能，但必须按数学边界分层解耦：不能把“内容/身份/审计”与“主干定序/互斥锁”混为一谈。**
-
-- **数据、身份、PR 变更流、验证证明、冲突雷达与 CAS 制品**：天然符合 **CALM 定理 / CRDT 单调追加模型**，可 **100% 去中心化**（任何节点离线可复制、可独立验签、可无损分叉迁移，零中心数据库锁定）。
-- **唯二受 CAP/FLP 约束的强一致原语**：(1) `refs/heads/main` 的单一线性推进（投机合并列车落地）；(2) 强互斥 `Lease`（路径/Issue 独占锁）。
-- **推荐方向（Option 1 · 联邦去中心化 / 每仓可迁移主序器）**：底层采用 **全去中心化的加密主体 + Git 原生签名元数据（COB）+ P2P ODB/`bundle-uri` 复制**；仅对每仓 `main` 推进与强租约采用**由仓库可信基线 `.graft/delegates.json` 授权的可切换主序器 / 小规模 Quorum（如 3 节点 Raft）**。兼得「零单点锁定、任意节点接管、跨组织联邦协作」与「毫秒级多 Agent 投机合并列车」。
+- **状态**: `Draft / 开放讨论`（对应讨论单：[#46](https://github.com/nwverse/graft/issues/46)）
+- **核心原则**: **我们做的是全新的 AI-Native 代码管理，但不代表要「去 GitHub 化」。在去中心化网络里，GitHub 本身就是一个非常好用的节点——既能接住现有生态，又不被单一中心锁死。**
 
 ---
 
-## 2. 按计算机科学边界拆解 Graft（为什么能分、分在哪里）
+## 1. 一分钟看懂：什么是去中心化代码管理？
 
-对照当前 `nwverse/graft@f9d2b43` 的全部核心模块，逐项判定可去中心化性：
+很多人以为用了 Git 就是去中心化了，其实只对了一半：
+- **代码历史**确实在每个人的本地；
+- 但 **PR、评论、Review、CI 绿灯记录、合并权限、账号身份** 全部锁在某一台中心服务器的私有数据库里。一旦中心挂掉、限流、改规则，或者你想加自己的 AI 流程定制，全都被卡住。
 
-| Graft 核心能力（当前实现） | 数学性质 | 能否完全去中心化 | 原因与机制 |
-| :--- | :--- | :---: | :--- |
-| **Git ODB / Packfile / Reftable** (`internal/gitexec`) | 内容寻址 Merkle DAG | **100% 可以** | Git 原生即去中心化；任意节点可同步并用 SHA 验证完整性 |
-| **冷克隆 `bundle-uri` / CAS 制品仓** (`internal/dataplane`) | 不可变内容寻址（SHA-256） | **100% 可以** | 天然支持多镜像、LAN/CDN/R2/P2P 旁路分发，零中心信任 |
-| **身份主体 `Principal`** (`internal/model` / `#16`) | 非对称密码学签名 | **100% 可以** | 改为 `Ed25519` / SSH 公钥（`did:key`），消除中心账号体系 |
-| **Changes / Reviews / Comments** (`internal/store` / `#15`) | 因果有序追加日志（CRDT） | **100% 可以** | 可存为签名 Git 引用（如 `refs/graft/cob/*`），离线可写、合并确定收敛 |
-| **Exact-Head `Attestation`** (`(base, head, check, policy_hash)`) | 不可变签名陈述 | **100% 可以** | 验证节点对 `(base_oid, head_oid, policy_hash, verdict)` 签名，任何节点 O(1) 离线验真 |
-| **Trusted Policy & Overlap Radar** (`internal/policy`, `BuildRadar`) | 确定性纯函数 | **100% 可以** | 输入全来自 `base_oid` 与各 PR `head_oid`，任意节点本地 `merge-tree --stdin` 结果完全一致 |
-| **`refs/heads/main` 落地 & 投机合并列车** (`LandChange`, `#25`) | **全序线性化（Total Order）** | **需每仓主序器 / Quorum** | 240 PR/天高频合并下，无全序会导致 `main` 分叉、投机列车树失效、31.7% 红主干回归重演 |
-| **强互斥 `Lease`** (`AcquireLease`, `#31`) | **分布式互斥锁（Mutual Exclusion）** | **需主序器或降级为软租约** | 分区期间物理上不可同时满足强互斥与高可用（CAP），必须显式选择「强锁走主序器」或「断网降级告警」 |
+**去中心化代码管理**的核心，就是把三样东西从「唯一中心」里解放出来：
 
----
-
-## 3. 四种架构拓扑全景对比
+1. **身份归自己（公钥即身份）**：用 `Ed25519` / SSH 公钥签名代表开发者或 Agent，不依赖某个平台的账号库，换节点照样能离线验真“这是谁提交的、谁跑过测试”。
+2. **协作记录随仓走（零平台锁定）**：PR、Review、验证证明（Attestation）以签名对象存入 Git 隐藏命名空间（如 `refs/graft/cob/*`）。任意节点 `clone` 一份，带走的就是**完整代码 + 完整协作与审计账本**。
+3. **没有不可替代的「唯一皇帝」**：每个节点都是平等的自治主体——**自己的算力机（N252 / n199）、开发机、合作方节点、以及 GitHub**，全都是网络里的节点，按需同步、按需定制、随时可切换主权。
 
 ```mermaid
 flowchart LR
-  subgraph L1["Layer A: 100% 去中心化层 (任意节点可复制 / 离线可验签)"]
-    ODB["Git ODB + bundle-uri + CAS"]
-    ID["Ed25519 / SSH 公钥身份"]
-    COB["签名元数据 refs/graft/cob/* (Changes / Reviews / Attestations)"]
-    RADAR["本地确定性 Radar & Train 预演"]
-  end
+  GH["GitHub 节点\n(公开生态 / 上游或只读镜像)"]
+  N252["N252 Graft 节点\n(当前主序器 · 投机合并列车 / 冲突雷达 / 定制门禁)"]
+  N199["n199 / 团队节点\n(完整代码 + 签名账本热备 · 随时接管)"]
+  EXT["外部协作者 / 合作方节点\n(自有定制 · 免开中心账号直连同步)"]
 
-  subgraph L2["Layer B: 每仓可迁移定序层 (由 base 树 .graft/delegates.json 授权)"]
-    SEQ["Per-Repo Sequencer / 3-Node Quorum (N252 / n199 / gcp-edge)"]
-    MAIN["refs/heads/main 原子推进 (FencingEpoch = Term)"]
-    LEASE["强互斥 Lease (可选降级软租约)"]
-  end
-
-  L1 --> L2
-  SEQ --> MAIN
-  SEQ --> LEASE
+  GH <-->|"标准 Git + PR 桥接\n(Shadow / Write-Through / Mirror)"| N252
+  N252 <-->|"代码 + 签名元数据 refs/graft/cob/*"| N199
+  N199 <-->|"跨组织联邦协作\n(公钥验签 · 零平台绑定)"| EXT
 ```
 
-| 维度 | Option 0：当前基线<br/>（单 CP + 多 DP） | **Option 1：联邦去中心化 ⭐**<br/>（全去中心化数据/签名 + 每仓可迁移主序器） | Option 2：完全 P2P Local-First<br/>（Radicle 式无主序器 Gossip + M-of-N） | Option 3：区块链 / 公链 BFT |
-| :--- | :--- | :--- | :--- | :--- |
-| **单点与供应商锁定** | 单 CP 故障即停写；依赖单一中心库 | **零锁定**：任意副本含 100% 代码 + 签名 PR/证明，主序器挂掉 1 次阈值切换即接管 | **零单点**：节点完全自治、离线优先 | 极高外部依赖与复杂度 |
-| **240 PR/天投机合并列车** | 极佳（<10ms 定序） | **极佳（<20ms 定序，支持单仓 Raft/切主）** | **较差**：异步 M-of-N 签名与 Gossip 延迟打断连续投机列车 | 极差（出块延迟与状态膨胀） |
-| **强互斥 Lease 防踩踏** | 原生支持 | **支持**（连主序器强一致，断网可降级软告警） | 仅能软告警，无法实时硬互斥 | 不适用 |
-| **跨组织协作** | 需全部加入同一 CP 实例 | **原生联邦**：不同组织 Graft 节点互推签名 Change / Attestation，无需同一平台账号 | 原生 P2P 互推 | 过度设计 |
-| **标准 `git` 客户端兼容** | 100% | **100%**（Smart HTTP v2 / SSH / `bundle-uri` 零改动） | 需专用 `rad` 客户端或额外本地代理 | 破坏标准工作流 |
-| **工程复杂度（对比当前 `f9d2b43`）** | 已落地 | **低～中**（复用 95% 现有 CP/DP、`FencingEpoch`、`TrustedPolicy`） | 高（重写全套 Gossip/DHT/阈值合入流程） | 明确反模式（**Non-Goal**） |
+---
+
+## 2. 核心理念：为什么说「去中心化 ≠ 去 GitHub 化」？
+
+传统做新代码平台，最容易踩的坑是**非此即彼**：要么死守 GitHub 忍受它的痛点（2.44 GB 垃圾分支、分钟轮询限流、31.7% 主干漂移），要么硬推“全面弃用 GitHub”导致社区割裂、生态工具全断。
+
+一旦采用去中心化视角，**GitHub 不再是“必须推翻的中心”，而是网络里一个天然存在的节点**：
+
+- **阶段 0（Shadow 影子观察 · 当前已在 N252 跑通）**：GitHub 是主写节点，Graft 节点同步代码与 PR，剥离 311 条二进制垃圾分支，在本地提供 11 秒极速克隆、实时冲突雷达与投机合并列车演算。
+- **阶段 1（Write-Through 透写协同）**：团队与 AI Agent 直接推向自己的 Graft 节点，先过本地隔离隐私扫描、强租约、自定义门禁，合格后再自动透写回 GitHub 分支与 PR——外部协作者完全无感。
+- **阶段 2（自主主权 + GitHub 对外窗口）**：Graft 节点作为内部主序器承载 240 PR/天高频投机合并列车，GitHub 作为公开只读/社区镜像节点继续承接外部 Star、Issue 与开源分发。
+
+一句话：**去中心化让我们同时拥有「自己的无限自由定制」和「GitHub 的全量生态红利」。**
 
 ---
 
-## 4. 对标业界先例与当前 `nwverse/graft` 源码双向核验
+## 3. 为什么要做成去中心化？（实打实的好处）
 
-| 业界方案 | 值得吸收之处（更好替换 / 真缺失新增） | 不适合 Graft / 我方已更强之处（直删 / 不照搬） | 与当前 `nwverse/graft@f9d2b43` 衔接点 |
+1. **自由改代码、自由做定制，零门槛**：
+   - 想加 AI-Native 冲突雷达、机械冲突自动解、隐私规则、团队专属预算门禁，直接在自己节点上改完即生效，无需等外部 SaaS 支持，也不怕被平台政策卡死。
+2. **跨团队 / 跨组织 / 多 Agent 沟通零摩擦**：
+   - 各方保留各自节点与定制规则，通过标准 Git 协议 + 签名元数据互通 PR、评论与测试绿灯证明，不需要“都来注册同一个中心账号”就能高效协作。
+3. **单点抗毁，数据主权 100% 掌握在自己手里**：
+   - 任何热备节点都同步了完整代码与签名账本；主节点宕机时，只需授权切换新主序器（提升 `FencingEpoch` 任期）即可秒级接管，旧节点恢复后也不会产生脑裂覆盖。
+4. **标准 `git` 客户端零改造继续用**：
+   - 开发者和各类 AI Agent（Claude Code / Codex / AGY 等）继续用最普通的 `git clone / fetch / push`，零学习成本。
+
+---
+
+## 4. 坦诚看清楚：去中心化的「利」与「弊」
+
+任何架构都有代价，必须把利弊摆在桌面上看透，才能选对路线：
+
+| 维度 | 利（带来的核心收益） | 弊（必须面对的代价与物理约束） | Graft 的务实解法 |
 | :--- | :--- | :--- | :--- |
-| **Radicle (Heartwood / COBs)** | (1) **Git 原生签名元数据对象（COBs）**：PR/Review/Issue 作为签名 Git 对象随仓同步，彻底消灭中心数据库锁定；(2) **Per-Repo Delegates 信任根** 写入仓库内受保护配置 | 无中心定序器的纯 Gossip 传播无法支撑 20+ Agent 同仓高并发投机合并列车与毫秒级 Lease；`rad` 偏离标准 `git` 客户端开箱即用 | 直接衔接 `#15`（Store 追加日志）、`#16`（Principal 公钥身份）与 `internal/policy` 可信 `base` 读取 |
-| **Git-bug / Git-appraise** | 将评审、验证记录存于独立命名空间 `refs/graft/*`（默认虚拟视图隐藏，不污染分支列表），零外部库依赖 | 无服务端批量 `merge-tree --stdin` 冲突雷达、无隔离区安全拦截、无二进制垃圾分支剥离 | 复用 Graft 已有的 `uploadpack.hideRefs` 虚拟视图与 `Reftable` 高密 ref 引擎 |
-| **Nostr-Git (NIP-34) / ForgeFed (ActivityPub)** | 跨组织联邦事件发现与标准加密签名信封（使组织 A 的 Agent 可向组织 B 仓发 PR 并携带可验签的验证证明） | 公共 Relay 不可靠、缺乏强一致写栅栏与精确 `policy_hash` 门禁 | 复用 `#22`（可重放事件流 + 签名 Webhook）作为跨实例联邦传输层 |
+| **定制与演进自由** | 自己掌控全部服务端逻辑，AI 能力、隐私门禁、合并策略随时定制 | 多节点版本演进可能出现协议字段差异 | 锁死纯契约包 `internal/wire` 与向后兼容的签名信封格式 |
+| **可用性与防锁定** | 消灭单点故障与平台绑定，任意副本可独立存活和迁移 | 同步链路比单一数据库多一层复制与状态对账 | 元数据直接复用 Git 原生复制（`refs/graft/cob/*`），零额外同步中间件 |
+| **高并发合并定序** | 读流量、冲突雷达、测试验证可无限分散到任意节点并行跑 | **CAP 物理边界**：240 PR/天同时合入 `main` 时，纯无主 P2P 会导致主干频繁分叉、投机列车失效 | **分层解耦**：内容/身份/PR/证明 100% 去中心化；每仓 `main` 合入由仓库 `.graft/delegates.json` 授权的可切换主序器定序 |
+| **并发互斥锁（Lease）** | 同域 Agent 可防踩踏 | 跨网断连时无法在物理上同时保证“全局强锁”与“断网可写” | 连主序器时强互斥；离线/跨分区显式降级为软租约告警 |
+| **与 GitHub 互通** | 保留完整 GitHub 生态、外部贡献者零门槛 | 需要维护一套与 GitHub 的双向/单向桥接映射（PR 号、状态同步） | 已通过 `RepoMode`（`ShadowReadOnly` → `ShadowWriteThrough` → `Primary`）原生内建，把 GitHub 当标准节点对接 |
+| **工程复杂度** | 长期架构上限极高，支持跨组织网络效应 | 若一步到位做全套 P2P DHT / 区块链，会严重拖慢当前 `persona` 落地 | **分步演进**：不做纯 P2P 重写、不做区块链；基于现有 CP/DP + `FencingEpoch` 渐进叠加 4 块小原语 |
 
 ---
 
-## 5. 基于现有代码平滑演进的 4 块最小原语（零推倒重来）
+## 5. 我们选哪条路？（联邦去中心化 · 4 块最小增量原语）
 
-现有 `nwverse/graft@f9d2b43` 的架构天然已为 Option 1 做好了地基（CP/DP 物理分离、`FencingEpoch` 写栅栏、`TrustedPolicy` 从 `base_oid` 读取、`ChangeID` 跨 rebase 稳定、SHA-256 `CAS`）。若决定推进去中心化，仅需顺序叠加 **4 个正交原语**：
+对照三种常见路线：
+- **中心化**（单机单库）：最简单，但有单点与平台锁定。
+- **纯无主 P2P**（如 Radicle）：极致抗审查，但异步联签与 Gossip 延迟会打碎 240 PR/天的投机合并列车与强 Lease，且偏离标准 `git`。
+- **联邦去中心化（推荐）**：**底层 100% 去中心化 + 每仓可迁移主序器 + GitHub 桥接节点**。复用当前 `nwverse/graft` 95% 已有代码（控制面/数据面分离、`FencingEpoch`、`TrustedPolicy`、CAS 制品仓），只需后续渐进补齐 4 块小积木：
 
-1. **原语 1 · 密码学主体身份（嵌入 `#16`）**
-   - `model.Principal` 增加不可变公钥指纹 `PublicKey`（Ed25519 / SSH pubkey），支持签名推送（`git commit -S` / SSH 认证）与 API 请求验签，消除中心账号依赖。
-2. **原语 2 · Git 原生签名元数据日志 `refs/graft/cob/<kind>/<id>`（衔接 `#15`）**
-   - 将 `Change`、`Review`、`Attestation`、`ArtifactMeta` 表示为确定性 Canonical JSON + `Principal` 签名，以追加式 Git Commit/Blob 写入隐藏命名空间 `refs/graft/cob/*`（由 `uploadpack.hideRefs` 自动对普通 `git clone` 隐身，显式镜像同步时全量带走）。
-   - 控制面本地存储（`#15`）退化为**可从 `refs/graft/cob/*` 100% 重建的物化索引（Materialized View）**！
-3. **原语 3 · 仓库内可信代理集 `.graft/delegates.json` 与可切换主序器（衔接 `#14`、`#17`、`#29`）**
-   - 在可信 `base_oid` 树内声明合法 `delegates[]`（公钥列表）、阈值 `quorum` 及当前主序器提示；`FencingEpoch` 直接升级为 `(Term, LeaderPubKey, QuorumSig)`。
-   - 正常期由当前主序器以毫秒级延迟运行投机合并列车与强 Lease；主序器宕机或组织决定迁移时，任意持有最新副本的节点经 `quorum` 签名提升 `Term` 即可无缝接管，旧主序器因 `FencingEpoch` 栅栏（`#14`）被数据面硬拒。
-4. **原语 4 · 跨节点联邦同步与去中心化验证网络（衔接 `#11`、`#22`、`#36`）**
-   - 任意外部/组织内 Graft 节点可通过标准 Git 协议拉取 `refs/heads/* + refs/graft/cob/*` 成为热备或只读镜像；外部算力节点可本地跑测并回推**签名 `Attestation`**，主序器无需信任传输通道，只需校验 `(base_oid, head_oid, policy_hash)` 与验证者公钥是否在 `.graft/delegates.json` 信任集合内。
+1. **公钥身份（衔接 `#16`）**：`Principal` 绑定 `Ed25519` / SSH 公钥指纹，身份脱离中心账号。
+2. **签名协作对象 `refs/graft/cob/*`（衔接 `#15`）**：PR / Review / Attestation 写入 Git 隐藏引用（默认对普通 clone 隐藏），控制面本地存储退化为可随时从 Git 重建的加速索引。
+3. **仓内可信授权清单 `.graft/delegates.json`（衔接 `#14` / `#17`）**：在可信 `base` 树声明授权节点公钥与主序器任期（`FencingEpoch`），支持无损切主与防脑裂。
+4. **多节点联邦与 GitHub 桥接（衔接 `#22` / `#34` / `#36`）**：任何外部节点或 GitHub 都能通过标准 Git + 签名证明无缝接入协作。
 
 ---
 
-## 6. 若进入立项后的唯一收敛验证不变量（对齐 `docs/VERIFICATION.tree.md`）
+## 6. 落地验证与待讨论拍板点
 
-若本讨论稿拍板进入实施，仍严格服从全仓唯一公式 $\text{Done}(I) \iff \mathbf{V0} \land \mathbf{V1} \land \mathbf{V2}(I) \land \mathbf{V3}(I)$，其中 `V2` 必须固化以下 4 个确定性机检证明：
+若后续决定立项实施，仍严格遵守全仓唯一验证公式 [docs/VERIFICATION.tree.md](../VERIFICATION.tree.md)（`V0 ∧ V1 ∧ V2 ∧ V3`），重点机检四条硬不变量：离线双节点 COB 合并确定收敛、强杀主序器秒级切主零丢数且旧 `FencingEpoch` 被拒、伪造签名证明被离线硬拒、跨节点（含 GitHub 节点）协作闭环。
 
-1. **`TestDecentralized_OfflineCOBConverge`**：两节点离线各自写入不同 `Change`/`Review`/`Attestation` 到 `refs/graft/cob/*`，互拉合并后物化索引字节级完全一致（CRDT 收敛性）。
-2. **`TestDecentralized_LeaderFailoverZeroLoss`**：3 节点集群中强杀主序器并删除其控制面索引文件，仅凭另一节点的 Git 裸仓 + 阈值签名晋升新主序器，旧主序器重启后携带旧 `FencingEpoch` 的写操作 100% 被拒（零数据丢失 + 防脑裂）。
-3. **`TestDecentralized_ForgedAttestationRejected`**：伪造或篡改 `Attestation` 签名 / `policy_hash` 后推送至节点，被离线密码学验签硬拒。
-4. **`TestDecentralized_CrossOrgFederatedPR`**：两个独立 Graft 实例（不同信任域、无共享 DB）仅通过标准 Git + 签名 COB 完成跨节点 PR 提交、重叠雷达演算与验签合入。
+**欢迎在 [#46](https://github.com/nwverse/graft/issues/46) 直接讨论以下 3 个问题：**
 
----
-
-## 7. 待团队讨论拍板的 4 个核心分岔点
-
-1. **去中心化水位选型**：选择 **Option 1（联邦去中心化 + 每仓可迁移主序器）**，还是追求 **Option 2（无主序器纯 P2P，接受放弃毫秒级强 Lease 与连续投机合并列车）**？
-2. **元数据是否进 Git `refs/graft/cob/*`**：同意“Clone 即带走全部 PR/证明/审计链、CP DB 退化为可重建缓存”，还是保持元数据独立在控制面存储、仅同步导出快照？
-3. **当前排期与提前埋点策略（推荐）**：
-   - **路线 I（务实并行 · 推荐）**：先不偏离当前 `nwverse/persona` Phase 0→1 主航道，但在推进现有 P0 子单 **`#15`（增量存储日志）** 与 **`#16`（Principal 身份体系）** 时，直接预留 **Ed25519 公钥字段 + 确定性追加事件信封**，零额外返工成本，Phase 2 再一键点亮联邦与多节点主序器切换。
-   - **路线 II（立即开干去中心化原型）**：当前单开 Epic `#9` 优先落地 COB + 3 节点可切主原型，延后 `nwverse/persona` Phase 1 透写切流。
-4. **跨组织信任模型**：验证节点（Attester）公钥白名单放仓库内 `.graft/delegates.json`（随 `base_oid` 版本化受 `PolicyHash` 绑定），还是按组织级统一托管？
+1. **路线共识**：是否确认走「**联邦去中心化 + GitHub 作为对等桥接节点**」，明确不走“去 GitHub 化”与“纯无主 P2P”？
+2. **节奏共识**：是否先稳推进 `nwverse/persona` Phase 0→1 主线，同时在马上开工的 **`#15`（增量存储日志）** 与 **`#16`（Principal 鉴权）** 里提前预留公钥指纹与追加事件信封，做到零返工？
+3. **元数据载体**：是否认可将 PR / Review / Attestation 落入 Git 隐藏引用 `refs/graft/cob/*`，让任意副本天然完整可迁移？
