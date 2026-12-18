@@ -1,6 +1,6 @@
 # AGENTS.md — `nwverse/graft`
 
-Read [docs/SPINE.tree.md](docs/SPINE.tree.md), [docs/CONTROL-DATA-PLANE.tree.md](docs/CONTROL-DATA-PLANE.tree.md), and [docs/ITERATION.tree.md](docs/ITERATION.tree.md) before making changes.
+Read [docs/SPINE.tree.md](docs/SPINE.tree.md), [docs/CONTROL-DATA-PLANE.tree.md](docs/CONTROL-DATA-PLANE.tree.md), [docs/ITERATION.tree.md](docs/ITERATION.tree.md), and [docs/GIT-CONFORMANCE.tree.md](docs/GIT-CONFORMANCE.tree.md) before making changes.
 
 ## Hard Rules
 
@@ -14,6 +14,7 @@ Read [docs/SPINE.tree.md](docs/SPINE.tree.md), [docs/CONTROL-DATA-PLANE.tree.md]
 
 ```bash
 ./scripts/check.sh
+./scripts/run-git-suite.sh --mode httpd
 ```
 
 On hosts where Go lives outside default `PATH` (e.g. N252):

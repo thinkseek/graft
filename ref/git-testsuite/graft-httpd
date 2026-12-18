@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "${GRAFTD_BIN:?GRAFTD_BIN must be set}" httpd-compat "$@"

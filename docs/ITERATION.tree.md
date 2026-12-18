@@ -46,5 +46,6 @@ nwverse/graft :: ITERATION [LIVE · v0.1]
     ├── G3 · Unit_And_E2E    ──> `go test -race -count=1 ./...`（覆盖 Smart HTTP 真实 `git clone/fetch/push`、
     │                            `proc-receive` `refs/for/main`、隐藏垃圾分支、隐私拦截、合并列车、冲突雷达、租约、证明与影子同步）
     ├── G4 · Hygiene_Guard   ──> 扫描明文密钥、私有路径与 `Co-Authored-By` 尾巴；检查单文件/净增防膨胀预算
-    └── G5 · Live_Smoke      ──> 可选 `--live-persona` 模式：启动真实 `graftd` 对 `nwverse/persona` 跑一次影子同步并输出量化指标
+    ├── G5 · Git_Conformance ──> `./scripts/run-git-suite.sh --mode httpd`（30/30 HTTPD 套件必绿）与定期 `--mode all` / `--mode reftable` 全量回归（详见 `docs/GIT-CONFORMANCE.tree.md`）
+    └── G6 · Live_Smoke      ──> 可选 `--live-persona` 模式：启动真实 `graftd` 对 `nwverse/persona` 跑一次影子同步并输出量化指标
 ```

@@ -20,8 +20,13 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "hook" {
-		os.Exit(dataplane.RunHookCLI(os.Args[1:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "hook":
+			os.Exit(dataplane.RunHookCLI(os.Args[1:]))
+		case "httpd-compat":
+			os.Exit(dataplane.RunHTTPDCompat(os.Args[2:]))
+		}
 	}
 
 	roleFlag := flag.String("role", string(model.RoleAllInOne), "process role: all-in-one | control-plane | data-plane")

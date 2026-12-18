@@ -26,6 +26,7 @@ tmpbin="$(mktemp -d "${TMPDIR:-/data01/tmp}/graft-check-XXXXXX")"
 trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$tmpbin"' EXIT
 CGO_ENABLED=0 go build -o "$tmpbin/graftd" ./cmd/graftd
 CGO_ENABLED=0 go build -o "$tmpbin/graft" ./cmd/graft
+CGO_ENABLED=0 go build -o "$tmpbin/graft-git" ./cmd/graft-git
 
 echo "==> [G3] unit + real Git Smart HTTP E2E tests (-race -count=1)"
 go test -race -count=1 ./...

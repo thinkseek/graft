@@ -58,8 +58,10 @@ nwverse/graft :: SPINE [LIVE · v0.2]
 │   └── FencingEpoch := 单调递增 `uint64` (由控制面按仓库签发，数据面所有写操作必须检验 epoch 严防脑裂/过期覆写)
 │
 ├── 3_Package_Layout (零外部依赖 · 单静态二进制 · 强制平面隔离)
-│   ├── cmd/graftd/             ──> 单二进制入口 (`--role all-in-one|control-plane|data-plane` + `hook` 子命令)
+│   ├── cmd/graftd/             ──> 单二进制入口 (`--role all-in-one|control-plane|data-plane` + `hook` + `httpd-compat` 子命令)
 │   ├── cmd/graft/              ──> CLI (repo / shadow / radar / train / pulls / lease)
+│   ├── cmd/graft-git/          ──> Drop-in Git CLI 封装 (`GIT_TEST_INSTALLED` 兼容、`git graft ...` 分发与租约 Push Option 透传)
+│   ├── ref/git-testsuite/      ──> 上游 `git/git@v2.52.0` 一致性测试套件锁定参考与可复现执行器 (`UPSTREAM.lock` / `run.sh`)
 │   ├── internal/model/         ──> 封闭 ADT 与核心契约结构 (纯数据结构，零 IO)
 │   ├── internal/wire/          ──> CP <-> DP RPC 契约 + Persona `repositorywire` 兼容类型 (纯契约，零 IO)
 │   ├── internal/policy/        ──> 纯可信 Base 策略解析、隐私/密钥扫描器、影响面与机械冲突分类 (零 gitexec 依赖)
@@ -79,5 +81,6 @@ nwverse/graft :: SPINE [LIVE · v0.2]
     ├── CAP-07 · ExactHead_Attestations     ──> `internal/store/store.go` + CP           <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
     ├── CAP-08 · DP_CAS_Artifact_Offload    ──> `internal/dataplane/dataplane.go`        <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
     ├── CAP-09 · Persona_Shadow_Sync        ──> `internal/controlplane` + DP fetch       <- `TestSplitModeShadowSyncStripsBloat` + 真实 `nwverse/persona` 实跑
-    └── CAP-10 · Persona_CodeHost_Contract  ──> `internal/controlplane/http.go`          <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
+    ├── CAP-10 · Persona_CodeHost_Contract  ──> `internal/controlplane/http.go`          <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
+    └── CAP-11 · Git_Suite_Conformance      ──> `internal/dataplane/{githttp,httpdcompat}.go` + `cmd/graft-git` <- `./scripts/run-git-suite.sh` (详见 [docs/GIT-CONFORMANCE.tree.md](GIT-CONFORMANCE.tree.md))
 ```

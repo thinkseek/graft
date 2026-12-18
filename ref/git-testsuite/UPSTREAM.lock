@@ -1,0 +1,8 @@
+# Pinned upstream git/git test suite reference for Graft API conformance verification.
+# Do not copy upstream test scripts into this repository; ref/git-testsuite/run.sh
+# checks out this exact immutable commit into an external cache directory (default /data01/ref/git-2.52).
+UPSTREAM_REPO=https://github.com/git/git.git
+UPSTREAM_TAG=v2.52.0
+UPSTREAM_COMMIT=9a2fb147f2c61d0cab52c883e7e26f5b7948e3ed
+SHELL_SUITE_COUNT=1024
+HTTPD_SUITE_COUNT=30
