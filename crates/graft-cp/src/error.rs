@@ -43,6 +43,9 @@ pub enum CpError {
         verdict: FencingVerdict,
         message: String,
     },
+    /// A Data Plane node is unknown or not accepting new repositories
+    /// (draining/unhealthy) (#17). Maps to HTTP 409.
+    NodeUnavailable(String),
 }
 
 impl CpError {
@@ -74,6 +77,7 @@ impl CpError {
             Self::PreconditionFailed(_) => 412,
             Self::Upstream(_) => 502,
             Self::FencingRejected { .. } => 409,
+            Self::NodeUnavailable(_) => 409,
             Self::Federation(FedError::InvalidSignature(_))
             | Self::Federation(FedError::UnauthorizedSigner)
             | Self::Federation(FedError::InsufficientQuorum) => 403,
@@ -126,6 +130,7 @@ impl CpError {
             Self::Corrupt(m) | Self::Storage(m) => RpcError::Internal(m.clone()),
             Self::Upstream(m) => RpcError::BadGateway(m.clone()),
             Self::FencingRejected { message, .. } => RpcError::Conflict(message.clone()),
+            Self::NodeUnavailable(m) => RpcError::Conflict(m.clone()),
             Self::Rpc(e) => clone_rpc(e),
             Self::Federation(e) => RpcError::Forbidden(e.to_string()),
         }
@@ -164,6 +169,7 @@ impl fmt::Display for CpError {
             Self::Federation(e) => write!(f, "{e}"),
             Self::Upstream(m) => write!(f, "upstream error: {m}"),
             Self::FencingRejected { message, .. } => write!(f, "{message}"),
+            Self::NodeUnavailable(m) => write!(f, "data plane node unavailable: {m}"),
         }
     }
 }

@@ -15,6 +15,7 @@ pub mod error;
 pub mod federation;
 pub mod github;
 pub mod http;
+pub mod nodes;
 pub mod store;
 pub mod timex;
 
@@ -28,4 +29,5 @@ pub use controlplane::{
 };
 pub use error::{CpError, CpResult};
 pub use http::{BoundServer, FallbackHandler, RawHttpRequest, serve};
+pub use nodes::{DataPlaneRouter, DpClientFactory, NodeRegistry};
 pub use store::{RepoState, Store};

@@ -1324,10 +1324,15 @@ pub fn create_bundle(git_dir: &str, branch: &str, out_path: &str) -> Result<i64,
 
 /// Fetch standard heads, changes and COB refs from a peer Graft node.
 pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
+    // Federation peers must see the internal `refs/graft/cob/*` namespace,
+    // which the default smart-HTTP advertisement hides from ordinary clients.
+    // Request the trusted `all` view via the existing X-Graft-View knob.
     must_run(
         git_dir,
         &[],
         &[
+            "-c".into(),
+            "http.extraHeader=X-Graft-View: all".into(),
             "fetch".into(),
             "--no-tags".into(),
             peer_url.into(),

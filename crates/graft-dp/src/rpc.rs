@@ -8,7 +8,8 @@
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -20,9 +21,9 @@ use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
-    INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
-    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
-    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    IDEMPOTENCY_KEY_HEADER, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest,
+    MaintainResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref,
+    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
     ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
     UpstreamPushRequest, UpstreamPushResponse,
 };
@@ -87,6 +88,33 @@ pub struct RemoteDataPlaneClient {
     token: String,
 }
 
+/// Maximum attempts for one logical RPC call (initial + 3 retries).
+const RPC_MAX_ATTEMPTS: u32 = 4;
+/// Short bounded backoff between attempts: 100ms / 200ms / 400ms.
+const RPC_BACKOFF_MS: [u64; 3] = [100, 200, 400];
+
+/// Process-wide monotonic counter for idempotency-key uniqueness.
+static IDEM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a fresh per-call idempotency key (no external crates).
+#[must_use]
+pub fn new_idempotency_key() -> String {
+    let n = IDEM_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:016x}-{:016x}-{n:016x}", std::process::id(), nanos)
+}
+
+/// True for the only HTTP statuses this client retries: gateway/upstream
+/// transient failures. Semantic `4xx` (including 409 StaleEpoch / 403 / 400)
+/// and plain 500 are never retried.
+#[must_use]
+pub fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
 impl RemoteDataPlaneClient {
     #[must_use]
     pub fn new(base_url: impl Into<String>, internal_token: impl Into<String>) -> Self {
@@ -96,15 +124,53 @@ impl RemoteDataPlaneClient {
         }
     }
 
+    fn auth_headers(&self) -> Vec<(String, String)> {
+        let mut headers = Vec::new();
+        if !self.token.is_empty() {
+            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
+        }
+        headers
+    }
+
+    /// Perform one HTTP request with a per-call idempotency key and bounded
+    /// transient backoff retry. The SAME key is reused across every attempt.
+    ///
+    /// Retries only transport/connection errors and HTTP 502/503/504. Every
+    /// other response (including all 4xx) is returned untouched for mapping.
+    fn request_with_retry(
+        &self,
+        method: &str,
+        url: &str,
+        mut headers: Vec<(String, String)>,
+        body: Option<&[u8]>,
+    ) -> Result<crate::httpc::HttpResponse, RpcError> {
+        let key = new_idempotency_key();
+        headers.push((IDEMPOTENCY_KEY_HEADER.to_string(), key));
+        let mut last_err = RpcError::Internal(format!("{method} {url}: no attempts made"));
+        for attempt in 0..RPC_MAX_ATTEMPTS {
+            match httpc::request(method, url, &headers, body, 300) {
+                Ok(resp) if is_retryable_http_status(resp.status) => {
+                    last_err = map_http_error(resp.status, &resp.body, url);
+                }
+                Ok(resp) => return Ok(resp),
+                Err(e) => {
+                    // connect refused/reset, broken pipe, truncated read, etc.
+                    last_err = RpcError::Internal(format!("transport {url}: {e}"));
+                }
+            }
+            if attempt + 1 < RPC_MAX_ATTEMPTS {
+                std::thread::sleep(Duration::from_millis(RPC_BACKOFF_MS[attempt as usize]));
+            }
+        }
+        Err(last_err)
+    }
+
     fn post<T: Serialize, O: DeserializeOwned>(&self, path: &str, req: &T) -> Result<O, RpcError> {
         let url = format!("{}{path}", self.base_url);
         let payload = serde_json::to_vec(req).map_err(|e| RpcError::Internal(e.to_string()))?;
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-        if !self.token.is_empty() {
-            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
-        }
-        let resp = httpc::request("POST", &url, &headers, Some(&payload), 300)
-            .map_err(RpcError::Internal)?;
+        headers.extend(self.auth_headers());
+        let resp = self.request_with_retry("POST", &url, headers, Some(&payload))?;
         if resp.status >= 400 {
             return Err(map_http_error(resp.status, &resp.body, path));
         }
@@ -198,11 +264,8 @@ impl DataPlaneClient for RemoteDataPlaneClient {
             urlencode(filename)
         );
         let mut headers = vec![("Content-Type".to_string(), content_type.to_string())];
-        if !self.token.is_empty() {
-            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
-        }
-        let resp =
-            httpc::request("PUT", &url, &headers, Some(data), 300).map_err(RpcError::Internal)?;
+        headers.extend(self.auth_headers());
+        let resp = self.request_with_retry("PUT", &url, headers, Some(data))?;
         if resp.status >= 400 {
             return Err(map_http_error(resp.status, &resp.body, "artifact put"));
         }
@@ -221,10 +284,8 @@ impl DataPlaneClient for RemoteDataPlaneClient {
             urlencode(owner)
         );
         let mut headers = Vec::new();
-        if !self.token.is_empty() {
-            headers.push((INTERNAL_TOKEN_HEADER.to_string(), self.token.clone()));
-        }
-        let resp = httpc::request("GET", &url, &headers, None, 300).map_err(RpcError::Internal)?;
+        headers.extend(self.auth_headers());
+        let resp = self.request_with_retry("GET", &url, headers, None)?;
         if resp.status == 404 {
             return Err(RpcError::NotFound("artifact not found".into()));
         }

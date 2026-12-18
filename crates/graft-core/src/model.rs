@@ -648,6 +648,97 @@ fn default_token_status() -> TokenStatus {
     TokenStatus::Active {}
 }
 
+/// Lifecycle status of a registered Data Plane node.
+///
+/// Serializes as the clean snake_case string (`"active"` / `"draining"` /
+/// `"unhealthy"`), matching [`TokenStatus`] style. The closed ADT uses empty
+/// struct variants (`Active {}`) so there are no bare unit variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataPlaneNodeStatus {
+    Active {},
+    Draining {},
+    Unhealthy {},
+}
+
+impl DataPlaneNodeStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active {} => "active",
+            Self::Draining {} => "draining",
+            Self::Unhealthy {} => "unhealthy",
+        }
+    }
+
+    /// Parse the canonical snake_case wire form.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active {}),
+            "draining" => Some(Self::Draining {}),
+            "unhealthy" => Some(Self::Unhealthy {}),
+            _ => None,
+        }
+    }
+
+    /// True when new repositories may be pinned to this node.
+    #[must_use]
+    pub fn accepts_new_repos(self) -> bool {
+        matches!(self, Self::Active {})
+    }
+}
+
+impl Serialize for DataPlaneNodeStatus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for DataPlaneNodeStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Accept the clean snake_case string and the closed empty-struct
+        // object form (`{"active":{}}`), mirroring TokenStatus.
+        let value =
+            serde_json::Value::deserialize(deserializer).map_err(serde::de::Error::custom)?;
+        let raw = match value {
+            serde_json::Value::String(s) => s,
+            serde_json::Value::Object(map) => map
+                .keys()
+                .next()
+                .cloned()
+                .ok_or_else(|| serde::de::Error::custom("empty DataPlaneNodeStatus object"))?,
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid DataPlaneNodeStatus: {other}"
+                )));
+            }
+        };
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown node status {raw:?}")))
+    }
+}
+
+/// A registered Data Plane node in the multi-DP registry (#17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataPlaneNode {
+    pub id: String,
+    pub url: String,
+    #[serde(default = "default_node_status")]
+    pub status: DataPlaneNodeStatus,
+    pub registered_at: Timestamp,
+    pub last_heartbeat: Timestamp,
+}
+
+fn default_node_status() -> DataPlaneNodeStatus {
+    DataPlaneNodeStatus::Active {}
+}
+
 /// A one-time, exact-head protected-path approval token.
 ///
 /// Only the SHA-256 digest of the raw approval token is stored. The raw token
@@ -875,6 +966,12 @@ pub fn valid_segment(s: &str) -> bool {
 pub struct RepoConfig {
     pub owner: String,
     pub name: String,
+    /// ID of the registered Data Plane node that owns this repository's ODB.
+    /// Empty means the default Data Plane (`--dp-url` / the all-in-one local
+    /// plane). Adding this field with `#[serde(default)]` keeps existing live
+    /// `cp-state` documents (which lack the key) 100% compatible.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data_plane_node_id: String,
     #[serde(default = "default_main_branch")]
     pub default_branch: String,
     pub mode: RepoModeKind,
@@ -986,6 +1083,7 @@ impl RepoConfig {
         Self {
             owner: owner.into(),
             name: name.into(),
+            data_plane_node_id: String::new(),
             default_branch: "main".to_string(),
             mode,
             upstream_url: upstream,

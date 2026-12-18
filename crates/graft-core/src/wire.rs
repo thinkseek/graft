@@ -13,6 +13,10 @@ use crate::model::{ArtifactMeta, Change, CustomScanRule, Principal, RepoModeKind
 /// Shared internal token header name.
 pub const INTERNAL_TOKEN_HEADER: &str = "X-Graft-Internal-Token";
 
+/// Per-call idempotency key header (#17). A single logical RPC call reuses
+/// the same key across its transient retries so a retried mutation is safe.
+pub const IDEMPOTENCY_KEY_HEADER: &str = "X-Graft-Idempotency-Key";
+
 // ---------------------------------------------------------------------------
 // base64 adapter for Go `[]byte` JSON semantics
 // ---------------------------------------------------------------------------

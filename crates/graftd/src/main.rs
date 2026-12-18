@@ -20,6 +20,7 @@ use graft_cp::controlplane::{
     ControlPlane, ShadowSyncOptions, start_maintenance_loop, start_shadow_loop,
 };
 use graft_cp::http::{FallbackHandler, RawHttpRequest, serve};
+use graft_cp::nodes::{DataPlaneRouter, NodeRegistry};
 use graft_cp::store::Store;
 use graft_dp::dataplane::DataPlane;
 use graft_dp::httpmod::{Request as DpRequest, percent_decode, split_target};
@@ -505,16 +506,31 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 None,
                 self_bin,
             )?);
+            // Multi-DP registry (#17): empty-pin repos route to the local DP;
+            // pinned repos route through a freshly built remote client.
+            let nodes = Arc::new(NodeRegistry::load(&cfg.data_dir));
+            let factory_token = cfg.internal_token.clone();
+            nodes.set_factory(Arc::new(move |url: &str| {
+                Arc::new(RemoteDataPlaneClient::new(url, factory_token.clone()))
+                    as Arc<dyn DataPlaneClient>
+            }));
+            let default_dp: Arc<dyn DataPlaneClient> = dp.clone();
+            let router = Arc::new(DataPlaneRouter::new(
+                Arc::clone(&store),
+                Arc::clone(&nodes),
+                default_dp,
+            ));
             let tokens = build_token_registry(&cfg)?;
             let cp = Arc::new(
                 ControlPlane::new(
                     Arc::clone(&store),
-                    dp.clone(),
+                    router,
                     cfg.internal_token.clone(),
                     "all-in-one",
                 )
                 .with_auth_mode(cfg.auth_mode)
-                .with_tokens(tokens),
+                .with_tokens(tokens)
+                .with_node_registry(nodes),
             );
             dp.set_cp(cp.clone());
             let srv = serve(
@@ -525,7 +541,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             let self_url = format!("http://{}", srv.addr);
             dp.set_base_url(self_url.clone());
             for repo in store.list_repos() {
-                let _ = dp.ensure_repo(EnsureRepoRequest {
+                let _ = cp.dp.ensure_repo(EnsureRepoRequest {
                     owner: repo.owner,
                     name: repo.name,
                     default_branch: repo.default_branch,
@@ -543,20 +559,35 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
         NodeRole::ControlPlane => {
             let store =
                 Arc::new(Store::open(&cfg.data_dir).map_err(|e| format!("open store: {e}"))?);
-            let dp_client = Arc::new(RemoteDataPlaneClient::new(
+            let default_dp = Arc::new(RemoteDataPlaneClient::new(
                 cfg.dp_url.clone(),
                 cfg.internal_token.clone(),
+            ));
+            // Dynamic node registry: each registered node URL gets its own
+            // RemoteDataPlaneClient via the injected factory (#17). graft-cp
+            // never names graft-dp itself; only this binary wires the two.
+            let nodes = Arc::new(NodeRegistry::load(&cfg.data_dir));
+            let factory_token = cfg.internal_token.clone();
+            nodes.set_factory(Arc::new(move |url: &str| {
+                Arc::new(RemoteDataPlaneClient::new(url, factory_token.clone()))
+                    as Arc<dyn DataPlaneClient>
+            }));
+            let router = Arc::new(DataPlaneRouter::new(
+                Arc::clone(&store),
+                Arc::clone(&nodes),
+                default_dp,
             ));
             let tokens = build_token_registry(&cfg)?;
             let cp = Arc::new(
                 ControlPlane::new(
-                    store,
-                    dp_client,
+                    Arc::clone(&store),
+                    router,
                     cfg.internal_token.clone(),
                     "control-plane",
                 )
                 .with_auth_mode(cfg.auth_mode)
-                .with_tokens(tokens),
+                .with_tokens(tokens)
+                .with_node_registry(nodes),
             );
             let srv = serve(Arc::clone(&cp), &cfg.listen, None)?;
             let _shadow = start_loops_if_enabled(&cfg, &cp);

@@ -23,7 +23,10 @@ pub use federation::{
     DelegatesConfig, FedError, FencingToken, FencingVerdict, KeyPair, QuorumCert, SignedCOB,
     parse_delegates_config, state_digest, verify_cob, verify_cob_authorized, verify_quorum_cert,
 };
-pub use model::{Change, OverlapConflict, RepoConfig, Timestamp, valid_segment};
+pub use model::{
+    Change, DataPlaneNode, DataPlaneNodeStatus, OverlapConflict, RepoConfig, Timestamp,
+    valid_segment,
+};
 pub use policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, evaluate_path_policy, parse_policy_file,
     scan_content,

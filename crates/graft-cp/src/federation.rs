@@ -153,12 +153,27 @@ impl ControlPlane {
     }
 
     /// Rebuild projection state deterministically from DP COBs.
+    ///
+    /// If the CP `cp-state` document was wiped (zero-JSON disaster recovery),
+    /// a minimal repository config is recreated so trust roots (delegates and
+    /// policy) are loaded from the Git ODB. The signed COBs themselves are
+    /// recovered verbatim from `refs/graft/cob/*`.
     pub fn reconstruct_from_cobs(
         &self,
         owner: &str,
         name: &str,
     ) -> CpResult<graft_core::wire::FederationSyncResponse> {
-        let cfg = self.store.get_repo(owner, name)?;
+        let cfg = match self.store.get_repo(owner, name) {
+            Ok(cfg) => cfg,
+            Err(CpError::NotFound(_)) => {
+                let mut boot = RepoConfig::new(owner, name, None);
+                boot.normalize()
+                    .map_err(|e| CpError::invalid(e.to_string()))?;
+                self.store.create_repo(boot.clone())?;
+                boot
+            }
+            Err(e) => return Err(e),
+        };
         let listed = self.dp.list_cobs(COBListRequest {
             owner: owner.to_string(),
             name: name.to_string(),
