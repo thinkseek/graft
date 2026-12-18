@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -59,6 +59,7 @@ pub struct DataPlane {
     internal_token: String,
     hook_token: String,
     inner: RwLock<Inner>,
+    shadow_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl DataPlane {
@@ -91,6 +92,7 @@ impl DataPlane {
                 cp,
                 epochs: BTreeMap::new(),
             }),
+            shadow_locks: Mutex::new(BTreeMap::new()),
         };
         dp.load_persisted_epochs();
         Ok(dp)
@@ -694,6 +696,26 @@ impl DataPlaneClient for DataPlane {
         })?;
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
+        let repo_lock = {
+            let mut map = self
+                .shadow_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(format!("{}/{}", req.owner, req.name))
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recovered_locks = gitexec::clean_stale_locks(&git_dir, Duration::from_secs(120));
+        if !recovered_locks.is_empty() {
+            eprintln!(
+                "graft-dp: cleaned stale lockfiles in {}/{}: {:?}",
+                req.owner, req.name, recovered_locks
+            );
+        }
 
         let remote_heads = gitexec::ls_remote_heads(&req.upstream_url).map_err(internal_err)?;
         let mut hidden_counts: BTreeMap<String, i64> = BTreeMap::new();
@@ -794,6 +816,26 @@ impl DataPlaneClient for DataPlane {
         let start = Instant::now();
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
+        let repo_lock = {
+            let mut map = self
+                .shadow_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(format!("{}/{}", req.owner, req.name))
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let recovered_locks = gitexec::clean_stale_locks(&git_dir, Duration::from_secs(120));
+        if !recovered_locks.is_empty() {
+            eprintln!(
+                "graft-dp: cleaned stale lockfiles in {}/{}: {:?}",
+                req.owner, req.name, recovered_locks
+            );
+        }
         if !git_dir_path.join("HEAD").exists() {
             return Err(RpcError::Internal(format!(
                 "repo {}/{} not initialized",
