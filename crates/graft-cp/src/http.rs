@@ -422,6 +422,7 @@ fn send_store_error(stream: &mut TcpStream, err: &CpError) {
         CpError::NotFound(_) => send_error(stream, 404, "not found"),
         CpError::AlreadyExists(_) => send_error(stream, 409, "already exists"),
         CpError::LeaseConflict(_) => send_error(stream, 409, "lease conflict"),
+        CpError::Forbidden(_) => send_error(stream, 403, &err.to_string()),
         _ => send_error(stream, 400, &err.to_string()),
     }
 }
@@ -978,6 +979,19 @@ fn dispatch_repo(
             }
             return true;
         }
+        // POST .../leases/{id}/renew (#31)
+        if tail.len() == 3 && tail[2] == "renew" && m == "POST" {
+            handle_renew_lease(
+                cp,
+                stream,
+                req,
+                owner,
+                repo,
+                &tail[1],
+                token_principal.as_ref(),
+            );
+            return true;
+        }
     }
 
     // attestations collection (task alias for check-runs)
@@ -1505,7 +1519,19 @@ fn handle_create_change(
     }
     match cp.evaluate_change(owner, repo, &[], c) {
         Ok((evaluated, _)) => match cp.store.upsert_change(owner, repo, evaluated) {
-            Ok(saved) => send_json(stream, 201, &saved),
+            Ok(saved) => {
+                // #31: a direct state transition to Merged/Closed via the
+                // collection endpoint also releases the author's matching
+                // leases (the store broadcasts lease.released).
+                if matches!(
+                    saved.state,
+                    graft_core::model::ChangeStateKind::Merged
+                        | graft_core::model::ChangeStateKind::Closed
+                ) {
+                    let _ = cp.store.auto_release_for_change(owner, repo, &saved);
+                }
+                send_json(stream, 201, &saved)
+            }
             Err(e) => send_store_error(stream, &e),
         },
         Err(e) => send_store_error(stream, &e),
@@ -1887,6 +1913,31 @@ fn handle_acquire_lease(
             409,
             serde_json::json!({"error": "lease conflict", "holder": conflict}),
         ),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_renew_lease(
+    cp: &ControlPlane,
+    stream: &mut TcpStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    lease_id: &str,
+    token_principal: Option<&Principal>,
+) {
+    let body = body_value(req);
+    // A verified token identity is authoritative; dev-open may supply a holder.
+    let caller = match token_principal {
+        Some(p) => p.clone(),
+        None => crate::compat::principal_from_value(body["holder"].clone()),
+    };
+    let ttl_seconds = body["ttl_seconds"].as_i64().unwrap_or(0);
+    match cp
+        .store
+        .renew_lease(owner, repo, lease_id, &caller, ttl_seconds)
+    {
+        Ok(lease) => send_json(stream, 200, &lease),
         Err(e) => send_store_error(stream, &e),
     }
 }

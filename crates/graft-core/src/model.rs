@@ -821,6 +821,71 @@ impl LeaseScopeKind {
     }
 }
 
+/// Repository-level lease enforcement policy (#31).
+///
+/// `WarnOnly` preserves the legacy behaviour: a conflicting active lease is
+/// advertised as a warning unless the push carries `strict-lease=true`.
+/// `EnforceOnPush` makes every conflicting active lease a hard rejection even
+/// without an explicit push option. The wire token is a plain snake_case
+/// string; the empty string (Go zero value / legacy state) decodes to
+/// [`LeaseEnforcement::WarnOnly`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseEnforcement {
+    WarnOnly {},
+    EnforceOnPush {},
+}
+
+impl Default for LeaseEnforcement {
+    fn default() -> Self {
+        Self::WarnOnly {}
+    }
+}
+
+impl LeaseEnforcement {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WarnOnly {} => "warn_only",
+            Self::EnforceOnPush {} => "enforce_on_push",
+        }
+    }
+
+    /// Parse the snake_case wire token. An empty string is the Go zero value
+    /// and maps to [`Self::WarnOnly`]; everything else is rejected.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "" | "warn_only" => Some(Self::WarnOnly {}),
+            "enforce_on_push" => Some(Self::EnforceOnPush {}),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn enforces(self) -> bool {
+        matches!(self, Self::EnforceOnPush {})
+    }
+}
+
+impl Serialize for LeaseEnforcement {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for LeaseEnforcement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid lease_enforcement {raw:?}")))
+    }
+}
+
 /// Exact-head verification verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttestationVerdictKind {
@@ -957,6 +1022,48 @@ pub fn valid_segment(s: &str) -> bool {
     !s.starts_with('.') && !s.ends_with(".git")
 }
 
+/// Normalize a path prefix for segment-boundary comparison (#31).
+///
+/// Strips leading `./`, leading/trailing `/`, and collapses repeated `/`.
+/// Returns an empty string for a path that normalizes to the root.
+#[must_use]
+pub fn normalize_path_prefix(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut prev_slash = false;
+    for c in s.chars() {
+        if c == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(c);
+            prev_slash = false;
+        }
+    }
+    out.trim_matches('/').to_string()
+}
+
+/// Segment-boundary path overlap (#31).
+///
+/// Unlike a raw `starts_with`, `"server/internal/api"` does **not** overlap
+/// `"server/internal/apiclient/foo.go"`: two paths overlap only when they are
+/// equal or one is a directory prefix of the other followed by `/`. An empty
+/// or `.` normalized path is the root and overlaps every path.
+#[must_use]
+pub fn path_prefix_overlaps(a_raw: &str, b_raw: &str) -> bool {
+    let a = normalize_path_prefix(a_raw);
+    let b = normalize_path_prefix(b_raw);
+    if a.is_empty() || a == "." || b.is_empty() || b == "." {
+        return true;
+    }
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
 // ---------------------------------------------------------------------------
 // Core structs
 // ---------------------------------------------------------------------------
@@ -991,6 +1098,11 @@ pub struct RepoConfig {
     pub privacy_literals: Vec<String>,
     #[serde(default)]
     pub reject_ai_trailer: bool,
+    /// Repo-level lease enforcement (#31). Defaults to warn-only; setting
+    /// `enforce_on_push` hard-rejects pushes that collide with another
+    /// principal's active lease even without `strict-lease=true`.
+    #[serde(default)]
+    pub lease_enforcement: LeaseEnforcement,
     /// Max single blob size in bytes; 0 means the 5 MiB default.
     #[serde(default)]
     pub max_blob_bytes: u64,
@@ -1094,6 +1206,7 @@ impl RepoConfig {
             hotspot_paths: Vec::new(),
             privacy_literals: Vec::new(),
             reject_ai_trailer: false,
+            lease_enforcement: LeaseEnforcement::default(),
             max_blob_bytes: 0,
             max_scan_bytes: 0,
             custom_rules: Vec::new(),
@@ -1538,6 +1651,84 @@ mod tests {
         assert!(valid_segment("repo.gitx"));
         assert!(!valid_segment(&"a".repeat(101)));
         assert!(valid_segment(&"a".repeat(100)));
+    }
+
+    #[test]
+    fn path_prefix_boundary_proof_31() {
+        // The exact proof from issue #31.
+        assert!(path_prefix_overlaps(
+            "server/internal/api",
+            "server/internal/api"
+        ));
+        assert!(path_prefix_overlaps(
+            "server/internal/api",
+            "server/internal/api/handler.rs"
+        ));
+        assert!(!path_prefix_overlaps(
+            "server/internal/api",
+            "server/internal/apiclient/foo.go"
+        ));
+        assert!(!path_prefix_overlaps(
+            "server/internal/api",
+            "server/internal/api_v2/bar.rs"
+        ));
+        // Normalization: leading ./, slashes and collapsed separators.
+        assert!(path_prefix_overlaps(
+            "./server/internal/api/",
+            "/server//internal/api/handler.rs"
+        ));
+        // Root overlaps everything.
+        assert!(path_prefix_overlaps("", "anything/here"));
+        assert!(path_prefix_overlaps(".", "anything/here"));
+        // A parent prefix overlaps a deeper path in either argument order.
+        assert!(path_prefix_overlaps("server", "server/internal/api/x.go"));
+        assert!(path_prefix_overlaps("server/internal/api/x.go", "server"));
+    }
+
+    #[test]
+    fn lease_enforcement_wire_and_legacy_empty() {
+        assert_eq!(
+            serde_json::to_string(&LeaseEnforcement::WarnOnly {}).unwrap(),
+            "\"warn_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LeaseEnforcement::EnforceOnPush {}).unwrap(),
+            "\"enforce_on_push\""
+        );
+        // Go zero value "" and missing field both mean warn-only.
+        let warn: LeaseEnforcement = serde_json::from_str("\"\"").unwrap();
+        assert_eq!(warn, LeaseEnforcement::WarnOnly {});
+        let warn2: LeaseEnforcement = serde_json::from_str("\"warn_only\"").unwrap();
+        assert_eq!(warn2, LeaseEnforcement::WarnOnly {});
+        let enforce: LeaseEnforcement = serde_json::from_str("\"enforce_on_push\"").unwrap();
+        assert_eq!(enforce, LeaseEnforcement::EnforceOnPush {});
+        assert!(!LeaseEnforcement::default().enforces());
+        assert!(LeaseEnforcement::EnforceOnPush {}.enforces());
+        // An unknown token fails closed rather than silently defaulting.
+        assert!(serde_json::from_str::<LeaseEnforcement>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn repo_config_lease_enforcement_defaults_warn_only() {
+        let cfg: RepoConfig = serde_json::from_str(
+            r#"{"owner":"nwverse","name":"persona","mode":"primary","created_at":"2026-12-18T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.lease_enforcement, LeaseEnforcement::WarnOnly {});
+        let enforced: RepoConfig = serde_json::from_str(
+            r#"{"owner":"o","name":"r","mode":"primary","lease_enforcement":"enforce_on_push","created_at":"2026-12-18T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            enforced.lease_enforcement,
+            LeaseEnforcement::EnforceOnPush {}
+        );
+        // Legacy Go empty string loads as warn-only with zero errors.
+        let legacy: RepoConfig = serde_json::from_str(
+            r#"{"owner":"nwverse","name":"persona","mode":"primary","lease_enforcement":"","created_at":"2026-12-18T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.lease_enforcement, LeaseEnforcement::WarnOnly {});
     }
 
     #[test]

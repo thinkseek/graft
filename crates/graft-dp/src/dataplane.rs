@@ -188,21 +188,13 @@ impl DataPlane {
     /// client-supplied headers.
     #[must_use]
     pub fn dphook_env(&self, owner: &str, name: &str, principal: &Principal) -> Vec<String> {
-        let role = principal
-            .role
-            .map(Role::as_str)
-            .unwrap_or_else(|| Role::Write.as_str());
-        vec![
-            format!("GRAFT_HOOK_URL={}", self.hook_bridge_url()),
-            format!("GRAFT_HOOK_TOKEN={}", self.hook_token),
-            format!("GRAFT_REPO={owner}/{name}"),
-            format!("GRAFT_OWNER={owner}"),
-            format!("GRAFT_ACTOR={}", principal.login),
-            format!("GRAFT_ACTOR_KIND={}", principal.kind.as_str()),
-            format!("GRAFT_ACTOR_ROLE={role}"),
-            format!("GRAFT_ACTOR_AGENT_ID={}", principal.agent_id),
-            "GRAFT_HOOK_DISPATCH=1".to_string(),
-        ]
+        hook_env_assignments(
+            &self.hook_bridge_url(),
+            &self.hook_token,
+            owner,
+            name,
+            principal,
+        )
     }
 
     /// Whether a control-plane client is currently installed.
@@ -415,6 +407,49 @@ impl DataPlane {
         let uri = self.default_bundle_uri(owner, name);
         Ok((size, uri))
     }
+}
+
+/// Compose the effective `uploadpack.hideRefs` prefix list for a Git service
+/// from the CP verdict's repo/config prefixes. `refs/graft/` is always hidden
+/// (internal COB/federation refs). Single source of truth shared by Smart
+/// HTTP (`rpc::DataPlane::smart_options`) and SSH (`graftd ssh-serve`).
+#[must_use]
+pub fn effective_hide_ref_prefixes(auth_hide: &[String]) -> Vec<String> {
+    let mut hide = auth_hide.to_vec();
+    hide.insert(0, "refs/graft/".to_string());
+    hide
+}
+
+/// Single source of truth for the `GRAFT_HOOK_*` environment handed to git
+/// child processes (#10 / #31). Smart HTTP builds it via
+/// [`DataPlane::dphook_env`] against the in-process hook bridge; SSH builds
+/// the exact same assignments against either the remote CP hook endpoint
+/// (`--cp-url`) or an ephemeral loopback bridge. Identity is always bound to
+/// the CP-verified principal.
+#[must_use]
+pub fn hook_env_assignments(
+    hook_url: &str,
+    hook_token: &str,
+    owner: &str,
+    name: &str,
+    principal: &Principal,
+) -> Vec<String> {
+    let role = principal
+        .role
+        .map(Role::as_str)
+        .unwrap_or_else(|| Role::Write.as_str());
+    vec![
+        format!("GRAFT_HOOK_URL={hook_url}"),
+        format!("GRAFT_HOOK_TOKEN={hook_token}"),
+        format!("GRAFT_REPO={owner}/{name}"),
+        format!("GRAFT_OWNER={owner}"),
+        format!("GRAFT_ACTOR={}", principal.login),
+        format!("GRAFT_ACTOR_KIND={}", principal.kind.as_str()),
+        format!("GRAFT_ACTOR_ROLE={role}"),
+        format!("GRAFT_ACTOR_AGENT_ID={}", principal.agent_id),
+        format!("GRAFT_ACTOR_SESSION_ID={}", principal.session_id),
+        "GRAFT_HOOK_DISPATCH=1".to_string(),
+    ]
 }
 
 fn random_hex_token() -> String {

@@ -1465,7 +1465,10 @@ impl ControlPlane {
                 c.speculative_tree_oid.clear();
                 c.speculative_commit_oid.clear();
                 c.updated_at = timex::now();
-                self.store.upsert_change(owner, name, c)?;
+                let saved = self.store.upsert_change(owner, name, c)?;
+                // #31: train land is also a Merged transition; release the
+                // author's matching leases and broadcast lease.released.
+                let _ = self.store.auto_release_for_change(owner, name, &saved)?;
                 landed_numbers.push(e.change_number);
                 self.store.emit(
                     &key,
@@ -1596,7 +1599,11 @@ impl ControlPlane {
         updated.base_oid = base_res.oid;
         updated.merged_commit_oid = land_res.commit_oid;
         updated.updated_at = timex::now();
-        self.store.upsert_change(owner, name, updated)
+        let saved = self.store.upsert_change(owner, name, updated)?;
+        // #31: landing auto-releases the author's matching issue/path leases;
+        // the store broadcasts `lease.released` for each one.
+        let _released = self.store.auto_release_for_change(owner, name, &saved)?;
+        Ok(saved)
     }
 
     // -- hooks -------------------------------------------------------------
@@ -1692,6 +1699,45 @@ impl ControlPlane {
             });
         }
         None
+    }
+
+    /// Evaluate lease contention for `paths` under the repo policy. Returns a
+    /// hard-reject message when another principal holds a conflicting active
+    /// lease and either the repo is `enforce_on_push` or the push carries
+    /// `strict-lease=true` (#31). `None` means the push may proceed (callers
+    /// still emit warn-only messages in pre-receive).
+    fn lease_contention_reject(
+        &self,
+        cfg: &RepoConfig,
+        owner: &str,
+        name: &str,
+        principal: &Principal,
+        paths: &[String],
+        push_options: &[String],
+    ) -> Option<String> {
+        let claim = parse_push_options(push_options)
+            .get("claim")
+            .cloned()
+            .unwrap_or_default();
+        let conflicts = self
+            .store
+            .check_lease_contention(owner, name, &claim, paths, principal)
+            .unwrap_or_default();
+        if conflicts.is_empty() {
+            return None;
+        }
+        if !cfg.lease_enforcement.enforces() && !strict_lease_enabled(push_options) {
+            return None;
+        }
+        let l = &conflicts[0];
+        Some(format!(
+            "[graft] REJECT lease conflict: {}:{} is held by {} (agent={}) until {}",
+            l.scope_kind.as_str(),
+            l.scope_value,
+            l.holder.login,
+            l.holder.agent_id,
+            l.expires_at.to_rfc3339_nano_display()
+        ))
     }
 
     fn eval_pre_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
@@ -1884,8 +1930,12 @@ impl ControlPlane {
                 .store
                 .check_lease_contention(owner, name, &claim, &diff.all, &principal)
                 .unwrap_or_default();
+            // Hard rejection is triggered by an explicit strict-lease option OR
+            // by the repository-level enforce_on_push policy (#31).
+            let hard_enforce =
+                cfg.lease_enforcement.enforces() || strict_lease_enabled(&req.push_options);
             for l in conflicts {
-                if strict_lease_enabled(&req.push_options) {
+                if hard_enforce {
                     return HookResponse {
                         allowed: false,
                         messages: vec![format!(
@@ -1947,6 +1997,16 @@ impl ControlPlane {
         if let Some(reject) = self.reject_on_invalid_lease(owner, name, req, &principal) {
             return reject;
         }
+        let cfg = match self.store.get_repo(owner, name) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec!["[graft] repository not found".to_string()],
+                    results: Vec::new(),
+                };
+            }
+        };
         let mut msgs: Vec<String> = Vec::new();
         let mut results: Vec<HookRefResult> = Vec::new();
 
@@ -1968,6 +2028,45 @@ impl ControlPlane {
                     actual_ref: String::new(),
                     new_oid: String::new(),
                     reason: "unsupported virtual ref".to_string(),
+                });
+                continue;
+            }
+            // Repo-level / strict lease contention fence in proc-receive too
+            // (#31), so a virtual-ref redirect cannot bypass the boundary.
+            let base_oid = self
+                .dp
+                .resolve_ref(ResolveRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: format!("refs/heads/{}", cfg.default_branch),
+                    git_env: req.git_env.clone(),
+                })
+                .map(|r| r.oid)
+                .unwrap_or_default();
+            let diff = self
+                .dp
+                .diff(DiffRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    base: base_oid,
+                    head: u.new_oid.clone(),
+                    git_env: req.git_env.clone(),
+                })
+                .unwrap_or_else(|_| empty_diff());
+            if let Some(reason) = self.lease_contention_reject(
+                &cfg,
+                owner,
+                name,
+                &principal,
+                &diff.all,
+                &req.push_options,
+            ) {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason,
                 });
                 continue;
             }
@@ -2433,7 +2532,10 @@ impl ControlPlane {
                         let mut closed = ex;
                         closed.state = ChangeStateKind::Closed;
                         closed.updated_at = timex::now();
-                        let _ = self.store.upsert_change(owner, name, closed);
+                        if let Ok(saved) = self.store.upsert_change(owner, name, closed) {
+                            // #31: closing a change releases its author's leases.
+                            let _ = self.store.auto_release_for_change(owner, name, &saved);
+                        }
                     }
                 }
             }

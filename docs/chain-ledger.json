@@ -3,12 +3,12 @@
   "title": "Graft Minimal-Verifiable Chain",
   "spec": "docs/CHAIN-SPEC.tree.md",
   "ledger_version": 1,
-  "updated_at": "2026-12-18T16:53:09Z",
+  "updated_at": "2026-12-18T17:30:00Z",
   "chain_definition": "Link := (Base, Scope, ADT/ETT Invariants, Check) -> Outcome",
   "toolchain": {
     "rust": "1.95.0-x86_64-unknown-linux-gnu",
     "git": "2.52.0",
-    "cargo_target_dir": "/data01/cargo-target-graft-link1",
+    "cargo_target_dir": "/data01/cargo-target-graft-link2",
     "host": "n252"
   },
   "anchors": {
@@ -35,9 +35,10 @@
       "name": "Option/Lease Single-Truth + git-upload-archive /all Route Parity",
       "issues": [13, 9],
       "base_sha": "dfeb740356c29d602a8222ca592f5ed69afd8376",
-      "head_sha": null,
-      "head_sha_note": "Implementation sub-agent leaves clean verified working-tree edits on main; no commit/push. head_sha is backfilled by parent review/proof-recording/merge.",
-      "status": "verified-working-tree-pending-parent-commit",
+      "head_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
+      "pr": 59,
+      "status": "verified-merged",
+      "head_sha_note": "Merged as PR #59 (commit d809442, 'feat(git-protocol): unify PushOption ADT, enforce lease push options, and add upload-archive /all parity (#9, #13) (#59)'). Link 2 base is this exact SHA.",
       "scope": [
         "crates/graft-core/src/wire.rs",
         "crates/graft-git/Cargo.toml",
@@ -176,9 +177,184 @@
       "id": "Link 2",
       "name": "SSH Git Transport (#10) & Path-Lease Boundary/Enforcement/Auto-Release (#31, Epic #5)",
       "issues": [10, 31, 5],
-      "status": "planned",
-      "base_sha": null,
-      "head_sha": null
+      "status": "verified-working-tree-pending-parent-commit",
+      "base_sha": "d8094429b7b2b3205cccf6a2541793856684e948",
+      "head_sha": null,
+      "head_sha_note": "Implementation sub-agent leaves clean verified working-tree edits on main; no commit/push. head_sha/pr are backfilled by parent review/proof-recording/merge.",
+      "scope": [
+        "crates/graft-core/src/model.rs",
+        "crates/graft-core/src/policy.rs",
+        "crates/graft-cp/src/store.rs",
+        "crates/graft-cp/src/controlplane.rs",
+        "crates/graft-cp/src/http.rs",
+        "crates/graft-cp/src/error.rs",
+        "crates/graft-dp/src/ssh.rs",
+        "crates/graft-dp/src/lib.rs",
+        "crates/graft-dp/src/gitexec.rs",
+        "crates/graft-dp/src/dataplane.rs",
+        "crates/graft-dp/src/hooks.rs",
+        "crates/graft-dp/src/rpc.rs",
+        "crates/graft-dp/src/httpdcompat/smart.rs",
+        "crates/graftd/src/main.rs",
+        "crates/graftd/src/sshserve.rs",
+        "crates/graftd/tests/git_protocol_link2_e2e.rs",
+        "docs/chain-ledger.json"
+      ],
+      "contract": {
+        "ssh_git_service_adt": {
+          "type": "graft_dp::ssh::SshGitService (closed enum, empty struct variants)",
+          "variants": ["UploadPack {}", "ReceivePack {}", "UploadArchive {}"],
+          "methods": ["from_wire", "subcommand", "wire_service", "requires_write"],
+          "parser": "graft_dp::ssh::parse_ssh_command(&str) -> Result<SshCommand,String>",
+          "accepted": [
+            "git-upload-pack 'owner/repo.git'",
+            "git upload-pack 'owner/repo.git'",
+            "git-receive-pack '/owner/repo.git'",
+            "git receive-pack '/all/owner/repo.git'",
+            "git-upload-archive 'owner/repo.git'",
+            "git upload-archive '/all/owner/repo'",
+            "single/double quoted and unquoted single path"
+          ],
+          "fail_closed": [
+            "unknown command/subcommand",
+            "extra arguments",
+            "shell metacharacters via strict ASCII allowlist (; | & $ backtick newline < > etc.)",
+            "unterminated quotes",
+            ".. / . traversal",
+            "invalid owner/repo segments via graft_core::model::valid_segment"
+          ],
+          "view": "graft_dp::ssh::GitView { Default {}, All {} } is the single type aliased as rpc::ViewMode for Smart HTTP; optional /all/ prefix sets All"
+        },
+        "single_truth_builders": {
+          "service_config_args": "graft_dp::gitexec::service_config_args(subcmd, hide_ref_prefixes, show_all, bundle_uri) builds the exact uploadpack.hideRefs -c pairs (default view only) + bundle URI; httpdcompat/smart::build_service_args and ssh::run_service_inherited both call it.",
+          "hide_prefix_composition": "graft_dp::dataplane::effective_hide_ref_prefixes prepends refs/graft/ to the CP verdict prefixes; rpc smart_options and graftd ssh-serve both call it.",
+          "hook_env": "graft_dp::dataplane::hook_env_assignments(hook_url, hook_token, owner, name, principal) is the ONE GRAFT_HOOK_* builder; DataPlane::dphook_env (Smart HTTP) and graftd ssh-serve (SSH) both use it.",
+          "execution": "ssh::run_service_inherited runs real `git <cfg> <subcmd> <bare-repo>` with stdin/stdout/stderr Stdio::inherit() for zero-copy streaming."
+        },
+        "ssh_serve_cli": {
+          "entry": "graftd ssh-serve [--home|--data-dir] [--cp-url] [--internal-token] [--auth-mode] [--tokens-file] [--actor] [--token] [--command]",
+          "env_fallbacks": ["GRAFT_HOME", "GRAFT_INTERNAL_TOKEN", "GRAFT_AUTH_MODE", "GRAFT_TOKENS_FILE", "GRAFT_SSH_ACTOR", "GRAFT_SSH_TOKEN", "GRAFT_TOKEN", "SSH_ORIGINAL_COMMAND"],
+          "remote_cp_mode": "RemoteControlPlaneClient AuthorizeGit (Read for upload-pack/upload-archive, Write for receive-pack); hooks call {cp-url}/internal/cp/hook with the shared internal token (hook binary now sends both X-Graft-Hook-Token and X-Graft-Internal-Token).",
+          "standalone_mode": "Opens local Store+ControlPlane+DataPlane, authorizes in-process, and for receive-pack serves an ephemeral 127.0.0.1:0 CP hook bridge (BoundServer dropped cleanly after git exits)."
+        },
+        "path_lease_boundary": {
+          "helper": "graft_core::model::path_prefix_overlaps(a,b) + normalize_path_prefix (trim leading ./, leading/trailing /, collapse //)",
+          "rule": "empty/'.' normalized path overlaps all; else overlap iff a==b || a.starts_with(b+'/') || b.starts_with(a+'/')",
+          "applied_to": ["Store::scopes_overlap (lease-vs-lease claim contention)", "Store::check_lease_contention (push-file-vs-lease)"],
+          "proof": "server/internal/api overlaps server/internal/api and server/internal/api/handler.rs; NEVER server/internal/apiclient/foo.go or server/internal/api_v2/bar.rs"
+        },
+        "lease_enforcement_adt": {
+          "type": "graft_core::model::LeaseEnforcement (closed enum)",
+          "variants": ["WarnOnly {}", "EnforceOnPush {}"],
+          "wire": "custom snake_case serde: warn_only / enforce_on_push; empty string \"\" (Go zero value) and missing field default to WarnOnly; unknown token rejected",
+          "repo_config": "RepoConfig.lease_enforcement #[serde(default)]; accepted by POST /api/v1/repos via repo_config_from_value; live /data01/graft/data/cp-state/nwverse/persona.json loads with 0 errors (live_state test)",
+          "enforcement": "pre-receive and proc-receive hard-reject a conflicting active lease held by another principal when repo.lease_enforcement == EnforceOnPush OR strict-lease=true; owner leases are skipped by check_lease_contention and validated by lease=<id> ownership"
+        },
+        "renew_and_auto_release": {
+          "store_renew": "Store::renew_lease(owner,name,id,caller,ttl_seconds): missing/expired -> NotFound(404); holder mismatch -> CpError::Forbidden(403); default ttl 7200 when omitted/<=0; persists atomically; broadcasts lease.renewed",
+          "http_renew": "POST /api/v1/repos/{o}/{r}/leases/{id}/renew (Write role) -> 200 updated Lease; 404 missing/expired; 403 mismatch; send_store_error maps Forbidden to 403",
+          "sse": "acquire broadcasts lease.acquired; release broadcasts lease.released; renew broadcasts lease.renewed via store.publish_locked/SSE hub",
+          "auto_release": "Store::auto_release_for_change releases ONLY active leases whose holder same_holder(change.author) and scope is Issue(value == number or #{number}) or PathPrefix boundary-overlapping change.touched_paths; persists once and broadcasts lease.released per lease",
+          "triggered_from": ["ControlPlane::land_change (Merged)", "train execute landing loop (Merged)", "HTTP POST /changes collection upsert when saved state is Merged/Closed", "GitHub shadow-sync PR close transition (Closed)"]
+        }
+      },
+      "invariants": {
+        "unsafe": 0,
+        "allow_attributes": 0,
+        "tagged_unit_variant": 0,
+        "bool_cartesian_struct": 0,
+        "dead_or_unused": 0,
+        "too_many_lines": 0,
+        "too_many_arguments": 0,
+        "cp_depends_on_dp": false,
+        "cp_spawns_git": false,
+        "new_external_crates": 0,
+        "rm_rf_invocation": "none — cleanup uses Rust std::fs::remove_dir_all; the only literal 'rm -rf' strings are the explicitly mandated malicious SSH_ORIGINAL_COMMAND attack vectors asserted to be rejected (ssh parser unit tests + link2 E2E)",
+        "co_authored_by": false
+      },
+      "checks": [
+        {
+          "name": "scripts/check.sh",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link2 bash scripts/check.sh",
+          "exit_code": 0,
+          "metrics": {
+            "fmt": "cargo fmt --all -- --check clean",
+            "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
+            "check_adt": "tagged_unit_variant=0 bool_cartesian_struct=0 dead_or_unused=0 too_many_lines=0 too_many_arguments=0 unsafe=0",
+            "cp_no_dp": true,
+            "cp_no_git": true,
+            "cargo_test_workspace_passed": 152,
+            "cargo_test_workspace_failed": 0,
+            "doc_tests": "graft_core/graft_cp/graft_dp each 0 passed",
+            "release_build": "cargo build --release --workspace ok"
+          }
+        },
+        {
+          "name": "git_protocol_link2_e2e",
+          "command": "cargo test -p graftd --test git_protocol_link2_e2e",
+          "exit_code": 0,
+          "metrics": {
+            "tests": 2,
+            "passed": 2,
+            "failed": 0,
+            "test_names": [
+              "test_issue10_ssh_git_transport_serve_and_virtual_refs",
+              "test_issue31_lease_boundary_overlap_enforcement_and_auto_release"
+            ]
+          }
+        },
+        {
+          "name": "graft_core_link2_units",
+          "metrics": {
+            "tests_added": [
+              "model::tests::path_prefix_boundary_proof_31",
+              "model::tests::lease_enforcement_wire_and_legacy_empty",
+              "model::tests::repo_config_lease_enforcement_defaults_warn_only",
+              "ssh::tests::parses_all_standard_client_invocations",
+              "ssh::tests::rejects_metacharacters_traversal_and_extra_args",
+              "ssh::tests::boundary_segments_are_validated_by_core_helper"
+            ]
+          }
+        },
+        {
+          "name": "live_persona_compat",
+          "command": "cargo test -p graft-cp --test live_state",
+          "exit_code": 0,
+          "metrics": {"test": "opens_live_go_state_with_zero_errors_and_matching_counts", "result": "ok (read-only copy of /data01/graft/data/cp-state/nwverse/persona.json)" }
+        },
+        {
+          "name": "upstream_httpd_conformance",
+          "command": "PATH=<rust1.95+git2.52> CARGO_TARGET_DIR=/data01/cargo-target-graft-link2 bash scripts/run-git-suite.sh --mode httpd",
+          "exit_code": 0,
+          "metrics": {
+            "Files": 30,
+            "Tests": 1718,
+            "Result": "PASS",
+            "wallclock_seconds": 22,
+            "required_cases": {
+              "t5411-proc-receive-hook.sh": "ok",
+              "t5545-push-options.sh": "ok",
+              "t5541-http-push-smart.sh": "ok",
+              "t5551-http-fetch-smart.sh": "ok"
+            }
+          }
+        },
+        {
+          "name": "process_cleanup",
+          "result": "no link2 graftd / ssh-serve / httpd-compat processes left; E2E DaemonGuard kills children; pre-existing production /data01/graft graftd (pid 3118780) untouched and still running"
+        }
+      ],
+      "v2_tests": [
+        "test_issue10_ssh_git_transport_serve_and_virtual_refs",
+        "test_issue31_lease_boundary_overlap_enforcement_and_auto_release"
+      ],
+      "manual_smoke": [
+        "real git ls-remote over GIT_SSH_COMMAND ForceCommand helper: default hides refs/heads/artifacts/secret, /all reveals it",
+        "real git clone + push HEAD:refs/for/main over SSH creates Change #1 via proc-receive callback to /internal/cp/hook",
+        "git archive --remote=ssh://... main yields valid tar",
+        "bad token ls-remote fails; read-only token receive-pack fails 403; rm -rf / and git-upload-pack '../etc' fail closed",
+        "standalone ssh-serve --data-dir without --cp-url serves ls-remote and receive-pack via ephemeral 127.0.0.1:0 hook bridge (Change created)"
+      ]
     },
     {
       "id": "Link 3",
