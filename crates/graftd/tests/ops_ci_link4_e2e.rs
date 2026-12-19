@@ -1194,3 +1194,398 @@ fn test_issue45_reproducible_release_and_atomic_systemd_upgrade() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+// ===========================================================================
+// Test 6 — Issue #43 (Owner decision 3B): N252 local verify-and-tag gate
+//
+// The hosted GitHub Actions CI design was permanently replaced by a
+// zero-billing local formula: scripts/verify-and-tag.sh runs V0/V1/V2 and
+// only then creates an immutable annotated verified/<date>-<sha> tag. This
+// test proves the script's static hygiene and its fail-closed / happy-path
+// semantics against real temporary Git repositories, using command overrides
+// so no nested cargo build is spawned.
+// ===========================================================================
+
+fn verify_and_tag_script() -> PathBuf {
+    repo_root().join("scripts/verify-and-tag.sh")
+}
+
+/// High-confidence hardcoded-secret shapes. The gate script must ship with
+/// none of these.
+fn assert_no_hardcoded_secrets(text: &str) {
+    for marker in [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "ghp_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "ASIA",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "verify-and-tag.sh contains hardcoded secret marker {marker}"
+        );
+    }
+
+    // Credential-shaped assignment with a literal long value. Shell expansions
+    // ($VAR / ${VAR}) and placeholders (<...>) are not secrets.
+    let keys = [
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_key",
+        "secret_key",
+        "private_key",
+        "auth_token",
+        "token",
+    ];
+    for (idx, raw_line) in text.lines().enumerate() {
+        let code_part = raw_line.split('#').next().unwrap_or("");
+        let lower = code_part.to_ascii_lowercase();
+        for key in keys {
+            let Some(pos) = lower.find(key) else {
+                continue;
+            };
+            let after_key = &lower[pos + key.len()..];
+            let trimmed = after_key.trim_start_matches([' ', '\t', '"', '\'']);
+            let Some(rest) = trimmed
+                .strip_prefix(':')
+                .or_else(|| trimmed.strip_prefix('='))
+            else {
+                continue;
+            };
+            let value = rest.trim().trim_matches(['"', '\'']);
+            if value.len() >= 12
+                && !value.starts_with('$')
+                && !value.starts_with('{')
+                && !value.starts_with('<')
+            {
+                panic!(
+                    "verify-and-tag.sh line {} looks like a hardcoded credential assignment: {}",
+                    idx + 1,
+                    raw_line
+                );
+            }
+        }
+    }
+}
+
+fn assert_script_static_guards(script: &Path) {
+    let metadata = fs::metadata(script).expect("scripts/verify-and-tag.sh exists");
+    use std::os::unix::fs::PermissionsExt;
+    assert!(
+        metadata.permissions().mode() & 0o111 != 0,
+        "scripts/verify-and-tag.sh must be executable"
+    );
+
+    let text = fs::read_to_string(script).expect("read verify-and-tag.sh");
+    assert!(
+        !text.contains("rm -rf"),
+        "verify-and-tag.sh must contain zero recursive forced-delete invocations"
+    );
+    assert!(
+        !text.contains("Co-Authored-By"),
+        "verify-and-tag.sh must never emit an AI attribution trailer token"
+    );
+    assert_no_hardcoded_secrets(&text);
+
+    let syntax = Command::new("bash")
+        .arg("-n")
+        .arg(script)
+        .output()
+        .expect("run bash -n");
+    assert!(
+        syntax.status.success(),
+        "bash -n verify-and-tag.sh failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+}
+
+/// Run a git command inside the sandbox repo with the pinned real git.
+fn sandbox_git(repo: &Path, args: &[&str]) -> CliResult {
+    let out = Command::new(real_git())
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("run sandbox git");
+    CliResult {
+        status: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// Create an isolated git repository with one initial commit and a valid
+/// docs/chain-ledger.json. Returns the repo path.
+fn init_sandbox_repo(base: &Path, name: &str) -> PathBuf {
+    let repo = base.join(name);
+    fs::create_dir_all(repo.join("docs")).expect("mkdir docs");
+    fs::write(
+        repo.join("docs/chain-ledger.json"),
+        "{\"adr\":\"ADR-015\",\"links\":[]}\n",
+    )
+    .expect("write fixture ledger");
+
+    let init = sandbox_git(&repo, &["init", "-q"]);
+    assert!(init.status, "git init: {}", init.stderr);
+    let branch = sandbox_git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    assert!(branch.status, "symbolic-ref: {}", branch.stderr);
+    let email = sandbox_git(
+        &repo,
+        &["config", "user.email", "issue43-e2e@example.invalid"],
+    );
+    assert!(email.status);
+    let name_cfg = sandbox_git(&repo, &["config", "user.name", "Issue43 E2E"]);
+    assert!(name_cfg.status);
+    let add = sandbox_git(&repo, &["add", "."]);
+    assert!(add.status, "git add: {}", add.stderr);
+    let commit = sandbox_git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "initial sandbox commit for issue 43 gate test",
+        ],
+    );
+    assert!(commit.status, "git commit: {}", commit.stderr);
+    repo
+}
+
+/// Invoke the real verify-and-tag.sh against a sandbox repo. The pinned git
+/// directory is prepended to PATH so the script's own git calls are
+/// deterministic.
+fn run_verify_gate(script: &Path, repo: &Path, args: &[&str]) -> CliResult {
+    let mut cmd = Command::new("bash");
+    cmd.arg(script).args(args).arg("--repo-dir").arg(repo);
+    let mut path = std::env::var("PATH").unwrap_or_default();
+    for dir in [
+        "/data00/spawn-toolchain/opt/git-2.52.0/bin",
+        "/data00/spawn-toolchain/rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin",
+        "/home/tiger/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin",
+    ] {
+        if Path::new(dir).is_dir() {
+            path = format!("{dir}:{path}");
+        }
+    }
+    cmd.env("PATH", path);
+    let out = cmd.output().expect("run verify-and-tag.sh");
+    CliResult {
+        status: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn git_tags(repo: &Path) -> String {
+    sandbox_git(repo, &["tag", "-l"]).stdout
+}
+
+#[test]
+fn test_issue43_n252_local_verify_and_tag_gate() {
+    let script = verify_and_tag_script();
+
+    // (1) Static script guarantees: present, executable, clean, syntax-valid.
+    assert_script_static_guards(&script);
+
+    let scratch = Scratch::new("issue43");
+    let base = scratch.path();
+
+    // (2) Isolated temp repository with initial commit + valid ledger.
+    let dirty_repo = init_sandbox_repo(base, "dirty-tree");
+    let fail_repo = init_sandbox_repo(base, "failing-gate");
+    let happy_repo = init_sandbox_repo(base, "happy-path");
+
+    // (3) Fail closed on a dirty tree: untracked file, no --allow-dirty.
+    fs::write(dirty_repo.join("untracked.txt"), b"dirty\n").expect("write untracked");
+    let dirty = run_verify_gate(
+        &script,
+        &dirty_repo,
+        &[
+            "--check-cmd",
+            "true",
+            "--suite-cmd",
+            "echo 'Files=30, Tests=1718, Result: PASS'",
+            "--tag",
+            "verified/test-dirty",
+        ],
+    );
+    assert!(
+        !dirty.status,
+        "dirty tree must fail closed:\n{}\n{}",
+        dirty.stdout, dirty.stderr
+    );
+    assert!(
+        git_tags(&dirty_repo).trim().is_empty(),
+        "no tag may be created on a dirty tree: {}",
+        git_tags(&dirty_repo)
+    );
+
+    // (4a) Fail closed on a failing V0 gate (--check-cmd false).
+    let v0_fail = run_verify_gate(
+        &script,
+        &fail_repo,
+        &[
+            "--check-cmd",
+            "false",
+            "--suite-cmd",
+            "echo 'Files=30, Tests=1718, Result: PASS'",
+            "--tag",
+            "verified/test-fail-v0",
+        ],
+    );
+    assert!(
+        !v0_fail.status,
+        "failing V0 must exit non-zero:\n{}\n{}",
+        v0_fail.stdout, v0_fail.stderr
+    );
+    assert!(
+        git_tags(&fail_repo).trim().is_empty(),
+        "no tag may be created after V0 failure: {}",
+        git_tags(&fail_repo)
+    );
+
+    // (4b) Fail closed on a failing V1 gate (--suite-cmd false).
+    let v1_fail = run_verify_gate(
+        &script,
+        &fail_repo,
+        &[
+            "--check-cmd",
+            "true",
+            "--suite-cmd",
+            "false",
+            "--tag",
+            "verified/test-fail-v1",
+        ],
+    );
+    assert!(
+        !v1_fail.status,
+        "failing V1 must exit non-zero:\n{}\n{}",
+        v1_fail.stdout, v1_fail.stderr
+    );
+    assert!(
+        git_tags(&fail_repo).trim().is_empty(),
+        "no tag may be created after V1 failure: {}",
+        git_tags(&fail_repo)
+    );
+
+    // (5) Happy path: real end-to-end annotated tag creation, sub-second via
+    // command overrides (no nested cargo build).
+    let head = sandbox_git(&happy_repo, &["rev-parse", "HEAD"])
+        .stdout
+        .trim()
+        .to_owned();
+    let happy = run_verify_gate(
+        &script,
+        &happy_repo,
+        &[
+            "--check-cmd",
+            "true",
+            "--suite-cmd",
+            "echo 'Files=30, Tests=1718, Result: PASS'",
+            "--tag",
+            "verified/test-e2e",
+        ],
+    );
+    assert!(
+        happy.status,
+        "happy-path gate must exit 0:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        happy.stdout, happy.stderr
+    );
+
+    let listed = sandbox_git(&happy_repo, &["tag", "-l", "verified/test-e2e"]);
+    assert!(listed.status);
+    assert_eq!(
+        listed.stdout.trim(),
+        "verified/test-e2e",
+        "tag must be listed"
+    );
+
+    let tag_type = sandbox_git(&happy_repo, &["cat-file", "-t", "verified/test-e2e"]);
+    assert!(tag_type.status);
+    assert_eq!(
+        tag_type.stdout.trim(),
+        "tag",
+        "must be an annotated tag object"
+    );
+
+    let peeled = sandbox_git(&happy_repo, &["rev-parse", "verified/test-e2e^{commit}"]);
+    assert!(peeled.status);
+    assert_eq!(peeled.stdout.trim(), head, "tag must point at HEAD");
+
+    let annotation = sandbox_git(&happy_repo, &["cat-file", "-p", "verified/test-e2e"]);
+    assert!(annotation.status);
+    let body = annotation.stdout;
+    for needle in ["commit:", "V0:", "V1:", "V2:"] {
+        assert!(body.contains(needle), "annotation missing {needle}: {body}");
+    }
+    assert!(
+        body.contains(&format!("commit: {head}")),
+        "annotation must record the full HEAD sha: {body}"
+    );
+    assert!(
+        body.contains("Files=30"),
+        "annotation must carry the V1 summary: {body}"
+    );
+    assert!(
+        !body.contains("Co-Authored-By"),
+        "annotation must contain zero AI trailers: {body}"
+    );
+
+    // (6) Re-running on the same HEAD is idempotent and exits 0.
+    let again = run_verify_gate(
+        &script,
+        &happy_repo,
+        &[
+            "--check-cmd",
+            "true",
+            "--suite-cmd",
+            "echo 'Files=30, Tests=1718, Result: PASS'",
+            "--tag",
+            "verified/test-e2e",
+        ],
+    );
+    assert!(
+        again.status,
+        "idempotent re-run must exit 0:\n{}",
+        again.stderr
+    );
+
+    // (7) A tag that already exists on a different commit is never overwritten.
+    fs::write(
+        happy_repo.join("docs/chain-ledger.json"),
+        "{\"adr\":\"ADR-015\",\"links\":[{\"id\":\"x\"}]}\n",
+    )
+    .expect("mutate ledger");
+    sandbox_git(&happy_repo, &["add", "."]);
+    let second = sandbox_git(
+        &happy_repo,
+        &["commit", "-q", "-m", "second sandbox commit"],
+    );
+    assert!(second.status, "second commit: {}", second.stderr);
+    let conflict = run_verify_gate(
+        &script,
+        &happy_repo,
+        &[
+            "--check-cmd",
+            "true",
+            "--suite-cmd",
+            "echo 'Files=30, Tests=1718, Result: PASS'",
+            "--tag",
+            "verified/test-e2e",
+        ],
+    );
+    assert!(
+        !conflict.status,
+        "different-commit tag conflict must fail closed"
+    );
+    let still_old = sandbox_git(&happy_repo, &["rev-parse", "verified/test-e2e^{commit}"]);
+    assert_eq!(still_old.stdout.trim(), head, "existing tag must not move");
+}
