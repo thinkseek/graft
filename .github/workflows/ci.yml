@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Every verification step is hermetic: no host paths, hostnames, or secrets are
+# required. All build/test scratch lands under the runner workspace or temp dir.
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  RUST_BACKTRACE: "1"
+
+jobs:
+  verify:
+    name: V0 build/lint/test + V1 httpd conformance + V2 chain gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout (full history for G4 hygiene)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-${{ runner.os }}-
+
+      - name: Cache workspace target
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/target
+          key: cargo-target-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-${{ runner.os }}-
+
+      - name: Cache pinned git/git v2.52.0 test helpers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/git-2.52
+          key: git-suite-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+          restore-keys: |
+            git-suite-${{ runner.os }}-
+
+      - name: Install git test build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential make gcc libssl-dev libcurl4-openssl-dev \
+            libexpat1-dev gettext
+
+      - name: V0 - ADT/unsafe/architecture gate, fmt, clippy, workspace tests, release build
+        id: v0
+        run: |
+          set -o pipefail
+          bash scripts/check.sh 2>&1 | tee "${RUNNER_TEMP}/check-v0.log"
+
+      - name: V1 - upstream git httpd conformance (30 suites / 1718 subtests)
+        env:
+          GRAFT_GIT_SRC_DIR: ${{ runner.temp }}/git-2.52
+          GRAFT_SUITE_WORK_DIR: ${{ runner.temp }}/graft-suite
+          GRAFT_REAL_GIT: /usr/bin/git
+        run: bash scripts/run-git-suite.sh --mode httpd --jobs 4
+
+      - name: V2 - Chain ledger is valid JSON
+        run: python3 -m json.tool docs/chain-ledger.json >/dev/null
+
+      - name: V2 - permanent issue/v2 proof tests exist and ran in V0
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          # Permanent proof sources: v2_* files and test_issue* functions.
+          test -n "$(ls crates/graftd/tests/v2_*.rs 2>/dev/null)"
+          grep -Rq 'fn test_issue' crates/graftd/tests
+          # The Link4 operations CI proof binary must be compiled and executed
+          # by the V0 `cargo test --workspace` invocation.
+          grep -q 'ops_ci_link4_e2e' "${RUNNER_TEMP}/check-v0.log"
+          grep -Eq 'test result: ok\. [0-9]+ passed' "${RUNNER_TEMP}/check-v0.log"
+          echo "V2 proof gate satisfied."

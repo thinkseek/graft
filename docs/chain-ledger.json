@@ -623,10 +623,11 @@
     39,
     45
    ],
-   "status": "verified-pending-merge",
+   "status": "verified-merged",
    "base_sha": "327576566b97edb13574c89c6554aedc9c6b8690",
-   "head_sha": null,
-   "head_sha_note": "Link 4 split cleanly into 4a (#21/#39/#45 merged immediately) and 4b (#43/#8 .github/workflows/*.yml blocked solely on host OAuth token lacking GitHub workflow scope).",
+   "head_sha": "a76b63342ccffb4acb26aea01505d1c8bf71130f",
+   "pr": 62,
+   "head_sha_note": "Merged as PR #62 (commit a76b633, 'feat(ops,cli): add PATCH /repos, complete graft CLI, embedded version/SHA & atomic systemd upgrade (#21, #39, #45) (#62)'). Link 4b base is this exact SHA.",
    "scope": [
     "crates/graft-core/build.rs",
     "crates/graft-core/src/lib.rs",
@@ -768,7 +769,8 @@
     43,
     8
    ],
-   "status": "verified-locally-blocked-on-github-workflow-scope",
+   "status": "verified-pending-merge",
+   "base_sha": "a76b63342ccffb4acb26aea01505d1c8bf71130f",
    "branch": "chain/link4b-github-actions-ci-43",
    "scope": [
     ".github/workflows/ci.yml",

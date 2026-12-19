@@ -1,8 +1,9 @@
-//! Permanent V2 operations E2E proofs for ADR-015 Link 4a. Three real-binary,
-//! real-HTTP/SSE/script tests with zero mocks:
+//! Permanent V2 operations & CI E2E proofs for ADR-015 Link 4 (4a + 4b).
+//! Four real-binary / real-workflow tests with zero mocks:
 //!
 //! * `test_issue21_...` — PATCH repo config + safe mode state machine + SSE.
 //! * `test_issue39_...` — every complete `graft` CLI subcommand over HTTP/SSE.
+//! * `test_issue43_...` — GitHub Actions CI (`ci.yml` + nightly) enforcing V0∧V1∧V2 hermetically.
 //! * `test_issue45_...` — version/SHA, reproducible release, atomic upgrade/rollback, git shim.
 
 #![forbid(unsafe_code)]
@@ -873,6 +874,116 @@ fn test_issue39_complete_graft_cli_subcommands_and_output() {
     let d2 = pf["digest"].as_str().unwrap();
     let get2 = run_graft(&["artifact", "get", "acme/cli", d2], &server, &token, &[]);
     assert_eq!(get2.stdout.as_bytes(), payload);
+}
+
+// ===========================================================================
+// Test 3 — Issue #43 GitHub Actions CI enforcing V0 ∧ V1 ∧ V2 hermetically
+// ===========================================================================
+
+#[test]
+fn test_issue43_github_actions_ci_enforcing_unique_verification() {
+    let root = repo_root();
+    let ci_path = root.join(".github/workflows/ci.yml");
+    let nightly_path = root.join(".github/workflows/git-conformance-nightly.yml");
+    let ledger_path = root.join("docs/chain-ledger.json");
+
+    let ci = fs::read_to_string(&ci_path).expect("read .github/workflows/ci.yml");
+    let nightly = fs::read_to_string(&nightly_path)
+        .expect("read .github/workflows/git-conformance-nightly.yml");
+    assert!(!ci.trim().is_empty(), "ci.yml must not be empty");
+    assert!(
+        !nightly.trim().is_empty(),
+        "nightly workflow must not be empty"
+    );
+
+    // V0 ∧ V1 ∧ V2 enforcement in ci.yml.
+    for needle in [
+        "push:",
+        "branches: [main]",
+        "pull_request:",
+        "runs-on: ubuntu-latest",
+        "actions/checkout@v4",
+        "fetch-depth: 0",
+        "CARGO_TARGET_DIR: ${{ github.workspace }}/target",
+        "scripts/check.sh",
+        "scripts/run-git-suite.sh --mode httpd",
+        "ref/git-testsuite/UPSTREAM.lock",
+        "docs/chain-ledger.json",
+        "ops_ci_link4_e2e",
+        "fn test_issue",
+        "v2_*.rs",
+    ] {
+        assert!(
+            ci.contains(needle),
+            "ci.yml missing required directive: {needle}"
+        );
+    }
+
+    // Nightly conformance coverage (--mode all & --mode reftable) with caching + reports.
+    for needle in [
+        "schedule:",
+        "cron:",
+        "workflow_dispatch:",
+        "runs-on: ubuntu-latest",
+        "ref/git-testsuite/UPSTREAM.lock",
+        "scripts/run-git-suite.sh --mode all",
+        "scripts/run-git-suite.sh --mode reftable",
+        "actions/upload-artifact@v4",
+    ] {
+        assert!(
+            nightly.contains(needle),
+            "git-conformance-nightly.yml missing required directive: {needle}"
+        );
+    }
+
+    // Hermeticity: zero private host paths, hostnames, private IPs, or secrets.
+    let forbidden = [
+        "/data01",
+        "/data00",
+        "n252",
+        "100.126.",
+        "100.97.",
+        "192.168.",
+        "gcp-edge",
+        "secrets.",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "BEGIN PRIVATE KEY",
+        "GRAFT_ADMIN_TOKEN",
+    ];
+    for (name, content) in [("ci.yml", &ci), ("git-conformance-nightly.yml", &nightly)] {
+        for bad in forbidden {
+            assert!(
+                !content.contains(bad),
+                "{name} must stay hermetic and must not contain {bad:?}"
+            );
+        }
+    }
+
+    // Chain ledger JSON validity + Link 4b entry closing #43 and Epic #8.
+    let ledger_raw = fs::read_to_string(&ledger_path).expect("read docs/chain-ledger.json");
+    let ledger: Value = serde_json::from_str(&ledger_raw).expect("valid chain-ledger.json");
+    let links = ledger["links"].as_array().expect("ledger links array");
+    let link4b = links
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some("Link 4b"))
+        .expect("Link 4b entry in docs/chain-ledger.json");
+    let issues: Vec<i64> = link4b["issues"]
+        .as_array()
+        .expect("Link 4b issues")
+        .iter()
+        .filter_map(Value::as_i64)
+        .collect();
+    assert_eq!(issues, vec![43, 8], "Link 4b must track issues [43, 8]");
+    let scope: Vec<&str> = link4b["scope"]
+        .as_array()
+        .expect("Link 4b scope")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(scope.contains(&".github/workflows/ci.yml"));
+    assert!(scope.contains(&".github/workflows/git-conformance-nightly.yml"));
 }
 
 // ===========================================================================

@@ -1,0 +1,143 @@
+name: Git Conformance Nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  RUST_BACKTRACE: "1"
+
+jobs:
+  conformance-all:
+    name: Full upstream git conformance (--mode all)
+    runs-on: ubuntu-latest
+    timeout-minutes: 420
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-nightly-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-nightly-${{ runner.os }}-
+
+      - name: Cache workspace target
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/target
+          key: cargo-target-nightly-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-nightly-${{ runner.os }}-
+
+      - name: Cache pinned git v2.52.0 helpers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/git-2.52
+          key: git-suite-nightly-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+          restore-keys: |
+            git-suite-nightly-${{ runner.os }}-
+
+      - name: Install git test build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential make gcc libssl-dev libcurl4-openssl-dev \
+            libexpat1-dev gettext
+
+      - name: Build Rust binaries
+        run: cargo fetch --locked && cargo build --release --workspace --offline
+
+      - name: Full conformance (--mode all --jobs 4)
+        env:
+          GRAFT_GIT_SRC_DIR: ${{ runner.temp }}/git-2.52
+          GRAFT_SUITE_WORK_DIR: ${{ runner.temp }}/graft-suite
+          GRAFT_REAL_GIT: /usr/bin/git
+        run: bash scripts/run-git-suite.sh --mode all --jobs 4 --report "${{ runner.temp }}/suite-all.log"
+
+      - name: Upload all report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-conformance-all
+          path: ${{ runner.temp }}/suite-all.log
+          if-no-files-found: ignore
+
+  conformance-reftable:
+    name: Reftable upstream git conformance (--mode reftable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 420
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-registry-nightly-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-nightly-${{ runner.os }}-
+
+      - name: Cache workspace target
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/target
+          key: cargo-target-nightly-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-target-nightly-${{ runner.os }}-
+
+      - name: Cache pinned git v2.52.0 helpers
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/git-2.52
+          key: git-suite-nightly-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+          restore-keys: |
+            git-suite-nightly-${{ runner.os }}-
+
+      - name: Install git test build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential make gcc libssl-dev libcurl4-openssl-dev \
+            libexpat1-dev gettext
+
+      - name: Build Rust binaries
+        run: cargo fetch --locked && cargo build --release --workspace --offline
+
+      - name: Reftable conformance (--mode reftable --jobs 4)
+        env:
+          GRAFT_GIT_SRC_DIR: ${{ runner.temp }}/git-2.52
+          GRAFT_SUITE_WORK_DIR: ${{ runner.temp }}/graft-suite
+          GRAFT_REAL_GIT: /usr/bin/git
+        run: bash scripts/run-git-suite.sh --mode reftable --jobs 4 --report "${{ runner.temp }}/suite-reftable.log"
+
+      - name: Upload reftable report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-conformance-reftable
+          path: ${{ runner.temp }}/suite-reftable.log
+          if-no-files-found: ignore
