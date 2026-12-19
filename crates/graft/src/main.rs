@@ -93,7 +93,7 @@ fn is_repo_scoped_invocation(argv: &[String]) -> bool {
     let sub = argv.get(idx + 1).map(String::as_str);
     match head {
         "radar" | "train" | "changes" | "pulls" | "change" | "land" | "maintain" => true,
-        "repo" => matches!(sub, Some("create" | "update")),
+        "repo" => matches!(sub, Some("create" | "update" | "delete")),
         "lease" => matches!(
             sub,
             Some("claim" | "acquire" | "list" | "renew" | "release")

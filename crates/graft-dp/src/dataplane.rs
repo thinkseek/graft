@@ -32,6 +32,12 @@ use graft_core::wire::{
 use crate::gitexec::{self, ZERO_OID};
 use crate::hooks;
 
+/// Emit one RFC3339-prefixed runtime warning to stderr (same format as the CP
+/// log helper) so the all-in-one `graftd.log` is fully time-searchable.
+fn log_runtime(message: &str) {
+    eprintln!("{} {message}", Timestamp::now_utc().to_rfc3339_secs_utc());
+}
+
 /// Persisted fencing epoch + sequencer identity (mirrors `persistedEpoch`).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PersistedEpoch {
@@ -857,17 +863,17 @@ impl DataPlaneClient for DataPlane {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recovered_locks = gitexec::clean_stale_locks(&git_dir, Duration::from_secs(120));
         if !recovered_locks.is_empty() {
-            eprintln!(
+            log_runtime(&format!(
                 "graft-dp: cleaned stale lockfiles in {}/{}: {:?}",
                 req.owner, req.name, recovered_locks
-            );
+            ));
         }
         let pruned_shallow = gitexec::prune_dangling_shallow_entries(&git_dir);
         if pruned_shallow > 0 {
-            eprintln!(
+            log_runtime(&format!(
                 "graft-dp: pruned {pruned_shallow} dangling shallow boundary OID(s) in {}/{}",
                 req.owner, req.name
-            );
+            ));
         }
 
         let remote_heads = gitexec::ls_remote_heads(&req.upstream_url).map_err(internal_err)?;
@@ -984,17 +990,17 @@ impl DataPlaneClient for DataPlane {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let recovered_locks = gitexec::clean_stale_locks(&git_dir, Duration::from_secs(120));
         if !recovered_locks.is_empty() {
-            eprintln!(
+            log_runtime(&format!(
                 "graft-dp: cleaned stale lockfiles in {}/{}: {:?}",
                 req.owner, req.name, recovered_locks
-            );
+            ));
         }
         let pruned_shallow = gitexec::prune_dangling_shallow_entries(&git_dir);
         if pruned_shallow > 0 {
-            eprintln!(
+            log_runtime(&format!(
                 "graft-dp: pruned {pruned_shallow} dangling shallow boundary OID(s) in {}/{}",
                 req.owner, req.name
-            );
+            ));
         }
         if !git_dir_path.join("HEAD").exists() {
             return Err(RpcError::Internal(format!(

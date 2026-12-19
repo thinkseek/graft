@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use graft_core::model::{
-    Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, DataPlaneNode,
-    HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair, PeerRelation,
-    PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval, RadarReport,
-    RepoConfig, Role, ShadowSnapshot, ShadowStatus, Timestamp, TokenRecord, TrainEntry,
-    TrainEntryStatus, TrainExecutionReport, TrainReport,
+    Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, DaemonMetrics,
+    DataPlaneNode, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair,
+    PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval,
+    RadarReport, RepoConfig, RepoMetrics, RepoMetricsSnapshot, Role, ShadowSnapshot, ShadowStatus,
+    Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
@@ -137,6 +137,8 @@ pub struct ControlPlane {
     /// every local land/train advance for a Primary+upstream repo; the unified
     /// background loop waits on the condvar for sub-second convergence.
     peer_wake: Arc<(Mutex<u64>, Condvar)>,
+    /// Process construction instant used for `DaemonMetrics.uptime_secs`.
+    started_at: Instant,
 }
 
 impl ControlPlane {
@@ -163,6 +165,7 @@ impl ControlPlane {
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            started_at: Instant::now(),
         }
     }
 
@@ -319,6 +322,94 @@ impl ControlPlane {
         Ok(updated)
     }
 
+    /// Admin unregister: remove CP state only. The Data Plane ODB is preserved.
+    pub fn delete_repo(&self, owner: &str, name: &str) -> CpResult<String> {
+        self.store.delete_repo(owner, name)
+    }
+
+    /// Build the whole-daemon observability document.
+    #[must_use]
+    pub fn daemon_metrics(&self) -> DaemonMetrics {
+        let states = self.store.all_states();
+        let mut totals = RepoMetrics::default();
+        let mut repos = Vec::with_capacity(states.len());
+        let mut unhealthy_peers = Vec::new();
+
+        for st in &states {
+            let m = &st.metrics;
+            totals.git_fetches = totals.git_fetches.saturating_add(m.git_fetches);
+            totals.git_pushes = totals.git_pushes.saturating_add(m.git_pushes);
+            totals.changes_queued = totals.changes_queued.saturating_add(m.changes_queued);
+            totals.lands_ok = totals.lands_ok.saturating_add(m.lands_ok);
+            totals.lands_failed = totals.lands_failed.saturating_add(m.lands_failed);
+            totals.train_executes = totals.train_executes.saturating_add(m.train_executes);
+            totals.peer_reconcile_ok = totals.peer_reconcile_ok.saturating_add(m.peer_reconcile_ok);
+            totals.peer_reconcile_failed = totals
+                .peer_reconcile_failed
+                .saturating_add(m.peer_reconcile_failed);
+            totals.peer_pushes = totals.peer_pushes.saturating_add(m.peer_pushes);
+            totals.peer_fast_forwards = totals
+                .peer_fast_forwards
+                .saturating_add(m.peer_fast_forwards);
+            totals.peer_diverged = totals.peer_diverged.saturating_add(m.peer_diverged);
+            totals.shadow_sync_ok = totals.shadow_sync_ok.saturating_add(m.shadow_sync_ok);
+            totals.shadow_sync_failed = totals
+                .shadow_sync_failed
+                .saturating_add(m.shadow_sync_failed);
+
+            let open_changes = st
+                .changes
+                .iter()
+                .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
+                .count() as u64;
+            let merged_changes = st
+                .changes
+                .iter()
+                .filter(|c| c.state == ChangeStateKind::Merged)
+                .count() as u64;
+
+            let is_primary_upstream = st.config.mode == graft_core::model::RepoModeKind::Primary
+                && !st.config.upstream_url.trim().is_empty();
+            if is_primary_upstream {
+                let unhealthy = st.peer.as_ref().is_some_and(|p| {
+                    p.consecutive_failures > 0
+                        || matches!(p.state, PeerSyncState::Diverged {})
+                        || matches!(p.state, PeerSyncState::Failed {})
+                });
+                if unhealthy {
+                    unhealthy_peers.push(st.config.full_name());
+                }
+            }
+
+            repos.push(RepoMetricsSnapshot {
+                repo: st.config.full_name(),
+                mode: st.config.mode,
+                counters: st.metrics.clone(),
+                open_changes,
+                merged_changes,
+                peer: st.peer.clone(),
+            });
+        }
+
+        DaemonMetrics {
+            version: graft_core::BUILD_VERSION.to_string(),
+            commit: graft_core::BUILD_GIT_SHA.to_string(),
+            role: self.role.clone(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            totals,
+            repos,
+            unhealthy_peers,
+        }
+    }
+
+    /// Best-effort durable counter increment; metrics must never break the
+    /// primary operation, so persistence errors are logged but not propagated.
+    fn count_metric(&self, owner: &str, name: &str, apply: impl FnOnce(&mut RepoMetrics)) {
+        if let Err(e) = self.store.bump_metrics(owner, name, apply) {
+            timex::log_line(format!("metrics persist {owner}/{name} failed: {e}"));
+        }
+    }
+
     // -- multi-DP node registry admin (#17) --------------------------------
 
     /// Register or update a Data Plane node.
@@ -393,6 +484,25 @@ impl ControlPlane {
     /// trusted for identity. Returns `auth_status` 200/401/403/404 and the
     /// server-bound [`Principal`] on success.
     pub fn authorize_git(&self, req: AuthorizeGitRequest) -> CpResult<AuthorizeGitResponse> {
+        let resp = self.authorize_git_verdict(&req)?;
+        // Count only authorizations that were actually granted. Smart HTTP
+        // calls authorize once for info/refs and once for the service RPC;
+        // each is a genuine Git service invocation.
+        if resp.allowed {
+            match req.service.as_str() {
+                "git-receive-pack" => {
+                    self.count_metric(&req.owner, &req.name, |m| m.git_pushes += 1);
+                }
+                "git-upload-pack" | "git-upload-archive" => {
+                    self.count_metric(&req.owner, &req.name, |m| m.git_fetches += 1);
+                }
+                _ => {}
+            }
+        }
+        Ok(resp)
+    }
+
+    fn authorize_git_verdict(&self, req: &AuthorizeGitRequest) -> CpResult<AuthorizeGitResponse> {
         let cfg = match self.store.get_repo(&req.owner, &req.name) {
             Ok(cfg) => cfg,
             Err(CpError::NotFound(_)) => {
@@ -1530,6 +1640,8 @@ impl ControlPlane {
                 // author's matching leases and broadcast lease.released.
                 let _ = self.store.auto_release_for_change(owner, name, &saved)?;
                 landed_numbers.push(e.change_number);
+                // Train lands count toward the same durable lands_ok counter.
+                self.count_metric(owner, name, |m| m.lands_ok += 1);
                 self.store.emit(
                     &key,
                     "train.landed",
@@ -1563,6 +1675,7 @@ impl ControlPlane {
                 .unwrap_or(base_oid.clone());
         }
 
+        self.count_metric(owner, name, |m| m.train_executes += 1);
         Ok(TrainExecutionReport {
             repo: cfg.full_name(),
             base_branch: cfg.default_branch,
@@ -1577,8 +1690,28 @@ impl ControlPlane {
 
     // -- land --------------------------------------------------------------
 
-    /// Fence and instruct the Data Plane to land a change.
+    /// Fence and instruct the Data Plane to land a change. Every terminal
+    /// outcome is counted durably (`lands_ok` / `lands_failed`).
     pub fn land_change(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        actor: &str,
+    ) -> CpResult<Change> {
+        match self.land_change_inner(owner, name, number, actor) {
+            Ok(change) => {
+                self.count_metric(owner, name, |m| m.lands_ok += 1);
+                Ok(change)
+            }
+            Err(e) => {
+                self.count_metric(owner, name, |m| m.lands_failed += 1);
+                Err(e)
+            }
+        }
+    }
+
+    fn land_change_inner(
         &self,
         owner: &str,
         name: &str,
@@ -1857,6 +1990,7 @@ impl ControlPlane {
                         "state": st.state.kind_str(),
                     }),
                 );
+                self.count_metric(owner, name, |m| m.peer_reconcile_failed += 1);
                 return Ok(st);
             }
         };
@@ -1877,6 +2011,7 @@ impl ControlPlane {
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
                 self.store.update_peer_status(owner, name, st.clone())?;
+                self.count_metric(owner, name, |m| m.peer_reconcile_ok += 1);
                 Ok(st)
             }
             PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
@@ -1899,6 +2034,7 @@ impl ControlPlane {
                         "peer.sync_failed",
                         serde_json::json!({"error": e.to_string(), "phase": "fast_forward"}),
                     );
+                    self.count_metric(owner, name, |m| m.peer_reconcile_failed += 1);
                     return Ok(st);
                 }
                 st.state = PeerSyncState::Synced {};
@@ -1907,6 +2043,10 @@ impl ControlPlane {
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
                 self.store.update_peer_status(owner, name, st.clone())?;
+                self.count_metric(owner, name, |m| {
+                    m.peer_reconcile_ok += 1;
+                    m.peer_fast_forwards += 1;
+                });
                 self.store.emit(
                     &key,
                     "peer.fast_forwarded",
@@ -1933,6 +2073,10 @@ impl ControlPlane {
                         st.consecutive_failures = 0;
                         st.last_error = String::new();
                         self.store.update_peer_status(owner, name, st.clone())?;
+                        self.count_metric(owner, name, |m| {
+                            m.peer_reconcile_ok += 1;
+                            m.peer_pushes += 1;
+                        });
                         self.store.emit(
                             &key,
                             "peer.pushed",
@@ -1945,6 +2089,7 @@ impl ControlPlane {
                         st.last_error = e.to_string();
                         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
                         self.store.update_peer_status(owner, name, st.clone())?;
+                        self.count_metric(owner, name, |m| m.peer_reconcile_failed += 1);
                         self.store.emit(
                             &key,
                             "peer.sync_failed",
@@ -1983,6 +2128,7 @@ impl ControlPlane {
                     st.diverged_change_number = p.diverged_change_number;
                     st.last_diverged_peer_oid = p.last_diverged_peer_oid.clone();
                     self.store.update_peer_status(owner, name, st.clone())?;
+                    self.count_metric(owner, name, |m| m.peer_reconcile_ok += 1);
                     return Ok(st);
                 }
 
@@ -2027,6 +2173,10 @@ impl ControlPlane {
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
                 self.store.update_peer_status(owner, name, st.clone())?;
+                self.count_metric(owner, name, |m| {
+                    m.peer_reconcile_ok += 1;
+                    m.peer_diverged += 1;
+                });
                 self.store.emit(
                     &key,
                     "peer.diverged",
@@ -2599,6 +2749,9 @@ impl ControlPlane {
                 });
                 continue;
             }
+            // Accepted update: the change is queued and the virtual ref is
+            // applied. Count it durably exactly once per accepted update.
+            self.count_metric(owner, name, |m| m.changes_queued += 1);
             let train = self.simulate_train(owner, name).ok();
             let mut train_info = "unscheduled".to_string();
             if let Some(train) = train {
@@ -3163,6 +3316,7 @@ impl ControlPlane {
         let _ = self
             .store
             .record_shadow_snapshot(owner, name, snapshot, &alerted_map);
+        self.count_metric(owner, name, |m| m.shadow_sync_ok += 1);
         Ok(status)
     }
 
@@ -3201,6 +3355,7 @@ impl ControlPlane {
         prev.mode = cfg.mode;
         prev.last_error = err.to_string();
         let _ = self.store.update_shadow(owner, name, prev);
+        self.count_metric(owner, name, |m| m.shadow_sync_failed += 1);
         err
     }
 
@@ -3436,7 +3591,7 @@ pub fn start_shadow_loop(
                 if cfg.mode == graft_core::model::RepoModeKind::Primary {
                     // Symmetric PeerReconcile convergence (lossless, no force).
                     match cp.reconcile_peer(&cfg.owner, &cfg.name) {
-                        Ok(st) => eprintln!(
+                        Ok(st) => timex::log_line(format!(
                             "peer reconcile {} ok: state={} relation={} local={} peer={} failures={}",
                             cfg.full_name(),
                             st.state.kind_str(),
@@ -3444,13 +3599,16 @@ pub fn start_shadow_loop(
                             short_oid(&st.local_oid),
                             short_oid(&st.peer_oid),
                             st.consecutive_failures
-                        ),
-                        Err(e) => eprintln!("peer reconcile {} failed: {e}", cfg.full_name()),
+                        )),
+                        Err(e) => timex::log_line(format!(
+                            "peer reconcile {} failed: {e}",
+                            cfg.full_name()
+                        )),
                     }
                     continue;
                 }
                 match cp.shadow_sync(&cfg.owner, &cfg.name, opts.clone()) {
-                    Ok(st) => eprintln!(
+                    Ok(st) => timex::log_line(format!(
                         "shadow sync {} ok: refs={} (hidden={} pruned_prs={} etag={}) prs={} clean={} conflict={} overlaps={} train_clean={}/{}",
                         cfg.full_name(),
                         st.upstream_ref_count,
@@ -3463,8 +3621,10 @@ pub fn start_shadow_loop(
                         st.overlap_pair_count,
                         st.train_clean_count,
                         st.train_clean_count + st.train_blocked_count
-                    ),
-                    Err(e) => eprintln!("shadow sync {} failed: {e}", cfg.full_name()),
+                    )),
+                    Err(e) => {
+                        timex::log_line(format!("shadow sync {} failed: {e}", cfg.full_name()))
+                    }
                 }
             }
         };
@@ -3535,7 +3695,7 @@ pub fn start_maintenance_loop(
                     return;
                 }
                 match cp.maintain_repo(&cfg.owner, &cfg.name, artifact_max_age_sec, true) {
-                    Ok(r) => eprintln!(
+                    Ok(r) => timex::log_line(format!(
                         "maintenance {} ok: packs={}->{} disk={:.1}MiB->{:.1}MiB bundle={:.1}MiB artifacts_swept={} duration={}ms",
                         cfg.full_name(),
                         r.packs_before,
@@ -3545,8 +3705,10 @@ pub fn start_maintenance_loop(
                         r.bundle_bytes as f64 / 1024.0 / 1024.0,
                         r.artifacts_swept,
                         r.duration_ms
-                    ),
-                    Err(e) => eprintln!("maintenance {} failed: {e}", cfg.full_name()),
+                    )),
+                    Err(e) => {
+                        timex::log_line(format!("maintenance {} failed: {e}", cfg.full_name()))
+                    }
                 }
             }
         }

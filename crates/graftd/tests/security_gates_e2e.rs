@@ -563,7 +563,16 @@ fn test_issue29_fix_allow_protected_path_bypass_vulnerability() {
         admin: "sec29-admin-0004".into(),
     };
     let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
-    create_repo(addr, &tokens.admin, "nwverse", "sec29", None);
+    // Generic repos default to only `.graft/`; this protection-mechanics test
+    // explicitly opts `.github/` into the protected set (the persona-specific
+    // defaults are no longer inherited by `nwverse/sec29`).
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "sec29",
+        Some(json!({"protected_paths": [".github/"]})),
+    );
 
     let work = init_work(&scratch.path().join("work"));
     let writer_url = auth_url(addr, "nwverse", "sec29", &tokens.writer);

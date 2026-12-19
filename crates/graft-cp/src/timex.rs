@@ -52,6 +52,14 @@ pub fn cmp(a: &Timestamp, b: &Timestamp) -> Ordering {
     sort_key(a).cmp(&sort_key(b))
 }
 
+/// Emit one runtime log line to stderr with a whole-second UTC RFC3339 prefix:
+/// `<YYYY-MM-DDTHH:MM:SSZ> <message>`. Every graftd background-loop and
+/// lifecycle line goes through this so `/data/graft/logs/graftd.log` is
+/// fully time-searchable across days.
+pub fn log_line(message: impl std::fmt::Display) {
+    eprintln!("{} {message}", now().to_rfc3339_secs_utc());
+}
+
 /// True when `a` is strictly after `b` (mirrors Go `Time.After`).
 #[must_use]
 pub fn after(a: &Timestamp, b: &Timestamp) -> bool {

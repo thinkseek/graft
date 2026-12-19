@@ -316,7 +316,14 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
     let (code, _) = post_json(
         addr,
         "/api/v1/repos",
-        &json!({"owner": "nwverse", "name": "fed-demo", "default_branch": "main", "mode": "primary"}),
+        &json!({
+            "owner": "nwverse", "name": "fed-demo", "default_branch": "main", "mode": "primary",
+            // This dev-open federation test bootstraps the `.graft/delegates.json`
+            // trust root itself as the bounded Write principal; opt out of the
+            // generic `.graft/` protected default via an explicit set (the
+            // federation/quorum behaviour under test is independent of RBAC).
+            "protected_paths": ["docs/SUPER_RULES.md"]
+        }),
     );
     assert_eq!(code, 201);
 

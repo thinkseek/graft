@@ -1450,6 +1450,15 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
         "required_checks": ["mega-ci"],
         "max_blob_bytes": 65536u64,
         "reject_ai_trailer": true,
+        // The chaos Protected storm edits `docs/SUPER_RULES.md`; generic repos
+        // default to `.graft/` only, so the fixture opts the constitution set
+        // in explicitly (the persona defaults are identity-scoped now).
+        "protected_paths": [
+            "docs/SUPER_RULES.md",
+            ".github/",
+            "scripts/hooks/",
+            "schema/core-paths.txt"
+        ],
     });
     for addr in [a_addr, b_addr, c_addr] {
         create_repo(addr, &tokens.admin, "nwverse", "mega", mega_extra.clone());
@@ -1705,6 +1714,10 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
         &tokens.admin,
     );
     let train_url = auth_url(a_addr, "nwverse", "mega-train", &tokens.writer);
+    // Generic repos now protect `.graft/` by default; rotating the policy
+    // overlay is a privileged Maintainer action (writer PR pushes below only
+    // touch train/ files and stay on the writer URL).
+    let train_maint_url = auth_url(a_addr, "nwverse", "mega-train", &tokens.maintainer);
 
     // Work clone of the megarepo fixture used to materialize the 12 PRs.
     let train_clone = clone_seed_into(&fixture.root, &scratch.path().join("train-clone"), "train");
@@ -1791,7 +1804,7 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
         &train_clone,
         &["commit", "-m", "rotate policy hotspot rule"],
     );
-    git_ok(&train_clone, &["push", train_url.as_str(), "main"]);
+    git_ok(&train_clone, &["push", train_maint_url.as_str(), "main"]);
     let (base2, hash2) = policy_triple(a_addr, &tokens.reader, "nwverse", "mega-train");
     assert_ne!(hash1, hash2, "policy hash must rotate");
     assert_ne!(base1, base2);

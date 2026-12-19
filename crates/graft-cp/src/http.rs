@@ -582,6 +582,8 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     }
 
     // -- internal CP <-> DP callbacks --------------------------------------
+    // Note: `/api/v1/metrics` is dispatched AFTER the external AuthN/AuthZ gate
+    // below so it requires Role::Read in strict mode.
     if m == "POST"
         && segs.len() == 3
         && segs[0] == "internal"
@@ -668,6 +670,12 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                 }
             }
         }
+    }
+
+    // -- observability metrics (Role::Read; gate enforced above) ------------
+    if m == "GET" && segs == ["api", "v1", "metrics"] {
+        send_json(stream, 200, &cp.daemon_metrics());
+        return true;
     }
 
     // -- top-level repo collection -----------------------------------------
@@ -785,6 +793,19 @@ fn send_auth_error(stream: &mut TransportStream, status: u16, msg: &str) {
 fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     if segs == ["api", "v1", "auth", "tokens"] {
         return Some(Role::Admin);
+    }
+    // DELETE /api/v1/repos/{owner}/{repo} -> Admin (safe metadata unregister).
+    if method == "DELETE"
+        && segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+    {
+        return Some(Role::Admin);
+    }
+    // GET /api/v1/metrics -> Read (explicit for the observability surface).
+    if method == "GET" && segs == ["api", "v1", "metrics"] {
+        return Some(Role::Read);
     }
     // Multi-DP node administration (#17): every /api/v1/admin/nodes* route
     // requires Admin in Strict mode.
@@ -969,6 +990,13 @@ fn dispatch_repo(
                     Err(e) => send_cp_error(stream, &e),
                 }
             }
+            "DELETE" => match cp.delete_repo(owner, repo) {
+                Ok(deleted) => {
+                    send_json_value(stream, 200, serde_json::json!({"deleted": deleted}))
+                }
+                Err(CpError::NotFound(_)) => send_error(stream, 404, "repository not found"),
+                Err(e) => send_cp_error(stream, &e),
+            },
             _ => send_error(stream, 405, "method not allowed"),
         }
         return true;
@@ -1148,8 +1176,9 @@ fn dispatch_repo(
     if tail[0] == "shadow" && tail.len() == 2 {
         match tail[1].as_str() {
             "sync" if m == "POST" => handle_shadow_sync(cp, stream, req, owner, repo),
-            "status" if m == "GET" => match cp.store.get_shadow(owner, repo) {
-                Ok(s) => send_json(stream, 200, &s),
+            "status" if m == "GET" => match cp.store.stored_shadow(owner, repo) {
+                Ok(Some(s)) => send_json(stream, 200, &s),
+                Ok(None) => send_error(stream, 404, "no shadow status for repository"),
                 Err(e) => send_store_error(stream, &e),
             },
             "report" if m == "GET" => match cp.store.get_shadow_report(owner, repo) {

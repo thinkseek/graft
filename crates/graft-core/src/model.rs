@@ -153,6 +153,16 @@ impl Timestamp {
         self.unix_seconds() < now_unix
     }
 
+    /// RFC3339 rendering at whole-second precision in UTC with a trailing `Z`,
+    /// e.g. `2026-12-19T09:00:00Z`. Used for runtime log line prefixes.
+    #[must_use]
+    pub fn to_rfc3339_secs_utc(&self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
     /// RFC3339Nano rendering in UTC with a trailing `Z`. This is the form
     /// used inside every federation canonical signing string.
     #[must_use]
@@ -592,6 +602,82 @@ pub struct PeerStatus {
     pub diverged_change_number: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_diverged_peer_oid: String,
+}
+
+// ---------------------------------------------------------------------------
+// Observability metrics
+// ---------------------------------------------------------------------------
+
+/// Durable per-repository monotonic counters. Every field is a plain `u64`
+/// counter (zero bool fields by design) and the whole struct is persisted
+/// inside [`RepoState`](crate::RepoState) so counts survive daemon restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RepoMetrics {
+    /// Authorized `upload-pack` / `upload-archive` Git services.
+    pub git_fetches: u64,
+    /// Authorized `receive-pack` Git services.
+    pub git_pushes: u64,
+    /// Accepted `refs/for/*` proc-receive updates that queued a change.
+    pub changes_queued: u64,
+    /// Changes successfully landed via `POST .../land`.
+    pub lands_ok: u64,
+    /// Land attempts that returned an error.
+    pub lands_failed: u64,
+    /// Successful train executions.
+    pub train_executes: u64,
+    /// Peer reconcile passes that reached a handled terminal outcome.
+    pub peer_reconcile_ok: u64,
+    /// Peer reconcile passes that hit a probe/CAS/push failure.
+    pub peer_reconcile_failed: u64,
+    /// Successful upstream peer pushes.
+    pub peer_pushes: u64,
+    /// Successful peer-ahead fast-forwards.
+    pub peer_fast_forwards: u64,
+    /// Divergence events archived as merge changes.
+    pub peer_diverged: u64,
+    /// Successful shadow sync passes.
+    pub shadow_sync_ok: u64,
+    /// Failed shadow sync passes.
+    pub shadow_sync_failed: u64,
+}
+
+/// One repository's metrics view for `GET /api/v1/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoMetricsSnapshot {
+    /// Canonical `owner/name`.
+    pub repo: String,
+    /// Current authority mode.
+    pub mode: RepoModeKind,
+    /// Lifetime counters.
+    pub counters: RepoMetrics,
+    /// Changes currently open or queued.
+    pub open_changes: u64,
+    /// Changes in the merged state.
+    pub merged_changes: u64,
+    /// Durable PeerReconcile status, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerStatus>,
+}
+
+/// Whole-daemon metrics document returned by `GET /api/v1/metrics`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonMetrics {
+    /// Compiled package version.
+    pub version: String,
+    /// Compiled git SHA.
+    pub commit: String,
+    /// Configured node role (`all-in-one` / `control-plane` / `data-plane`).
+    pub role: String,
+    /// Seconds since the Control Plane was constructed.
+    pub uptime_secs: u64,
+    /// Sum of every repository's counters.
+    pub totals: RepoMetrics,
+    /// Per-repository snapshots sorted by name.
+    pub repos: Vec<RepoMetricsSnapshot>,
+    /// `owner/name` of Primary repos with an upstream whose peer is unhealthy:
+    /// positive consecutive failures, a `diverged` state, or a `failed` state.
+    pub unhealthy_peers: Vec<String>,
 }
 
 /// Mergeability state — never GitHub's opaque `UNKNOWN`.
@@ -1135,7 +1221,16 @@ pub const DEFAULT_HIDDEN_REF_PREFIXES: &[&str] = &[
     "refs/heads/assets/",
 ];
 
+/// Generic guard for every non-persona repository: only Graft's own policy
+/// directory is protected by default. Repos with stronger needs configure
+/// `protected_paths` explicitly (or via `.graft/policy.json`).
+pub const GENERIC_PROTECTED_PATHS: &[&str] = &[".graft/"];
+
 /// Guards gate/constitution files against untrusted edits.
+///
+/// These are the `nwverse/persona` product-specific defaults. They are only
+/// applied automatically to that exact repository identity; every other repo
+/// gets [`GENERIC_PROTECTED_PATHS`] instead.
 pub const DEFAULT_PROTECTED_PATHS: &[&str] = &[
     "docs/SUPER_RULES.md",
     ".github/",
@@ -1334,10 +1429,20 @@ impl RepoConfig {
         if self.hide_ref_prefixes.is_empty() {
             self.hide_ref_prefixes = default_string_list(DEFAULT_HIDDEN_REF_PREFIXES);
         }
+        // The persona path sets are product-specific: only the canonical
+        // `nwverse/persona` repository inherits them automatically. Every
+        // other repo gets the clean generic `.graft/` guard and no hotspots
+        // unless the caller configured them explicitly.
+        let is_persona = self.owner == "nwverse" && self.name == "persona";
         if self.protected_paths.is_empty() {
-            self.protected_paths = default_string_list(DEFAULT_PROTECTED_PATHS);
+            let defaults = if is_persona {
+                DEFAULT_PROTECTED_PATHS
+            } else {
+                GENERIC_PROTECTED_PATHS
+            };
+            self.protected_paths = default_string_list(defaults);
         }
-        if self.hotspot_paths.is_empty() {
+        if self.hotspot_paths.is_empty() && is_persona {
             self.hotspot_paths = default_string_list(DEFAULT_HOTSPOT_PATHS);
         }
         if self.created_at.is_zero() {
@@ -1990,7 +2095,7 @@ mod tests {
     }
 
     #[test]
-    fn repo_config_normalize_fills_defaults() {
+    fn repo_config_normalize_fills_generic_defaults_for_non_persona() {
         let mut cfg = RepoConfig::new("nwverse", "graft", None);
         cfg.normalize().unwrap();
         assert_eq!(cfg.default_branch, "main");
@@ -1999,10 +2104,27 @@ mod tests {
             cfg.hide_ref_prefixes.len(),
             DEFAULT_HIDDEN_REF_PREFIXES.len()
         );
-        assert_eq!(cfg.protected_paths.len(), DEFAULT_PROTECTED_PATHS.len());
-        assert_eq!(cfg.hotspot_paths.len(), DEFAULT_HOTSPOT_PATHS.len());
+        // Generic repos get only the clean `.graft/` guard and no hotspots.
+        assert_eq!(cfg.protected_paths, vec![".graft/".to_string()]);
+        assert!(cfg.hotspot_paths.is_empty());
         assert!(!cfg.created_at.is_zero());
         assert_eq!(cfg.full_name(), "nwverse/graft");
+    }
+
+    #[test]
+    fn repo_config_normalize_fills_persona_defaults_only_for_persona() {
+        let mut cfg = RepoConfig::new("nwverse", "persona", None);
+        cfg.normalize().unwrap();
+        assert_eq!(cfg.protected_paths.len(), DEFAULT_PROTECTED_PATHS.len());
+        assert_eq!(cfg.hotspot_paths.len(), DEFAULT_HOTSPOT_PATHS.len());
+
+        // Explicit configuration is never replaced by defaults.
+        let mut explicit = RepoConfig::new("nwverse", "persona", None);
+        explicit.protected_paths = vec!["custom/".to_string()];
+        explicit.hotspot_paths = vec!["hot/".to_string()];
+        explicit.normalize().unwrap();
+        assert_eq!(explicit.protected_paths, vec!["custom/".to_string()]);
+        assert_eq!(explicit.hotspot_paths, vec!["hot/".to_string()]);
     }
 
     #[test]

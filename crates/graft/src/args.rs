@@ -251,6 +251,22 @@ pub struct RepoUpdateArgs {
     pub reject_ai_trailer: Option<bool>,
 }
 
+/// `repo delete` arguments (Admin-only safe metadata unregister).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoDeleteArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+}
+
+/// `metrics` arguments (daemon observability snapshot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+}
+
 /// `lease release` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseReleaseArgs {
@@ -361,6 +377,10 @@ pub enum Command {
     RepoList(RepoListArgs),
     /// `graft repo update ...` (#21)
     RepoUpdate(RepoUpdateArgs),
+    /// `graft repo delete <owner/name>` (Admin)
+    RepoDelete(RepoDeleteArgs),
+    /// `graft metrics`
+    Metrics(MetricsArgs),
     /// `graft changes ...` (alias `pulls`)
     Changes(ChangesArgs),
     /// `graft change <num> ...`
@@ -416,6 +436,8 @@ impl Command {
             Command::RepoCreate(a) => Some(&a.global),
             Command::RepoList(a) => Some(&a.global),
             Command::RepoUpdate(a) => Some(&a.global),
+            Command::RepoDelete(a) => Some(&a.global),
+            Command::Metrics(a) => Some(&a.global),
             Command::Changes(a) => Some(&a.global),
             Command::Change(a) => Some(&a.global),
             Command::Radar(a) => Some(&a.global),
@@ -857,7 +879,7 @@ fn parse_repo(
     let sub = positionals
         .first()
         .map(String::as_str)
-        .ok_or_else(|| ParseError::new("usage: graft repo create|list|update [flags]"))?;
+        .ok_or_else(|| ParseError::new("usage: graft repo create|list|update|delete [flags]"))?;
     let rest = &positionals[1..];
     match sub {
         "create" => {
@@ -892,8 +914,15 @@ fn parse_repo(
                 reject_ai_trailer,
             }))
         }
+        "delete" => {
+            let repo = resolve_repo(bag, rest, env)?;
+            Ok(Command::RepoDelete(RepoDeleteArgs {
+                global: global.clone(),
+                repo,
+            }))
+        }
         other => Err(ParseError::new(format!(
-            "unknown repo subcommand {other:?} (expected create|list|update)"
+            "unknown repo subcommand {other:?} (expected create|list|update|delete)"
         ))),
     }
 }
@@ -1200,6 +1229,7 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
             refresh_bundle: bag.boolean("refresh-bundle", false)?,
         }),
         "doctor" => Command::Doctor(DoctorArgs { global }),
+        "metrics" => Command::Metrics(MetricsArgs { global }),
         "help" => Command::Help,
         other => {
             return Err(ParseError::new(format!(
@@ -1220,6 +1250,8 @@ Commands:
   graft repo create   --server URL --repo owner/name [--mode primary|shadow_read_only|shadow_write_through] [--upstream URL] [--branch main] [--reject-ai-trailer=true]
   graft repo list     [--server URL] [--format table|json]
   graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool]
+  graft repo delete   [owner/name] [--server URL] [--token TOKEN]   (Admin only; removes CP state only, keeps the bare ODB)
+  graft metrics       [--server URL] [--format table|json]
   graft changes       --server URL --repo owner/name [--state open|queued|merged|closed]
   graft change <num>  --server URL --repo owner/name
   graft radar         --server URL --repo owner/name

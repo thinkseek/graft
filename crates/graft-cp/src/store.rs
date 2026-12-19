@@ -17,8 +17,9 @@ use sha2::{Digest, Sha256};
 
 use graft_core::model::{
     ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
-    LeaseScopeKind, PeerStatus, Principal, ProtectedApproval, RepoConfig, RepoPatch, ShadowReport,
-    ShadowSnapshot, ShadowStatus, path_prefix_overlaps, validate_repo_mode_transition,
+    LeaseScopeKind, PeerStatus, Principal, ProtectedApproval, RepoConfig, RepoMetrics,
+    RepoModeKind, RepoPatch, ShadowReport, ShadowSnapshot, ShadowStatus, path_prefix_overlaps,
+    validate_repo_mode_transition,
 };
 
 use crate::compat::normalize_go_json;
@@ -56,6 +57,10 @@ pub struct RepoState {
     /// One-time exact-head protected-path approvals (only token digests).
     #[serde(default)]
     pub approvals: Vec<ProtectedApproval>,
+    /// Durable lifetime observability counters. Old state files without this
+    /// key deserialize to all-zero counters.
+    #[serde(default)]
+    pub metrics: RepoMetrics,
 }
 
 /// In-memory subscription map for one repository.
@@ -166,6 +171,7 @@ impl Store {
             drift_ledger: Vec::new(),
             alerted_pr_notes: std::collections::BTreeMap::new(),
             approvals: Vec::new(),
+            metrics: RepoMetrics::default(),
         };
         self.persist(&st)?;
         inner.repos.insert(key.clone(), st);
@@ -246,6 +252,12 @@ impl Store {
 
         // Validation succeeded: commit the candidate, persist, and announce.
         st.config = candidate.clone();
+        // A cutover to Primary must not leave a stale shadow_read_only snapshot
+        // serving `/shadow/status`. Drop it so the endpoint reports no status
+        // (the HTTP layer maps the absent snapshot to 404).
+        if candidate.mode == RepoModeKind::Primary {
+            st.shadow = None;
+        }
         self.persist(st)?;
         self.publish_locked(
             &mut inner,
@@ -254,6 +266,56 @@ impl Store {
             serde_json::to_value(&candidate)?,
         );
         Ok(candidate)
+    }
+
+    // -- metrics -----------------------------------------------------------
+
+    /// Apply one or more counter increments to a repo and persist the document
+    /// atomically. The closure receives the durable [`RepoMetrics`] so callers
+    /// can bump several counters in a single persist (e.g. a train execution
+    /// plus its landed changes).
+    pub fn bump_metrics(
+        &self,
+        owner: &str,
+        name: &str,
+        apply: impl FnOnce(&mut RepoMetrics),
+    ) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        apply(&mut st.metrics);
+        self.persist(st)
+    }
+
+    /// Clone every persisted repo state (used to build the metrics document).
+    #[must_use]
+    pub fn all_states(&self) -> Vec<RepoState> {
+        let inner = self.inner.read().expect("store lock poisoned");
+        let mut out: Vec<RepoState> = inner.repos.values().cloned().collect();
+        out.sort_by_key(|st| st.config.full_name());
+        out
+    }
+
+    /// Unregister a repository and delete ONLY its CP state document
+    /// (`cp-state/<owner>/<repo>.json`). The Data Plane bare ODB directory on
+    /// disk is intentionally never touched, so this is a safe metadata delete
+    /// with zero Git-data loss risk.
+    pub fn delete_repo(&self, owner: &str, name: &str) -> CpResult<String> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        if inner.repos.remove(&key).is_none() {
+            return Err(CpError::NotFound(key));
+        }
+        inner.events.remove(&key);
+        inner.subs.remove(&key);
+        let state_file = self.state_path(owner, name);
+        if state_file.is_file() {
+            fs::remove_file(&state_file)?;
+        }
+        Ok(key)
     }
 
     // -- protected-path approvals (#29) ------------------------------------
@@ -931,6 +993,19 @@ impl Store {
             serde_json::to_value(&status)?,
         );
         Ok(())
+    }
+
+    /// Read the persisted shadow status only, returning `None` when no sync
+    /// has ever run (or the snapshot was cleared on a Primary cutover). The
+    /// HTTP `/shadow/status` route maps `None` to 404.
+    pub fn stored_shadow(&self, owner: &str, name: &str) -> CpResult<Option<ShadowStatus>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        Ok(st.shadow.clone())
     }
 
     /// Read shadow status, synthesizing a default when none exists.

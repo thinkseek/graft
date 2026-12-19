@@ -73,6 +73,8 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
     match command {
         Command::RepoList(_) => render_repo_list(&value),
         Command::RepoCreate(_) | Command::RepoUpdate(_) => render_repo_create(&value),
+        Command::RepoDelete(_) => render_repo_delete(&value),
+        Command::Metrics(_) => render_metrics(&value),
         Command::Changes(_) => render_changes(&value),
         Command::Change(_) => render_change(&value),
         Command::Radar(_) => render_radar(&value),
@@ -583,6 +585,98 @@ fn tag_kind(value: &Value, field: &str) -> String {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     }
+}
+
+/// Human table for `graft repo delete`.
+fn render_repo_delete(value: &Value) -> String {
+    let deleted = as_str(value, "deleted");
+    if deleted.is_empty() {
+        return json_fallback(value);
+    }
+    format!("Deleted {deleted} (CP state removed; bare ODB preserved).\n")
+}
+
+/// Concise daemon totals + per-repository metrics table for `graft metrics`.
+fn render_metrics(value: &Value) -> String {
+    let version = as_str(value, "version");
+    let commit = as_str(value, "commit");
+    let role = as_str(value, "role");
+    let uptime = as_i64(value, "uptime_secs");
+    let totals = value.get("totals").cloned().unwrap_or(Value::Null);
+    let t = |key: &str| as_i64(&totals, key);
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Graft metrics  v{version} ({commit}) role={role} uptime={uptime}s\n"
+    ));
+    out.push_str(&format!(
+        "Totals: fetches={} pushes={} queued={} lands={} (failed={}) train={} \
+         peer_ok={} peer_fail={} peer_push={} ff={} diverged={} shadow_ok={} shadow_fail={}\n",
+        t("git_fetches"),
+        t("git_pushes"),
+        t("changes_queued"),
+        t("lands_ok"),
+        t("lands_failed"),
+        t("train_executes"),
+        t("peer_reconcile_ok"),
+        t("peer_reconcile_failed"),
+        t("peer_pushes"),
+        t("peer_fast_forwards"),
+        t("peer_diverged"),
+        t("shadow_sync_ok"),
+        t("shadow_sync_failed"),
+    ));
+
+    let repos = as_array(value, "repos");
+    if repos.is_empty() {
+        out.push_str("No repositories registered.\n");
+    } else {
+        out.push('\n');
+        out.push_str(&format!(
+            "{:<20} {:<15} {:<12} {:<10} {:>5} {:>5} {:>5} {:>5} {:>6}\n",
+            "REPO", "MODE", "PEER", "RELATION", "FAILS", "FETCH", "PUSH", "LAND", "PSYNC"
+        ));
+        for repo in repos {
+            let name = as_str(repo, "repo");
+            let mode = as_str(repo, "mode");
+            let counters = repo.get("counters").cloned().unwrap_or(Value::Null);
+            let c = |key: &str| as_i64(&counters, key);
+            let peer_syncs = c("peer_reconcile_ok") + c("peer_reconcile_failed");
+            let (peer_state, relation, failures) = match repo.get("peer") {
+                Some(peer) if !peer.is_null() => (
+                    tag_kind(peer, "state"),
+                    tag_kind(peer, "relation"),
+                    as_i64(peer, "consecutive_failures"),
+                ),
+                _ => ("-".to_string(), "-".to_string(), 0),
+            };
+            out.push_str(&format!(
+                "{:<20} {:<15} {:<12} {:<10} {:>5} {:>5} {:>5} {:>5} {:>6}\n",
+                truncate(name, 20),
+                mode,
+                if peer_state.is_empty() {
+                    "-"
+                } else {
+                    &peer_state
+                },
+                if relation.is_empty() { "-" } else { &relation },
+                failures,
+                c("git_fetches"),
+                c("git_pushes"),
+                c("lands_ok"),
+                peer_syncs,
+            ));
+        }
+    }
+
+    let unhealthy = as_array(value, "unhealthy_peers");
+    if unhealthy.is_empty() {
+        out.push_str("\nUnhealthy peers: none\n");
+    } else {
+        let names: Vec<&str> = unhealthy.iter().filter_map(Value::as_str).collect();
+        out.push_str(&format!("\nUnhealthy peers: {}\n", names.join(", ")));
+    }
+    out
 }
 
 /// Compact human table for a [`PeerStatus`](graft_core::model::PeerStatus).

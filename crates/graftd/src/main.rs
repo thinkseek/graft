@@ -23,6 +23,7 @@ use graft_cp::controlplane::{
 use graft_cp::http::{FallbackHandler, RawHttpRequest, serve, serve_with_tls};
 use graft_cp::nodes::{DataPlaneRouter, NodeRegistry};
 use graft_cp::store::Store;
+use graft_cp::timex::log_line;
 use graft_dp::dataplane::DataPlane;
 use graft_dp::httpmod::{Request as DpRequest, percent_decode, split_target};
 use graft_dp::rpc::{RemoteControlPlaneClient, RemoteDataPlaneClient, serve_listener_with_tls};
@@ -129,13 +130,13 @@ fn main() {
     let cfg = match parse_args(&args[1..]) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("graftd: {e}");
+            log_line(format!("graftd: {e}"));
             process::exit(2);
         }
     };
 
     if let Err(e) = run_daemon(cfg) {
-        eprintln!("graftd: {e}");
+        log_line(format!("graftd: {e}"));
         process::exit(1);
     }
 }
@@ -682,15 +683,15 @@ fn build_token_registry(cfg: &DaemonConfig) -> Result<Arc<TokenRegistry>, String
         for rec in records {
             registry.add(rec);
         }
-        eprintln!(
+        log_line(format!(
             "graftd: loaded {} token record(s) from {path}",
             registry.list().len()
-        );
+        ));
     }
     if let Some(raw) = &cfg.admin_token {
         // Hashed immediately; the plaintext is never stored or logged.
         registry.add(TokenRegistry::bootstrap_admin(raw));
-        eprintln!("graftd: GRAFT_ADMIN_TOKEN bootstrapped as admin (digest only)");
+        log_line("graftd: GRAFT_ADMIN_TOKEN bootstrapped as admin (digest only)");
     }
     Ok(registry)
 }
@@ -750,7 +751,9 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 let bridge = serve(Arc::clone(&cp), "127.0.0.1:0", Some(fallback.clone()))?;
                 let bridge_url = format!("http://{}", bridge.addr);
                 dp.set_base_url(bridge_url.clone());
-                eprintln!("graftd: internal loopback hook bridge at {bridge_url}");
+                log_line(format!(
+                    "graftd: internal loopback hook bridge at {bridge_url}"
+                ));
                 Some(bridge)
             } else {
                 None
@@ -780,11 +783,12 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 });
             }
             let _shadow = start_loops_if_enabled(&cfg, &cp);
-            eprintln!(
+            log_line(format!(
                 "graftd (all-in-one) listening on {self_url} (data={})",
                 cfg.data_dir.display()
-            );
+            ));
             srv.join();
+            log_line("graftd (all-in-one) shutdown complete");
             Ok(())
         }
         NodeRole::ControlPlane => {
@@ -833,12 +837,13 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             } else {
                 "http"
             };
-            eprintln!(
+            log_line(format!(
                 "graftd (control-plane) listening on {scheme}://{} (data={})",
                 srv.addr,
                 cfg.data_dir.display()
-            );
+            ));
             srv.join();
+            log_line("graftd (control-plane) shutdown complete");
             Ok(())
         }
         NodeRole::DataPlane => {
@@ -865,11 +870,13 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 Some(cp_client),
                 self_bin,
             )?);
-            eprintln!(
+            log_line(format!(
                 "graftd (data-plane) listening on {self_url} (data={})",
                 cfg.data_dir.display()
-            );
-            serve_listener_with_tls(listener, dp, tls_config)
+            ));
+            let result = serve_listener_with_tls(listener, dp, tls_config);
+            log_line("graftd (data-plane) stopped");
+            result
         }
     }
 }

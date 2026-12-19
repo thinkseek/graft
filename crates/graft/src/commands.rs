@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use crate::args::{
     ArtifactGetArgs, ArtifactPutArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
     EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseReleaseArgs, LeaseRenewArgs, MaintainArgs,
-    PeerAction, PeerArgs, RepoCreateArgs, RepoUpdateArgs, ShadowSyncArgs,
+    MetricsArgs, PeerAction, PeerArgs, RepoCreateArgs, RepoDeleteArgs, RepoUpdateArgs,
+    ShadowSyncArgs,
 };
 use crate::httpclient::{HttpClient, HttpError};
 use crate::render;
@@ -114,6 +115,8 @@ impl Api {
             Command::RepoCreate(args) => self.repo_create(args, global),
             Command::RepoList(_) => self.simple_get(global, "/api/v1/repos", command),
             Command::RepoUpdate(args) => self.repo_update(args, global, command),
+            Command::RepoDelete(args) => self.repo_delete(args, global, command),
+            Command::Metrics(args) => self.metrics(args, global, command),
             Command::Changes(args) => self.changes(args, global, command),
             Command::Change(args) => {
                 let path = format!(
@@ -437,6 +440,27 @@ impl Api {
         let bytes = serde_json::to_vec(&patch).expect("patch serializes");
         let path = repo_suffix(&args.repo, "");
         let body = self.send("PATCH", &path, Some(&bytes))?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn repo_delete(
+        &self,
+        args: &RepoDeleteArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let path = repo_suffix(&args.repo, "");
+        let body = self.send("DELETE", &path, None)?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn metrics(
+        &self,
+        _args: &MetricsArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let body = self.send("GET", "/api/v1/metrics", None)?;
         Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 

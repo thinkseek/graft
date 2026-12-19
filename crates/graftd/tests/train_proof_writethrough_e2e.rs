@@ -621,6 +621,9 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
 
     let work = init_work(&scratch.path().join("work"));
     let url = auth_url(addr, "nwverse", "proof", &tokens.writer);
+    // `.graft/` is protected by the generic default; rotating policy needs a
+    // maintainer identity (writer pushes below only touch feature files).
+    let maint_url = auth_url(addr, "nwverse", "proof", &tokens.maintainer);
     seed_main(&work, &url, "keep.txt", "keep\n");
     let (base0, hash0) = policy_triple(addr, &tokens.reader, "nwverse", "proof");
     assert_eq!(base0.len(), 40);
@@ -807,7 +810,7 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
     .unwrap();
     git_ok(&rot_dir, &["add", "."]);
     git_ok(&rot_dir, &["commit", "-m", "rotate policy"]);
-    git_ok(&rot_dir, &["push", url.as_str(), "main"]);
+    git_ok(&rot_dir, &["push", maint_url.as_str(), "main"]);
 
     let (base2, hash2) = policy_triple(addr, &tokens.reader, "nwverse", "proof");
     assert_ne!(hash2, hash1, "policy file change must rotate hash");
