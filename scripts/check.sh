@@ -34,6 +34,12 @@ if grep -rn 'Command::new("git")' crates/graft-cp/src/; then
 fi
 
 echo "==> [G3] workspace unit + V2 E2E tests + native release build"
+# The real-binary E2E suites locate sibling workspace bins (`graft`,
+# `graft-git`) next to `graftd` by filesystem path. `cargo test` only emits
+# per-crate test harnesses, so build the plain debug bins first; otherwise a
+# cold CARGO_TARGET_DIR makes those suites panic with "workspace binary not
+# found" even though every source is correct.
+cargo build --workspace
 cargo test --workspace
 cargo build --release --workspace
 

@@ -1120,8 +1120,15 @@ fn test_issue45_reproducible_release_and_atomic_systemd_upgrade() {
         String::from_utf8_lossy(&inst.stdout)
     );
     assert!(shim.join("git").is_symlink());
+    assert!(shim.join("graft-real-git").is_symlink());
     assert!(shim.join("graft").is_symlink());
     assert!(shim.join("graftd").is_symlink());
+    // The pinned sibling must target the concrete real git, never the shim.
+    let real_link = fs::read_link(shim.join("graft-real-git")).unwrap();
+    assert!(
+        !real_link.to_string_lossy().contains("graft-git"),
+        "graft-real-git must not point at graft-git: {real_link:?}"
+    );
 
     let shim_ver = Command::new(shim.join("git"))
         .arg("--version")
@@ -1134,6 +1141,28 @@ fn test_issue45_reproducible_release_and_atomic_systemd_upgrade() {
         String::from_utf8_lossy(&shim_ver.stdout).trim(),
         String::from_utf8_lossy(&real_ver.stdout).trim(),
         "git --version must pass through verbatim"
+    );
+
+    // With GRAFT_REAL_GIT unset and a hostile PATH that contains neither the
+    // pinned Git toolchain nor the shim directory, graft-git must discover
+    // the graft-real-git sibling next to the shim (the N252 silent-downgrade
+    // regression: without the sibling it would fall through to /usr/bin/git
+    // 2.20.1). argv[0] is absolute, so the argv0-parent sibling route fires.
+    let unpinned_ver = Command::new(shim.join("git"))
+        .arg("--version")
+        .env_remove("GRAFT_REAL_GIT")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        unpinned_ver.status.success(),
+        "unpinned shim git --version failed: {}",
+        String::from_utf8_lossy(&unpinned_ver.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&unpinned_ver.stdout).trim(),
+        String::from_utf8_lossy(&real_ver.stdout).trim(),
+        "unpinned git --version must match real git verbatim"
     );
     let banner_out = Command::new(shim.join("git"))
         .arg("--graft-version")
