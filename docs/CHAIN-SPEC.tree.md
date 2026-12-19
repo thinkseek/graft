@@ -73,13 +73,58 @@ S_0 dfeb740
   │     Check : check.sh exit 0 + --mode httpd (30/30) + --mode all & --mode reftable (0 hangs) + real h2/TLS E2E
   │     Outcome: S_3
   │
-  └── Link 4 · Repo PATCH + Complete CLI + GitHub CI + Atomic Upgrade/Shim (#21 + #39 + #43 + #45 → Epic #8)
-        Scope : graft-cp(PATCH /repos + RepoMode state machine), graft CLI(land/check/artifact/events/repo update/lease/doctor),
-                .github/workflows/{ci,git-conformance-nightly}.yml, build version SHA,
-                scripts/{release,upgrade-systemd,install-git-shim}.sh, graftd/tests/ops_ci_link4_e2e.rs
-        Check : check.sh exit 0 + --mode httpd (30/30) + N252 live atomic upgrade (< 2s /healthz)
-        Outcome: S_4 (open issues == 0)
+  ├── Link 4a · Repo PATCH + Complete CLI + Atomic Upgrade/Shim (#21 + #39 + #45 → PR #62)
+  │     Scope : graft-cp(PATCH /repos + RepoMode state machine), graft CLI(land/check/artifact/events/repo update/lease/doctor),
+  │             build version SHA, scripts/{release,upgrade-systemd,install-git-shim}.sh,
+  │             graftd/tests/ops_ci_link4_e2e.rs
+  │     Check : check.sh exit 0 + --mode httpd (30/30 · 1718/1718) + N252 live atomic upgrade (< 2s /healthz)
+  │     Outcome: S_4a = a76b63342ccffb4acb26aea01505d1c8bf71130f (merged PR #62, verified-merged)
+  │
+  └── Link 4b · Owner 3B: N252 Local Verify-and-Tag Gate replaces GitHub Actions (#43 + Epic #8)
+        Scope : scripts/verify-and-tag.sh, graftd/tests/ops_ci_link4_e2e.rs
+                (test_issue43_n252_local_verify_and_tag_gate),
+                docs/CHAIN-SPEC.tree.md, docs/chain-ledger.json
+                — deliberately NO .github/workflows/ (hosted billing/scope dependency removed).
+        Check : check.sh exit 0 (check-adt 0/0/0/0/0/0) + run-git-suite --mode httpd (30/30 · 1718/1718)
+                + test_issue43 sandbox E2E (dirty/failing-V0/failing-V1 fail-closed, happy annotated tag).
+        Outcome: verified/<UTC-date>-<short12> annotated immutable tag on the parent-committed HEAD;
+                working-tree edits left uncommitted for the parent; open issues #43/#8 closed by parent.
 ```
+
+### 3.1 Owner decision 3B — zero-billing local verification + immutable tag gate
+
+The earlier Link 4b design (`chain/link4b-github-actions-ci-43`, `.github/workflows/ci.yml` +
+`git-conformance-nightly.yml`) was **permanently superseded** by the Owner's **3B decision** on
+2026-12-19: hosted GitHub Actions CI is replaced by a deterministic, zero-billing verification
+formula run on N252 (or any Linux verify host), sealed by an **annotated immutable Git tag**.
+
+The unique convergence formula is implemented in [`scripts/verify-and-tag.sh`](../scripts/verify-and-tag.sh):
+
+```text
+preflight : clean git tree (--allow-dirty only for sandboxes) + docs/chain-ledger.json valid JSON
+V0        : bash scripts/check.sh
+            (fmt + clippy -D warnings + check-adt 0/0/0/0/0/0 + workspace tests incl.
+             permanent test_issue* / v2_* E2E proofs + release build)
+V1        : bash scripts/run-git-suite.sh --mode <httpd|all|reftable>   (default httpd)
+V2        : python3 -m json.tool docs/chain-ledger.json + V0 transcript evidence that
+            test_issue* and v2_* suites actually executed and passed
+seal      : git tag -a verified/<UTC-YYYYMMDD>-<short12-HEAD> -F <structured proof>
+```
+
+Fail-closed guarantees (each enforced by `test_issue43_n252_local_verify_and_tag_gate`):
+
+- Any non-zero V0/V1 exit aborts **before** tag creation and exits non-zero.
+- A dirty tree fails closed unless `--allow-dirty` is explicitly supplied (sandbox only).
+- An existing tag on **HEAD** is an idempotent confirmation; the same tag name on a **different
+  commit** is a hard error and the tag is never moved or overwritten.
+- The annotation records `commit: <full-sha>`, `host`, `verified_at` (UTC RFC3339), the exact
+  V0 ADT counts, the V1 `Files=/Tests=/Result:` summary, and the V2 evidence — with **zero**
+  `Co-Authored-By` / AI trailers.
+- `--push` pushes `refs/tags/<tag>` to `origin` only when explicitly requested (off by default).
+- `--check-cmd` / `--suite-cmd` / `--skip-run` / `--repo-dir` are deterministic sandbox hooks
+  that let the permanent E2E create a real annotated tag in a temp repository in under a second
+  without spawning a nested cargo build; override runs are explicitly marked in the annotation.
+- The script contains no recursive forced deletion and no hardcoded secrets.
 
 ## 4. ETT（Edit–Test–Truth）一致性规则
 

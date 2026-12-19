@@ -3,7 +3,7 @@
  "title": "Graft Minimal-Verifiable Chain",
  "spec": "docs/CHAIN-SPEC.tree.md",
  "ledger_version": 1,
- "updated_at": "2026-12-18T18:14:07Z",
+ "updated_at": "2026-12-19T03:02:54Z",
  "chain_definition": "Link := (Base, Scope, ADT/ETT Invariants, Check) -> Outcome",
  "toolchain": {
   "rust": "1.95.0-x86_64-unknown-linux-gnu",
@@ -623,10 +623,11 @@
     39,
     45
    ],
-   "status": "verified-pending-merge",
+   "status": "verified-merged",
    "base_sha": "327576566b97edb13574c89c6554aedc9c6b8690",
-   "head_sha": null,
-   "head_sha_note": "Link 4 split cleanly into 4a (#21/#39/#45 merged immediately) and 4b (#43/#8 .github/workflows/*.yml blocked solely on host OAuth token lacking GitHub workflow scope).",
+   "head_sha": "a76b63342ccffb4acb26aea01505d1c8bf71130f",
+   "pr": 62,
+   "head_sha_note": "Merged as PR #62 (commit a76b633, 'feat(ops,cli): add PATCH /repos, complete graft CLI, embedded version/SHA & atomic systemd upgrade (#21, #39, #45) (#62)'). Link 4 split cleanly into 4a (#21/#39/#45 merged) and 4b (#43/#8); the original 4b GitHub Actions plan was later superseded by Owner decision 3B (N252 local verify-and-tag gate).",
    "scope": [
     "crates/graft-core/build.rs",
     "crates/graft-core/src/lib.rs",
@@ -758,23 +759,125 @@
     }
    ],
    "known_deltas": [
-    "The mandatory Link 4a conformance gate is --mode httpd (30/30, 1718/1718). Link 4b (#43 GitHub Actions CI + Epic #8) is verified locally (actionlint 0 findings + test_issue43 PASS) and staged on local branch chain/link4b-github-actions-ci-43 pending push with a workflow-scoped GitHub token."
+    "The mandatory Link 4a conformance gate is --mode httpd (30/30, 1718/1718). The original Link 4b plan (GitHub Actions .github/workflows/ci.yml + git-conformance-nightly.yml on local branch chain/link4b-github-actions-ci-43) was permanently superseded by Owner decision 3B on 2026-12-19: hosted CI is replaced by the zero-billing N252 local scripts/verify-and-tag.sh V0/V1/V2 formula sealed with an immutable annotated verified/<date>-<sha> tag. Link 4b scope therefore contains NO .github/workflows/ files."
    ]
   },
   {
    "id": "Link 4b",
-   "name": "GitHub Actions CI V0∧V1∧V2 + Nightly Conformance (#43, Epic #8)",
+   "name": "Owner 3B: N252 Local Verify-and-Tag Immutable Gate replacing GitHub Actions CI (#43, Epic #8)",
    "issues": [
     43,
     8
    ],
-   "status": "verified-locally-blocked-on-github-workflow-scope",
-   "branch": "chain/link4b-github-actions-ci-43",
+   "decision": "Owner decision 3B (2026-12-19): permanently replace hosted GitHub Actions CI with a zero-billing deterministic N252 local verification formula plus an immutable annotated Git tag gate. The prior .github/workflows design is abandoned; no workflow files are added.",
+   "status": "verified-working-tree-pending-parent-commit",
+   "base_sha": "99489ea37dade09458806be8ee1e1869c9c444f8",
+   "head_sha": null,
+   "head_sha_note": "Implementation sub-agent leaves the four scope files uncommitted on main at base 99489ea37dade09458806be8ee1e1869c9c444f8; the parent commits, runs scripts/verify-and-tag.sh --push with CARGO_TARGET_DIR=/data01/cargo-target-graft-verifytag, and records the resulting verified/<UTC-date>-<short12> tag + closing PR/issues.",
    "scope": [
-    ".github/workflows/ci.yml",
-    ".github/workflows/git-conformance-nightly.yml",
+    "scripts/verify-and-tag.sh",
     "crates/graftd/tests/ops_ci_link4_e2e.rs",
+    "docs/CHAIN-SPEC.tree.md",
     "docs/chain-ledger.json"
+   ],
+   "contract": {
+    "decision_3b": "Owner's 3B decision (2026-12-19) permanently replaces hosted GitHub Actions CI with a zero-billing deterministic N252 local verification formula sealed by an annotated immutable Git tag. The abandoned .github/workflows design is not carried into scope; no workflow file is created or modified.",
+    "verify_and_tag_sh": {
+     "v0": "bash scripts/check.sh (CARGO_TARGET_DIR honored; default /data01/cargo-target-graft-verify; the parent live run reuses /data01/cargo-target-graft-verifytag).",
+     "v1": "bash scripts/run-git-suite.sh --mode <httpd|all|reftable>; default httpd (30 suites / 1718 subtests).",
+     "v2": "python3 -m json.tool docs/chain-ledger.json plus V0-transcript evidence of passing test_issue* and v2_* suites and the ops_ci_link4_e2e binary.",
+     "tag": "annotated tag default verified/<UTC-YYYYMMDD>-<short12> on HEAD; structured proof annotation with commit/host/verified_at/V0/V1/V2; zero AI trailers.",
+     "flags": "--tag, --push, --suite-mode, --target-dir, --dry-run, --skip-run, --check-cmd, --suite-cmd, --repo-dir, --allow-dirty.",
+     "fail_closed": "dirty tree, non-zero V0/V1, invalid ledger, missing ADT summary, missing suite summary, or existing tag on a different commit all abort before tag creation with non-zero exit; same tag on HEAD is idempotent.",
+     "hygiene": "zero recursive forced-delete invocations, zero Co-Authored-By tokens, zero hardcoded secrets, bash -n clean."
+    },
+    "v2_e2e_test": "test_issue43_n252_local_verify_and_tag_gate in crates/graftd/tests/ops_ci_link4_e2e.rs: static guards (executable, zero rm -rf / Co-Authored-By / secrets, bash -n); isolated temp git repo + valid ledger; dirty-tree fail-closed; --check-cmd false and --suite-cmd false fail-closed with zero tags; happy path creates verified/test-e2e annotated tag (cat-file -t == tag) pointing at HEAD with commit/V0/V1/V2 annotation and no AI trailer; idempotent re-run; different-commit conflict never moves the tag."
+   },
+   "invariants": {
+    "unsafe": 0,
+    "allow_attributes_added": 0,
+    "new_external_crates": "none",
+    "rm_rf_in_verify_and_tag_sh": false,
+    "co_authored_by_in_annotation": false,
+    "hardcoded_secrets": false,
+    "check_adt_output": "0/0/0/0/0/0",
+    "github_workflows_touched": false,
+    "zero_billing": "runs only local cargo/rustup + pinned git 2.52 + upstream git suites; no hosted CI minutes or GitHub token scope",
+    "production_graft_touched": false
+   },
+   "checks": [
+    {
+     "name": "scripts/check.sh (V0, mandatory gate)",
+     "command": "PATH=<rust-1.95.0+git-2.52.0> CARGO_TARGET_DIR=/data01/cargo-target-graft-verifytag bash scripts/check.sh",
+     "exit_code": 0,
+     "metrics": {
+      "result": "ALL CHECKS PASSED",
+      "fmt": "cargo fmt --all -- --check clean (ran cargo fmt --all first)",
+      "clippy": "cargo clippy --workspace --all-targets -- -D warnings clean",
+      "check_adt": "0/0/0/0/0/0",
+      "cp_no_dp": true,
+      "cp_no_git": true,
+      "workspace_tests": "186 passed / 0 failed / 0 ignored across 24 test-result groups",
+      "ops_ci_link4_e2e": "4/4 passed: test_issue21_*, test_issue39_*, test_issue45_*, test_issue43_n252_local_verify_and_tag_gate",
+      "v2_e2e": "2/2 passed: v2_split_cp_dp_real_git_push_quarantine_maintain_bundle_uri_and_land, v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest",
+      "release_build": "Finished release profile [optimized] target(s) in 18.20s",
+      "hygiene": "Co-Authored-By/Generated-with trailer guard passed",
+      "log": "/data01/tmp-verifytag-final-gate.log (identical earlier full run: /data01/tmp-verifytag-check2.log; first run failed only on a clippy manual-pattern lint in the new test, fixed without #[allow])"
+     }
+    },
+    {
+     "name": "test_issue43_n252_local_verify_and_tag_gate (permanent V2 E2E)",
+     "command": "CARGO_TARGET_DIR=/data01/cargo-target-graft-verifytag cargo test -p graftd --test ops_ci_link4_e2e test_issue43",
+     "exit_code": 0,
+     "metrics": {
+      "tests": 1,
+      "passed": 1,
+      "failed": 0,
+      "wallclock_seconds": 0.57,
+      "coverage": "static script guards; dirty-tree fail-closed; V0 false fail-closed; V1 false fail-closed; happy annotated tag verified/test-e2e (type tag, peels to HEAD, annotation commit/V0/V1/V2, no Co-Authored-By); idempotent re-run; different-commit conflict leaves tag on old commit"
+     }
+    },
+    {
+     "name": "upstream_httpd_conformance (V1)",
+     "command": "PATH=<rust-1.95.0+git-2.52.0> CARGO_TARGET_DIR=/data01/cargo-target-graft-verifytag bash scripts/run-git-suite.sh --mode httpd --report /data01/tmp-verifytag-httpd.log",
+     "exit_code": 0,
+     "metrics": {
+      "Files": 30,
+      "Tests": 1718,
+      "Passed": 1718,
+      "Failed": 0,
+      "wallclock_seconds": 22,
+      "Result": "PASS",
+      "report": "/data01/tmp-verifytag-httpd.log"
+     }
+    },
+    {
+     "name": "verify-and-tag.sh sandbox end-to-end (manual pre-test)",
+     "command": "scripts/verify-and-tag.sh --repo-dir <mktemp git repo> --check-cmd true --suite-cmd \"echo 'Files=30, Tests=1718, Result: PASS'\" --tag verified/<name>",
+     "exit_code": 0,
+     "metrics": {
+      "scenarios": "dirty tree rc1/no tag; --check-cmd false rc1/no tags; --suite-cmd false rc1/no tags; bad --suite-mode rc2; --dry-run rc0/no tag; --skip-run without overrides rc2; happy rc0 annotated tag; same-HEAD re-run idempotent rc0; different-commit same tag rc1 and tag unmoved"
+     }
+    },
+    {
+     "name": "ledger_and_spec",
+     "command": "python3 -m json.tool docs/chain-ledger.json && bash -n scripts/verify-and-tag.sh",
+     "exit_code": 0,
+     "metrics": {
+      "ledger_json_valid": true,
+      "script_bash_n": true,
+      "script_executable": true
+     }
+    },
+    {
+     "name": "production_and_target_cleanliness",
+     "result": "/data01/graft production home untouched; no graftd httpd-compat/test daemons left by the gates (suite trap + E2E guards); /data01/cargo-target-graft-verifytag retained warm for the parent live 'scripts/verify-and-tag.sh --push' run; no recursive forced deletion used."
+    }
+   ],
+   "known_deltas": [
+    "Link 4b changes the CI strategy rather than adding hosted workflows: Owner 3B supersedes the staged .github/workflows plan (chain/link4b-github-actions-ci-43). No .github/workflows files exist in this scope; the parent's live seal uses scripts/verify-and-tag.sh --push after committing these working-tree edits.",
+    "The V1 httpd profile is 30/30 suites / 1718/1718 subtests exactly as the Link 4a baseline. The pre-existing t5559 HTTP/2-on-curl delta (host curl lacks libnghttp2; Rust server negotiates h2) is outside the httpd profile and remains documented in Link 3/4a known_deltas.",
+    "The implementation sub-agent does not commit or push: head_sha and the verified/<date>-<short12> tag are backfilled by the parent after the live --push gate."
    ]
   }
  ]
