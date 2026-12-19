@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use graft_core::model::{
     ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
-    LeaseScopeKind, Principal, ProtectedApproval, RepoConfig, RepoPatch, ShadowReport,
+    LeaseScopeKind, PeerStatus, Principal, ProtectedApproval, RepoConfig, RepoPatch, ShadowReport,
     ShadowSnapshot, ShadowStatus, path_prefix_overlaps, validate_repo_mode_transition,
 };
 
@@ -44,6 +44,9 @@ pub struct RepoState {
     pub artifacts: Vec<ArtifactMeta>,
     #[serde(default)]
     pub shadow: Option<ShadowStatus>,
+    /// Durable PeerReconcile convergence status for Primary + upstream repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerStatus>,
     #[serde(default)]
     pub shadow_history: Vec<ShadowSnapshot>,
     #[serde(default)]
@@ -158,6 +161,7 @@ impl Store {
             attestations: Vec::new(),
             artifacts: Vec::new(),
             shadow: None,
+            peer: None,
             shadow_history: Vec::new(),
             drift_ledger: Vec::new(),
             alerted_pr_notes: std::collections::BTreeMap::new(),
@@ -966,6 +970,36 @@ impl Store {
                 drift_alerts: Vec::new(),
             }),
         }
+    }
+
+    /// Read the durable PeerReconcile status, if any has been persisted.
+    pub fn get_peer_status(&self, owner: &str, name: &str) -> CpResult<Option<PeerStatus>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        Ok(st.peer.clone())
+    }
+
+    /// Atomically persist the PeerReconcile status and broadcast it.
+    pub fn update_peer_status(&self, owner: &str, name: &str, status: PeerStatus) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        st.peer = Some(status.clone());
+        self.persist(st)?;
+        self.publish_locked(
+            &mut inner,
+            &key,
+            "peer.status",
+            serde_json::to_value(&status)?,
+        );
+        Ok(())
     }
 
     /// Append a bounded snapshot and reconcile the drift-prediction ledger.

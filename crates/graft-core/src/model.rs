@@ -473,6 +473,127 @@ pub fn validate_repo_mode_transition(
     }
 }
 
+// ---------------------------------------------------------------------------
+// PeerReconcile closed ADTs (4-way convergence for Primary + upstream)
+// ---------------------------------------------------------------------------
+
+/// Exact 4-way (plus empty/equal) relationship between the local default
+/// branch tip and the configured peer's tip. Every variant is an empty struct
+/// variant except [`PeerRelation::Diverged`], which carries the merge-base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PeerRelation {
+    /// Neither side has the tracked branch.
+    EmptyBoth {},
+    /// Only the local side has the branch.
+    LocalOnly {},
+    /// Only the peer side has the branch.
+    PeerOnly {},
+    /// Local and peer tips are the same commit.
+    Equal {},
+    /// The peer tip is an ancestor of the local tip (local is ahead).
+    LocalAhead {},
+    /// The local tip is an ancestor of the peer tip (peer is ahead).
+    PeerAhead {},
+    /// Histories diverged; `merge_base` is empty for unrelated histories.
+    Diverged { merge_base: String },
+}
+
+impl Default for PeerRelation {
+    fn default() -> Self {
+        Self::EmptyBoth {}
+    }
+}
+
+impl PeerRelation {
+    /// Wire token for the `kind` tag.
+    #[must_use]
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::EmptyBoth {} => "empty_both",
+            Self::LocalOnly {} => "local_only",
+            Self::PeerOnly {} => "peer_only",
+            Self::Equal {} => "equal",
+            Self::LocalAhead {} => "local_ahead",
+            Self::PeerAhead {} => "peer_ahead",
+            Self::Diverged { .. } => "diverged",
+        }
+    }
+
+    /// True when the two tips are already aligned.
+    #[must_use]
+    pub fn is_aligned(&self) -> bool {
+        matches!(
+            self,
+            Self::EmptyBoth {} | Self::Equal {} | Self::LocalAhead {} | Self::PeerAhead {}
+        )
+    }
+}
+
+/// Durable convergence state of one Primary repository's peer relationship.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PeerSyncState {
+    /// No reconciliation has run yet.
+    Idle {},
+    /// Local and peer are aligned at `last_synced_oid`.
+    Synced {},
+    /// Local has commits waiting to be pushed (or a push is pending retry).
+    PendingPush {},
+    /// The histories diverged and an archive change is open.
+    Diverged {},
+    /// A probe/push failed and the next retry is scheduled.
+    Failed {},
+}
+
+impl Default for PeerSyncState {
+    fn default() -> Self {
+        Self::Idle {}
+    }
+}
+
+impl PeerSyncState {
+    /// Wire token for the `kind` tag.
+    #[must_use]
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Idle {} => "idle",
+            Self::Synced {} => "synced",
+            Self::PendingPush {} => "pending_push",
+            Self::Diverged {} => "diverged",
+            Self::Failed {} => "failed",
+        }
+    }
+}
+
+/// Persisted per-repo [`PeerReconcile`](crate) status. There are deliberately
+/// no boolean fields: the closed [`PeerSyncState`] + [`PeerRelation`] ADTs carry
+/// the mutually-exclusive state. Optional/trailing strings omit themselves when
+/// empty so older and newer state files stay byte-clean.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerStatus {
+    pub repo: String,
+    pub peer_url: String,
+    pub branch: String,
+    pub state: PeerSyncState,
+    pub relation: PeerRelation,
+    pub local_oid: String,
+    pub peer_oid: String,
+    pub last_synced_oid: String,
+    pub last_sync_at: Timestamp,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diverged_archive_ref: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub diverged_change_number: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_diverged_peer_oid: String,
+}
+
 /// Mergeability state — never GitHub's opaque `UNKNOWN`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeabilityKind {

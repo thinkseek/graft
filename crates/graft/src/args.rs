@@ -118,6 +118,26 @@ pub struct CommonArgs {
     pub repo: RepoRef,
 }
 
+/// `graft peer` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAction {
+    /// `graft peer status` — read the durable PeerReconcile status.
+    Status,
+    /// `graft peer sync` — run one reconciliation pass.
+    Sync,
+}
+
+/// `peer status|sync` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// The peer subcommand.
+    pub action: PeerAction,
+}
+
 /// `changes` (`pulls`) arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangesArgs {
@@ -377,6 +397,8 @@ pub enum Command {
     ShadowStatus(CommonArgs),
     /// `graft shadow report ...`
     ShadowReport(CommonArgs),
+    /// `graft peer status|sync ...`
+    Peer(PeerArgs),
     /// `graft maintain ...`
     Maintain(MaintainArgs),
     /// `graft doctor`
@@ -412,6 +434,7 @@ impl Command {
             Command::ShadowSync(a) => Some(&a.global),
             Command::ShadowStatus(a) => Some(&a.global),
             Command::ShadowReport(a) => Some(&a.global),
+            Command::Peer(a) => Some(&a.global),
             Command::Maintain(a) => Some(&a.global),
             Command::Doctor(a) => Some(&a.global),
         }
@@ -906,6 +929,33 @@ fn parse_shadow(
     }
 }
 
+fn parse_peer(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let sub = positionals
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| ParseError::new("usage: graft peer status|sync [owner/name] [flags]"))?;
+    let rest = &positionals[1..];
+    let action = match sub {
+        "status" => PeerAction::Status,
+        "sync" => PeerAction::Sync,
+        other => {
+            return Err(ParseError::new(format!(
+                "unknown peer subcommand {other:?} (expected status|sync)"
+            )));
+        }
+    };
+    Ok(Command::Peer(PeerArgs {
+        global: global.clone(),
+        repo: resolve_repo(bag, rest, env)?,
+        action,
+    }))
+}
+
 fn parse_lease(
     global: &GlobalOpts,
     bag: &FlagBag,
@@ -1121,6 +1171,7 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
         "version" => Command::Version,
         "repo" => parse_repo(&global, &bag, rest, &env)?,
         "shadow" => parse_shadow(&global, &bag, rest, &env)?,
+        "peer" => parse_peer(&global, &bag, rest, &env)?,
         "lease" => parse_lease(&global, &bag, rest, &env)?,
         "check" => parse_check(&global, &bag, rest, &env)?,
         "artifact" => parse_artifact(&global, &bag, rest, &env)?,
@@ -1187,6 +1238,8 @@ Commands:
   graft shadow sync   --server URL --repo owner/name [--upstream URL] [--depth 50] [--max-prs 25] [--fetch-all-kept]
   graft shadow status --server URL --repo owner/name
   graft shadow report --server URL --repo owner/name
+  graft peer status   [owner/name] [--server URL] [--repo owner/name] [--format table|json]
+  graft peer sync     [owner/name] [--server URL] [--repo owner/name] [--format table|json]
   graft maintain      --server URL --repo owner/name [--artifact-max-age SECONDS] [--refresh-bundle]
   graft doctor        [--server URL]
 
@@ -1373,6 +1426,50 @@ mod tests {
             parse_str(&["shadow", "report", "--repo", "o/r"]).unwrap(),
             Command::ShadowReport(_)
         ));
+    }
+
+    #[test]
+    fn parses_peer_status_and_sync() {
+        let status = parse_str(&["peer", "status", "--repo", "o/r"]).unwrap();
+        match status {
+            Command::Peer(a) => {
+                assert_eq!(a.action, PeerAction::Status);
+                assert_eq!(a.repo.full_name(), "o/r");
+                assert!(!a.global.json);
+            }
+            other => panic!("expected Peer, got {other:?}"),
+        }
+        // Positional owner/name and --format json both resolve.
+        let sync = parse_str(&["peer", "sync", "o/r", "--format", "json"]).unwrap();
+        match sync {
+            Command::Peer(a) => {
+                assert_eq!(a.action, PeerAction::Sync);
+                assert_eq!(a.repo.full_name(), "o/r");
+                assert!(a.global.json);
+            }
+            other => panic!("expected Peer, got {other:?}"),
+        }
+        // `--json` shorthand is accepted too.
+        let sync2 = parse_str(&["peer", "sync", "--repo", "o/r", "--json"]).unwrap();
+        assert!(matches!(sync2, Command::Peer(a) if a.action == PeerAction::Sync && a.global.json));
+        // Unknown subcommand fails closed.
+        assert!(parse_str(&["peer", "frobnicate", "--repo", "o/r"]).is_err());
+    }
+
+    #[test]
+    fn parses_peer_repo_from_graft_repo_env() {
+        let env = Env {
+            server: None,
+            actor: None,
+            token: None,
+            repo: Some("env/o-repo".to_string()),
+        };
+        let owned: Vec<String> = ["peer", "status"].iter().map(|s| s.to_string()).collect();
+        let cmd = parse(&owned, env).unwrap();
+        match cmd {
+            Command::Peer(a) => assert_eq!(a.repo.full_name(), "env/o-repo"),
+            other => panic!("expected Peer, got {other:?}"),
+        }
     }
 
     #[test]

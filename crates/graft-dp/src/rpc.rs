@@ -22,10 +22,10 @@ use graft_core::wire::{
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
     IDEMPOTENCY_KEY_HEADER, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest,
-    MaintainResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref,
-    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
-    UpstreamPushRequest, UpstreamPushResponse,
+    MaintainResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
+    ReadBlobRequest, ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse,
+    ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::dataplane::DataPlane;
@@ -222,6 +222,9 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     }
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
         self.post("/internal/dp/git/land", &req)
+    }
+    fn probe_peer_ref(&self, req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
+        self.post("/internal/dp/peer/probe", &req)
     }
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
         self.post("/internal/dp/shadow/fetch", &req)
@@ -647,6 +650,9 @@ impl DataPlane {
                 }
             }
             ("POST", "/internal/dp/git/land") => self.rpc_json(req, DataPlaneClient::land),
+            ("POST", "/internal/dp/peer/probe") => {
+                self.rpc_json(req, DataPlaneClient::probe_peer_ref)
+            }
             ("POST", "/internal/dp/commit-tree") => {
                 self.rpc_json(req, DataPlaneClient::commit_tree)
             }

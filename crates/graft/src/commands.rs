@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::args::{
     ArtifactGetArgs, ArtifactPutArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
     EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseReleaseArgs, LeaseRenewArgs, MaintainArgs,
-    RepoCreateArgs, RepoUpdateArgs, ShadowSyncArgs,
+    PeerAction, PeerArgs, RepoCreateArgs, RepoUpdateArgs, ShadowSyncArgs,
 };
 use crate::httpclient::{HttpClient, HttpError};
 use crate::render;
@@ -163,6 +163,7 @@ impl Api {
                 let path = repo_suffix(&args.repo, "/shadow/report");
                 self.simple_get(global, &path, command)
             }
+            Command::Peer(args) => self.peer(args, global, command),
             Command::Maintain(args) => self.maintain(args, global, command),
             Command::Doctor(args) => self.doctor(args),
         }
@@ -280,6 +281,20 @@ impl Api {
         let bytes = serde_json::to_vec(&payload).expect("shadow body serializes");
         let path = repo_suffix(&args.repo, "/shadow/sync");
         let body = self.send("POST", &path, Some(&bytes))?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
+    }
+
+    fn peer(
+        &self,
+        args: &PeerArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let (method, path) = match args.action {
+            PeerAction::Status => ("GET", repo_suffix(&args.repo, "/peer")),
+            PeerAction::Sync => ("POST", repo_suffix(&args.repo, "/peer/sync")),
+        };
+        let body = self.send(method, &path, None)?;
         Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 

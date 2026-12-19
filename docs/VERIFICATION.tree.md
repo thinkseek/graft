@@ -1,6 +1,6 @@
 # Graft Unique Verification Consensus (`唯一验证公式` · SSOT)
 
-> 本文档是 `nwverse/graft` 全仓与全部 GitHub Issue / PR 的**唯一验证宪法**。任何贡献者（人或 Agent）在认领、实现、评审、关闭任一 Issue 时，**必须且只需**满足以下唯一收敛公式；严禁主观口头验收、严禁临时手工验收替代入仓证明、严禁双轨豁免。
+> 本文档是 `thinkseek/graft` 全仓与全部 GitHub Issue / PR 的**唯一验证宪法**。任何贡献者（人或 Agent）在认领、实现、评审、关闭任一 Issue 时，**必须且只需**满足以下唯一收敛公式；严禁主观口头验收、严禁临时手工验收替代入仓证明、严禁双轨豁免。
 
 ## 1. 唯一收敛公式（The Unique Formula）
 
@@ -13,7 +13,7 @@ $$\text{Done}(I) \;\iff\; \mathbf{V0} \;\land\; \mathbf{V1}(\text{scope}(I)) \;\
 $$\text{Done}(E) \;\iff\; \Big(\forall\, I \in \text{SubIssues}(E),\; \text{Done}(I)\Big) \;\land\; \mathbf{V0} \;\land\; \mathbf{V1}(\text{all}) \;\land\; \mathbf{V2}_{\text{e2e}}(E)$$
 
 ```text
-nwverse/graft :: VERIFICATION_FORMULA [SSOT · v1.0]
+thinkseek/graft :: VERIFICATION_FORMULA [SSOT · v1.0]
 ├── V0 · Repo_Spine_Gate (必过 · 零豁免)
 │   ├── Command   ──> `./scripts/check.sh` (exit 0)
 │   └── Enforces  ──> (1) `cargo fmt --all -- --check` + `cargo clippy --workspace --all-targets -- -D warnings`

@@ -18,7 +18,7 @@ use graft_core::pattern::path_excluded;
 use graft_core::policy::{
     CompiledCustomRule, ai_trailer_present, compile_custom_rules, secret_rule_id,
 };
-use graft_core::wire::{CommitMeta, MergeTreeJob, MergeTreeResult, Ref};
+use graft_core::wire::{CommitMeta, MergeTreeJob, MergeTreeResult, Ref, UpstreamPushPolicy};
 
 /// The all-zero object id used as the "no parent / empty tree boundary".
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -1227,6 +1227,19 @@ pub fn parse_merge_tree_batch_output(
     Ok(out)
 }
 
+/// Parameters for [`commit_tree_with_parents`] (bundled to stay within the
+/// clippy argument budget while supporting an optional second parent).
+pub struct CommitTreeParams<'a> {
+    pub git_dir: &'a str,
+    pub tree_oid: &'a str,
+    pub parent_oid: &'a str,
+    pub second_parent_oid: &'a str,
+    pub author_name: &'a str,
+    pub author_email: &'a str,
+    pub message: &'a str,
+    pub extra_env: &'a [String],
+}
+
 /// Create a commit object from a tree with optional parent.
 pub fn commit_tree(
     git_dir: &str,
@@ -1237,22 +1250,86 @@ pub fn commit_tree(
     message: &str,
     extra_env: &[String],
 ) -> Result<String, String> {
-    let mut args = vec!["commit-tree".to_string(), tree_oid.to_string()];
-    if !parent_oid.is_empty() && parent_oid != ZERO_OID {
+    commit_tree_with_parents(&CommitTreeParams {
+        git_dir,
+        tree_oid,
+        parent_oid,
+        second_parent_oid: "",
+        author_name,
+        author_email,
+        message,
+        extra_env,
+    })
+}
+
+/// Create a commit object with one or two parents.
+///
+/// When `second_parent_oid` is non-empty (and not the zero OID), the commit is
+/// created with `-p <parent_oid> -p <second_parent_oid>`; otherwise it keeps
+/// the exact single-parent `-p <parent_oid>` shape. An empty `parent_oid`
+/// omits the first `-p` as well (root commit).
+pub fn commit_tree_with_parents(p: &CommitTreeParams<'_>) -> Result<String, String> {
+    let mut args = vec!["commit-tree".to_string(), p.tree_oid.to_string()];
+    if !p.parent_oid.is_empty() && p.parent_oid != ZERO_OID {
         args.push("-p".to_string());
-        args.push(parent_oid.to_string());
+        args.push(p.parent_oid.to_string());
+    }
+    if !p.second_parent_oid.is_empty() && p.second_parent_oid != ZERO_OID {
+        args.push("-p".to_string());
+        args.push(p.second_parent_oid.to_string());
     }
     args.push("-m".to_string());
-    args.push(message.to_string());
+    args.push(p.message.to_string());
     let mut env = vec![
-        format!("GIT_AUTHOR_NAME={author_name}"),
-        format!("GIT_AUTHOR_EMAIL={author_email}"),
-        format!("GIT_COMMITTER_NAME={author_name}"),
-        format!("GIT_COMMITTER_EMAIL={author_email}"),
+        format!("GIT_AUTHOR_NAME={}", p.author_name),
+        format!("GIT_AUTHOR_EMAIL={}", p.author_email),
+        format!("GIT_COMMITTER_NAME={}", p.author_name),
+        format!("GIT_COMMITTER_EMAIL={}", p.author_email),
     ];
-    env.extend(extra_env.iter().cloned());
-    let out = must_run(git_dir, &env, &args)?;
+    env.extend(p.extra_env.iter().cloned());
+    let out = must_run(p.git_dir, &env, &args)?;
     Ok(out.trim().to_string())
+}
+
+/// Return true when `ancestor` is an ancestor of (or equal to) `descendant`.
+/// Uses `git merge-base --is-ancestor`, which exits 0 for a true ancestor.
+pub fn is_ancestor(git_dir: &str, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let out = run(
+        git_dir,
+        &[],
+        &[
+            "merge-base".into(),
+            "--is-ancestor".into(),
+            ancestor.into(),
+            descendant.into(),
+        ],
+    )?;
+    if out.code == 0 {
+        return Ok(true);
+    }
+    if out.code == 1 {
+        return Ok(false);
+    }
+    Err(out.stderr_lossy())
+}
+
+/// Fetch one remote branch into an internal staging ref without touching the
+/// tracked local branch. The force prefix is confined to the dedicated
+/// `refs/graft/peer-heads/...` staging namespace (never `refs/heads/<branch>`)
+/// so a repeated probe always observes the exact current peer tip.
+pub fn fetch_peer_head(
+    git_dir: &str,
+    peer_url: &str,
+    branch: &str,
+    staging_ref: &str,
+) -> Result<(), String> {
+    let refspec = format!("+refs/heads/{branch}:{staging_ref}");
+    must_run(
+        git_dir,
+        &[],
+        &["fetch".into(), "--no-tags".into(), peer_url.into(), refspec],
+    )
+    .map(|_| ())
 }
 
 /// Validate a full ref name for an upstream push refspec (#34).
@@ -1283,17 +1360,22 @@ pub fn valid_push_ref(ref_name: &str) -> bool {
 
 /// Push `source_ref` to `dest_ref` on `upstream_url` using the isolated bare
 /// repo as the source. Never uses `--force`; rejects force refspecs and direct
-/// pushes to the protected default branch.
+/// pushes to the protected default branch unless `policy` is
+/// [`UpstreamPushPolicy::DefaultBranchFastForward`] (a non-force fast-forward
+/// only; the remote still enforces FF).
 ///
 /// Bearer auth is attached via `-c http.extraHeader=...` (never embedded in
 /// the URL or logged) when `GRAFT_UPSTREAM_TOKEN`/`GITHUB_TOKEN` is present
-/// and the URL is plain HTTP(S).
+/// and the URL is plain HTTP(S). When neither token is set the process
+/// environment is inherited untouched so host `~/.gitconfig` credential
+/// helpers work naturally.
 pub fn push_upstream(
     git_dir: &str,
     upstream_url: &str,
     source_ref: &str,
     dest_ref: &str,
     default_branch: &str,
+    policy: UpstreamPushPolicy,
 ) -> Result<String, String> {
     if upstream_url.trim().is_empty() {
         return Err("upstream_url is empty".to_string());
@@ -1307,17 +1389,24 @@ pub fn push_upstream(
         return Err("force-push ('+') refspecs are forbidden".to_string());
     }
     let default_ref = format!("refs/heads/{default_branch}");
-    if !default_branch.is_empty() && dest_ref == default_ref {
+    let is_default_branch = !default_branch.is_empty() && dest_ref == default_ref;
+    if is_default_branch && matches!(policy, UpstreamPushPolicy::FeatureBranchOnly {}) {
         return Err(format!(
             "shadow_write_through forbids pushing directly to the protected default branch {default_ref}"
         ));
     }
+    // DefaultBranchFastForward permits the default branch but the push below
+    // carries no force flag/refspec; a non-fast-forward is rejected by git and
+    // by the symmetric peer, so convergence stays lossless.
 
     let token = std::env::var("GRAFT_UPSTREAM_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
         .unwrap_or_default();
     let http_url = upstream_url.starts_with("http://") || upstream_url.starts_with("https://");
 
+    // When no token is configured we pass an empty extra-env list; the child
+    // inherits the full process environment (credential helpers, SSH agents,
+    // proxies) exactly as launched.
     let mut env: Vec<String> = Vec::new();
     if http_url && !token.is_empty() {
         env.push("GIT_CONFIG_COUNT=1".to_string());

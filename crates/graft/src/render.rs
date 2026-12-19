@@ -89,6 +89,7 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
         Command::EventsWatch(_) => String::new(),
         Command::ShadowSync(_) | Command::ShadowStatus(_) => render_shadow_status(&value),
         Command::ShadowReport(_) => render_shadow_report(&value),
+        Command::Peer(_) => render_peer_status(&value),
         Command::Maintain(_) => render_maintain(&value),
         Command::Doctor(_) => render_doctor(&value),
         Command::Help | Command::Version => String::new(),
@@ -571,6 +572,80 @@ fn render_shadow_status(value: &Value) -> String {
     out
 }
 
+/// Extract the `kind` tag of an internally-tagged enum field (e.g. `state`).
+fn tag_kind(value: &Value, field: &str) -> String {
+    match value.get(field) {
+        Some(Value::Object(map)) => map
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// Compact human table for a [`PeerStatus`](graft_core::model::PeerStatus).
+fn render_peer_status(value: &Value) -> String {
+    let repo = as_str(value, "repo");
+    let state = tag_kind(value, "state");
+    let relation = tag_kind(value, "relation");
+    let branch = as_str(value, "branch");
+    let local = as_str(value, "local_oid");
+    let peer = as_str(value, "peer_oid");
+    let synced = as_str(value, "last_synced_oid");
+    let failures = as_i64(value, "consecutive_failures");
+    let mut out = String::new();
+    out.push_str(&format!("Peer status for {repo}\n"));
+    // Compact aligned table.
+    out.push_str(&format!(
+        "{:<14} {:<14} {:<10} {:>8}\n",
+        "STATE", "RELATION", "BRANCH", "FAILS"
+    ));
+    out.push_str(&format!(
+        "{:<14} {:<14} {:<10} {:>8}\n",
+        if state.is_empty() { "idle" } else { &state },
+        if relation.is_empty() {
+            "empty_both"
+        } else {
+            &relation
+        },
+        if branch.is_empty() { "main" } else { &branch },
+        failures
+    ));
+    out.push('\n');
+    out.push_str(&format!("  local : {}\n", short(local)));
+    out.push_str(&format!("  peer  : {}\n", short(peer)));
+    out.push_str(&format!("  synced: {}\n", short(synced)));
+    let last_sync = as_str(value, "last_sync_at");
+    if !last_sync.is_empty() {
+        out.push_str(&format!("  at    : {last_sync}\n"));
+    }
+    let archive = as_str(value, "diverged_archive_ref");
+    if !archive.is_empty() {
+        out.push_str(&format!("  archive: {archive}\n"));
+        out.push_str(&format!(
+            "  diverged change: #{}\n",
+            as_i64(value, "diverged_change_number")
+        ));
+    }
+    let error = as_str(value, "last_error");
+    if !error.is_empty() {
+        out.push_str(&format!("  error : {error}\n"));
+    }
+    out
+}
+
+fn short(oid: &str) -> String {
+    if oid.is_empty() {
+        "-".to_string()
+    } else if oid.len() > 12 {
+        oid[..12].to_string()
+    } else {
+        oid.to_string()
+    }
+}
+
 fn render_shadow_report(value: &Value) -> String {
     let mut out = String::new();
     out.push_str(&format!("Shadow report for {}\n", as_str(value, "repo")));
@@ -683,6 +758,44 @@ mod tests {
     #[test]
     fn pretty_json_passes_through_non_json() {
         assert_eq!(pretty_json(b"not json"), "not json\n");
+    }
+
+    #[test]
+    fn render_peer_status_compact_table_reads_tagged_enums() {
+        let body = serde_json::json!({
+            "repo": "o/r",
+            "branch": "main",
+            "state": {"kind": "diverged"},
+            "relation": {"kind": "diverged", "merge_base": "b".repeat(40)},
+            "local_oid": "a".repeat(40),
+            "peer_oid": "c".repeat(40),
+            "last_synced_oid": "b".repeat(40),
+            "consecutive_failures": 2,
+            "diverged_archive_ref": "refs/graft/peer-diverged/main/1700-cccccccc",
+            "diverged_change_number": 7,
+            "last_error": "boom"
+        });
+        let out = render_peer_status(&body);
+        assert!(out.contains("Peer status for o/r"));
+        assert!(out.contains("diverged"));
+        assert!(out.contains("STATE"));
+        assert!(out.contains("RELATION"));
+        assert!(out.contains("2"));
+        assert!(out.contains("refs/graft/peer-diverged/main/1700-cccccccc"));
+        assert!(out.contains("#7"));
+        assert!(out.contains("boom"));
+        // OIDs are compacted to 12 chars.
+        assert!(out.contains(&"a".repeat(12)));
+        assert!(!out.contains(&"a".repeat(40)));
+    }
+
+    #[test]
+    fn render_peer_status_idle_defaults() {
+        let body = serde_json::json!({"repo":"o/r"});
+        let out = render_peer_status(&body);
+        assert!(out.contains("idle"));
+        assert!(out.contains("empty_both"));
+        assert!(out.contains("-"));
     }
 
     #[test]

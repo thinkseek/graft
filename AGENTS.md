@@ -1,4 +1,4 @@
-# AGENTS.md — `nwverse/graft`
+# AGENTS.md — `thinkseek/graft`
 
 Read [docs/SPINE.tree.md](docs/SPINE.tree.md), [docs/CONTROL-DATA-PLANE.tree.md](docs/CONTROL-DATA-PLANE.tree.md), [docs/VERIFICATION.tree.md](docs/VERIFICATION.tree.md), [docs/RUST-AB-BENCHMARK.tree.md](docs/RUST-AB-BENCHMARK.tree.md), [docs/RELEASE.md](docs/RELEASE.md), and [docs/BACKLOG.tree.md](docs/BACKLOG.tree.md) before making changes.
 

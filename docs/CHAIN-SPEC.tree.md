@@ -1,6 +1,6 @@
 # ADR-015 · Graft Minimal-Verifiable Chain (`CHAIN-SPEC.tree.md`)
 
-> 本文定义 `nwverse/graft` 的**最小可验证链（Minimal-Verifiable Chain）**。
+> 本文定义 `thinkseek/graft` 的**最小可验证链（Minimal-Verifiable Chain）**。
 > 每一个 Link 都是一次不可伪造的状态跃迁：它从一个已验证的 Base 出发，只改动一个
 > 明确的 Scope，维持一组 **ADT/ETT 不变量**，并通过一组确定性 **Check**，
 > 产出一个可被父级 / 复审者独立重放的 **Outcome**。

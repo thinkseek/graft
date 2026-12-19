@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal Verifiable ADT, zero-unsafe, and CP/DP isolation gate for nwverse/graft.
+"""Minimal Verifiable ADT, zero-unsafe, and CP/DP isolation gate for thinkseek/graft.
 
 Enforces zero regressions across every production Rust source file in `crates/`:
 - tagged_unit_variant == 0   (internally tagged #[serde(tag=...)] unit variants must be `Variant {}`)

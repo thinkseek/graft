@@ -3,7 +3,7 @@
 > 本文件锁定 Graft 对齐上游 [`git/git`](https://github.com/git/git) 官方测试套件的不可变参考版本、接入架构、复现命令与实跑成绩单；所有套件脚手架位于 [`ref/git-testsuite/`](../ref/git-testsuite/)，绝不将上游 1,000+ 脚本拷贝污染本仓。
 
 ```text
-nwverse/graft :: GIT-CONFORMANCE [VERIFIED @ 2026-12-18]
+thinkseek/graft :: GIT-CONFORMANCE [VERIFIED @ 2026-12-18]
 ├── 0_Pinned_Upstream_Ref (`ref/git-testsuite/UPSTREAM.lock`)
 │   ├── Repo    ──> https://github.com/git/git.git
 │   ├── Tag     ──> v2.52.0

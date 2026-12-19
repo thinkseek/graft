@@ -6,16 +6,17 @@ use std::sync::Mutex;
 
 use sha2::Digest;
 
-use graft_core::model::{ArtifactMeta, Timestamp};
+use graft_core::model::{ArtifactMeta, PeerRelation, Timestamp};
 use graft_core::traits::{DataPlaneClient, RpcError};
 use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, LandRequest, LandResponse,
-    MaintainRequest, MaintainResponse, MergeTreeResult, PeerSyncRequest, PeerSyncResponse,
-    ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest, ResolveRefResponse, ScanRequest,
-    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
-    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
+    MaintainRequest, MaintainResponse, MergeTreeResult, PeerProbeRequest, PeerProbeResponse,
+    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest,
+    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
+    UpstreamPushResponse,
 };
 
 #[derive(Default)]
@@ -172,6 +173,15 @@ impl DataPlaneClient for MockDp {
             commit_oid: "c".repeat(40),
             tree_oid: "t".repeat(40),
             conflict_paths: Vec::new(),
+        })
+    }
+
+    fn probe_peer_ref(&self, _req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
+        self.record("probe_peer_ref");
+        Ok(PeerProbeResponse {
+            local_oid: "a".repeat(40),
+            peer_oid: "a".repeat(40),
+            relation: PeerRelation::Equal {},
         })
     }
 

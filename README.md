@@ -1,4 +1,4 @@
-# Graft (`nwverse/graft`)
+# Graft (`thinkseek/graft`)
 
 > 奶娃宇宙（`nwverse`）的 AI-Native 代码管理平台：**对外 100% 对齐 Git 协议与 Git/Forge API，对内采用「薄控制面 × 高吞吐数据面」分离架构，专为高并发多 Agent 协作重写存储视图、准入、合并与验证引擎。**
 > 首个目标仓：[`nwverse/persona`](https://github.com/nwverse/persona)（Shadow 影子实证优先，渐进切流）。

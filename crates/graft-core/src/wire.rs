@@ -377,6 +377,27 @@ pub struct CommitTreeResponse {
     pub commit_oid: String,
 }
 
+/// Push policy for the symmetric Primary↔peer `PeerReconcile` path.
+///
+/// `FeatureBranchOnly` preserves the historical #34 rule: the default branch is
+/// never pushed directly (feature branches are forwarded through PR sync).
+/// `DefaultBranchFastForward` permits a non-force fast-forward push of the
+/// configured default branch so a Primary repo can converge with an ordinary
+/// symmetric Git peer. The remote still enforces fast-forward; Graft never
+/// sends `--force` or a `+` refspec under either policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UpstreamPushPolicy {
+    FeatureBranchOnly {},
+    DefaultBranchFastForward {},
+}
+
+impl Default for UpstreamPushPolicy {
+    fn default() -> Self {
+        Self::FeatureBranchOnly {}
+    }
+}
+
 /// Push one ref to an upstream remote (shadow write-through, #34).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamPushRequest {
@@ -388,6 +409,9 @@ pub struct UpstreamPushRequest {
     /// Full destination ref (e.g. `refs/heads/feat/x`).
     pub dest_ref: String,
     pub default_branch: String,
+    /// Push policy. Missing on legacy callers defaults to feature-branch-only.
+    #[serde(default)]
+    pub policy: UpstreamPushPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +431,31 @@ pub struct LandRequest {
     pub actor: String,
     pub commit_message: String,
     pub fencing_epoch: u64,
+    /// Optional second parent for a two-parent merge commit (PeerReconcile
+    /// diverged convergence). Empty preserves the exact single-parent land.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub second_parent_oid: String,
+}
+
+/// Probe the relationship between the local default branch and a peer's ref.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerProbeRequest {
+    pub owner: String,
+    pub name: String,
+    pub peer_url: String,
+    pub branch: String,
+}
+
+/// Exact OIDs and computed [`PeerRelation`](crate::model::PeerRelation) from a
+/// peer probe. The peer tip is fetched into a staging ref only; the tracked
+/// local branch is never modified by the probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerProbeResponse {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peer_oid: String,
+    pub relation: crate::model::PeerRelation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

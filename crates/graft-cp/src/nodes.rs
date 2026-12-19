@@ -22,10 +22,10 @@ use graft_core::wire::{
     COBWriteRequest, COBWriteResponse, CommitInfoRequest, CommitMeta, CommitTreeRequest,
     CommitTreeResponse, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest,
     FailoverResponse, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
-    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
-    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
-    UpstreamPushRequest, UpstreamPushResponse,
+    PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest,
+    ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest,
+    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::error::{CpError, CpResult};
@@ -308,6 +308,10 @@ impl DataPlaneClient for DataPlaneRouter {
 
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
         route_simple!(self, land, req)
+    }
+
+    fn probe_peer_ref(&self, req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
+        route_simple!(self, probe_peer_ref, req)
     }
 
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {

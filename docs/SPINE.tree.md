@@ -3,7 +3,7 @@
 > 控制面与数据面物理拆分、上游 Git 源码（`v2.98-rc2`）底层利用及 Persona/Spawn 平台衔接详见 [docs/CONTROL-DATA-PLANE.tree.md](CONTROL-DATA-PLANE.tree.md)。
 
 ```text
-nwverse/graft :: SPINE [LIVE · v0.2]
+thinkseek/graft :: SPINE [LIVE · v0.2]
 ├── 0_North_Star (最终产品效果定义 · 唯一目标)
 │   ├── External_Contract         ──> 100% 标准 Git Wire Protocol (Smart HTTP v2 + Push Options + proc-receive + bundle-uri)
 │   │                                 + GitHub-aligned Git Data / Pulls / Check-Runs REST API + Persona Adapter API + SSE 事件流；

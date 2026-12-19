@@ -15,18 +15,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use graft_core::federation::verify_cob;
-use graft_core::model::{ArtifactMeta, Principal, Role, Timestamp, valid_segment};
+use graft_core::model::{ArtifactMeta, PeerRelation, Principal, Role, Timestamp, valid_segment};
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
-    LandResponse, MaintainRequest, MaintainResponse, MergeTreeJob, PeerSyncRequest,
-    PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, RepoKey, ResolveRefRequest,
-    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
-    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
-    UpstreamPushResponse,
+    LandResponse, MaintainRequest, MaintainResponse, MergeTreeJob, PeerProbeRequest,
+    PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse,
+    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::gitexec::{self, ZERO_OID};
@@ -494,6 +494,44 @@ fn matched_prefix<'a>(ref_name: &str, prefixes: &'a [String]) -> Option<&'a str>
     None
 }
 
+/// Compute the exact closed [`PeerRelation`] from resolved local/peer OIDs.
+fn classify_peer_relation(
+    git_dir: &str,
+    local_oid: &str,
+    local_found: bool,
+    peer_oid: &str,
+    peer_present: bool,
+) -> Result<PeerRelation, RpcError> {
+    let local_present = local_found && !local_oid.is_empty();
+    let peer_present = peer_present && !peer_oid.is_empty();
+    if !local_present && !peer_present {
+        return Ok(PeerRelation::EmptyBoth {});
+    }
+    if local_present && !peer_present {
+        return Ok(PeerRelation::LocalOnly {});
+    }
+    if !local_present && peer_present {
+        return Ok(PeerRelation::PeerOnly {});
+    }
+    if local_oid == peer_oid {
+        return Ok(PeerRelation::Equal {});
+    }
+    // Peer is an ancestor of local -> local is ahead (fast-forward push).
+    if gitexec::is_ancestor(git_dir, peer_oid, local_oid).map_err(internal_err)? {
+        return Ok(PeerRelation::LocalAhead {});
+    }
+    // Local is an ancestor of peer -> peer is ahead (CAS fast-forward local).
+    if gitexec::is_ancestor(git_dir, local_oid, peer_oid).map_err(internal_err)? {
+        return Ok(PeerRelation::PeerAhead {});
+    }
+    // True divergence; merge-base may be absent for unrelated histories.
+    let merge_base = match gitexec::merge_base(git_dir, &[], local_oid, peer_oid) {
+        Ok((mb, true)) => mb,
+        _ => String::new(),
+    };
+    Ok(PeerRelation::Diverged { merge_base })
+}
+
 // ---------------------------------------------------------------------------
 // DataPlaneClient implementation (19 methods)
 // ---------------------------------------------------------------------------
@@ -657,6 +695,7 @@ impl DataPlaneClient for DataPlane {
             &req.source_ref,
             &req.dest_ref,
             &req.default_branch,
+            req.policy,
         ) {
             Ok(message) => Ok(UpstreamPushResponse {
                 pushed: true,
@@ -693,15 +732,16 @@ impl DataPlaneClient for DataPlane {
         } else {
             req.actor.clone()
         };
-        let commit_oid = gitexec::commit_tree(
-            &git_dir,
-            &mr.tree_oid,
-            &req.expected_base,
-            &actor,
-            &format!("{actor}@nwverse.local"),
-            &req.commit_message,
-            &[],
-        )
+        let commit_oid = gitexec::commit_tree_with_parents(&gitexec::CommitTreeParams {
+            git_dir: &git_dir,
+            tree_oid: &mr.tree_oid,
+            parent_oid: &req.expected_base,
+            second_parent_oid: &req.second_parent_oid,
+            author_name: &actor,
+            author_email: &format!("{actor}@nwverse.local"),
+            message: &req.commit_message,
+            extra_env: &[],
+        })
         .map_err(internal_err)?;
         if let Err(e) = gitexec::update_ref(
             &git_dir,
@@ -718,6 +758,77 @@ impl DataPlaneClient for DataPlane {
             commit_oid,
             tree_oid: mr.tree_oid,
             conflict_paths: Vec::new(),
+        })
+    }
+
+    fn probe_peer_ref(&self, req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
+        if req.branch.is_empty() || req.peer_url.trim().is_empty() {
+            return Err(RpcError::BadRequest(
+                "peer probe requires branch and peer_url".into(),
+            ));
+        }
+        // Ensure the local bare repo exists (idempotent).
+        self.ensure_repo(EnsureRepoRequest {
+            owner: req.owner.clone(),
+            name: req.name.clone(),
+            default_branch: req.branch.clone(),
+            bundle_uri: String::new(),
+        })?;
+        let git_dir_path = self.git_dir(&req.owner, &req.name);
+        let git_dir = git_dir_path.display().to_string();
+        let repo_lock = {
+            let mut map = self
+                .shadow_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                map.entry(format!("{}/{}", req.owner, req.name))
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let local_ref = format!("refs/heads/{}", req.branch);
+        let (local_oid, local_found) =
+            gitexec::resolve_ref(&git_dir, &[], &local_ref).map_err(internal_err)?;
+        let local_oid = if local_found {
+            local_oid
+        } else {
+            String::new()
+        };
+
+        // `ls-remote` is the network/outage boundary: a missing/unreachable
+        // peer surfaces as an error here and the CP records durable retry.
+        let remote_heads = gitexec::ls_remote_heads(&req.peer_url).map_err(internal_err)?;
+        let peer_ref = format!("refs/heads/{}", req.branch);
+        let peer_present = remote_heads.iter().any(|r| r.name == peer_ref);
+
+        let mut peer_oid = String::new();
+        if peer_present {
+            let staging_ref = format!("refs/graft/peer-heads/upstream/{}", req.branch);
+            gitexec::fetch_peer_head(&git_dir, &req.peer_url, &req.branch, &staging_ref)
+                .map_err(internal_err)?;
+            let (fetched, found) =
+                gitexec::resolve_ref(&git_dir, &[], &staging_ref).map_err(internal_err)?;
+            if found {
+                peer_oid = fetched;
+            }
+            // Fall back to the ls-remote OID if the staging resolve is odd.
+            if peer_oid.is_empty()
+                && let Some(r) = remote_heads.iter().find(|r| r.name == peer_ref)
+            {
+                peer_oid = r.oid.clone();
+            }
+        }
+
+        let relation =
+            classify_peer_relation(&git_dir, &local_oid, local_found, &peer_oid, peer_present)?;
+        Ok(PeerProbeResponse {
+            local_oid,
+            peer_oid,
+            relation,
         })
     }
 

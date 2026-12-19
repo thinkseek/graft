@@ -1167,6 +1167,38 @@ fn dispatch_repo(
         return true;
     }
 
+    // PeerReconcile: GET .../peer (Read) / POST .../peer/sync (Write).
+    if tail.first().is_some_and(|t| t == "peer") {
+        if tail.len() == 1 && m == "GET" {
+            match cp.store.get_peer_status(owner, repo) {
+                Ok(Some(status)) => send_json(stream, 200, &status),
+                Ok(None) => match cp.store.get_repo(owner, repo) {
+                    Ok(cfg) => {
+                        let status = graft_core::model::PeerStatus {
+                            repo: cfg.full_name(),
+                            peer_url: cfg.upstream_url.clone(),
+                            branch: cfg.default_branch.clone(),
+                            ..graft_core::model::PeerStatus::default()
+                        };
+                        send_json(stream, 200, &status);
+                    }
+                    Err(e) => send_store_error(stream, &e),
+                },
+                Err(e) => send_store_error(stream, &e),
+            }
+            return true;
+        }
+        if tail.len() == 2 && tail[1] == "sync" && m == "POST" {
+            match cp.reconcile_peer(owner, repo) {
+                Ok(status) => send_json(stream, 200, &status),
+                Err(e) => send_cp_error(stream, &e),
+            }
+            return true;
+        }
+        send_error(stream, 404, "not found");
+        return true;
+    }
+
     // artifacts
     if tail[0] == "artifacts" {
         if tail.len() == 1 {
@@ -1683,6 +1715,9 @@ fn handle_land(
     match cp.land_change(owner, repo, num, actor) {
         Ok(merged) => send_json(stream, 200, &merged),
         Err(e @ CpError::PreconditionFailed(_)) => send_cp_error(stream, &e),
+        // Invalid covers mode guards (shadow_read_only / shadow_write_through)
+        // and request/conflict validation; the canonical status is 400.
+        Err(e @ CpError::Invalid(_)) => send_error(stream, 400, &e.to_string()),
         Err(e) => send_error(stream, 409, &e.to_string()),
     }
 }

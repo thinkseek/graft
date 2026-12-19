@@ -6,7 +6,7 @@
 > 3. **Spawn 与业界代码平台架构**（`thinkseek/spawn` 薄公网控制面 + DB-blind 算力节点 + `FencingToken` + R2 旁路；GitHub `babeld/Spokes/GitRPC`、GitLab `Workhorse/Gitaly`、Meta `Mononoke`）。
 
 ```text
-nwverse/graft :: CONTROL_DATA_PLANE [LIVE · v0.2]
+thinkseek/graft :: CONTROL_DATA_PLANE [LIVE · v0.2]
 ├── 0_Top_Level_Topology (薄控制面 × 高吞吐数据面 × 同构单二进制三角色)
 │
 │   Git Clients / Agents (git, gh, Claude, Codex, AGY, herdr)

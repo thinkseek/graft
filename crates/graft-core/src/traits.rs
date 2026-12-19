@@ -11,10 +11,11 @@ use crate::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
-    LandResponse, MaintainRequest, MaintainResponse, PeerSyncRequest, PeerSyncResponse,
-    ReadBlobRequest, ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse,
-    ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
-    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
+    LandResponse, MaintainRequest, MaintainResponse, PeerProbeRequest, PeerProbeResponse,
+    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
+    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 /// Closed error sum type across CP <-> DP boundaries.
@@ -53,6 +54,10 @@ pub trait DataPlaneClient: Send + Sync {
     fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError>;
     fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError>;
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError>;
+    /// Probe the peer's branch and compute the exact 4-way relation. The peer
+    /// tip is fetched only into `refs/graft/peer-heads/...`; never into the
+    /// tracked local branch.
+    fn probe_peer_ref(&self, req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError>;
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError>;
     fn maintain(&self, req: MaintainRequest) -> Result<MaintainResponse, RpcError>;
     fn write_cob(&self, req: COBWriteRequest) -> Result<COBWriteResponse, RpcError>;
