@@ -2,13 +2,21 @@
 # Drop-in `git` shim installer for Graft.
 #
 # Creates atomic symlinks in <bin-dir>:
-#   git    -> <graft-bin-dir>/graft-git
-#   graft  -> <graft-bin-dir>/graft
-#   graftd -> <graft-bin-dir>/graftd
+#   git             -> <graft-bin-dir>/graft-git
+#   graft-real-git  -> <real-git>
+#   graft           -> <graft-bin-dir>/graft
+#   graftd          -> <graft-bin-dir>/graftd
+#
+# `graft-real-git` pins the originally detected Git binary next to the shim.
+# graft-git resolves that sibling before scanning $PATH, so replacing
+# ~/.local/bin/git with the shim can never silently downgrade Git to an
+# ancient /usr/bin/git (e.g. 2.20.1 on hosts whose 2.52.0 lives outside the
+# default $PATH).
 #
 # Then verifies byte-for-byte that `git --version` passes through to the real
-# Git binary and that `git --graft-version` prints the Graft banner. The real
-# Git is auto-detected and never resolved to graft-git itself.
+# Git binary both with GRAFT_REAL_GIT pinned and with it unset (exercising
+# sibling discovery), and that `git --graft-version` prints the Graft banner.
+# The real Git is auto-detected and never resolved to graft-git itself.
 #
 # No recursive forced-delete command is used.
 set -euo pipefail
@@ -55,6 +63,18 @@ detect_real_git() {
     printf '%s\n' "$GRAFT_REAL_GIT"
     return
   fi
+  # Re-running on an already-shimmed host: keep the previously pinned
+  # graft-real-git target. Without this, the $PATH scan skips the
+  # graft-git-backed `git` entry and can fall through to an ancient system
+  # git. Never accept a sibling that points back at graft-git itself.
+  if [ -n "$BIN_DIR" ] && [ -x "$BIN_DIR/graft-real-git" ]; then
+    local sibling_rp
+    sibling_rp="$(readlink -f "$BIN_DIR/graft-real-git" 2>/dev/null || true)"
+    case "$sibling_rp" in
+      *graft-git*) ;;
+      *) printf '%s\n' "$BIN_DIR/graft-real-git"; return ;;
+    esac
+  fi
   local graft_git_real=""
   if [ -e "$GRAFT_BIN_DIR/graft-git" ]; then
     graft_git_real="$(readlink -f "$GRAFT_BIN_DIR/graft-git" 2>/dev/null || true)"
@@ -95,6 +115,20 @@ case "$(readlink -f "$REAL_GIT" 2>/dev/null || echo "$REAL_GIT")" in
     exit 2
     ;;
 esac
+# Resolve a bare command name through $PATH, then canonicalize. The
+# graft-real-git symlink must point at the concrete Git binary: pointing it at
+# "$BIN_DIR/git" would follow the atomic replacement below straight into the
+# graft-git shim (a self-loop).
+case "$REAL_GIT" in
+  */*) ;;
+  *)
+    resolved="$(command -v -- "$REAL_GIT" 2>/dev/null || true)"
+    if [ -n "$resolved" ]; then
+      REAL_GIT="$resolved"
+    fi
+    ;;
+esac
+REAL_GIT="$(readlink -f "$REAL_GIT" 2>/dev/null || printf '%s' "$REAL_GIT")"
 log "real git: $REAL_GIT"
 
 for name in graft-git graft graftd; do
@@ -115,6 +149,9 @@ if [ "$CHECK_ONLY" -eq 0 ]; then
   atomic_link git "$GRAFT_BIN_DIR/graft-git"
   atomic_link graft "$GRAFT_BIN_DIR/graft"
   atomic_link graftd "$GRAFT_BIN_DIR/graftd"
+  # Pin the concrete real Git next to the shim. Created after the `git` link
+  # above but targeting the canonical binary, so it never aliases the shim.
+  atomic_link graft-real-git "$REAL_GIT"
   log "installed shims in $BIN_DIR"
 fi
 
@@ -124,18 +161,33 @@ if [ ! -x "$BIN_DIR/git" ] && [ ! -L "$BIN_DIR/git" ]; then
   exit 1
 fi
 
+real_version="$("$REAL_GIT" --version 2>&1)"
+
 shim_version="$(GRAFT_REAL_GIT="$REAL_GIT" "$BIN_DIR/git" --version 2>&1)" || {
   echo "install-git-shim.sh: shim git --version failed: $shim_version" >&2
   exit 1
 }
-real_version="$("$REAL_GIT" --version 2>&1)"
 if [ "$shim_version" != "$real_version" ]; then
   echo "install-git-shim.sh: version mismatch" >&2
   echo "  shim: $shim_version" >&2
   echo "  real: $real_version" >&2
   exit 1
 fi
-log "passthrough OK: $shim_version"
+log "passthrough OK (GRAFT_REAL_GIT pinned): $shim_version"
+
+# Unpinned resolution must discover the sibling graft-real-git (the N252
+# downgrade regression): run with GRAFT_REAL_GIT explicitly removed.
+noenv_version="$(env -u GRAFT_REAL_GIT "$BIN_DIR/git" --version 2>&1)" || {
+  echo "install-git-shim.sh: $BIN_DIR/git --version without GRAFT_REAL_GIT failed: $noenv_version" >&2
+  exit 1
+}
+if [ "$noenv_version" != "$real_version" ]; then
+  echo "install-git-shim.sh: unpinned version mismatch (sibling resolution broken)" >&2
+  echo "  shim (no GRAFT_REAL_GIT): $noenv_version" >&2
+  echo "  real: $real_version" >&2
+  exit 1
+fi
+log "passthrough OK (sibling resolution): $noenv_version"
 
 banner="$(GRAFT_REAL_GIT="$REAL_GIT" "$BIN_DIR/git" --graft-version 2>&1)" || {
   echo "install-git-shim.sh: git --graft-version failed: $banner" >&2

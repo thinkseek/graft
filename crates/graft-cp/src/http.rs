@@ -806,12 +806,13 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
-    // POST .../changes/{n}/land -> Maintainer.
+    // POST .../changes/{n}/land and the `/pulls` alias (what `graft land`
+    // calls) -> Maintainer.
     if segs.len() == 8
         && segs[0] == "api"
         && segs[1] == "v1"
         && segs[2] == "repos"
-        && segs[5] == "changes"
+        && matches!(segs[5].as_str(), "changes" | "pulls")
         && segs[7] == "land"
         && method == "POST"
     {
@@ -2279,8 +2280,38 @@ fn write_sse_event(
 
 #[cfg(test)]
 mod link1_route_tests {
+    use super::Role;
     use super::effective_origin;
     use super::is_git_smart_http_path;
+    use super::required_api_role;
+
+    fn segs(path: &str) -> Vec<String> {
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn land_routes_require_maintainer_for_both_changes_and_pulls_aliases() {
+        for path in [
+            "/api/v1/repos/acme/widgets/changes/1/land",
+            "/api/v1/repos/acme/widgets/pulls/1/land",
+        ] {
+            assert_eq!(
+                required_api_role("POST", &segs(path)),
+                Some(Role::Maintainer),
+                "{path} POST must require Maintainer"
+            );
+            // Non-POST methods fall back to the ordinary write/read gate and
+            // must not be mistaken for the privileged land action.
+            assert_ne!(
+                required_api_role("GET", &segs(path)),
+                Some(Role::Maintainer),
+                "{path} GET must not require Maintainer"
+            );
+        }
+    }
 
     #[test]
     fn classifies_archive_and_pack_routes_with_and_without_all() {

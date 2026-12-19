@@ -179,15 +179,42 @@ fn resolve_graft_cli() -> Result<PathBuf, String> {
 }
 
 fn resolve_real_git() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("GRAFT_REAL_GIT") {
+    let env_real_git = std::env::var_os("GRAFT_REAL_GIT");
+    let argv0 = std::env::args_os().next();
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let self_exe = std::env::current_exe().ok();
+    resolve_real_git_with(env_real_git, argv0, path_var, self_exe)
+}
+
+/// Injectable core of [`resolve_real_git`]. Every input is explicit so the
+/// precedence rules can be unit-tested without mutating process environment
+/// (which edition 2024 makes unsafe and would race parallel tests).
+fn resolve_real_git_with(
+    env_real_git: Option<OsString>,
+    argv0: Option<OsString>,
+    path_var: OsString,
+    self_exe: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    // Explicit operator override always wins over every discovery mechanism.
+    if let Some(p) = env_real_git {
         return Ok(PathBuf::from(p));
     }
 
-    let self_exe = std::env::current_exe().ok();
     let self_meta = self_exe.as_ref().and_then(|p| std::fs::metadata(p).ok());
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
 
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path_var) {
+    // A `graft-real-git` sibling is the pinned original Git target and must
+    // beat a PATH scan that could otherwise land on an ancient system git
+    // after the `~/.local/bin/git` shim replaced the original symlink.
+    if let Some(sibling) = resolve_sibling_real_git(
+        argv0.as_ref().map(Path::new),
+        &path_dirs,
+        self_exe.as_deref(),
+    ) {
+        return Ok(sibling);
+    }
+
+    for dir in &path_dirs {
         if dir.as_os_str().is_empty() {
             continue;
         }
@@ -211,6 +238,84 @@ fn resolve_real_git() -> Result<PathBuf, String> {
         return Ok(cand);
     }
     Err("real git binary not found (set GRAFT_REAL_GIT or PATH)".to_string())
+}
+
+/// Find an executable `graft-real-git` sibling that pins the original Git
+/// binary. Candidate directories, in priority order:
+///
+/// 1. the parent of `argv[0]` when it contains a path separator (e.g. an
+///    absolute or `./` invocation of the `git` shim);
+/// 2. the `$PATH` directory whose `git` entry is the same file as
+///    `self_exe` by dev/ino — this covers a bare `git` lookup through
+///    `~/.local/bin/git`, which is a symlink to this wrapper;
+/// 3. the parent of the resolved current executable.
+///
+/// The candidate must be a non-directory, executable, and must not resolve to
+/// the wrapper itself (dev/ino), so a `graft-real-git -> graft-git` loop is
+/// rejected.
+fn resolve_sibling_real_git(
+    argv0: Option<&Path>,
+    path_dirs: &[PathBuf],
+    self_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let self_meta = self_exe.and_then(|p| std::fs::metadata(p).ok());
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Some(a0) = argv0
+        && a0.as_os_str().as_encoded_bytes().contains(&b'/')
+        && let Some(parent) = a0.parent()
+    {
+        candidate_dirs.push(parent.to_path_buf());
+    }
+
+    if let Some(self_m) = &self_meta {
+        use std::os::unix::fs::MetadataExt;
+        for dir in path_dirs {
+            let git_entry = dir.join("git");
+            if let Ok(m) = std::fs::metadata(&git_entry)
+                && m.dev() == self_m.dev()
+                && m.ino() == self_m.ino()
+            {
+                candidate_dirs.push(dir.clone());
+            }
+        }
+    }
+
+    if let Some(exe) = self_exe
+        && let Some(parent) = exe.parent()
+    {
+        candidate_dirs.push(parent.to_path_buf());
+    }
+
+    for dir in candidate_dirs {
+        let cand = dir.join("graft-real-git");
+        if is_usable_real_git_sibling(&cand, self_meta.as_ref()) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Validate a `graft-real-git` candidate: present, not a directory, executable
+/// by anyone, and not the wrapper binary itself.
+fn is_usable_real_git_sibling(cand: &Path, self_meta: Option<&std::fs::Metadata>) -> bool {
+    let Ok(fi) = std::fs::metadata(cand) else {
+        return false;
+    };
+    if fi.is_dir() {
+        return false;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    if fi.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    if let Some(self_m) = self_meta {
+        use std::os::unix::fs::MetadataExt;
+        if fi.dev() == self_m.dev() && fi.ino() == self_m.ino() {
+            return false;
+        }
+    }
+    true
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -459,5 +564,188 @@ mod tests {
         let line = graft_version_line(Err("boom"));
         assert!(line.contains("unresolved"));
         assert!(line.contains("boom"));
+    }
+
+    // --- sibling `graft-real-git` resolution (shim downgrade fix) ----------
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let base = std::env::temp_dir().join(format!(
+                "graft-git-sib-{tag}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            TempDir(base)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn path_var_for(dirs: &[&Path]) -> OsString {
+        std::env::join_paths(dirs.iter().map(|p| p.to_path_buf())).unwrap()
+    }
+
+    #[test]
+    fn sibling_next_to_argv0_beats_lower_precedence_path_git() {
+        let tmp = TempDir::new("argv0");
+        let shim_dir = tmp.path().join("shim");
+        let path_dir = tmp.path().join("pathbin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let sibling = shim_dir.join("graft-real-git");
+        write_executable(&sibling);
+        // A PATH git exists but is lower precedence than the argv0 sibling.
+        write_executable(&path_dir.join("git"));
+
+        let argv0 = shim_dir.join("git").into_os_string();
+        let path_var = path_var_for(&[path_dir.as_path()]);
+
+        let found = resolve_sibling_real_git(
+            Some(Path::new(&argv0)),
+            &[shim_dir.clone(), path_dir.clone()],
+            None,
+        )
+        .expect("argv0 sibling must resolve");
+        assert_eq!(found, sibling);
+
+        let resolved = resolve_real_git_with(None, Some(argv0), path_var, None)
+            .expect("resolution must succeed");
+        assert_eq!(resolved, sibling);
+    }
+
+    #[test]
+    fn graft_real_git_env_overrides_sibling_and_path() {
+        let tmp = TempDir::new("envoverride");
+        let shim_dir = tmp.path().join("shim");
+        let path_dir = tmp.path().join("pathbin");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        write_executable(&shim_dir.join("graft-real-git"));
+        write_executable(&path_dir.join("git"));
+        let env_git = tmp.path().join("env-git");
+        write_executable(&env_git);
+
+        let argv0 = shim_dir.join("git").into_os_string();
+        let path_var = path_var_for(&[path_dir.as_path()]);
+        let resolved = resolve_real_git_with(
+            Some(env_git.clone().into_os_string()),
+            Some(argv0),
+            path_var,
+            None,
+        )
+        .expect("env override must resolve");
+        assert_eq!(resolved, env_git);
+    }
+
+    #[test]
+    fn bare_argv0_finds_path_dir_whose_git_matches_self_by_inode() {
+        let tmp = TempDir::new("pathmatch");
+        let local_bin = tmp.path().join("localbin");
+        let graft_bin = tmp.path().join("graftbin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&graft_bin).unwrap();
+        let self_exe = graft_bin.join("graft-git");
+        write_executable(&self_exe);
+        // `~/.local/bin/git` symlinks to the graft-git binary: same dev/ino.
+        std::os::unix::fs::symlink(&self_exe, local_bin.join("git")).unwrap();
+        let sibling = local_bin.join("graft-real-git");
+        write_executable(&sibling);
+
+        let found = resolve_sibling_real_git(
+            Some(Path::new("git")),
+            std::slice::from_ref(&local_bin),
+            Some(&self_exe),
+        )
+        .expect("PATH-matched sibling must resolve");
+        assert_eq!(found, sibling);
+
+        // End-to-end through the precedence core with a bare argv[0].
+        let path_var = path_var_for(&[local_bin.as_path()]);
+        let resolved =
+            resolve_real_git_with(None, Some(OsString::from("git")), path_var, Some(self_exe))
+                .expect("resolution must succeed");
+        assert_eq!(resolved, sibling);
+    }
+
+    #[test]
+    fn current_exe_parent_sibling_is_final_fallback() {
+        let tmp = TempDir::new("exeparent");
+        let graft_bin = tmp.path().join("graftbin");
+        let other_bin = tmp.path().join("otherbin");
+        std::fs::create_dir_all(&graft_bin).unwrap();
+        std::fs::create_dir_all(&other_bin).unwrap();
+        let self_exe = graft_bin.join("graft-git");
+        write_executable(&self_exe);
+        let sibling = graft_bin.join("graft-real-git");
+        write_executable(&sibling);
+        write_executable(&other_bin.join("git"));
+
+        let found = resolve_sibling_real_git(
+            Some(Path::new("git")),
+            std::slice::from_ref(&other_bin),
+            Some(&self_exe),
+        )
+        .expect("current_exe sibling must resolve");
+        assert_eq!(found, sibling);
+    }
+
+    #[test]
+    fn rejects_directory_self_loop_and_non_executable_siblings() {
+        let tmp = TempDir::new("reject");
+
+        // A directory named graft-real-git is not usable.
+        let dir_case = tmp.path().join("dir-case");
+        std::fs::create_dir_all(dir_case.join("graft-real-git")).unwrap();
+        assert!(
+            resolve_sibling_real_git(Some(dir_case.join("git").as_path()), &[], None).is_none()
+        );
+
+        // A sibling that is the wrapper itself (hard link, same dev/ino) is
+        // rejected to avoid a graft-git -> graft-git resolution loop.
+        let loop_case = tmp.path().join("loop-case");
+        std::fs::create_dir_all(&loop_case).unwrap();
+        let self_exe = loop_case.join("graft-git");
+        write_executable(&self_exe);
+        std::fs::hard_link(&self_exe, loop_case.join("graft-real-git")).unwrap();
+        assert!(
+            resolve_sibling_real_git(Some(loop_case.join("git").as_path()), &[], Some(&self_exe))
+                .is_none()
+        );
+
+        // A non-executable regular file is rejected.
+        let mode_case = tmp.path().join("mode-case");
+        std::fs::create_dir_all(&mode_case).unwrap();
+        std::fs::write(mode_case.join("graft-real-git"), b"not executable").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            mode_case.join("graft-real-git"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(
+            resolve_sibling_real_git(Some(mode_case.join("git").as_path()), &[], None).is_none()
+        );
     }
 }
