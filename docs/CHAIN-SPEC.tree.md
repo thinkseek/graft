@@ -125,6 +125,8 @@ Fail-closed guarantees (each enforced by `test_issue43_n252_local_verify_and_tag
   that let the permanent E2E create a real annotated tag in a temp repository in under a second
   without spawning a nested cargo build; override runs are explicitly marked in the annotation.
 - The script contains no recursive forced deletion and no hardcoded secrets.
+- Repo migrated from nwverse/graft to thinkseek/graft; PeerReconcile 4-way lossless sync
+  verified at cd80cc277ab7.
 
 ## 4. ETT（Edit–Test–Truth）一致性规则
 
