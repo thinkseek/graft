@@ -169,7 +169,10 @@ if [ -z "${LIB_HTTPD_PORT:-}" ] && [[ "$base" =~ ^t0*([0-9]+)-.*\.sh$ ]]; then
     done
   fi
 fi
-exec "$test_script" "$@"
+case "$test_script" in
+  */*) exec "$test_script" "$@" ;;
+  *)   exec "./$test_script" "$@" ;;
+esac
 EOF
 chmod 0755 "$WORK_DIR/prove-exec.sh"
 run_in_clean_env() {
