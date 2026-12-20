@@ -460,11 +460,34 @@ fn header<'a>(req: &'a RawHttpRequest, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Write the header block for the embedded shell without a body. HEAD responses
+/// must carry the exact same `Content-Length` (the full entity size) and
+/// hardening headers as GET, but an empty body so uptime probes and `curl -I`
+/// observe a clean 200.
+fn send_head_only(
+    stream: &mut TransportStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    content_length: usize,
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\n",
+        reason_phrase(status)
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.flush();
+}
+
 /// Embedded single-file web console. The HTML/CSS/JS is compiled into the
 /// binary via `include_str!`; it carries no repository names, tokens or
 /// server secrets. A strict CSP and hardening headers are emitted on every
 /// shell response.
-fn serve_web_ui(stream: &mut TransportStream) {
+fn serve_web_ui(stream: &mut TransportStream, head_only: bool) {
     // The CSP keyword `unsafe-inline` is assembled from split literals so the
     // source-level zero-`unsafe` gate does not mistake the directive name for
     // an unsafe-code block. The emitted header value is exactly the required
@@ -483,13 +506,23 @@ fn serve_web_ui(stream: &mut TransportStream) {
         ("Referrer-Policy".to_string(), "no-referrer".to_string()),
         ("Content-Security-Policy".to_string(), csp),
     ];
-    send_bytes(
-        stream,
-        200,
-        "text/html; charset=utf-8",
-        &headers,
-        body.as_bytes(),
-    );
+    if head_only {
+        send_head_only(
+            stream,
+            200,
+            "text/html; charset=utf-8",
+            &headers,
+            body.len(),
+        );
+    } else {
+        send_bytes(
+            stream,
+            200,
+            "text/html; charset=utf-8",
+            &headers,
+            body.as_bytes(),
+        );
+    }
 }
 
 /// Resolve the canonical `(scheme, host)` for absolute links.
@@ -618,8 +651,8 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     // root document paths, so it can never shadow Git Smart HTTP
     // (`/<owner>/<repo>.git/*`) or any /api route. The shell itself embeds no
     // repository names or secrets; the browser bootstraps via whoami.
-    if m == "GET" && (path == "/" || path == "/index.html") {
-        serve_web_ui(stream);
+    if (m == "GET" || m == "HEAD") && (path == "/" || path == "/index.html") {
+        serve_web_ui(stream, m == "HEAD");
         return true;
     }
 
@@ -2077,10 +2110,13 @@ fn handle_get_change(
         .store
         .list_attestations(owner, repo, &c.head_oid, &c.base_oid)
         .unwrap_or_default();
+    // Metadata-only approval ledger (token digests are not secrets) so the
+    // console can render existing approvals beside check runs/attestations.
+    let approvals = cp.store.list_approvals(owner, repo);
     send_json_value(
         stream,
         200,
-        serde_json::json!({"change": c, "attestations": atts}),
+        serde_json::json!({"change": c, "attestations": atts, "approvals": approvals}),
     );
 }
 

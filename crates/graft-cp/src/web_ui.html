@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>graft · Decentralized Git Platform</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f7b4c'/%3E%3Ctext x='16' y='23' font-size='21' font-family='sans-serif' font-weight='800' fill='white' text-anchor='middle'%3Eg%3C/text%3E%3C/svg%3E">
 <style>
 :root{
   --bg:#0c0e0e; --surface:#131717; --surface-2:#1b2120; --border:#242c2a;
@@ -120,6 +121,7 @@ main{padding:26px 0 70px}
 .card{background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);}
 .card-pad{padding:18px 20px}
 .grid{display:grid; gap:16px}
+.grid>*{min-width:0}
 .grid-stats{grid-template-columns:repeat(6,minmax(0,1fr))}
 .stat{background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:15px 17px; min-width:0}
 .stat .k{font-size:11.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); font-weight:700}
@@ -149,6 +151,8 @@ main{padding:26px 0 70px}
 .search-input:focus{outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
 .kbd{font-family:var(--mono); font-size:11px; color:var(--faint); border:1px solid var(--border); border-bottom-width:2px;
   border-radius:6px; padding:1px 6px; background:var(--surface-2)}
+#newRepoBtn{flex:0 0 auto; white-space:nowrap}
+@media (max-width:560px){ #newRepoBtn{flex:1 1 100%} }
 
 /* repo table / cards */
 .repo-list{display:flex; flex-direction:column; gap:12px}
@@ -343,9 +347,23 @@ html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{c
 .modal-back{position:fixed; inset:0; z-index:90; background:rgba(4,7,6,.58); display:grid; place-items:center; padding:20px;
   backdrop-filter:blur(3px)}
 .modal{width:100%; max-width:440px; background:var(--surface); border:1px solid var(--border); border-radius:16px;
-  padding:24px; box-shadow:var(--shadow)}
+  padding:24px; box-shadow:var(--shadow); max-height:calc(100dvh - 40px); overflow-y:auto}
 .modal h3{margin:0 0 8px; font-size:18px} .modal p{color:var(--muted); font-size:14px; margin:0 0 20px; white-space:pre-wrap}
-.modal-actions{display:flex; justify-content:flex-end; gap:10px}
+.modal-actions{display:flex; justify-content:flex-end; gap:10px; margin-top:6px}
+.modal-error{margin:2px 0 14px; padding:10px 12px; border-radius:10px; font-size:13px; line-height:1.5;
+  background:var(--red-soft); color:var(--red); border:1px solid color-mix(in srgb,var(--red) 38%,transparent);
+  white-space:pre-wrap; word-break:break-word}
+.modal .field:last-of-type{margin-bottom:6px}
+.field-err{color:var(--red); font-size:12.5px; margin-top:2px; min-height:0}
+.field.invalid .input{border-color:var(--red); box-shadow:0 0 0 3px var(--red-soft)}
+.req-mark{color:var(--red); margin-left:2px}
+.modal .input[readonly]{color:var(--muted); cursor:default}
+.approve-head{background:var(--code-bg); border:1px solid var(--code-border); border-radius:9px; padding:9px 12px;
+  font-size:12px; color:var(--muted); word-break:break-all; margin:2px 0 14px}
+.change-actions{display:flex; gap:10px; flex-wrap:wrap; margin-top:16px}
+.appr-match{color:var(--accent); font-weight:700}
+.appr-status{font-weight:700; text-transform:uppercase; font-size:11px; letter-spacing:.05em}
+.appr-status.live{color:var(--accent)} .appr-status.consumed{color:var(--muted)} .appr-status.expired{color:var(--amber)}
 
 footer.site{border-top:1px solid var(--border); padding:22px 0; color:var(--faint); font-size:12.5px}
 footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
@@ -523,6 +541,234 @@ function confirmDialog(opts){
     back.addEventListener("click",function(e){ if(e.target===back) close(false); });
     modal.querySelector("[data-ok]").focus();
   });
+}
+
+/* Accessible form modal shell: shared backdrop/Esc/focus-trap handling.
+   `opts.onSubmit(shell)` performs the request and calls close()/showError(). */
+function openFormModal(opts){
+  var host=$("#modalHost");
+  var back=el("div","modal-back");
+  var modal=el("div","modal");
+  modal.setAttribute("role","dialog");
+  modal.setAttribute("aria-modal","true");
+  modal.setAttribute("aria-labelledby","formModalTitle");
+  modal.innerHTML =
+    "<h3 id=\"formModalTitle\">"+esc(opts.title||"")+"</h3>"+
+    '<div class="modal-body">'+(opts.bodyHtml||"")+"</div>"+
+    '<div class="modal-error" id="formModalError" role="alert" hidden></div>'+
+    '<div class="modal-actions">'+
+      '<button class="btn" data-cancel type="button">'+esc(opts.cancelText||"Cancel")+"</button>"+
+      '<button class="btn btn-primary" data-ok type="button">'+esc(opts.confirmText||"Submit")+"</button>"+
+    "</div>";
+  back.appendChild(modal);
+  host.appendChild(back);
+  var okBtn=modal.querySelector("[data-ok]");
+  var cancelBtn=modal.querySelector("[data-cancel]");
+  var errorEl=modal.querySelector("#formModalError");
+  var lastFocused=document.activeElement;
+  var closed=false;
+
+  function close(){
+    if(closed) return;
+    closed=true;
+    document.removeEventListener("keydown",onKey,true);
+    back.remove();
+    if(lastFocused && typeof lastFocused.focus==="function"){ try{ lastFocused.focus(); }catch(e){} }
+  }
+  function showError(msg){
+    errorEl.textContent=msg||"";
+    errorEl.hidden=!msg;
+  }
+  function setBusy(busy, label){
+    okBtn.disabled=!!busy;
+    cancelBtn.disabled=!!busy;
+    okBtn.textContent = label || (busy ? "Working…" : (opts.confirmText||"Submit"));
+  }
+  function onKey(e){
+    if(e.key==="Escape"){ e.stopPropagation(); close(); return; }
+    if(e.key!=="Tab") return;
+    var focusables=modal.querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),a[href]');
+    if(!focusables.length) return;
+    var first=focusables[0], last=focusables[focusables.length-1];
+    if(e.shiftKey && document.activeElement===first){ e.preventDefault(); last.focus(); }
+    else if(!e.shiftKey && document.activeElement===last){ e.preventDefault(); first.focus(); }
+  }
+  document.addEventListener("keydown",onKey,true);
+  cancelBtn.addEventListener("click",close);
+  back.addEventListener("click",function(e){ if(e.target===back) close(); });
+  okBtn.addEventListener("click",function(){
+    if(okBtn.disabled) return;
+    showError("");
+    Promise.resolve()
+      .then(function(){ return opts.onSubmit(shell); })
+      .catch(function(err){
+        showError(err && err.message ? err.message : "Request failed");
+        setBusy(false);
+      });
+  });
+  var shell={back:back, modal:modal, close:close, showError:showError, setBusy:setBusy, okBtn:okBtn};
+  var focusTarget=modal.querySelector(opts.focusSelector||"input,select,textarea");
+  setTimeout(function(){ (focusTarget||okBtn).focus(); },0);
+  return shell;
+}
+
+/* Server-aligned repository segment rule (graft_core::model::valid_segment). */
+function validRepoSegment(v){
+  if(!v || v.length>100 || v==="." || v==="..") return false;
+  if(v.charAt(0)===".") return false;
+  if(/\.git$/i.test(v)) return false;
+  return /^[A-Za-z0-9._-]+$/.test(v);
+}
+
+function setFieldError(fieldEl, errEl, msg){
+  if(fieldEl) fieldEl.classList.toggle("invalid", !!msg);
+  if(errEl){ errEl.textContent=msg||""; errEl.hidden=!msg; }
+}
+
+/* Create-repository modal: real POST /api/v1/repos with inline validation. */
+function openCreateRepoModal(){
+  var bodyHtml =
+    '<form id="createRepoForm" novalidate>'+
+      '<div class="field" id="crOwnerField">'+
+        '<label for="crOwner">Owner</label>'+
+        '<input class="input" id="crOwner" name="owner" required maxlength="100" placeholder="thinkseek" autocomplete="off" spellcheck="false">'+
+        '<div class="field-err" id="crOwnerErr" hidden></div>'+
+      "</div>"+
+      '<div class="field" id="crNameField">'+
+        '<label for="crName">Name</label>'+
+        '<input class="input" id="crName" name="name" required maxlength="100" placeholder="my-repo" autocomplete="off" spellcheck="false">'+
+        '<div class="field-err" id="crNameErr" hidden></div>'+
+      "</div>"+
+      '<div class="field">'+
+        '<label for="crBranch">Default branch</label>'+
+        '<input class="input" id="crBranch" name="default_branch" value="main" maxlength="100" autocomplete="off" spellcheck="false">'+
+      "</div>"+
+      '<div class="field">'+
+        '<label for="crMode">Mode</label>'+
+        '<select class="input" id="crMode" name="mode">'+
+          '<option value="primary">primary</option>'+
+          '<option value="shadow_read_only">shadow_read_only</option>'+
+        "</select>"+
+      "</div>"+
+      '<div class="field" id="crUpstreamField">'+
+        '<label for="crUpstream">Upstream URL<span class="req-mark" id="crUpstreamReq">*</span></label>'+
+        '<input class="input" id="crUpstream" name="upstream_url" maxlength="2048" placeholder="https://github.com/org/repo.git" autocomplete="off" spellcheck="false">'+
+        '<div class="field-err" id="crUpstreamErr" hidden></div>'+
+      "</div>"+
+    "</form>";
+
+  var shell=openFormModal({
+    title:"New repository",
+    confirmText:"Create repository",
+    focusSelector:"#crOwner",
+    bodyHtml:bodyHtml,
+    onSubmit:async function(sh){
+      var modal=sh.modal;
+      var owner=$("#crOwner",modal).value.trim();
+      var name=$("#crName",modal).value.trim();
+      var branch=$("#crBranch",modal).value.trim() || "main";
+      var mode=$("#crMode",modal).value;
+      var upstream=$("#crUpstream",modal).value.trim();
+
+      var ownerOk=validRepoSegment(owner);
+      var nameOk=validRepoSegment(name);
+      var upstreamOk = mode!=="shadow_read_only" || (upstream.length>0 && !/\s/.test(upstream));
+      setFieldError($("#crOwnerField",modal), $("#crOwnerErr",modal), ownerOk?"":"Owner is required and may contain only letters, digits, . _ - (max 100 chars).");
+      setFieldError($("#crNameField",modal), $("#crNameErr",modal), nameOk?"":"Name is required and may contain only letters, digits, . _ - (max 100 chars).");
+      setFieldError($("#crUpstreamField",modal), $("#crUpstreamErr",modal), upstreamOk?"":"shadow_read_only requires a non-empty upstream URL.");
+      if(!ownerOk || !nameOk || !upstreamOk) return;
+
+      sh.setBusy(true, "Creating…");
+      var payload={owner:owner, name:name, default_branch:branch, mode:mode};
+      if(upstream) payload.upstream_url=upstream;
+      var created;
+      try{
+        created=await api("/api/v1/repos",{method:"POST", json:payload});
+      }catch(err){
+        sh.showError(err.message || "Could not create repository");
+        sh.setBusy(false);
+        return;
+      }
+      sh.close();
+      state.repos=[];
+      toast("Repository "+(created.owner||owner)+"/"+(created.name||name)+" created");
+      go(repoHref(created.owner||owner, created.name||name));
+    }
+  });
+
+  var modeSel=$("#crMode",shell.modal);
+  var upstreamReq=$("#crUpstreamReq",shell.modal);
+  function syncUpstreamRequired(){
+    var shadow=modeSel.value==="shadow_read_only";
+    upstreamReq.hidden=!shadow;
+  }
+  modeSel.addEventListener("change",syncUpstreamRequired);
+  syncUpstreamRequired();
+  var form=$("#createRepoForm",shell.modal);
+  form.addEventListener("submit",function(e){ e.preventDefault(); shell.okBtn.click(); });
+}
+
+/* Normalize a change source ref to the full refs/... form the approval API
+   binds to. Empty source refs fall back to the target branch ref. */
+function changeApprovalRef(sourceRef, targetBranch){
+  var s=String(sourceRef||"").trim();
+  if(!s) s="refs/heads/"+(String(targetBranch||"main").trim()||"main");
+  if(s.indexOf("refs/")!==0) s="refs/heads/"+s;
+  return s;
+}
+
+/* Approve-change modal: reason/note plus the exact bound ref/head. */
+function openApproveChangeModal(o,r,n,head,ref,targetBranch){
+  var fullRef=changeApprovalRef(ref,targetBranch);
+  var bodyHtml =
+    '<div class="approve-head mono" title="'+esc(head)+'">'+esc(head||"(no head OID)")+'</div>'+
+    '<form id="approveChangeForm" novalidate>'+
+      '<div class="field" id="apRefField">'+
+        '<label for="apRef">Ref to approve</label>'+
+        '<input class="input" id="apRef" maxlength="200" value="'+esc(fullRef)+'" spellcheck="false" autocomplete="off">'+
+        '<div class="field-err" id="apRefErr" hidden></div>'+
+      "</div>"+
+      '<div class="field">'+
+        '<label for="apReason">Reason / note (optional)</label>'+
+        '<textarea class="input" id="apReason" rows="3" maxlength="600" placeholder="e.g. checks green, reviewed protected paths"></textarea>'+
+      "</div>"+
+    "</form>";
+
+  var shell=openFormModal({
+    title:"Approve change #"+n,
+    confirmText:"Approve Change",
+    focusSelector:"#apReason",
+    bodyHtml:bodyHtml,
+    onSubmit:async function(sh){
+      var modal=sh.modal;
+      var refVal=$("#apRef",modal).value.trim();
+      var reason=$("#apReason",modal).value.trim();
+      var refOk=refVal.length>0;
+      var headOk=/^[0-9a-fA-F]{40}$/.test(String(head||""));
+      setFieldError($("#apRefField",modal), $("#apRefErr",modal), refOk?"":"Ref is required.");
+      if(!refOk) return;
+      if(!headOk){
+        sh.showError("This change has no valid 40-char head OID, so an exact-head approval cannot be issued.");
+        return;
+      }
+      sh.setBusy(true, "Approving…");
+      try{
+        await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/approvals",{
+          method:"POST",
+          json:{ref:refVal, head_oid:head, reason:reason, ttl_secs:300}
+        });
+      }catch(err){
+        sh.showError(err.message || "Approval rejected");
+        sh.setBusy(false);
+        return;
+      }
+      sh.close();
+      toast("Change #"+n+" approved");
+      route();
+    }
+  });
+  var form=$("#approveChangeForm",shell.modal);
+  form.addEventListener("submit",function(e){ e.preventDefault(); shell.okBtn.click(); });
 }
 
 /* ============================================================
@@ -746,10 +992,12 @@ function renderError(view,err,retry){
    View 1 — Overview
    ============================================================ */
 async function renderOverview(view){
+  var canCreate = atLeast(state.me && state.me.role, "write");
   view.innerHTML =
     '<div class="statusbar card" id="statusbar"><div class="spinner" style="width:16px;height:16px"></div></div>'+
     '<div class="search-row"><div class="search-wrap"><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg></span>'+
     '<input class="search-input" id="repoSearch" type="search" placeholder="Search repositories, owner, mode…" aria-label="Search repositories"></div>'+
+    (canCreate ? '<button class="btn btn-primary" id="newRepoBtn" data-act="new-repo" type="button" title="Create a new repository">+ New repository</button>' : "")+
     '<span class="kbd">/</span><span class="faint" style="font-size:12.5px">focus search</span></div>'+
     '<div class="repo-list" id="repoList"><div class="loading"><div class="spinner"></div></div></div>';
 
@@ -943,6 +1191,16 @@ async function renderTree(view,o,r,cfg,ref,pathParts){
     '<div id="readmeHost" style="margin-top:18px"></div>';
   $("#refBarHost").innerHTML = await refBar(o,r,cfg,ref,"tree");
 
+  // A brand-new repository has no refs at all: render push guidance instead
+  // of issuing a tree request that would 404 on the missing default branch.
+  // Only gate when the refs call succeeded with an empty list (a failed refs
+  // fetch leaves no cache entry and falls through to the tree error path).
+  var refsCache=state.refs[o+"/"+r];
+  if(!path && Array.isArray(refsCache) && !refsCache.length){
+    paintEmptyRepo(o,r,cfg);
+    return;
+  }
+
   var data;
   try{
     data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/tree?ref="+enc(ref)+"&path="+enc(path));
@@ -952,6 +1210,26 @@ async function renderTree(view,o,r,cfg,ref,pathParts){
   }
   paintTree(o,r,cfg,ref,path,data);
   maybeReadme(o,r,cfg,ref,path,data.entries||[]);
+}
+
+function paintEmptyRepo(o,r,cfg){
+  var host=$("#treeBody"); if(!host) return;
+  var branch=cfg.default_branch||"main";
+  var cloneHost = BASE ? "graft.chenllm.com" : location.host;
+  var url="https://"+cloneHost+"/"+enc(o)+"/"+enc(r)+".git";
+  var cmds="git init\n"+
+    "git checkout -b "+branch+"\n"+
+    "git add .\n"+
+    'git commit -m "initial commit"\n'+
+    "git remote add origin "+url+"\n"+
+    "git push -u origin "+branch;
+  host.innerHTML =
+    '<div class="card card-pad"><div class="empty" style="padding:26px 18px 16px">'+
+      '<div class="big">◇</div>'+
+      '<div style="font-size:16px;font-weight:700;color:var(--ink);margin:6px 0 4px">This repository is empty</div>'+
+      '<div class="faint">Push your first commit to browse code, changes and checks here.</div>'+
+    "</div>"+
+    '<div class="code-shell"><div class="code-scroll" style="max-height:none"><pre class="code" style="min-width:0;white-space:pre-wrap;word-break:break-word">'+esc(cmds)+"</pre></div></div>";
 }
 
 function treeHref(o,r,ref,entryPath){
@@ -1414,8 +1692,19 @@ async function renderChangeDetail(view,o,r,cfg,n){
     }
     var diff=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/diff");
     var st=kindOf(c.state)||c.state||"open";
-    var canLand = atLeast(state.me&&state.me.role,"maintainer") && (st==="open"||st==="queued");
+    var actionable=(st==="open"||st==="queued");
+    var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
+    var canLand = canMaintain && actionable;
+    var canApprove = canMaintain && actionable;
     var checksHtml = renderChecks(checkRuns, atts);
+    var approvalsHtml = renderApprovals(detail.approvals||[], c);
+    var actionsHtml = (canLand||canApprove) ?
+      '<div class="change-actions">'+
+        (canApprove ? '<button class="btn" data-act="approve-change" type="button" '+
+          'data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'" '+
+          'data-head="'+esc(c.head_oid||"")+'" data-ref="'+esc(c.source_ref||"")+'" data-target="'+esc(c.target_branch||"")+'">Approve</button>' : "")+
+        (canLand ? '<button class="btn btn-primary" data-act="land" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'">Land Change</button>' : "")+
+      "</div>" : "";
     $("#changeDetail").innerHTML=
       '<div class="card change-detail-head" style="padding:20px 22px">'+
         '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">'+
@@ -1429,14 +1718,56 @@ async function renderChangeDetail(view,o,r,cfg,n){
           (c.head_oid?'<span class="mono">head '+esc(shortOid(c.head_oid))+"</span>":"")+
         "</div>"+
         (c.mergeability&&c.mergeability.kind? '<div class="banner '+(c.mergeability.kind==="clean"?"ok":"warn")+'" style="margin-top:14px;border-radius:10px">mergeability: '+esc(kindOf(c.mergeability.kind))+"</div>":"")+
-        (canLand?'<div style="margin-top:16px"><button class="btn btn-primary" data-act="land" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'">Land Change</button></div>':"")+
+        actionsHtml+
       "</div>"+
       '<div style="height:18px"></div>'+
-      '<div class="grid" style="grid-template-columns:1fr;gap:16px">'+checksHtml+"</div>"+
+      '<div class="grid" style="grid-template-columns:1fr;gap:16px">'+checksHtml+approvalsHtml+"</div>"+
       '<div style="height:18px"></div>'+
       '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+"</div>"+
       renderDiff(diff.diff||"",diff.truncated_at);
   }catch(e){ $("#changeDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+}
+
+/* Parse RFC3339 (including nano fractional digits) to epoch ms safely. */
+function approvalTimeMs(iso){
+  if(!iso) return NaN;
+  var m=String(iso).match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/);
+  if(m){
+    var frac=m[2]?m[2].slice(0,3):"";
+    while(frac.length<3) frac+="0";
+    var tz=m[3]||"Z";
+    return Date.parse(m[1]+"."+frac+tz);
+  }
+  return Date.parse(String(iso));
+}
+
+/* Existing one-time approvals bound to refs/heads; highlight those matching
+   this change's exact head OID. */
+function renderApprovals(approvals, c){
+  if(!Array.isArray(approvals) || !approvals.length){
+    return '<div class="card card-pad"><div class="section-title">Approvals</div>'+
+      '<div class="empty" style="padding:22px">No approvals recorded for this repository.</div></div>';
+  }
+  var now=Date.now();
+  var rows=approvals.map(function(a){
+    var expired=!a.consumed && !isNaN(approvalTimeMs(a.expires_at)) && approvalTimeMs(a.expires_at)<now;
+    var status=a.consumed ? "consumed" : (expired ? "expired" : "live");
+    var matches=c && c.head_oid && a.head_oid===c.head_oid;
+    var who=(a.issued_by&&a.issued_by.login)||"unknown";
+    return "<tr>"+
+      '<td class="mono" title="'+esc(a.ref_name||"")+'">'+esc(String(a.ref_name||"").replace(/^refs\/heads\//,""))+
+        (matches?' <span class="appr-match" title="matches this change head">●</span>':"")+"</td>"+
+      '<td class="mono" title="'+esc(a.head_oid||"")+'">'+esc(shortOid(a.head_oid))+"</td>"+
+      "<td>"+esc(who)+"</td>"+
+      '<td class="muted">'+esc(a.reason||"—")+"</td>"+
+      '<td><span class="appr-status '+status+'">'+status+"</span></td>"+
+      '<td class="muted">'+esc(fmtAgo(a.created_at))+"</td>"+
+    "</tr>";
+  }).join("");
+  return '<div class="card card-pad"><div class="section-title">Approvals</div>'+
+    '<div class="table-wrap"><table class="data-table"><thead><tr>'+
+    "<th>Ref</th><th>Head</th><th>Issued by</th><th>Reason</th><th>Status</th><th>Created</th>"+
+    "</tr></thead><tbody>"+rows+"</tbody></table></div></div>";
 }
 
 function renderChecks(checkRuns, atts){
@@ -1640,7 +1971,14 @@ document.addEventListener("click", async function(e){
   }
   var actEl=e.target.closest("[data-act]"); if(!actEl) return;
   var act=actEl.dataset.act;
-  if(act==="more-commits"){ await loadCommitsPage(false); }
+  if(act==="new-repo"){ openCreateRepoModal(); }
+  else if(act==="approve-change"){
+    openApproveChangeModal(
+      actEl.dataset.o, actEl.dataset.r, actEl.dataset.n,
+      actEl.dataset.head||"", actEl.dataset.ref||"", actEl.dataset.target||""
+    );
+  }
+  else if(act==="more-commits"){ await loadCommitsPage(false); }
   else if(act==="change-filter"){
     var s=actEl.dataset.state;
     $$("#stateFilter .filter-chip").forEach(function(c){ c.classList.toggle("active", c.dataset.state===s); });

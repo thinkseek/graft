@@ -56,18 +56,35 @@ fn sha256_hex(raw: &str) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Strict-mode token file with one admin token.
-fn write_tokens(dir: &Path, raw_token: &str) -> PathBuf {
+/// Strict-mode token file with admin, maintainer and read tokens.
+fn write_tokens(
+    dir: &Path,
+    admin_token: &str,
+    maintainer_token: &str,
+    read_token: &str,
+) -> PathBuf {
     let now = "2026-01-01T00:00:00Z";
-    let records = json!([{
-        "id": "tok-webui-admin",
-        "token_sha256": sha256_hex(raw_token),
-        "principal": {"kind": "human", "login": "webui-admin", "role": "admin"},
-        "role": "admin",
-        "repos": [],
-        "status": "active",
-        "created_at": now,
-    }]);
+    let record = |id: &str, raw: &str, login: &str, role: &str| {
+        json!({
+            "id": id,
+            "token_sha256": sha256_hex(raw),
+            "principal": {"kind": "human", "login": login, "role": role},
+            "role": role,
+            "repos": [],
+            "status": "active",
+            "created_at": now,
+        })
+    };
+    let records = json!([
+        record("tok-webui-admin", admin_token, "webui-admin", "admin"),
+        record(
+            "tok-webui-maintainer",
+            maintainer_token,
+            "webui-maintainer",
+            "maintainer"
+        ),
+        record("tok-webui-read", read_token, "webui-read", "read"),
+    ]);
     let path = dir.join("tokens.json");
     fs::write(&path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
     path
@@ -240,13 +257,15 @@ fn kind_str(v: &Value) -> String {
 const OWNER: &str = "uiowner";
 const REPO: &str = "webdemo";
 const TOKEN: &str = "webui-admin-token-0001";
+const MAINTAINER_TOKEN: &str = "webui-maintainer-token-0002";
+const READ_TOKEN: &str = "webui-read-token-0003";
 
 #[test]
 fn web_ui_shell_and_browse_e2e() {
     let scratch = ScratchDir::new("full");
     let data = scratch.path().join("data");
     fs::create_dir_all(&data).unwrap();
-    let tokens = write_tokens(scratch.path(), TOKEN);
+    let tokens = write_tokens(scratch.path(), TOKEN, MAINTAINER_TOKEN, READ_TOKEN);
     let log = scratch.path().join("graftd.log");
     let addr = free_addr();
     let _daemon = Daemon::spawn(addr, &data, &tokens, &log);
@@ -363,10 +382,76 @@ fn web_ui_shell_and_browse_e2e() {
     assert!(!html.contains(REPO), "shell must not leak repo");
     assert!(!html.contains(TOKEN), "shell must not leak token");
 
+    // New console hooks: repository creation + change approval UI.
+    assert!(
+        html.contains("new-repo") && html.contains("openCreateRepoModal"),
+        "shell must contain the new-repository creation hook"
+    );
+    assert!(
+        html.contains("approve-change") && html.contains("openApproveChangeModal"),
+        "shell must contain the change approval hook"
+    );
+    assert!(
+        html.contains("renderApprovals"),
+        "shell must render the approvals list"
+    );
+
     // /index.html is the same shell.
     let (sc2, _, body2) = http_call(addr, "GET", "/index.html", &[], None, &[]).unwrap();
     assert_eq!(sc2, 200);
     assert!(String::from_utf8_lossy(&body2).contains("graft"));
+
+    // HEAD / must mirror GET headers exactly but carry an empty body.
+    let get_clen: usize = header(&hdrs, "content-length")
+        .expect("GET content-length")
+        .parse()
+        .expect("GET content-length number");
+    assert_eq!(get_clen, body.len(), "GET content-length matches body");
+    let (hsc, hhdrs, hbody) = http_call(addr, "HEAD", "/", &[], None, &[]).expect("HEAD /");
+    assert_eq!(hsc, 200, "HEAD / status");
+    assert!(hbody.is_empty(), "HEAD / body must be empty");
+    assert_eq!(
+        header(&hhdrs, "content-type"),
+        header(&hdrs, "content-type"),
+        "HEAD/GET content-type match"
+    );
+    assert_eq!(
+        header(&hhdrs, "cache-control"),
+        Some("no-cache"),
+        "HEAD cache-control"
+    );
+    assert_eq!(
+        header(&hhdrs, "x-content-type-options"),
+        Some("nosniff"),
+        "HEAD nosniff"
+    );
+    assert_eq!(header(&hhdrs, "x-frame-options"), Some("DENY"));
+    assert_eq!(header(&hhdrs, "referrer-policy"), Some("no-referrer"));
+    let hcsp = header(&hhdrs, "content-security-policy").expect("HEAD CSP");
+    assert!(hcsp.contains("default-src 'self'"), "HEAD CSP: {hcsp}");
+    assert_eq!(
+        header(&hhdrs, "content-security-policy"),
+        header(&hdrs, "content-security-policy"),
+        "HEAD/GET CSP match"
+    );
+    let head_clen: usize = header(&hhdrs, "content-length")
+        .expect("HEAD content-length")
+        .parse()
+        .expect("HEAD content-length number");
+    assert!(head_clen > 0, "HEAD content-length > 0");
+    assert_eq!(
+        head_clen, get_clen,
+        "HEAD content-length equals GET entity length"
+    );
+
+    // HEAD /index.html behaves the same.
+    let (h2sc, h2hdrs, h2body) =
+        http_call(addr, "HEAD", "/index.html", &[], None, &[]).expect("HEAD /index.html");
+    assert_eq!(h2sc, 200);
+    assert!(h2body.is_empty());
+    assert_eq!(header(&h2hdrs, "x-frame-options"), Some("DENY"));
+    assert!(header(&h2hdrs, "content-security-policy").is_some());
+    assert!(header(&h2hdrs, "content-length").is_some_and(|v| v.parse::<usize>().unwrap_or(0) > 0));
 
     // =====================================================================
     // 2. whoami auth gate
@@ -675,6 +760,148 @@ fn web_ui_shell_and_browse_e2e() {
     );
     assert_eq!(code, 200, "pulls alias diff: {pdiff}");
     assert!(pdiff["diff"].as_str().unwrap().contains("src/feature.rs"));
+
+    // =====================================================================
+    // 7b. Strict RBAC round-trip: repo creation + change approvals
+    // =====================================================================
+    let create_repo_body = json!({
+        "owner": OWNER,
+        "name": "maint-repo",
+        "default_branch": "main",
+        "mode": "primary",
+    });
+
+    // Read role may not create repositories.
+    let (code, denied) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(READ_TOKEN),
+        Some(&create_repo_body),
+    );
+    assert_eq!(code, 403, "read must not create repos: {denied}");
+
+    // Maintainer may create repositories (>= Write).
+    let (code, created_maint) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(MAINTAINER_TOKEN),
+        Some(&create_repo_body),
+    );
+    assert_eq!(code, 201, "maintainer create repo: {created_maint}");
+    assert_eq!(created_maint["owner"], OWNER);
+    assert_eq!(created_maint["name"], "maint-repo");
+    let (code, fetched) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/maint-repo"),
+        Some(MAINTAINER_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "maintainer GET created repo: {fetched}");
+
+    // A shadow_read_only repository with an upstream URL is the modal's valid
+    // shadow payload and round-trips (the modal blocks an empty upstream inline
+    // before sending).
+    let (code, shadow) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": "shadow-demo",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://example.invalid/org/shadow-demo.git",
+        })),
+    );
+    assert_eq!(code, 201, "shadow repo with upstream: {shadow}");
+    assert_eq!(shadow["mode"], "shadow_read_only");
+
+    let approval_path = format!("/api/v1/repos/{OWNER}/{REPO}/approvals");
+    let approval_body = json!({
+        "ref": "refs/heads/feature-demo",
+        "head_oid": feature_oid,
+        "reason": "e2e maintainer approval",
+        "ttl_secs": 600,
+    });
+
+    // Read role may not issue approvals.
+    let (code, denied_appr) = api(
+        addr,
+        "POST",
+        &approval_path,
+        Some(READ_TOKEN),
+        Some(&approval_body),
+    );
+    assert_eq!(code, 403, "read must not approve: {denied_appr}");
+
+    // Maintainer approval round-trips (201 + one-time raw token).
+    let (code, appr) = api(
+        addr,
+        "POST",
+        &approval_path,
+        Some(MAINTAINER_TOKEN),
+        Some(&approval_body),
+    );
+    assert_eq!(code, 201, "maintainer approval: {appr}");
+    assert!(appr["id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(appr["token"].as_str().is_some_and(|s| s.len() > 16));
+    assert_eq!(appr["head_oid"], feature_oid);
+    assert_eq!(appr["ref"], "refs/heads/feature-demo");
+
+    // Admin approval also succeeds.
+    let (code, admin_appr) = api(
+        addr,
+        "POST",
+        &approval_path,
+        Some(TOKEN),
+        Some(&json!({
+            "ref": "refs/heads/feature-demo",
+            "head_oid": feature_oid,
+            "reason": "e2e admin approval",
+        })),
+    );
+    assert!(
+        matches!(code, 200 | 201),
+        "admin approval should be 200/201, got {code}: {admin_appr}"
+    );
+
+    // Invalid approval bodies are rejected with 400.
+    let (code, _) = api(
+        addr,
+        "POST",
+        &approval_path,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"ref": "refs/heads/x"})),
+    );
+    assert_eq!(code, 400, "missing head_oid must be 400");
+    let (code, _) = api(
+        addr,
+        "POST",
+        &approval_path,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"ref": "refs/heads/x", "head_oid": "nope"})),
+    );
+    assert_eq!(code, 400, "bad head_oid must be 400");
+
+    // The change detail now carries the approval ledger.
+    let (code, detail) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "change detail with approvals: {detail}");
+    let approvals = detail["approvals"].as_array().expect("approvals array");
+    assert!(
+        approvals
+            .iter()
+            .any(|a| a["head_oid"] == feature_oid && a["issued_by"]["login"] == "webui-maintainer"),
+        "expected maintainer approval in detail: {approvals:#?}"
+    );
 
     // =====================================================================
     // 8. Smart HTTP git clone still works (no route hijack)
