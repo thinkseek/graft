@@ -401,10 +401,10 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
     <div class="field">
       <label for="tokenInput">Access token</label>
       <input class="input" id="tokenInput" type="password" autocomplete="current-password"
-             placeholder="paste your graft token" spellcheck="false" autocapitalize="off" required>
+             placeholder="paste your access token" spellcheck="false" autocapitalize="off" required>
     </div>
     <button class="btn btn-primary btn-block" type="submit" id="loginBtn">Sign in</button>
-    <p class="login-hint">Tokens are issued by your graft administrator. Your token is stored only in this browser.</p>
+    <p class="login-hint">Accepts your Spawn or Graft token (stored only in this browser). Opening under <code>/graft/</code> reuses your active Spawn session automatically.</p>
   </form>
 </div>
 
@@ -543,6 +543,9 @@ function initTheme(){
 /* ============================================================
    API
    ============================================================ */
+var BASE = location.pathname.replace(/\/(?:index\.html)?$/, "");
+if (BASE === "/") BASE = "";
+
 var state = {
   token: null, me:null,
   repos: [], metrics:null,
@@ -550,7 +553,11 @@ var state = {
   commitPage: null,
   sse: null
 };
-try{ state.token = localStorage.getItem("graft_token") || null; }catch(e){}
+try{
+  state.token = localStorage.getItem("graft_token")
+    || (BASE ? localStorage.getItem("spawn.serve.token") : null)
+    || null;
+}catch(e){}
 
 function ApiError(status, message){ this.status=status; this.message=message||("HTTP "+status); }
 ApiError.prototype=Object.create(Error.prototype);
@@ -566,7 +573,7 @@ async function api(path, opts){
   if(opts.json!==undefined){ headers["Content-Type"]="application/json"; opts.body=JSON.stringify(opts.json); }
   var res;
   try{
-    res=await fetch(path, Object.assign({method:opts.method||"GET", credentials:"same-origin"}, opts, {headers:headers}));
+    res=await fetch(BASE+path, Object.assign({method:opts.method||"GET", credentials:"same-origin"}, opts, {headers:headers}));
   }catch(e){ throw new ApiError(0,"network error: "+e.message); }
   if(res.status===401){ handleUnauthorized(); throw new ApiError(401,"unauthorized"); }
   var ct=res.headers.get("content-type")||"";
@@ -917,7 +924,8 @@ async function refBar(o,r,cfg,currentRef,mode){
   if(!branches.length&&!tags.length){
     opts='<option value="'+esc(currentRef)+'" selected>'+esc(currentRef)+"</option>";
   }
-  var cloneUrl="https://"+location.host+"/"+enc(o)+"/"+enc(r)+".git";
+  var cloneHost = BASE ? "graft.chenllm.com" : location.host;
+  var cloneUrl="https://"+cloneHost+"/"+enc(o)+"/"+enc(r)+".git";
   return '<div class="clone-bar">'+
     '<select class="ref-select" data-act="ref-select" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-mode="'+esc(mode||"tree")+'" aria-label="Select ref">'+opts+"</select>"+
     '<div class="clone-box"><code id="cloneUrl">'+esc(cloneUrl)+'</code>'+
@@ -1571,7 +1579,7 @@ function connectEvents(o,r){
   var log=$("#eventLog"); if(!log) return;
   var controller=new AbortController(); state.sse=controller;
   var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/events";
-  fetch(url,{headers:authHeaders({Accept:"text/event-stream"}), signal:controller.signal})
+  fetch(BASE+url,{credentials:"same-origin", headers:authHeaders({Accept:"text/event-stream"}), signal:controller.signal})
     .then(function(res){
       if(!res.ok) throw new Error("events "+res.status);
       var reader=res.body.getReader(); var dec=new TextDecoder(); var buf="";
