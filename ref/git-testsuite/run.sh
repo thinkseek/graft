@@ -144,6 +144,34 @@ fi
 
 echo "==> [4/4] Running upstream Git conformance suite (mode=$MODE, jobs=$JOBS, ref_format=${REF_FORMAT:-default})"
 mkdir -p "$WORK_DIR/test-out"
+cat > "$WORK_DIR/prove-exec.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+test_script="$1"
+shift
+base="$(basename "$test_script")"
+if [ -z "${LIB_HTTPD_PORT:-}" ] && [[ "$base" =~ ^t0*([0-9]+)-.*\.sh$ ]]; then
+  num="${BASH_REMATCH[1]}"
+  default_port="$num"
+  if [ "$default_port" -lt 1024 ]; then
+    default_port=$((default_port + 10000))
+  fi
+  port_free() {
+    python3 -c "import socket,sys; s=socket.socket(); s.bind(('127.0.0.1',int(sys.argv[1]))); s.close()" "$1" 2>/dev/null
+  }
+  if ! port_free "$default_port"; then
+    for off in 20000 30000 40000; do
+      cand=$((default_port + off))
+      if port_free "$cand"; then
+        export LIB_HTTPD_PORT="$cand"
+        break
+      fi
+    done
+  fi
+fi
+exec "$test_script" "$@"
+EOF
+chmod 0755 "$WORK_DIR/prove-exec.sh"
 run_in_clean_env() {
   local extra_env=()
   if [ -n "$REF_FORMAT" ]; then
@@ -171,7 +199,7 @@ run_suite() {
     httpd)
       mapfile -t tests < <(grep -l 'lib-httpd.sh' t[0-9]*.sh | sort)
       echo "    executing ${#tests[@]} HTTPD suites against graftd httpd-compat..."
-      run_in_clean_env prove -j"$JOBS" "${tests[@]}"
+      run_in_clean_env prove -j"$JOBS" --exec "$WORK_DIR/prove-exec.sh" "${tests[@]}"
       ;;
     unit)
       echo "    executing upstream C unit-tests..."
@@ -180,14 +208,14 @@ run_suite() {
     all|reftable)
       mapfile -t tests < <(ls t[0-9][0-9][0-9][0-9]-*.sh | sort)
       echo "    executing ${#tests[@]} shell suites + unit-tests..."
-      run_in_clean_env prove -j"$JOBS" "${tests[@]}" ./unit-tests/bin/unit-tests
+      run_in_clean_env prove -j"$JOBS" --exec "$WORK_DIR/prove-exec.sh" "${tests[@]}" ./unit-tests/bin/unit-tests
       ;;
     custom)
       if [ ${#CUSTOM_TESTS[@]} -eq 0 ]; then
         echo "error: --mode custom requires test scripts after --" >&2
         exit 2
       fi
-      run_in_clean_env prove -j"$JOBS" "${CUSTOM_TESTS[@]}"
+      run_in_clean_env prove -j"$JOBS" --exec "$WORK_DIR/prove-exec.sh" "${CUSTOM_TESTS[@]}"
       ;;
     *)
       echo "error: unknown mode '$MODE'" >&2
