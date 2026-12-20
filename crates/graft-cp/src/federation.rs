@@ -282,6 +282,12 @@ impl ControlPlane {
         let _ = self
             .store
             .advance_ref_epoch(owner, name, res.persisted_term);
+        // The failover term also fences Spawn controllers: an old partitioned
+        // controller still reporting a lower per-task lease epoch is rejected
+        // even though `ref_epoch` doubles as the DP ref-mutation sequence.
+        let _ = self
+            .store
+            .advance_spawn_quorum_term(owner, name, res.persisted_term);
         let rebuilt = self.reconstruct_from_cobs(owner, name)?;
         Ok((res, rebuilt))
     }
@@ -297,16 +303,26 @@ impl ControlPlane {
         if !req.authority.holder().is_valid() || req.authority.lease_epoch == 0 {
             return Err(CpError::Federation(FedError::InvalidFencingToken));
         }
-        let cur_epoch = self.store.current_ref_epoch(owner, name).unwrap_or(0);
-        if req.authority.lease_epoch < cur_epoch {
+        let task_slug = req.task_id.trim();
+        let task_slug = if task_slug.is_empty() {
+            "spawn-task"
+        } else {
+            task_slug
+        };
+        // Spawn fencing is decoupled from the DP `ref_epoch` mutation
+        // sequence: the floor is the controller failover term plus this
+        // task's own high-water lease epoch. Ordinary PeerReconcile/land/
+        // shadow_sync churn must not fence fresh tasks that start at epoch 1.
+        let floor = self.store.spawn_fencing_floor(owner, name, task_slug)?;
+        if req.authority.lease_epoch < floor {
             let verdict = FencingVerdict::StaleEpoch {
-                current_epoch: cur_epoch,
+                current_epoch: floor,
                 reported_epoch: req.authority.lease_epoch,
             };
             return Err(CpError::FencingRejected {
                 verdict,
                 message: format!(
-                    "stale spawn fencing token epoch {} < {cur_epoch}",
+                    "stale spawn fencing token epoch {} < {floor}",
                     req.authority.lease_epoch
                 ),
             });
@@ -315,24 +331,22 @@ impl ControlPlane {
         if raw_bundle.is_empty() {
             return Err(CpError::invalid("invalid base64 bundle payload"));
         }
-        let task_slug = req.task_id.trim();
-        let task_slug = if task_slug.is_empty() {
-            "spawn-task"
-        } else {
-            task_slug
-        };
         let target_ref = format!("refs/changes/spawn-{task_slug}/head");
+        // The DP boundary still needs a monotonic fencing watermark for the
+        // ref mutation, but it must be the CP ref-mutation sequence (same
+        // source as every other DP update_ref), not Spawn's per-job epoch.
+        let dp_epoch = self.store.next_ref_epoch(owner, name)?;
         let dp_res = self.dp.ingest_bundle(SpawnBundleIngestDPRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             target_ref,
             bundle_sha256: req.bundle_sha256.clone(),
             bundle_bytes: raw_bundle,
-            fencing_epoch: req.authority.lease_epoch,
+            fencing_epoch: dp_epoch,
         })?;
-        let _ = self
-            .store
-            .advance_ref_epoch(owner, name, req.authority.lease_epoch);
+        let _ =
+            self.store
+                .record_spawn_task_epoch(owner, name, task_slug, req.authority.lease_epoch);
 
         let title = if req.title.is_empty() {
             format!("spawn task {task_slug}")

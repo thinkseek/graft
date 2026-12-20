@@ -3,11 +3,33 @@ mod common;
 use base64::Engine;
 use std::sync::Arc;
 
-use graft_core::federation::{COBKind, FencingToken, KeyPair, SignedCOB};
+use graft_core::federation::{COBKind, FencingToken, FencingVerdict, KeyPair, SignedCOB};
 use graft_core::wire::SpawnBundleIngestRequest;
 use graft_cp::{ControlPlane, CpError, Store};
 
 use common::MockDp;
+
+/// Build a minimal valid spawn bundle request for one task/epoch.
+fn spawn_req(task_id: &str, lease_epoch: u64) -> SpawnBundleIngestRequest {
+    SpawnBundleIngestRequest {
+        owner: "o".to_string(),
+        name: "r".to_string(),
+        task_id: task_id.to_string(),
+        title: String::new(),
+        target_branch: String::new(),
+        base_oid: "b".repeat(40),
+        head_oid: "h".repeat(40),
+        bundle_sha256: "a".repeat(64),
+        bundle_base64: base64::engine::general_purpose::STANDARD.encode(b"bundle-bytes"),
+        authority: FencingToken {
+            node_id: "node".to_string(),
+            boot_id: "boot".to_string(),
+            lease_epoch,
+        },
+        actor: String::new(),
+        signed_change: None,
+    }
+}
 
 fn harness() -> (Arc<Store>, ControlPlane, Arc<MockDp>, std::path::PathBuf) {
     let mut dir = std::env::temp_dir();
@@ -91,9 +113,11 @@ fn spawn_bundle_ingest_accepts_and_rejects_stale_epoch() {
     assert_eq!(resp.change.change_id, "spawn-task-7");
     assert_eq!(store.list_changes("o", "r", None).unwrap().len(), 1);
 
-    // Advance the epoch past the token's generation.
-    let epoch = store.next_ref_epoch("o", "r").unwrap();
-    assert_eq!(epoch, 2);
+    // A verified quorum failover advances the Spawn controller term past the
+    // token's generation. Ordinary DP ref churn (`next_ref_epoch`) no longer
+    // fences Spawn tasks; the failover term does.
+    let term = store.advance_spawn_quorum_term("o", "r", 2).unwrap();
+    assert_eq!(term, 2);
     let stale = SpawnBundleIngestRequest {
         owner: "o".to_string(),
         name: "r".to_string(),
@@ -116,6 +140,114 @@ fn spawn_bundle_ingest_accepts_and_rejects_stale_epoch() {
         .ingest_spawn_bundle("o", "r", stale)
         .expect_err("stale epoch must be rejected");
     assert!(err.fencing_verdict().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_bundle_ingest_survives_high_dp_ref_epoch_sequence() {
+    // Invariant (a): PeerReconcile / land / shadow_sync churn has advanced
+    // the DP ref-mutation sequence to 40. A fresh Spawn task reporting
+    // lease_epoch 1 must still be accepted (HTTP 201 at the boundary).
+    let (store, cp, _dp, dir) = harness();
+    while store.current_ref_epoch("o", "r").unwrap() < 40 {
+        store.next_ref_epoch("o", "r").unwrap();
+    }
+    assert_eq!(store.current_ref_epoch("o", "r").unwrap(), 40);
+    assert_eq!(store.spawn_fencing_floor("o", "r", "task-1709").unwrap(), 0);
+
+    let resp = cp
+        .ingest_spawn_bundle("o", "r", spawn_req("task-1709", 1))
+        .unwrap();
+    assert_eq!(resp.change.change_id, "spawn-task-1709");
+    assert_eq!(resp.fencing_verdict, FencingVerdict::Accepted {});
+    // The ingest consumes one DP sequence number for its own ref mutation.
+    assert_eq!(store.current_ref_epoch("o", "r").unwrap(), 41);
+    // And records the task's per-job high-water epoch.
+    assert_eq!(store.spawn_fencing_floor("o", "r", "task-1709").unwrap(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_bundle_ingest_per_task_epoch_fence_and_idempotent_replay() {
+    // Invariant (b): task-1709 already accepted at lease_epoch 7; a stale
+    // worker replaying 6 is fenced with StaleEpoch { 7, 6 }, while equal
+    // (idempotent) and higher replays succeed.
+    let (store, cp, _dp, dir) = harness();
+
+    cp.ingest_spawn_bundle("o", "r", spawn_req("task-1709", 7))
+        .unwrap();
+
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req("task-1709", 6))
+        .expect_err("lower replay must be rejected");
+    match err.fencing_verdict() {
+        Some(FencingVerdict::StaleEpoch {
+            current_epoch,
+            reported_epoch,
+        }) => {
+            assert_eq!(*current_epoch, 7);
+            assert_eq!(*reported_epoch, 6);
+        }
+        other => panic!("expected StaleEpoch verdict, got {other:?}"),
+    }
+
+    // Same epoch replay is idempotent.
+    let same = cp
+        .ingest_spawn_bundle("o", "r", spawn_req("task-1709", 7))
+        .unwrap();
+    assert_eq!(same.fencing_verdict, FencingVerdict::Accepted {});
+
+    // Higher epoch advances the per-task high-water mark.
+    cp.ingest_spawn_bundle("o", "r", spawn_req("task-1709", 8))
+        .unwrap();
+    assert_eq!(store.spawn_fencing_floor("o", "r", "task-1709").unwrap(), 8);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_quorum_term_fences_old_controller_tokens() {
+    // Invariant (c): a verified quorum failover advanced spawn_quorum_term
+    // to 2. An old partitioned controller reporting lease_epoch 1 for a brand
+    // new task is fenced with StaleEpoch { 2, 1 }; epoch 2 is accepted.
+    let (store, cp, _dp, dir) = harness();
+    assert_eq!(store.advance_spawn_quorum_term("o", "r", 2).unwrap(), 2);
+
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req("task-new", 1))
+        .expect_err("old controller epoch must be fenced by quorum term");
+    match err.fencing_verdict() {
+        Some(FencingVerdict::StaleEpoch {
+            current_epoch,
+            reported_epoch,
+        }) => {
+            assert_eq!(*current_epoch, 2);
+            assert_eq!(*reported_epoch, 1);
+        }
+        other => panic!("expected StaleEpoch verdict, got {other:?}"),
+    }
+
+    let resp = cp
+        .ingest_spawn_bundle("o", "r", spawn_req("task-new", 2))
+        .unwrap();
+    assert_eq!(resp.fencing_verdict, FencingVerdict::Accepted {});
+
+    // The term floor dominates a stale per-task mark as well.
+    cp.ingest_spawn_bundle("o", "r", spawn_req("task-dominant", 5))
+        .unwrap();
+    store.advance_spawn_quorum_term("o", "r", 10).unwrap();
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req("task-dominant", 7))
+        .expect_err("quorum term must dominate per-task epoch");
+    assert!(matches!(
+        err.fencing_verdict(),
+        Some(FencingVerdict::StaleEpoch {
+            current_epoch: 10,
+            reported_epoch: 7
+        })
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

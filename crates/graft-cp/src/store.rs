@@ -61,6 +61,17 @@ pub struct RepoState {
     /// key deserialize to all-zero counters.
     #[serde(default)]
     pub metrics: RepoMetrics,
+    /// Controller failover term for Spawn fencing. Advanced only by a verified
+    /// quorum failover (`advance_spawn_quorum_term`), never by ordinary DP
+    /// ref mutations, so the high `ref_epoch` sequence cannot fence fresh
+    /// per-task Spawn leases. Old state files default to 0.
+    #[serde(default)]
+    pub spawn_quorum_term: u64,
+    /// Highest accepted `lease_epoch` per canonical Spawn task slug. A stale
+    /// worker replaying a lower epoch for the same task is fenced; fresh tasks
+    /// start from zero regardless of the DP `ref_epoch` sequence.
+    #[serde(default)]
+    pub spawn_task_epochs: std::collections::BTreeMap<String, u64>,
 }
 
 /// In-memory subscription map for one repository.
@@ -172,6 +183,8 @@ impl Store {
             alerted_pr_notes: std::collections::BTreeMap::new(),
             approvals: Vec::new(),
             metrics: RepoMetrics::default(),
+            spawn_quorum_term: 0,
+            spawn_task_epochs: std::collections::BTreeMap::new(),
         };
         self.persist(&st)?;
         inner.repos.insert(key.clone(), st);
@@ -446,6 +459,59 @@ impl Store {
             .get(&key)
             .map(|st| st.ref_epoch)
             .ok_or(CpError::NotFound(key))
+    }
+
+    // -- Spawn controller fencing ------------------------------------------
+
+    /// Advance the Spawn failover term to at least `term`. Unlike
+    /// [`Store::advance_ref_epoch`], this is driven solely by verified quorum
+    /// failovers and never by DP ref-mutation churn.
+    pub fn advance_spawn_quorum_term(&self, owner: &str, name: &str, term: u64) -> CpResult<u64> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        if term > st.spawn_quorum_term {
+            st.spawn_quorum_term = term;
+            self.persist(st)?;
+        }
+        Ok(st.spawn_quorum_term)
+    }
+
+    /// The fencing floor for one Spawn task: the controller failover term and
+    /// the task's own highest accepted lease epoch, whichever is greater.
+    pub fn spawn_fencing_floor(&self, owner: &str, name: &str, task_slug: &str) -> CpResult<u64> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner.repos.get(&key).ok_or(CpError::NotFound(key))?;
+        Ok(st
+            .spawn_quorum_term
+            .max(st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0)))
+    }
+
+    /// Record `epoch` as the highest accepted lease epoch for `task_slug`.
+    /// Lower replays are ignored; the map only ever moves forward.
+    pub fn record_spawn_task_epoch(
+        &self,
+        owner: &str,
+        name: &str,
+        task_slug: &str,
+        epoch: u64,
+    ) -> CpResult<u64> {
+        let key = repo_key(owner, name);
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get_mut(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
+        if epoch > prev {
+            st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
+            self.persist(st)?;
+        }
+        Ok(prev.max(epoch))
     }
 
     // -- changes -----------------------------------------------------------
