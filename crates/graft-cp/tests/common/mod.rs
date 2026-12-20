@@ -12,8 +12,10 @@ use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, LandRequest, LandResponse,
-    MaintainRequest, MaintainResponse, MergeTreeResult, PeerProbeRequest, PeerProbeResponse,
-    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest,
+    ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse, MaintainRequest,
+    MaintainResponse, MergeTreeResult, PatchDiffRequest, PatchDiffResponse, PeerProbeRequest,
+    PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
+    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest,
     ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
     SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
     UpstreamPushResponse,
@@ -108,6 +110,51 @@ impl DataPlaneClient for MockDp {
         Ok(ReadBlobResponse {
             content: String::new(),
             found: false,
+        })
+    }
+
+    fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
+        self.record("list_tree");
+        Ok(ListTreeResponse {
+            rev: req.rev,
+            resolved_oid: "t".repeat(40),
+            path: req.path,
+            entries: Vec::new(),
+            truncated_at: None,
+        })
+    }
+
+    fn read_blob_preview(
+        &self,
+        req: ReadBlobPreviewRequest,
+    ) -> Result<ReadBlobPreviewResponse, RpcError> {
+        self.record("read_blob_preview");
+        Ok(ReadBlobPreviewResponse {
+            rev: req.rev,
+            resolved_oid: "t".repeat(40),
+            path: req.path,
+            size: 0,
+            payload: graft_core::wire::BlobPayload::Binary {},
+        })
+    }
+
+    fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
+        self.record("list_commits");
+        Ok(ListCommitsResponse {
+            rev: req.rev,
+            commits: Vec::new(),
+            next_skip: None,
+        })
+    }
+
+    fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
+        self.record("patch_diff");
+        Ok(PatchDiffResponse {
+            base: req.base,
+            head: req.head,
+            diff: String::new(),
+            files_changed: 0,
+            truncated_at: None,
         })
     }
 

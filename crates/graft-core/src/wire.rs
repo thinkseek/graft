@@ -277,6 +277,134 @@ pub struct ReadBlobResponse {
     pub found: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Read-only code-browsing APIs (web console)
+// ---------------------------------------------------------------------------
+
+/// Closed kind vocabulary for a directory entry. Unit variants are written
+/// `Variant {}` so the internally-tagged ADT gate (`check-adt.py`) stays green.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeEntryKind {
+    Blob {},
+    Tree {},
+    Submodule {},
+    Symlink {},
+}
+
+/// One parsed `git ls-tree -l -z` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: TreeEntryKind,
+    /// Raw Git mode, e.g. `100644`, `40000`, `120000`, `160000`.
+    pub mode: String,
+    pub oid: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTreeRequest {
+    pub owner: String,
+    pub name: String,
+    pub rev: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListTreeResponse {
+    pub rev: String,
+    pub resolved_oid: String,
+    pub path: String,
+    pub entries: Vec<TreeEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_at: Option<usize>,
+}
+
+/// Blob preview payload. Text is carried as a validated UTF-8 string; binary
+/// blobs never leave the DP as bytes (the browser renders a banner).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BlobPayload {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated_at: Option<u64>,
+    },
+    Binary {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadBlobPreviewRequest {
+    pub owner: String,
+    pub name: String,
+    pub rev: String,
+    pub path: String,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadBlobPreviewResponse {
+    pub rev: String,
+    pub resolved_oid: String,
+    pub path: String,
+    pub size: u64,
+    pub payload: BlobPayload,
+}
+
+/// A single commit row for the browsing log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSummary {
+    pub oid: String,
+    pub short_oid: String,
+    pub subject: String,
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+    pub parents: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCommitsRequest {
+    pub owner: String,
+    pub name: String,
+    pub rev: String,
+    #[serde(default)]
+    pub path: String,
+    pub limit: usize,
+    pub skip: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCommitsResponse {
+    pub rev: String,
+    pub commits: Vec<CommitSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_skip: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchDiffRequest {
+    pub owner: String,
+    pub name: String,
+    pub base: String,
+    pub head: String,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchDiffResponse {
+    pub base: String,
+    pub head: String,
+    pub diff: String,
+    pub files_changed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_at: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeTreeJob {
     #[serde(default, skip_serializing_if = "String::is_empty")]

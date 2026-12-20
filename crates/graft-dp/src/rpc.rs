@@ -21,10 +21,12 @@ use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
-    IDEMPOTENCY_KEY_HEADER, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, MaintainRequest,
-    MaintainResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
-    ReadBlobRequest, ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse,
-    ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    IDEMPOTENCY_KEY_HEADER, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, ListCommitsRequest,
+    ListCommitsResponse, ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse,
+    PatchDiffRequest, PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest,
+    PeerSyncResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest,
+    ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest,
+    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
     SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
@@ -201,6 +203,21 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     }
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
         self.post("/internal/dp/git/blob", &req)
+    }
+    fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
+        self.post("/internal/dp/git/tree", &req)
+    }
+    fn read_blob_preview(
+        &self,
+        req: ReadBlobPreviewRequest,
+    ) -> Result<ReadBlobPreviewResponse, RpcError> {
+        self.post("/internal/dp/git/blob-preview", &req)
+    }
+    fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
+        self.post("/internal/dp/git/commits", &req)
+    }
+    fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
+        self.post("/internal/dp/git/patch-diff", &req)
     }
     fn batch_merge_tree(
         &self,
@@ -633,6 +650,16 @@ impl DataPlane {
             ("POST", "/internal/dp/git/commit") => self.rpc_json(req, DataPlaneClient::commit_info),
             ("POST", "/internal/dp/git/diff") => self.rpc_json(req, DataPlaneClient::diff),
             ("POST", "/internal/dp/git/blob") => self.rpc_json(req, DataPlaneClient::read_blob),
+            ("POST", "/internal/dp/git/tree") => self.rpc_json(req, DataPlaneClient::list_tree),
+            ("POST", "/internal/dp/git/blob-preview") => {
+                self.rpc_json(req, DataPlaneClient::read_blob_preview)
+            }
+            ("POST", "/internal/dp/git/commits") => {
+                self.rpc_json(req, DataPlaneClient::list_commits)
+            }
+            ("POST", "/internal/dp/git/patch-diff") => {
+                self.rpc_json(req, DataPlaneClient::patch_diff)
+            }
             ("POST", "/internal/dp/git/merge-tree") => {
                 self.rpc_json(req, DataPlaneClient::batch_merge_tree)
             }

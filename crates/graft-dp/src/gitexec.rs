@@ -18,7 +18,12 @@ use graft_core::pattern::path_excluded;
 use graft_core::policy::{
     CompiledCustomRule, ai_trailer_present, compile_custom_rules, secret_rule_id,
 };
-use graft_core::wire::{CommitMeta, MergeTreeJob, MergeTreeResult, Ref, UpstreamPushPolicy};
+use graft_core::wire::{
+    BlobPayload, CommitMeta, CommitSummary, ListCommitsRequest, ListCommitsResponse,
+    ListTreeRequest, ListTreeResponse, MergeTreeJob, MergeTreeResult, PatchDiffRequest,
+    PatchDiffResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, Ref, TreeEntry,
+    TreeEntryKind, UpstreamPushPolicy,
+};
 
 /// The all-zero object id used as the "no parent / empty tree boundary".
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -1831,6 +1836,533 @@ pub fn shell_quote(path: &OsStr) -> String {
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only code browsing (web console)
+// ---------------------------------------------------------------------------
+
+/// Classification for browse failures so the DP/CP boundary can map them to
+/// 400 / 404 / 500 instead of flattening every git error to 500.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl BrowseError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self::BadRequest(msg.into())
+    }
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self::NotFound(msg.into())
+    }
+    fn internal(msg: impl Into<String>) -> Self {
+        Self::Internal(msg.into())
+    }
+}
+
+/// Strict revision validation. Every caller-supplied revision is passed to git
+/// as a single argv element (never through a shell), but option/range injection
+/// is still rejected fail-closed before the subprocess is spawned.
+pub fn validate_rev(rev: &str) -> Result<(), BrowseError> {
+    if rev.is_empty() {
+        return Err(BrowseError::bad_request("revision must not be empty"));
+    }
+    if rev.len() > 256 {
+        return Err(BrowseError::bad_request(
+            "revision too long (max 256 bytes)",
+        ));
+    }
+    if rev.starts_with('-') {
+        return Err(BrowseError::bad_request("revision must not start with '-'"));
+    }
+    if rev.contains("..") {
+        return Err(BrowseError::bad_request(
+            "revision must not contain '..' range syntax",
+        ));
+    }
+    for b in rev.bytes() {
+        if b == 0 || b.is_ascii_control() || b == b' ' {
+            return Err(BrowseError::bad_request(
+                "revision must not contain whitespace or control characters",
+            ));
+        }
+    }
+    if rev.chars().any(char::is_whitespace) {
+        return Err(BrowseError::bad_request(
+            "revision must not contain whitespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate and normalize a repository-relative path. Trailing `/` separators
+/// are trimmed; absolute paths, backslashes, NUL/control bytes and `.`/`..`
+/// segments are rejected. Returns the normalized path (empty only when
+/// `allow_empty` is true).
+pub fn validate_rel_path(path: &str, allow_empty: bool) -> Result<String, BrowseError> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        if allow_empty {
+            return Ok(String::new());
+        }
+        return Err(BrowseError::bad_request("path must not be empty"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(BrowseError::bad_request("path must be relative"));
+    }
+    if trimmed.contains('\\') {
+        return Err(BrowseError::bad_request(
+            "path must not contain backslashes",
+        ));
+    }
+    for b in trimmed.bytes() {
+        if b == 0 || b.is_ascii_control() {
+            return Err(BrowseError::bad_request(
+                "path must not contain NUL or control characters",
+            ));
+        }
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(BrowseError::bad_request(format!(
+                "invalid path segment {segment:?}"
+            )));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve a revision to its peeled commit OID. Any failure is `NotFound` so
+/// the HTTP layer can answer 404 for unknown refs/revisions.
+fn resolve_commit_oid(
+    git_dir: &str,
+    extra_env: &[String],
+    rev: &str,
+) -> Result<String, BrowseError> {
+    validate_rev(rev)?;
+    let spec = format!("{rev}^{{commit}}");
+    let out = run(
+        git_dir,
+        extra_env,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            spec,
+        ],
+    )
+    .map_err(BrowseError::internal)?;
+    if out.code != 0 {
+        return Err(BrowseError::not_found(format!("unknown revision {rev:?}")));
+    }
+    let oid = out.stdout_lossy().trim().to_string();
+    if oid.is_empty() {
+        return Err(BrowseError::not_found(format!("unknown revision {rev:?}")));
+    }
+    Ok(oid)
+}
+
+/// Read at most `cap` bytes from a spawned git child, killing it as soon as
+/// the cap is exceeded. `truncated` is true when more than `cap` bytes were
+/// available.
+struct CappedBytes {
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+fn run_capped(
+    git_dir: &str,
+    extra_env: &[String],
+    args: &[String],
+    cap: usize,
+) -> Result<CappedBytes, BrowseError> {
+    let mut child = spawn_piped(git_dir, extra_env, args).map_err(BrowseError::internal)?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BrowseError::internal("git stdout unavailable"))?;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut data: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
+    let mut total = 0usize;
+    loop {
+        let n = stdout
+            .read(&mut chunk)
+            .map_err(|e| BrowseError::internal(format!("read git output: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if total + n > cap {
+            let keep = cap.saturating_sub(total);
+            data.extend_from_slice(&chunk[..keep]);
+            kill_wait(child);
+            return Ok(CappedBytes {
+                data,
+                truncated: true,
+            });
+        }
+        data.extend_from_slice(&chunk[..n]);
+        total += n;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| BrowseError::internal(format!("git wait: {e}")))?;
+    if !status.success() {
+        return Err(BrowseError::internal(format!(
+            "git {} exited {}",
+            args.first().map(String::as_str).unwrap_or("?"),
+            status.code().unwrap_or(-1)
+        )));
+    }
+    Ok(CappedBytes {
+        data,
+        truncated: false,
+    })
+}
+
+/// `git cat-file -t <spec>` -> trimmed type name, or an error.
+fn cat_file_type(git_dir: &str, extra_env: &[String], spec: &str) -> Result<String, BrowseError> {
+    let out = run(
+        git_dir,
+        extra_env,
+        &["cat-file".into(), "-t".into(), spec.into()],
+    )
+    .map_err(BrowseError::internal)?;
+    if out.code != 0 {
+        return Err(BrowseError::not_found(format!("object {spec:?} not found")));
+    }
+    Ok(out.stdout_lossy().trim().to_string())
+}
+
+fn cat_file_size(git_dir: &str, extra_env: &[String], spec: &str) -> Result<u64, BrowseError> {
+    let out = run(
+        git_dir,
+        extra_env,
+        &["cat-file".into(), "-s".into(), spec.into()],
+    )
+    .map_err(BrowseError::internal)?;
+    if out.code != 0 {
+        return Err(BrowseError::not_found(format!("object {spec:?} not found")));
+    }
+    out.stdout_lossy()
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| BrowseError::internal(format!("invalid blob size: {e}")))
+}
+
+/// List one tree with `ls-tree -l -z`, NUL-delimited and raw-path safe.
+pub fn list_tree(
+    git_dir: &str,
+    extra_env: &[String],
+    req: &ListTreeRequest,
+) -> Result<ListTreeResponse, BrowseError> {
+    let path = validate_rel_path(&req.path, true)?;
+    let oid = resolve_commit_oid(git_dir, extra_env, &req.rev)?;
+    let tree_spec = if path.is_empty() {
+        oid.clone()
+    } else {
+        let spec = format!("{oid}:{path}");
+        let kind = cat_file_type(git_dir, extra_env, &spec)?;
+        if kind != "tree" {
+            return Err(BrowseError::not_found(format!(
+                "path {path:?} is a {kind}, not a directory"
+            )));
+        }
+        spec
+    };
+
+    let out = run(
+        git_dir,
+        extra_env,
+        &["ls-tree".into(), "-l".into(), "-z".into(), tree_spec],
+    )
+    .map_err(BrowseError::internal)?;
+    if out.code != 0 {
+        return Err(BrowseError::internal(out.stderr_lossy()));
+    }
+
+    let mut entries: Vec<TreeEntry> = Vec::new();
+    for record in out.stdout.split(|b| *b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        // `ls-tree -l -z`: `<mode> <type> <oid> <size-padded>\t<raw-path>`.
+        // Everything after the FIRST tab is the raw path (filenames may contain
+        // tabs); with `-z` no C-style quoting is applied.
+        let text = String::from_utf8_lossy(record);
+        let Some((left, raw_name)) = text.split_once('\t') else {
+            return Err(BrowseError::internal(format!(
+                "malformed ls-tree record: {text:?}"
+            )));
+        };
+        let mut fields = left.split_whitespace();
+        let mode = fields.next().unwrap_or("").to_string();
+        let obj_type = fields.next().unwrap_or("");
+        let obj_oid = fields.next().unwrap_or("").to_string();
+        let size_field = fields.next().unwrap_or("-");
+        let size = size_field.parse::<u64>().unwrap_or(0);
+        let entry_rel = raw_name.to_string();
+        let full_path = if path.is_empty() {
+            entry_rel.clone()
+        } else {
+            format!("{path}/{entry_rel}")
+        };
+        let name = entry_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry_rel)
+            .to_string();
+        let kind = if mode == "120000" {
+            TreeEntryKind::Symlink {}
+        } else {
+            match obj_type {
+                "tree" => TreeEntryKind::Tree {},
+                "commit" => TreeEntryKind::Submodule {},
+                "blob" => TreeEntryKind::Blob {},
+                _ => TreeEntryKind::Blob {},
+            }
+        };
+        entries.push(TreeEntry {
+            name,
+            path: full_path,
+            kind,
+            mode,
+            oid: obj_oid,
+            size,
+        });
+    }
+
+    // Directories first, then case-sensitive alphabetical by name.
+    entries.sort_by(|a, b| {
+        let a_tree = matches!(a.kind, TreeEntryKind::Tree {});
+        let b_tree = matches!(b.kind, TreeEntryKind::Tree {});
+        b_tree.cmp(&a_tree).then_with(|| a.name.cmp(&b.name))
+    });
+
+    const MAX_ENTRIES: usize = 2000;
+    let truncated_at = if entries.len() > MAX_ENTRIES {
+        Some(MAX_ENTRIES)
+    } else {
+        None
+    };
+    entries.truncate(MAX_ENTRIES);
+
+    Ok(ListTreeResponse {
+        rev: req.rev.clone(),
+        resolved_oid: oid,
+        path,
+        entries,
+        truncated_at,
+    })
+}
+
+/// Read a size-bounded, binary-aware blob preview.
+pub fn read_blob_preview(
+    git_dir: &str,
+    extra_env: &[String],
+    req: &ReadBlobPreviewRequest,
+) -> Result<ReadBlobPreviewResponse, BrowseError> {
+    let path = validate_rel_path(&req.path, false)?;
+    let cap = req.max_bytes.clamp(1, 1_048_576);
+    let oid = resolve_commit_oid(git_dir, extra_env, &req.rev)?;
+    let spec = format!("{oid}:{path}");
+    let obj_type = cat_file_type(git_dir, extra_env, &spec)?;
+    if obj_type != "blob" {
+        return Err(BrowseError::not_found(format!(
+            "path {path:?} is a {obj_type}, not a file"
+        )));
+    }
+    let size = cat_file_size(git_dir, extra_env, &spec)?;
+
+    let capped = run_capped(
+        git_dir,
+        extra_env,
+        &["cat-file".into(), "blob".into(), spec.clone()],
+        cap,
+    )?;
+    let data = capped.data;
+
+    // NUL is an unambiguous binary marker. Otherwise validate UTF-8, trimming
+    // up to 3 trailing bytes that may be the head of a cut multi-byte char.
+    let has_nul = data.contains(&0);
+    let mut valid_len = data.len();
+    if !has_nul {
+        if capped.truncated {
+            let mut trimmed = 0usize;
+            while trimmed < 3 && std::str::from_utf8(&data[..valid_len]).is_err() {
+                valid_len -= 1;
+                trimmed += 1;
+            }
+        }
+        if std::str::from_utf8(&data[..valid_len]).is_err() {
+            return Ok(ReadBlobPreviewResponse {
+                rev: req.rev.clone(),
+                resolved_oid: oid,
+                path,
+                size,
+                payload: BlobPayload::Binary {},
+            });
+        }
+    } else {
+        return Ok(ReadBlobPreviewResponse {
+            rev: req.rev.clone(),
+            resolved_oid: oid,
+            path,
+            size,
+            payload: BlobPayload::Binary {},
+        });
+    }
+
+    let text = String::from_utf8(data[..valid_len].to_vec())
+        .map_err(|e| BrowseError::internal(format!("blob UTF-8 conversion: {e}")))?;
+    let truncated_at = if capped.truncated {
+        Some(cap as u64)
+    } else {
+        None
+    };
+    Ok(ReadBlobPreviewResponse {
+        rev: req.rev.clone(),
+        resolved_oid: oid,
+        path,
+        size,
+        payload: BlobPayload::Text { text, truncated_at },
+    })
+}
+
+/// Paginated commit log. Requests `limit + 1` rows to detect a next page.
+pub fn list_commits(
+    git_dir: &str,
+    extra_env: &[String],
+    req: &ListCommitsRequest,
+) -> Result<ListCommitsResponse, BrowseError> {
+    let path = validate_rel_path(&req.path, true)?;
+    let limit = req.limit.clamp(1, 100);
+    let skip = req.skip;
+    let oid = resolve_commit_oid(git_dir, extra_env, &req.rev)?;
+
+    // Git `%xNN` escapes emit the unit/record separators; the record
+    // separator (`%x1e`) is what lets multi-line commit bodies stay bounded to
+    // their own record when parsing.
+    let format = "%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1e";
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        format!("--format={format}"),
+        format!("--skip={skip}"),
+        format!("-n{}", limit + 1),
+        oid,
+    ];
+    if !path.is_empty() {
+        args.push("--".into());
+        args.push(path.clone());
+    }
+    let out = run(git_dir, extra_env, &args).map_err(BrowseError::internal)?;
+    if out.code != 0 {
+        return Err(BrowseError::internal(out.stderr_lossy()));
+    }
+
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut commits: Vec<CommitSummary> = Vec::new();
+    for record in raw.split('\x1e') {
+        // git appends a newline after the final `%x1e`; it lands at the start
+        // of the next split chunk.
+        let record = record.strip_prefix('\n').unwrap_or(record);
+        if record.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(8, '\x1f').collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let parents = fields[2]
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        commits.push(CommitSummary {
+            oid: fields[0].trim().to_string(),
+            short_oid: fields[1].trim().to_string(),
+            subject: fields[6].to_string(),
+            body: fields[7].trim().to_string(),
+            author_name: fields[3].to_string(),
+            author_email: fields[4].to_string(),
+            authored_at: fields[5].trim().to_string(),
+            parents,
+        });
+    }
+
+    let next_skip = if commits.len() > limit {
+        commits.truncate(limit);
+        Some(skip + limit)
+    } else {
+        None
+    };
+    Ok(ListCommitsResponse {
+        rev: req.rev.clone(),
+        commits,
+        next_skip,
+    })
+}
+
+/// Bounded unified patch for a base..head range, or the root commit diff when
+/// `base` is empty.
+pub fn patch_diff(
+    git_dir: &str,
+    extra_env: &[String],
+    req: &PatchDiffRequest,
+) -> Result<PatchDiffResponse, BrowseError> {
+    validate_rev(&req.head)?;
+    let head = req.head.clone();
+    let base = if req.base.is_empty() {
+        String::new()
+    } else {
+        validate_rev(&req.base)?;
+        req.base.clone()
+    };
+    let cap = if req.max_bytes == 0 {
+        524_288
+    } else {
+        req.max_bytes.clamp(1, 1_048_576)
+    };
+
+    let head_oid = resolve_commit_oid(git_dir, extra_env, &head)?;
+    let base_oid = if base.is_empty() {
+        String::new()
+    } else {
+        resolve_commit_oid(git_dir, extra_env, &base)?
+    };
+
+    let args: Vec<String> = if base_oid.is_empty() {
+        vec![
+            "diff-tree".into(),
+            "--root".into(),
+            "-p".into(),
+            "--no-color".into(),
+            head_oid,
+        ]
+    } else {
+        vec!["diff".into(), "--no-color".into(), base_oid, head_oid]
+    };
+
+    let capped = run_capped(git_dir, extra_env, &args, cap)?;
+    // Trim any cut multi-byte UTF-8 sequence at the cap to a char boundary.
+    let end = match std::str::from_utf8(&capped.data) {
+        Ok(_) => capped.data.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    let diff = String::from_utf8_lossy(&capped.data[..end]).into_owned();
+    let files_changed = diff
+        .lines()
+        .filter(|line| line.starts_with("diff --git "))
+        .count();
+    let truncated_at = if capped.truncated { Some(cap) } else { None };
+    Ok(PatchDiffResponse {
+        base: req.base.clone(),
+        head: req.head.clone(),
+        diff,
+        files_changed,
+        truncated_at,
+    })
 }
 
 #[cfg(test)]

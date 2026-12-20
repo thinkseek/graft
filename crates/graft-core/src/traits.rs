@@ -11,11 +11,13 @@ use crate::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
-    LandResponse, MaintainRequest, MaintainResponse, PeerProbeRequest, PeerProbeResponse,
-    PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey,
-    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
-    UpstreamPushRequest, UpstreamPushResponse,
+    LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse,
+    MaintainRequest, MaintainResponse, PatchDiffRequest, PatchDiffResponse, PeerProbeRequest,
+    PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
+    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey, ResolveRefRequest,
+    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
+    UpstreamPushResponse,
 };
 
 /// Closed error sum type across CP <-> DP boundaries.
@@ -45,6 +47,17 @@ pub trait DataPlaneClient: Send + Sync {
     fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError>;
     fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError>;
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError>;
+    /// List a tree at a revision/path for the read-only code browser.
+    fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError>;
+    /// Read a size-bounded, binary-aware blob preview.
+    fn read_blob_preview(
+        &self,
+        req: ReadBlobPreviewRequest,
+    ) -> Result<ReadBlobPreviewResponse, RpcError>;
+    /// Paginated commit log for the browser.
+    fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError>;
+    /// Bounded unified patch between two revisions (root commits supported).
+    fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError>;
     fn batch_merge_tree(
         &self,
         req: BatchMergeTreeRequest,

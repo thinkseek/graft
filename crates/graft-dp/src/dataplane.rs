@@ -22,11 +22,13 @@ use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
-    LandResponse, MaintainRequest, MaintainResponse, MergeTreeJob, PeerProbeRequest,
-    PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest, ReadBlobResponse,
-    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
-    UpstreamPushRequest, UpstreamPushResponse,
+    LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse,
+    MaintainRequest, MaintainResponse, MergeTreeJob, PatchDiffRequest, PatchDiffResponse,
+    PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
+    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, RepoKey, ResolveRefRequest,
+    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
+    UpstreamPushResponse,
 };
 
 use crate::gitexec::{self, ZERO_OID};
@@ -491,6 +493,16 @@ fn internal_err<E: std::fmt::Display>(e: E) -> RpcError {
     RpcError::Internal(e.to_string())
 }
 
+/// Map a classified browse/git validation failure onto the closed RPC error
+/// sum so the HTTP layer can emit precise 400/404 status codes.
+fn browse_err(e: gitexec::BrowseError) -> RpcError {
+    match e {
+        gitexec::BrowseError::BadRequest(msg) => RpcError::BadRequest(msg),
+        gitexec::BrowseError::NotFound(msg) => RpcError::NotFound(msg),
+        gitexec::BrowseError::Internal(msg) => RpcError::Internal(msg),
+    }
+}
+
 fn matched_prefix<'a>(ref_name: &str, prefixes: &'a [String]) -> Option<&'a str> {
     for p in prefixes {
         if !p.is_empty() && ref_name.starts_with(p) {
@@ -628,6 +640,29 @@ impl DataPlaneClient for DataPlane {
         )
         .map_err(internal_err)?;
         Ok(ReadBlobResponse { content, found })
+    }
+
+    fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::list_tree(&git_dir, &[], &req).map_err(browse_err)
+    }
+
+    fn read_blob_preview(
+        &self,
+        req: ReadBlobPreviewRequest,
+    ) -> Result<ReadBlobPreviewResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::read_blob_preview(&git_dir, &[], &req).map_err(browse_err)
+    }
+
+    fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::list_commits(&git_dir, &[], &req).map_err(browse_err)
+    }
+
+    fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::patch_diff(&git_dir, &[], &req).map_err(browse_err)
     }
 
     fn batch_merge_tree(

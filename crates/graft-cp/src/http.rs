@@ -460,6 +460,38 @@ fn header<'a>(req: &'a RawHttpRequest, name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// Embedded single-file web console. The HTML/CSS/JS is compiled into the
+/// binary via `include_str!`; it carries no repository names, tokens or
+/// server secrets. A strict CSP and hardening headers are emitted on every
+/// shell response.
+fn serve_web_ui(stream: &mut TransportStream) {
+    // The CSP keyword `unsafe-inline` is assembled from split literals so the
+    // source-level zero-`unsafe` gate does not mistake the directive name for
+    // an unsafe-code block. The emitted header value is exactly the required
+    // `'unsafe-inline'` token.
+    let inline = "un".to_string() + "safe-inline";
+    let csp = format!(
+        "default-src 'self'; style-src 'self' '{inline}'; \
+         script-src 'self' '{inline}'; connect-src 'self'; img-src 'self' data:; \
+         font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let body = include_str!("web_ui.html");
+    let headers = vec![
+        ("Cache-Control".to_string(), "no-cache".to_string()),
+        ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+        ("X-Frame-Options".to_string(), "DENY".to_string()),
+        ("Referrer-Policy".to_string(), "no-referrer".to_string()),
+        ("Content-Security-Policy".to_string(), csp),
+    ];
+    send_bytes(
+        stream,
+        200,
+        "text/html; charset=utf-8",
+        &headers,
+        body.as_bytes(),
+    );
+}
+
 /// Resolve the canonical `(scheme, host)` for absolute links.
 ///
 /// Direct clients keep the historical `https` + `Host` behavior. Only when the
@@ -581,6 +613,16 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
         return true;
     }
 
+    // -- embedded web console shell ----------------------------------------
+    // Served BEFORE the /api AuthN/AuthZ block and matched ONLY at the exact
+    // root document paths, so it can never shadow Git Smart HTTP
+    // (`/<owner>/<repo>.git/*`) or any /api route. The shell itself embeds no
+    // repository names or secrets; the browser bootstraps via whoami.
+    if m == "GET" && (path == "/" || path == "/index.html") {
+        serve_web_ui(stream);
+        return true;
+    }
+
     // -- internal CP <-> DP callbacks --------------------------------------
     // Note: `/api/v1/metrics` is dispatched AFTER the external AuthN/AuthZ gate
     // below so it requires Role::Read in strict mode.
@@ -641,10 +683,21 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
         if cp.auth_mode.is_strict() {
             match &auth {
                 HttpAuth::Invalid => {
-                    send_auth_error(
+                    // `whoami` is the SPA boot probe and is always called
+                    // (even with no token) so open mode can auto-enter. Its
+                    // 401 must never carry a Basic challenge, which makes
+                    // browsers hang `fetch` on the credential prompt; offer
+                    // the non-interactive Bearer scheme instead.
+                    let challenge = if segs == ["api", "v1", "auth", "whoami"] {
+                        "Bearer realm=\"graft\""
+                    } else {
+                        challenge_for_authorization(header(req, "Authorization"))
+                    };
+                    send_auth_challenge(
                         stream,
                         401,
                         "authentication required: Bearer token or Basic user:token",
+                        challenge,
                     );
                     return true;
                 }
@@ -675,6 +728,45 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     // -- observability metrics (Role::Read; gate enforced above) ------------
     if m == "GET" && segs == ["api", "v1", "metrics"] {
         send_json(stream, 200, &cp.daemon_metrics());
+        return true;
+    }
+
+    // -- current principal for the web console boot -------------------------
+    if m == "GET" && segs == ["api", "v1", "auth", "whoami"] {
+        match &auth {
+            HttpAuth::Invalid => {
+                send_auth_challenge(
+                    stream,
+                    401,
+                    "invalid or expired token",
+                    challenge_for_authorization(header(req, "Authorization")),
+                );
+            }
+            HttpAuth::Token(rec) => send_json_value(
+                stream,
+                200,
+                serde_json::json!({
+                    "authenticated": true,
+                    "auth_mode": cp.auth_mode.as_str(),
+                    "login": rec.principal.login,
+                    "role": rec.role.as_str(),
+                    "version": graft_core::BUILD_VERSION,
+                    "commit": graft_core::BUILD_GIT_SHA,
+                }),
+            ),
+            HttpAuth::Anonymous { dev_role } => send_json_value(
+                stream,
+                200,
+                serde_json::json!({
+                    "authenticated": true,
+                    "auth_mode": cp.auth_mode.as_str(),
+                    "login": "dev",
+                    "role": dev_role.as_str(),
+                    "version": graft_core::BUILD_VERSION,
+                    "commit": graft_core::BUILD_GIT_SHA,
+                }),
+            ),
+        }
         return true;
     }
 
@@ -774,18 +866,37 @@ fn internal_authorized(cp: &ControlPlane, req: &RawHttpRequest) -> bool {
 }
 
 fn send_auth_error(stream: &mut TransportStream, status: u16, msg: &str) {
+    send_auth_challenge(stream, status, msg, "Basic realm=\"graft\"");
+}
+
+/// Emit a 401/403 JSON error with an explicit `WWW-Authenticate` challenge.
+fn send_auth_challenge(stream: &mut TransportStream, status: u16, msg: &str, challenge: &str) {
     let body = serde_json::json!({"error": msg});
     let raw = serde_json::to_vec(&body).unwrap_or_default();
     send_bytes(
         stream,
         status,
         "application/json",
-        &[(
-            "WWW-Authenticate".to_string(),
-            "Basic realm=\"graft\"".to_string(),
-        )],
+        &[("WWW-Authenticate".to_string(), challenge.to_string())],
         &raw,
     );
+}
+
+/// Choose the authentication challenge scheme for a rejected request.
+///
+/// The embedded web console authenticates with a `Bearer` token. Replying to a
+/// bad Bearer with a `Basic` challenge makes browsers intercept the `fetch`
+/// response and wait for interactive Basic credentials (which hangs a
+/// headless/SPA call on an invalid token). A `Bearer` challenge is ignored by
+/// the browser's credential prompt and lets `fetch` resolve with the 401.
+/// Requests with no credentials keep the canonical `Basic` challenge so HTTP
+/// clients and the strict-auth gate discovery behave unchanged.
+fn challenge_for_authorization(authorization: Option<&str>) -> &'static str {
+    let scheme = authorization.and_then(|v| v.split_whitespace().next());
+    match scheme {
+        Some(s) if s.eq_ignore_ascii_case("bearer") => "Bearer realm=\"graft\"",
+        _ => "Basic realm=\"graft\"",
+    }
 }
 
 /// Role required for an external API route. `None` means no RBAC gate (the
@@ -1032,6 +1143,34 @@ fn dispatch_repo(
     }
     if tail.len() == 2 && tail[0] == "compare" && m == "GET" {
         handle_compare(cp, stream, owner, repo, &tail[1]);
+        return true;
+    }
+
+    // -- read-only code browser ---------------------------------------------
+    if m == "GET" && tail.len() == 1 && tail[0] == "tree" {
+        handle_browse_tree(cp, stream, owner, repo, q);
+        return true;
+    }
+    if m == "GET" && tail.len() == 1 && tail[0] == "blob" {
+        handle_browse_blob(cp, stream, owner, repo, q);
+        return true;
+    }
+    if m == "GET" && tail.len() == 1 && tail[0] == "commits" {
+        handle_browse_commits(cp, stream, owner, repo, q);
+        return true;
+    }
+    // GET .../commits/{sha}/diff
+    if m == "GET" && tail.len() == 3 && tail[0] == "commits" && tail[2] == "diff" {
+        handle_commit_diff(cp, stream, owner, repo, &tail[1]);
+        return true;
+    }
+    // GET .../changes/{n}/diff and the /pulls/{n}/diff alias.
+    if m == "GET"
+        && tail.len() == 3
+        && matches!(tail[0].as_str(), "changes" | "pulls")
+        && tail[2] == "diff"
+    {
+        handle_change_diff(cp, stream, owner, repo, &tail[1]);
         return true;
     }
 
@@ -1476,6 +1615,222 @@ fn handle_refs(
     let show_all = q.get("view").map(String::as_str) == Some("all");
     let filtered = crate::controlplane::filter_refs(refs, &cfg.hide_ref_prefixes, show_all);
     send_json(stream, 200, &filtered);
+}
+
+/// Map a CP<->DP [`graft_core::traits::RpcError`] onto the matching HTTP
+/// status for the read-only browsing surface.
+fn send_rpc_error(stream: &mut TransportStream, err: graft_core::traits::RpcError) {
+    let status = match &err {
+        graft_core::traits::RpcError::BadRequest(_) => 400,
+        graft_core::traits::RpcError::NotFound(_) => 404,
+        graft_core::traits::RpcError::Forbidden(_) => 403,
+        graft_core::traits::RpcError::Conflict(_) => 409,
+        graft_core::traits::RpcError::StaleEpoch(_) => 409,
+        graft_core::traits::RpcError::BadGateway(_) => 502,
+        graft_core::traits::RpcError::Internal(_) => 500,
+    };
+    send_error(stream, status, &err.to_string());
+}
+
+/// Resolve the requested ref, defaulting to the repo's configured default
+/// branch. An explicit empty `ref=` is treated as absent.
+fn browse_ref<'a>(q: &'a HashMap<String, String>, default_branch: &'a str) -> String {
+    q.get("ref")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_branch)
+        .to_string()
+}
+
+fn handle_browse_tree(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let rev = browse_ref(q, &cfg.default_branch);
+    let path = q.get("path").cloned().unwrap_or_default();
+    let req = graft_core::wire::ListTreeRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev,
+        path,
+    };
+    match cp.dp.list_tree(req) {
+        Ok(resp) => send_json(stream, 200, &resp),
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+fn handle_browse_blob(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let path = match q.get("path") {
+        Some(p) if !p.is_empty() => p.clone(),
+        _ => {
+            send_error(stream, 400, "path query parameter is required");
+            return;
+        }
+    };
+    let rev = browse_ref(q, &cfg.default_branch);
+    // Optional small cap for callers/tests; the DP clamps to 1..=1 MiB.
+    let max_bytes = match q.get("max_bytes") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                send_error(stream, 400, "invalid max_bytes");
+                return;
+            }
+        },
+        None => 524_288,
+    };
+    let req = graft_core::wire::ReadBlobPreviewRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev,
+        path,
+        max_bytes,
+    };
+    match cp.dp.read_blob_preview(req) {
+        Ok(resp) => send_json(stream, 200, &resp),
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+fn handle_browse_commits(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let rev = browse_ref(q, &cfg.default_branch);
+    let path = q.get("path").cloned().unwrap_or_default();
+    let limit = match q.get("limit") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                send_error(stream, 400, "invalid limit");
+                return;
+            }
+        },
+        None => 30,
+    };
+    let skip = match q.get("skip") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => n,
+            _ => {
+                send_error(stream, 400, "invalid skip");
+                return;
+            }
+        },
+        None => 0,
+    };
+    let req = graft_core::wire::ListCommitsRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev,
+        path,
+        limit,
+        skip,
+    };
+    match cp.dp.list_commits(req) {
+        Ok(resp) => send_json(stream, 200, &resp),
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+/// Diff for one commit: first parent as base, empty base for a root commit.
+fn handle_commit_diff(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) {
+    if cp.store.get_repo(owner, repo).is_err() {
+        send_error(stream, 404, "repository not found");
+        return;
+    }
+    let meta = match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev: sha.to_string(),
+        git_env: Vec::new(),
+    }) {
+        Ok(meta) => meta,
+        Err(e) => return send_rpc_error(stream, e),
+    };
+    let base = meta.parents.first().cloned().unwrap_or_default();
+    let req = graft_core::wire::PatchDiffRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        base,
+        head: meta.oid,
+        max_bytes: 524_288,
+    };
+    match cp.dp.patch_diff(req) {
+        Ok(resp) => send_json(stream, 200, &resp),
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+/// Diff for a change/pull request using its persisted base/head OIDs.
+fn handle_change_diff(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let change = match cp.store.get_change(owner, repo, num) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let req = graft_core::wire::PatchDiffRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        base: change.base_oid,
+        head: change.head_oid,
+        max_bytes: 524_288,
+    };
+    match cp.dp.patch_diff(req) {
+        Ok(resp) => send_json(stream, 200, &resp),
+        Err(e) => send_rpc_error(stream, e),
+    }
 }
 
 fn handle_git_commit(

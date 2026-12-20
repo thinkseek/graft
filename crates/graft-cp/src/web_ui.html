@@ -1,0 +1,1720 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>graft · Decentralized Git Platform</title>
+<style>
+:root{
+  --bg:#0c0e0e; --surface:#131717; --surface-2:#1b2120; --border:#242c2a;
+  --ink:#eef1ef; --muted:#98a49e; --faint:#6b7670;
+  --accent:#79d29f; --accent-ink:#06281a; --accent-soft:rgba(121,210,159,.14);
+  --amber:#f2b866; --amber-soft:rgba(242,184,102,.14);
+  --red:#ef6f6c; --red-soft:rgba(239,111,108,.14);
+  --blue:#7fb4e8; --blue-soft:rgba(127,180,232,.14);
+  --shadow:0 18px 50px rgba(0,0,0,.42);
+  --radius:14px; --radius-sm:9px;
+  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+  --code-bg:#0e1211; --code-border:#202826;
+}
+html[data-theme="light"]{
+  --bg:#fafaf8; --surface:#ffffff; --surface-2:#f2f3f0; --border:#e0e4e0;
+  --ink:#141917; --muted:#5c6761; --faint:#8a948e;
+  --accent:#0f7b4c; --accent-ink:#ffffff; --accent-soft:rgba(15,123,76,.10);
+  --amber:#9a6414; --amber-soft:rgba(180,120,20,.13);
+  --red:#c0392b; --red-soft:rgba(192,57,43,.10);
+  --blue:#1f6fb2; --blue-soft:rgba(31,111,178,.10);
+  --shadow:0 18px 44px rgba(20,25,23,.10);
+  --code-bg:#f6f8f6; --code-border:#e2e7e3;
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+/* Author display rules (e.g. .login-shell{display:grid}) must not override
+   the hidden attribute's default display:none. */
+[hidden]{display:none !important}
+html,body{margin:0;padding:0}
+html{-webkit-text-size-adjust:100%}
+body{
+  background:var(--bg); color:var(--ink); font-family:var(--sans);
+  font-size:15px; line-height:1.55; min-height:100vh;
+  overflow-x:clip;
+  -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+}
+a{color:var(--accent); text-decoration:none}
+a:hover{text-decoration:underline}
+button{font-family:inherit}
+code,pre,.mono{font-family:var(--mono)}
+::selection{background:var(--accent-soft)}
+:focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:6px}
+.wrap{max-width:1240px; margin:0 auto; padding:0 28px}
+.muted{color:var(--muted)} .faint{color:var(--faint)}
+.mono{font-family:var(--mono)}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+
+/* ---------- Login ---------- */
+.login-shell{min-height:100vh; display:grid; place-items:center; padding:24px;
+  background:radial-gradient(1100px 520px at 50% -10%, var(--accent-soft), transparent 60%), var(--bg);}
+.login-card{width:100%; max-width:408px; background:var(--surface); border:1px solid var(--border);
+  border-radius:20px; padding:38px 36px 32px; box-shadow:var(--shadow);}
+.brand{display:flex; align-items:center; gap:12px; font-weight:750; letter-spacing:-.02em}
+.brand .mark{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;
+  background:linear-gradient(145deg,var(--accent),#3fae74); color:var(--accent-ink); font-weight:800; font-size:18px;}
+.login-card .brand{font-size:24px}
+.login-sub{color:var(--muted); margin:10px 0 26px; font-size:14.5px}
+.field{display:flex; flex-direction:column; gap:7px; margin-bottom:16px}
+.field label{font-size:13px; font-weight:600; color:var(--muted)}
+.input{width:100%; background:var(--surface-2); border:1px solid var(--border); color:var(--ink);
+  border-radius:var(--radius-sm); padding:12px 13px; font-size:14.5px; font-family:var(--mono);
+  transition:border-color .15s, box-shadow .15s;}
+.input:focus{outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
+.btn{display:inline-flex; align-items:center; justify-content:center; gap:8px; cursor:pointer;
+  border:1px solid var(--border); background:var(--surface-2); color:var(--ink);
+  border-radius:var(--radius-sm); padding:10px 16px; font-size:14px; font-weight:600;
+  transition:transform .05s ease, background .15s, border-color .15s, opacity .15s; white-space:nowrap;}
+.btn:hover{border-color:var(--faint)} .btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.55; cursor:not-allowed}
+.btn-primary{background:var(--accent); border-color:var(--accent); color:var(--accent-ink); font-weight:700}
+.btn-primary:hover{filter:brightness(1.05)}
+.btn-danger{background:var(--red-soft); border-color:color-mix(in srgb,var(--red) 45%,transparent); color:var(--red)}
+.btn-ghost{background:transparent}
+.btn-sm{padding:6px 11px; font-size:12.5px; border-radius:8px}
+.btn-block{width:100%}
+.login-error{display:none; margin:0 0 14px; padding:10px 12px; border-radius:9px; font-size:13px;
+  background:var(--red-soft); color:var(--red); border:1px solid color-mix(in srgb,var(--red) 35%,transparent)}
+.login-error.show{display:block}
+.login-hint{margin-top:22px; font-size:12.5px; color:var(--faint); text-align:center}
+
+/* ---------- Header ---------- */
+.topbar{position:sticky; top:0; z-index:40; background:color-mix(in srgb,var(--surface) 86%,transparent);
+  backdrop-filter:blur(12px); border-bottom:1px solid var(--border);}
+.topbar-inner{display:flex; align-items:center; gap:16px; height:60px}
+.topbar .brand{font-size:18px; cursor:pointer}
+.topbar .brand .mark{width:28px;height:28px;font-size:15px;border-radius:8px}
+.topbar-spacer{flex:1}
+.who{display:flex; align-items:center; gap:10px; font-size:13px}
+.who .login{font-weight:650}
+.badge{display:inline-flex; align-items:center; gap:6px; font-size:11.5px; font-weight:700;
+  letter-spacing:.02em; text-transform:uppercase; padding:3px 9px; border-radius:999px; border:1px solid var(--border);
+  background:var(--surface-2); color:var(--muted); white-space:nowrap;}
+.badge .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.badge.role-read{color:var(--blue); background:var(--blue-soft); border-color:transparent}
+.badge.role-write{color:var(--accent); background:var(--accent-soft); border-color:transparent}
+.badge.role-maintainer{color:var(--amber); background:var(--amber-soft); border-color:transparent}
+.badge.role-admin{color:var(--red); background:var(--red-soft); border-color:transparent}
+.icon-btn{width:36px;height:36px; display:grid;place-items:center; border-radius:9px; border:1px solid var(--border);
+  background:var(--surface-2); color:var(--ink); cursor:pointer; font-size:16px;}
+.icon-btn:hover{border-color:var(--faint)}
+
+/* ---------- Layout ---------- */
+main{padding:26px 0 70px}
+.page-head{display:flex; align-items:flex-start; gap:16px; flex-wrap:wrap; margin-bottom:20px}
+.page-title{font-size:24px; font-weight:760; letter-spacing:-.025em; margin:0}
+.page-sub{color:var(--muted); font-size:14px; margin:3px 0 0}
+.crumbs{display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13.5px; color:var(--muted); margin-bottom:14px}
+.crumbs a{color:var(--muted)} .crumbs a:hover{color:var(--accent)}
+.crumbs .sep{color:var(--faint)}
+.crumbs .cur{color:var(--ink); font-weight:600}
+
+.card{background:var(--surface); border:1px solid var(--border); border-radius:var(--radius);}
+.card-pad{padding:18px 20px}
+.grid{display:grid; gap:16px}
+.grid-stats{grid-template-columns:repeat(6,minmax(0,1fr))}
+.stat{background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:15px 17px; min-width:0}
+.stat .k{font-size:11.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint); font-weight:700}
+.stat .v{font-size:22px; font-weight:760; letter-spacing:-.02em; margin-top:5px; font-variant-numeric:tabular-nums}
+.stat .v.small{font-size:16px}
+.section-title{font-size:13px; font-weight:750; text-transform:uppercase; letter-spacing:.07em; color:var(--muted); margin:0 0 12px}
+
+/* status bar */
+.statusbar{display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:13px 18px; margin-bottom:22px}
+.statusbar .sv{font-size:13px; color:var(--muted); display:inline-flex; gap:7px; align-items:center; min-width:0}
+.statusbar .sv b{color:var(--ink); font-weight:650; font-variant-numeric:tabular-nums}
+.status-sep{width:1px;height:18px;background:var(--border)}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;padding:3px 10px;border-radius:999px;white-space:nowrap;
+  border:1px solid var(--border); background:var(--surface-2); color:var(--muted)}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.pill.ok{color:var(--accent);background:var(--accent-soft);border-color:transparent}
+.pill.warn{color:var(--amber);background:var(--amber-soft);border-color:transparent}
+.pill.bad{color:var(--red);background:var(--red-soft);border-color:transparent}
+.pill.info{color:var(--blue);background:var(--blue-soft);border-color:transparent}
+
+/* search */
+.search-row{display:flex; align-items:center; gap:12px; margin-bottom:16px; flex-wrap:wrap}
+.search-wrap{position:relative; flex:1 1 280px; max-width:440px}
+.search-wrap .ico{position:absolute; left:13px; top:50%; transform:translateY(-50%); color:var(--faint); font-size:14px; display:grid; place-items:center; pointer-events:none}
+.search-input{width:100%; padding:11px 38px 11px 37px; border-radius:11px; border:1px solid var(--border);
+  background:var(--surface); color:var(--ink); font-size:14px}
+.search-input:focus{outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
+.kbd{font-family:var(--mono); font-size:11px; color:var(--faint); border:1px solid var(--border); border-bottom-width:2px;
+  border-radius:6px; padding:1px 6px; background:var(--surface-2)}
+
+/* repo table / cards */
+.repo-list{display:flex; flex-direction:column; gap:12px}
+.repo-card{padding:17px 20px; display:flex; align-items:center; gap:18px; flex-wrap:wrap}
+.repo-main{flex:1 1 280px; min-width:0}
+.repo-name{font-size:16.5px; font-weight:720; letter-spacing:-.015em; display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+.repo-name a{color:var(--ink)} .repo-name a:hover{color:var(--accent)}
+.repo-meta{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:7px; font-size:12.5px; color:var(--muted)}
+.repo-meta .mono{color:var(--faint)}
+.repo-stats{display:flex; gap:18px; flex-wrap:wrap}
+.repo-stat{min-width:64px}
+.repo-stat .n{font-weight:720; font-size:15px; font-variant-numeric:tabular-nums}
+.repo-stat .l{font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--faint)}
+.repo-actions{display:flex; gap:7px; flex-wrap:wrap}
+.mode-badge{font-size:11px; font-weight:700; padding:2px 8px; border-radius:6px; background:var(--surface-2);
+  border:1px solid var(--border); color:var(--muted); text-transform:lowercase}
+
+/* tabs */
+.tabs{display:flex; gap:2px; border-bottom:1px solid var(--border); margin:6px 0 20px; overflow-x:auto; scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{padding:10px 15px; font-size:14px; font-weight:620; color:var(--muted); border-bottom:2px solid transparent;
+  cursor:pointer; white-space:nowrap; background:none; border-top:0;border-left:0;border-right:0;}
+.tab:hover{color:var(--ink)}
+.tab.active{color:var(--accent); border-bottom-color:var(--accent)}
+
+/* clone bar */
+.clone-bar{display:flex; gap:8px; align-items:center; margin-bottom:18px; flex-wrap:wrap}
+.clone-box{flex:1 1 320px; display:flex; align-items:center; background:var(--code-bg); border:1px solid var(--code-border);
+  border-radius:10px; padding:0 6px 0 14px; min-width:0}
+.clone-box code{flex:1; padding:10px 0; font-size:13px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.ref-select{background:var(--surface-2); color:var(--ink); border:1px solid var(--border); border-radius:10px;
+  padding:9px 12px; font-size:13.5px; font-weight:600; max-width:260px}
+
+/* tree table */
+.tree-table{width:100%; border-collapse:collapse}
+.tree-row{display:grid; grid-template-columns:minmax(0,1fr) 110px 150px; align-items:center; gap:12px;
+  padding:10px 18px; border-bottom:1px solid var(--border); cursor:pointer;}
+.tree-row:last-child{border-bottom:0}
+.tree-row:hover{background:var(--surface-2)}
+.tree-head{display:grid; grid-template-columns:minmax(0,1fr) 110px 150px; gap:12px; padding:9px 18px;
+  font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:var(--faint); font-weight:700;
+  border-bottom:1px solid var(--border); background:var(--surface-2)}
+.tree-name{display:flex; align-items:center; gap:11px; min-width:0; font-size:14px}
+.tree-name .ico{flex:none; width:20px; text-align:center; font-size:15px}
+.tree-name a{color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.tree-row.is-dir .tree-name a{font-weight:650}
+.tree-size,.tree-oid{font-size:12.5px; color:var(--muted); text-align:right; font-variant-numeric:tabular-nums}
+.tree-oid .mono{color:var(--faint); font-size:12px}
+.tree-oid{text-align:right}
+.kind-dir{color:var(--blue)} .kind-file{color:var(--muted)} .kind-sym{color:var(--amber)} .kind-sub{color:var(--accent)}
+
+/* breadcrumb path */
+.path-crumbs{display:flex; align-items:center; gap:7px; flex-wrap:wrap; font-size:14px; margin-bottom:14px;
+  font-family:var(--mono)}
+.path-crumbs a{color:var(--muted)} .path-crumbs a:hover{color:var(--accent)}
+
+/* blob / code */
+.file-head{display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding:13px 18px; border-bottom:1px solid var(--border)}
+.file-head .fname{font-family:var(--mono); font-weight:650; font-size:14px; word-break:break-all}
+.file-meta{font-size:12.5px; color:var(--muted)}
+.code-shell{background:var(--code-bg); border:1px solid var(--code-border); border-radius:var(--radius); overflow:hidden}
+.code-scroll{overflow:auto; max-height:72vh}
+pre.code{margin:0; padding:14px 0; font-size:13px; line-height:1.65; tab-size:4; min-width:max-content}
+.code-line{display:grid; grid-template-columns:56px minmax(0,1fr); min-width:0}
+.code-line:hover{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+.ln{user-select:none; text-align:right; padding-right:16px; color:var(--faint); font-size:12px;
+  border-right:1px solid var(--code-border); position:sticky; left:0; background:var(--code-bg)}
+.lc{padding-left:16px; padding-right:20px; white-space:pre}
+.tok-k{color:#c792ea} .tok-s{color:#a5d6a7} .tok-c{color:#6b7670;font-style:italic}
+.tok-n{color:#f2b866} .tok-f{color:#7fb4e8} .tok-t{color:#79d29f}
+html[data-theme="light"] .tok-k{color:#7b1fa2} html[data-theme="light"] .tok-s{color:#2e7d32}
+html[data-theme="light"] .tok-c{color:#8a948e} html[data-theme="light"] .tok-n{color:#b26a00}
+html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{color:#0f7b4c}
+
+.banner{display:flex; gap:11px; align-items:flex-start; padding:13px 18px; font-size:13.5px; border-bottom:1px solid var(--border)}
+.banner.warn{background:var(--amber-soft); color:var(--amber)}
+.banner.info{background:var(--blue-soft); color:var(--blue)}
+.banner.bad{background:var(--red-soft); color:var(--red)}
+
+/* markdown */
+.md{font-size:15px; line-height:1.7}
+.md h1,.md h2,.md h3,.md h4{letter-spacing:-.02em; line-height:1.3; margin:1.4em 0 .6em; font-weight:750}
+.md h1:first-child,.md h2:first-child{margin-top:0}
+.md h1{font-size:1.7em;border-bottom:1px solid var(--border);padding-bottom:.35em}
+.md h2{font-size:1.35em;border-bottom:1px solid var(--border);padding-bottom:.3em}
+.md h3{font-size:1.15em}
+.md p{margin:.7em 0}
+.md ul,.md ol{padding-left:1.5em; margin:.7em 0}
+.md li{margin:.25em 0}
+.md code{background:var(--surface-2); border:1px solid var(--border); border-radius:6px; padding:.12em .42em; font-size:.86em}
+.md pre{background:var(--code-bg); border:1px solid var(--code-border); border-radius:11px; padding:15px 17px; overflow:auto}
+.md pre code{background:none;border:0;padding:0;font-size:13px}
+.md blockquote{margin:.9em 0; padding:.2em 1em; border-left:3px solid var(--accent); color:var(--muted); background:var(--surface-2); border-radius:0 8px 8px 0}
+.md table{border-collapse:collapse; width:100%; margin:1em 0; display:block; overflow-x:auto}
+.md th,.md td{border:1px solid var(--border); padding:8px 13px; text-align:left; font-size:13.5px}
+.md th{background:var(--surface-2); font-weight:700}
+.md a{font-weight:600}
+.md hr{border:0;border-top:1px solid var(--border); margin:1.6em 0}
+.md img{max-width:100%; border-radius:10px}
+
+/* commits */
+.commit-row{display:flex; gap:14px; align-items:flex-start; padding:15px 18px; border-bottom:1px solid var(--border)}
+.commit-row:last-child{border-bottom:0}
+.commit-glyph{flex:none; width:34px;height:34px;border-radius:50%; display:grid;place-items:center;
+  background:var(--accent-soft); color:var(--accent); font-size:15px; margin-top:2px}
+.commit-body{flex:1; min-width:0}
+.commit-subject{font-weight:650; font-size:14.5px; word-break:break-word}
+.commit-subject a{color:var(--ink)} .commit-subject a:hover{color:var(--accent)}
+.commit-meta{display:flex; gap:12px; flex-wrap:wrap; margin-top:6px; font-size:12.5px; color:var(--muted)}
+.sha-chip{font-family:var(--mono); font-size:11.5px; background:var(--surface-2); border:1px solid var(--border);
+  border-radius:6px; padding:2px 7px; color:var(--muted); cursor:pointer}
+.sha-chip:hover{color:var(--accent); border-color:var(--accent)}
+.parent-chip{font-family:var(--mono); font-size:11px; color:var(--faint)}
+.center-load{display:flex; justify-content:center; padding:18px}
+
+/* commit detail */
+.commit-detail-head{padding:20px 22px}
+.commit-message{white-space:pre-wrap; word-break:break-word; font-size:14.5px; margin:12px 0 0; color:var(--ink)}
+.meta-grid{display:grid; grid-template-columns:120px minmax(0,1fr); gap:8px 16px; font-size:13.5px; margin-top:16px}
+.meta-grid .k{color:var(--faint); font-weight:600}
+
+/* diff */
+.diff-file{margin-bottom:18px; border:1px solid var(--border); border-radius:var(--radius); overflow:hidden; background:var(--surface)}
+.diff-file-head{display:flex; align-items:center; gap:12px; padding:11px 16px; background:var(--surface-2);
+  border-bottom:1px solid var(--border); flex-wrap:wrap}
+.diff-file-head .fp{font-family:var(--mono); font-size:13px; font-weight:650; word-break:break-all; min-width:0}
+.diff-body{overflow-x:auto; background:var(--code-bg)}
+.diff-line{display:grid; grid-template-columns:52px 52px 26px minmax(0,1fr); font-family:var(--mono); font-size:12.5px; line-height:1.7; min-width:max-content}
+.diff-line .old,.diff-line .new{user-select:none; text-align:right; padding-right:12px; color:var(--faint); background:var(--code-bg)}
+.diff-line .sign{text-align:center; color:var(--faint); user-select:none}
+.diff-line .code{padding-right:18px; white-space:pre; padding-left:4px}
+.diff-line.add{background:rgba(121,210,159,.10)} .diff-line.add .sign,.diff-line.add .code{color:var(--accent)}
+.diff-line.del{background:rgba(239,111,108,.10)} .diff-line.del .sign,.diff-line.del .code{color:var(--red)}
+.diff-line.hunk{background:var(--blue-soft); color:var(--blue)} .diff-line.hunk .code{color:var(--blue)}
+.diff-line.meta{color:var(--faint)}
+.diff-line.nonl{color:var(--faint); font-style:italic}
+
+/* changes */
+.filter-bar{display:flex; gap:7px; flex-wrap:wrap; margin-bottom:16px}
+.filter-chip{padding:7px 14px; border-radius:999px; border:1px solid var(--border); background:var(--surface);
+  color:var(--muted); font-size:13px; font-weight:620; cursor:pointer}
+.filter-chip.active{background:var(--accent-soft); color:var(--accent); border-color:transparent}
+.change-row{padding:16px 20px; display:flex; gap:15px; align-items:flex-start; border-bottom:1px solid var(--border)}
+.change-row:last-child{border-bottom:0}
+.state-dot{flex:none; width:10px;height:10px;border-radius:50%; margin-top:7px}
+.state-open .state-dot{background:var(--blue)} .state-queued .state-dot{background:var(--amber)}
+.state-merged .state-dot{background:var(--accent)} .state-closed .state-dot{background:var(--faint)}
+.change-title{font-weight:660; font-size:15px}
+.change-title a{color:var(--ink)} .change-title a:hover{color:var(--accent)}
+.change-meta{font-size:12.5px; color:var(--muted); margin-top:5px; display:flex; gap:12px; flex-wrap:wrap}
+.state-badge{font-size:11px;font-weight:700;text-transform:uppercase;padding:2px 9px;border-radius:999px}
+.state-open{color:var(--blue);background:var(--blue-soft)} .state-queued{color:var(--amber);background:var(--amber-soft)}
+.state-merged{color:var(--accent);background:var(--accent-soft)} .state-closed{color:var(--muted);background:var(--surface-2)}
+
+/* ops */
+.ops-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px}
+.ops-grid>.card{min-width:0}
+.kv{display:grid; grid-template-columns:150px minmax(0,1fr); gap:9px 14px; font-size:13.5px}
+.kv>*{min-width:0}
+.kv .k{color:var(--faint); font-weight:600} .kv .v{min-width:0; word-break:break-all}
+.kv .v.mono{font-size:12.5px}
+.log-box{background:var(--code-bg); border:1px solid var(--code-border); border-radius:11px; height:300px; overflow-y:auto;
+  padding:12px 14px; font-family:var(--mono); font-size:12px; line-height:1.7}
+.log-line{color:var(--muted); white-space:pre-wrap; word-break:break-word}
+.log-line .t{color:var(--faint); margin-right:8px}
+.log-line.ev-info{color:var(--blue)} .log-line.ev-warn{color:var(--amber)} .log-line.ev-error{color:var(--red)}
+.lease-item{padding:11px 0; border-bottom:1px solid var(--border); font-size:13px}
+.lease-item:last-child{border-bottom:0}
+.table-wrap{overflow-x:auto}
+.data-table{width:100%; border-collapse:collapse; font-size:13.5px; min-width:480px}
+.data-table th{text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint);
+  padding:9px 12px; border-bottom:1px solid var(--border)}
+.data-table td{padding:11px 12px; border-bottom:1px solid var(--border); vertical-align:top}
+.data-table tr:last-child td{border-bottom:0}
+
+/* empty / loading */
+.empty{text-align:center; padding:48px 20px; color:var(--faint)}
+.empty .big{font-size:34px; margin-bottom:10px; opacity:.7}
+.spinner{width:22px;height:22px;border:2.5px solid var(--border); border-top-color:var(--accent);
+  border-radius:50%; animation:spin .8s linear infinite; margin:0 auto}
+@keyframes spin{to{transform:rotate(360deg)}}
+.loading{padding:46px 20px; text-align:center; color:var(--muted)}
+.skelly{height:14px;border-radius:6px;background:var(--surface-2);margin:10px 0;animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.45}}
+
+/* toast + modal */
+.toast-host{position:fixed; right:20px; bottom:20px; z-index:80; display:flex; flex-direction:column; gap:10px; max-width:min(380px,calc(100vw - 40px))}
+.toast{background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--accent);
+  border-radius:11px; padding:12px 15px; font-size:13.5px; box-shadow:var(--shadow); animation:rise .2s ease}
+.toast.error{border-left-color:var(--red)} .toast.warn{border-left-color:var(--amber)}
+@keyframes rise{from{opacity:0; transform:translateY(8px)}to{opacity:1;transform:none}}
+.modal-back{position:fixed; inset:0; z-index:90; background:rgba(4,7,6,.58); display:grid; place-items:center; padding:20px;
+  backdrop-filter:blur(3px)}
+.modal{width:100%; max-width:440px; background:var(--surface); border:1px solid var(--border); border-radius:16px;
+  padding:24px; box-shadow:var(--shadow)}
+.modal h3{margin:0 0 8px; font-size:18px} .modal p{color:var(--muted); font-size:14px; margin:0 0 20px; white-space:pre-wrap}
+.modal-actions{display:flex; justify-content:flex-end; gap:10px}
+
+footer.site{border-top:1px solid var(--border); padding:22px 0; color:var(--faint); font-size:12.5px}
+footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
+
+/* ---------- Responsive ---------- */
+@media (max-width:1080px){
+  .grid-stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .ops-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:720px){
+  .wrap{padding:0 16px}
+  main{padding:18px 0 54px}
+  .tabs{flex-wrap:wrap; overflow-x:visible; gap:0}
+  .tab{padding:9px 11px; font-size:13.5px; flex:1 1 auto; text-align:center}
+  .grid-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .page-title{font-size:21px}
+  .tree-head{display:none}
+  .tree-row{grid-template-columns:minmax(0,1fr) auto; gap:8px; padding:12px 14px}
+  .tree-size{display:none}
+  .tree-oid{grid-column:1 / -1; text-align:left}
+  .repo-card{padding:15px}
+  .repo-stats{gap:14px}
+  .repo-actions{width:100%}
+  .repo-actions .btn{flex:1}
+  .kv{grid-template-columns:minmax(0,1fr); gap:4px}
+  .kv .k{margin-top:8px}
+  .meta-grid{grid-template-columns:1fr; gap:2px}
+  .meta-grid .k{margin-top:8px}
+  .topbar-inner{gap:10px; height:56px}
+  .who .login{display:none}
+  .diff-line{grid-template-columns:34px 34px 20px minmax(0,1fr); font-size:11.5px}
+  .login-card{padding:30px 24px 26px}
+  .clone-box code{font-size:12px}
+}
+@media (max-width:420px){
+  .grid-stats{grid-template-columns:1fr 1fr}
+  .stat .v{font-size:19px}
+  .topbar .brand span.txt{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  *{animation-duration:.001ms !important; transition-duration:.001ms !important}
+}
+</style>
+</head>
+<body>
+
+<!-- Sign in -->
+<div id="loginView" class="login-shell" hidden>
+  <form class="login-card" id="loginForm" autocomplete="off">
+    <div class="brand"><span class="mark">g</span><span>graft</span></div>
+    <p class="login-sub">Decentralized Git Platform</p>
+    <div class="login-error" id="loginError" role="alert"></div>
+    <div class="field">
+      <label for="tokenInput">Access token</label>
+      <input class="input" id="tokenInput" type="password" autocomplete="current-password"
+             placeholder="paste your graft token" spellcheck="false" autocapitalize="off" required>
+    </div>
+    <button class="btn btn-primary btn-block" type="submit" id="loginBtn">Sign in</button>
+    <p class="login-hint">Tokens are issued by your graft administrator. Your token is stored only in this browser.</p>
+  </form>
+</div>
+
+<!-- App -->
+<div id="appView" hidden>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#/" aria-label="graft home"><span class="mark">g</span><span class="txt">graft</span></a>
+      <div class="topbar-spacer"></div>
+      <div class="who">
+        <span class="login mono" id="whoLogin"></span>
+        <span class="badge" id="whoRole"></span>
+        <button class="icon-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle light/dark theme">◐</button>
+        <button class="btn btn-sm btn-ghost" id="signOutBtn">Sign out</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <div class="wrap" id="view"></div>
+  </main>
+  <footer class="site">
+    <div class="wrap">
+      <span>graft · private code hosting console</span>
+      <span class="mono" id="footVersion"></span>
+    </div>
+  </footer>
+</div>
+
+<div class="toast-host" id="toastHost" aria-live="polite"></div>
+<div id="modalHost"></div>
+
+<script>
+(function(){
+"use strict";
+
+/* ============================================================
+   Utilities
+   ============================================================ */
+var enc = encodeURIComponent;
+function esc(s){
+  return String(s === null || s === undefined ? "" : s)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+}
+function $(sel, root){ return (root||document).querySelector(sel); }
+function $$(sel, root){ return Array.prototype.slice.call((root||document).querySelectorAll(sel)); }
+function el(tag, cls, html){ var e=document.createElement(tag); if(cls) e.className=cls; if(html!==undefined) e.innerHTML=html; return e; }
+function shortOid(o){ return o ? String(o).slice(0,8) : ""; }
+function fmtTime(iso){
+  if(isZeroTime(iso)) return "—";
+  var d = new Date(iso);
+  if(isNaN(d.getTime())) return String(iso);
+  return d.toISOString().replace("T"," ").replace(/\.\d+Z$/," UTC");
+}
+function fmtAgo(iso){
+  if(isZeroTime(iso)) return "—";
+  var d=new Date(iso); if(isNaN(d.getTime())) return "—";
+  var s=Math.max(0,(Date.now()-d.getTime())/1000);
+  if(s<60) return Math.floor(s)+"s ago";
+  if(s<3600) return Math.floor(s/60)+"m ago";
+  if(s<86400) return Math.floor(s/3600)+"h ago";
+  return Math.floor(s/86400)+"d ago";
+}
+function fmtUptime(sec){
+  sec=Number(sec)||0;
+  var d=Math.floor(sec/86400), h=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60);
+  if(d) return d+"d "+h+"h";
+  if(h) return h+"h "+m+"m";
+  if(m) return m+"m";
+  return sec+"s";
+}
+function fmtBytes(n){
+  n=Number(n)||0;
+  if(n<1024) return n+" B";
+  if(n<1024*1024) return (n/1024).toFixed(1)+" KiB";
+  return (n/1024/1024).toFixed(2)+" MiB";
+}
+function kindOf(v){
+  if(!v) return "";
+  if(typeof v==="string") return v;
+  if(typeof v==="object"){
+    // Internally-tagged ADT: {"kind":"synced", ...} -> "synced".
+    if(typeof v.kind==="string") return v.kind;
+    // Externally-tagged empty struct variant: {"blob":{}} -> "blob".
+    var k=Object.keys(v)[0]; return k||"";
+  }
+  return "";
+}
+function isZeroTime(iso){
+  return !iso || /^0001-01-01/.test(String(iso));
+}
+function roleRank(r){ return {read:1,write:2,maintainer:3,admin:4}[r]||0; }
+function atLeast(role, need){ return roleRank(role) >= roleRank(need); }
+
+function toast(msg, kind){
+  var t=el("div","toast"+(kind?" "+kind:""));
+  t.textContent=msg;
+  $("#toastHost").appendChild(t);
+  setTimeout(function(){ t.style.opacity="0"; t.style.transition="opacity .25s"; setTimeout(function(){ t.remove(); },260); },3200);
+}
+
+function confirmDialog(opts){
+  return new Promise(function(resolve){
+    var host=$("#modalHost");
+    var back=el("div","modal-back");
+    var modal=el("div","modal"); modal.setAttribute("role","dialog"); modal.setAttribute("aria-modal","true");
+    modal.innerHTML = "<h3>"+esc(opts.title||"Confirm")+"</h3><p>"+esc(opts.body||"")+"</p>"+
+      '<div class="modal-actions"><button class="btn" data-cancel>Cancel</button>'+
+      '<button class="btn '+(opts.danger?"btn-danger":"btn-primary")+'" data-ok>'+esc(opts.confirmText||"Confirm")+'</button></div>';
+    back.appendChild(modal); host.appendChild(back);
+    function close(v){ back.remove(); document.removeEventListener("keydown",onKey); resolve(v); }
+    function onKey(e){ if(e.key==="Escape") close(false); }
+    document.addEventListener("keydown",onKey);
+    modal.querySelector("[data-cancel]").addEventListener("click",function(){close(false);});
+    modal.querySelector("[data-ok]").addEventListener("click",function(){close(true);});
+    back.addEventListener("click",function(e){ if(e.target===back) close(false); });
+    modal.querySelector("[data-ok]").focus();
+  });
+}
+
+/* ============================================================
+   Theme
+   ============================================================ */
+var THEME_KEY="graft_theme";
+function applyTheme(t){
+  document.documentElement.setAttribute("data-theme", t);
+  try{ localStorage.setItem(THEME_KEY, t); }catch(e){}
+  var btn=$("#themeBtn"); if(btn) btn.textContent = t==="dark" ? "◐" : "◑";
+}
+function initTheme(){
+  var t="dark";
+  try{ var saved=localStorage.getItem(THEME_KEY); if(saved==="light"||saved==="dark") t=saved; }catch(e){}
+  applyTheme(t);
+}
+
+/* ============================================================
+   API
+   ============================================================ */
+var state = {
+  token: null, me:null,
+  repos: [], metrics:null,
+  configs: {}, refs: {}, peers: {},
+  commitPage: null,
+  sse: null
+};
+try{ state.token = localStorage.getItem("graft_token") || null; }catch(e){}
+
+function ApiError(status, message){ this.status=status; this.message=message||("HTTP "+status); }
+ApiError.prototype=Object.create(Error.prototype);
+
+function authHeaders(extra){
+  var h=extra||{};
+  if(state.token) h["Authorization"]="Bearer "+state.token;
+  return h;
+}
+async function api(path, opts){
+  opts=opts||{};
+  var headers=authHeaders(opts.headers||{});
+  if(opts.json!==undefined){ headers["Content-Type"]="application/json"; opts.body=JSON.stringify(opts.json); }
+  var res;
+  try{
+    res=await fetch(path, Object.assign({method:opts.method||"GET", credentials:"same-origin"}, opts, {headers:headers}));
+  }catch(e){ throw new ApiError(0,"network error: "+e.message); }
+  if(res.status===401){ handleUnauthorized(); throw new ApiError(401,"unauthorized"); }
+  var ct=res.headers.get("content-type")||"";
+  var data=null;
+  if(ct.indexOf("application/json")>=0){ try{ data=await res.json(); }catch(e){ data=null; } }
+  else { data=await res.text(); }
+  if(!res.ok){
+    var msg=(data&&data.error)?data.error:(typeof data==="string"&&data?data:("HTTP "+res.status));
+    throw new ApiError(res.status, msg);
+  }
+  return data;
+}
+
+function handleUnauthorized(){
+  state.token=null; state.me=null;
+  try{ localStorage.removeItem("graft_token"); }catch(e){}
+  showLogin("Your session expired or the token is invalid.");
+}
+
+/* ============================================================
+   Auth screens
+   ============================================================ */
+function showLogin(errMsg){
+  $("#appView").hidden=true;
+  var lv=$("#loginView"); lv.hidden=false;
+  var box=$("#loginError");
+  if(errMsg){ box.textContent=errMsg; box.classList.add("show"); } else { box.classList.remove("show"); box.textContent=""; }
+  setTimeout(function(){ $("#tokenInput").focus(); },30);
+}
+function enterApp(me){
+  state.me=me;
+  $("#loginView").hidden=true;
+  $("#appView").hidden=false;
+  $("#whoLogin").textContent=me.login||"principal";
+  var role=$("#whoRole");
+  role.textContent=me.role||"read";
+  role.className="badge role-"+(me.role||"read");
+  $("#footVersion").textContent=(me.version||"")+" · "+String(me.commit||"").slice(0,8);
+  if(!location.hash || location.hash==="#") location.hash="#/";
+  route();
+}
+
+$("#loginForm").addEventListener("submit", async function(e){
+  e.preventDefault();
+  var raw=$("#tokenInput").value.trim();
+  if(!raw) return;
+  var btn=$("#loginBtn"); btn.disabled=true; btn.textContent="Signing in…";
+  try{
+    state.token=raw;
+    try{ localStorage.setItem("graft_token", raw); }catch(err){}
+    var me=await api("/api/v1/auth/whoami");
+    $("#loginError").classList.remove("show");
+    enterApp(me);
+  }catch(err){
+    state.token=null;
+    try{ localStorage.removeItem("graft_token"); }catch(e2){}
+    var box=$("#loginError");
+    box.textContent = err.status===401 ? "Invalid token. Please check and try again." : ("Could not sign in: "+err.message);
+    box.classList.add("show");
+  }finally{
+    btn.disabled=false; btn.textContent="Sign in";
+  }
+});
+
+$("#signOutBtn").addEventListener("click", function(){
+  state.token=null; state.me=null;
+  try{ localStorage.removeItem("graft_token"); }catch(e){}
+  if(state.sse){ try{ state.sse.abort(); }catch(e){} state.sse=null; }
+  location.hash="#/";
+  showLogin();
+});
+$("#themeBtn").addEventListener("click", function(){
+  var cur=document.documentElement.getAttribute("data-theme");
+  applyTheme(cur==="dark"?"light":"dark");
+});
+
+/* ============================================================
+   Routing
+   ============================================================ */
+function parseHash(){
+  var h=location.hash.replace(/^#/,"");
+  if(h.charAt(0)!=="/") h="/"+h;
+  var qs=""; var qi=h.indexOf("?");
+  if(qi>=0){ qs=h.slice(qi+1); h=h.slice(0,qi); }
+  var parts=h.split("/").filter(Boolean).map(function(p){
+    try{ return decodeURIComponent(p); }catch(e){ return p; }
+  });
+  var query={};
+  qs.split("&").filter(Boolean).forEach(function(pair){
+    var kv=pair.split("=");
+    try{ query[decodeURIComponent(kv[0])]=decodeURIComponent((kv[1]||"").replace(/\+/g," ")); }catch(e){ query[kv[0]]=kv[1]||""; }
+  });
+  return {parts:parts, query:query};
+}
+
+function go(hash){ if(location.hash===hash){ route(); } else { location.hash=hash; } }
+
+window.addEventListener("hashchange", route);
+
+function route(){
+  if(!state.me) return; // login gate handles boot
+  if(state.sse){ try{ state.sse.abort(); }catch(e){} state.sse=null; }
+  var r=parseHash();
+  var p=r.parts;
+  var view=$("#view");
+  window.scrollTo(0,0);
+  if(p.length===0){ renderOverview(view); return; }
+  if(p[0]==="repo" && p.length>=3){
+    var o=p[1], repo=p[2], rest=p.slice(3);
+    routeRepo(view,o,repo,rest,r.query);
+    return;
+  }
+  renderNotFound(view);
+}
+
+function repoHref(o,r){ return "#/repo/"+enc(o)+"/"+enc(r); }
+function tabHref(o,r,tab,ref){
+  if(tab==="code") return repoHref(o,r);
+  if(tab==="commits") return "#/repo/"+enc(o)+"/"+enc(r)+"/commits/"+enc(ref||"HEAD");
+  return "#/repo/"+enc(o)+"/"+enc(r)+"/"+tab;
+}
+
+/* ============================================================
+   Shared repo data
+   ============================================================ */
+async function getConfig(o,r){
+  var key=o+"/"+r;
+  if(state.configs[key]) return state.configs[key];
+  var cfg=await api("/api/v1/repos/"+enc(o)+"/"+enc(r));
+  state.configs[key]=cfg; return cfg;
+}
+async function getRefs(o,r){
+  var key=o+"/"+r;
+  if(state.refs[key]) return state.refs[key];
+  var refs=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/refs");
+  state.refs[key]=Array.isArray(refs)?refs:[]; return state.refs[key];
+}
+function branchList(refs){ return refs.filter(function(x){return x.name.indexOf("refs/heads/")===0;})
+  .map(function(x){return {name:x.name.slice("refs/heads/".length), oid:x.oid, full:x.name};}); }
+function tagList(refs){ return refs.filter(function(x){return x.name.indexOf("refs/tags/")===0;})
+  .map(function(x){return {name:x.name.slice("refs/tags/".length), oid:x.oid, full:x.name};}); }
+
+function repoTabs(o,r,active,ref){
+  var tabs=[["code","Code"],["commits","Commits"],["changes","Changes"],["ops","Peer & Ops"]];
+  return '<nav class="tabs" role="tablist" aria-label="Repository sections">'+tabs.map(function(t){
+    var href = t[0]==="code" ? repoHref(o,r)
+      : t[0]==="commits" ? tabHref(o,r,"commits",ref)
+      : "#/repo/"+enc(o)+"/"+enc(r)+"/"+t[0];
+    return '<a class="tab'+(active===t[0]?" active":"")+'" role="tab" aria-selected="'+(active===t[0])+'" href="'+href+'">'+t[1]+"</a>";
+  }).join("")+"</nav>";
+}
+
+function repoHeader(o,r,cfg,active,ref,extra){
+  var crumbs='<div class="crumbs"><a href="#/">graft</a><span class="sep">/</span>'+
+    '<a href="'+repoHref(o,r)+'">'+esc(o)+"</a><span class=\"sep\">/</span>"+
+    '<span class="cur">'+esc(r)+"</span></div>";
+  var title='<div class="page-head"><div style="min-width:0"><h1 class="page-title mono" style="font-size:21px">'+esc(o)+' / '+esc(r)+'</h1>'+
+    '<div class="page-sub">'+esc(cfg.mode||"")+" · default <span class='mono'>"+esc(cfg.default_branch)+"</span></div></div></div>";
+  return crumbs+title+repoTabs(o,r,active,ref)+(extra||"");
+}
+
+function renderLoading(view){ view.innerHTML='<div class="loading"><div class="spinner"></div><div style="margin-top:12px">Loading…</div></div>'; }
+function renderError(view,err,retry){
+  view.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⚠</div><div>'+esc(err.message||"Failed to load")+"</div>"+
+    (retry?'<div style="margin-top:14px"><button class="btn" id="retryBtn">Retry</button></div>':'')+"</div></div>";
+  var b=$("#retryBtn"); if(b&&retry) b.addEventListener("click",retry);
+}
+
+/* ============================================================
+   View 1 — Overview
+   ============================================================ */
+async function renderOverview(view){
+  view.innerHTML =
+    '<div class="statusbar card" id="statusbar"><div class="spinner" style="width:16px;height:16px"></div></div>'+
+    '<div class="search-row"><div class="search-wrap"><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg></span>'+
+    '<input class="search-input" id="repoSearch" type="search" placeholder="Search repositories, owner, mode…" aria-label="Search repositories"></div>'+
+    '<span class="kbd">/</span><span class="faint" style="font-size:12.5px">focus search</span></div>'+
+    '<div class="repo-list" id="repoList"><div class="loading"><div class="spinner"></div></div></div>';
+
+  var search=$("#repoSearch");
+  var filter="";
+  search.addEventListener("input",function(){ filter=search.value.trim().toLowerCase(); paintRepos(); });
+
+  try{
+    var results=await Promise.allSettled([ api("/api/v1/metrics"), api("/api/v1/repos") ]);
+    var metrics = results[0].status==="fulfilled"?results[0].value:null;
+    var repos = results[1].status==="fulfilled"?results[1].value:[];
+    state.metrics=metrics; state.repos=Array.isArray(repos)?repos:[];
+    paintStatusBar(metrics, state.repos);
+    // live per-repo peer status
+    await Promise.all(state.repos.map(function(cfg){
+      return api("/api/v1/repos/"+enc(cfg.owner)+"/"+enc(cfg.name)+"/peer")
+        .then(function(p){ state.peers[cfg.owner+"/"+cfg.name]=p; })
+        .catch(function(){});
+    }));
+    paintRepos();
+  }catch(e){
+    renderError(view,e,function(){route();});
+  }
+}
+
+function paintStatusBar(m, repos){
+  var bar=$("#statusbar"); if(!bar) return;
+  var totals=(m&&m.totals)||{};
+  var unhealthy=(m&&m.unhealthy_peers)||[];
+  var landsOk=totals.lands_ok||0, landsFail=totals.lands_failed||0, pushes=totals.peer_pushes||0;
+  var repoCount=(m&&m.repos&&m.repos.length)||repos.length;
+  var version=(m&&m.version)||(state.me&&state.me.version)||"";
+  var commit=(m&&m.commit)||(state.me&&state.me.commit)||"";
+  var landsColor = landsFail ? "var(--red)" : "inherit";
+  var healthPill = unhealthy.length
+    ? '<span class="pill bad"><span class="dot"></span>' + unhealthy.length + " unhealthy peer" + (unhealthy.length > 1 ? "s" : "") + "</span>"
+    : '<span class="pill ok"><span class="dot"></span>peers healthy</span>';
+  bar.innerHTML =
+    '<span class="sv"><b class="mono">' + esc(version) + '</b><span class="mono">' + esc(String(commit).slice(0, 8)) + '</span></span><span class="status-sep"></span>' +
+    '<span class="sv">uptime <b>' + esc(fmtUptime(m && m.uptime_secs)) + '</b></span><span class="status-sep"></span>' +
+    '<span class="sv">repos <b>' + repoCount + '</b></span><span class="status-sep"></span>' +
+    '<span class="sv">lands <b style="color:var(--accent)">' + landsOk + ' ok</b> / <b style="color:' + landsColor + '">' + landsFail + ' failed</b></span><span class="status-sep"></span>' +
+    '<span class="sv">peer pushes <b>' + pushes + '</b></span><span class="status-sep"></span>' +
+    healthPill;
+}
+
+function peerPill(p){
+  if(!p) return {cls:"", text:"—"};
+  var rel=kindOf(p.relation), st=kindOf(p.state);
+  if(st==="failed") return {cls:"bad", text:"failed"};
+  if(rel==="diverged"||st==="diverged") return {cls:"bad", text:"diverged"};
+  if(rel==="equal"||st==="synced") return {cls:"ok", text:"synced · equal"};
+  if(rel==="local_ahead") return {cls:"warn", text:"local_ahead"};
+  if(rel==="peer_ahead") return {cls:"info", text:"peer_ahead"};
+  if(st==="pending_push") return {cls:"warn", text:"pending"};
+  if(st==="idle") return {cls:"", text:"—"};
+  return {cls:"", text:st||rel||"—"};
+}
+
+function paintRepos(){
+  var host=$("#repoList"); if(!host) return;
+  var q=($("#repoSearch")&&$("#repoSearch").value||"").trim().toLowerCase();
+  var repos=state.repos.filter(function(c){
+    if(!q) return true;
+    var hay=((c.owner||"")+"/"+(c.name||"")+" "+(c.mode||"")).toLowerCase();
+    return hay.indexOf(q)>=0;
+  });
+  if(!state.repos.length){
+    host.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">◇</div>'+
+      '<div>No repositories yet.</div><div class="faint" style="margin-top:6px">Create one with the graft CLI or API to begin.</div></div></div>';
+    return;
+  }
+  if(!repos.length){ host.innerHTML='<div class="card card-pad"><div class="empty">No repositories match “'+esc(q)+'”.</div></div>'; return; }
+
+  // metrics counters keyed by owner/name
+  var metricByKey={};
+  ((state.metrics&&state.metrics.repos)||[]).forEach(function(s){ metricByKey[s.repo]=s; });
+
+  host.innerHTML='<div class="repo-list">'+repos.map(function(c){
+    var key=c.owner+"/"+c.name;
+    var snap=metricByKey[key]||{};
+    var counters=snap.counters||{};
+    var peer=state.peers[key]||snap.peer||null;
+    var pill=peerPill(peer);
+    var localOid=peer&&peer.local_oid?peer.local_oid:"";
+    var ref=c.default_branch||"main";
+    var codeHref=repoHref(c.owner,c.name);
+    var commitHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/commits/"+enc(ref);
+    var changesHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/changes";
+    return '<article class="card repo-card">'+
+      '<div class="repo-main">'+
+        '<div class="repo-name"><a href="'+codeHref+'">'+esc(c.owner)+' / '+esc(c.name)+'</a>'+
+          '<span class="mode-badge">'+esc(c.mode||"")+"</span></div>"+
+        '<div class="repo-meta">'+
+          '<span>branch <span class="mono">'+esc(c.default_branch||"main")+'</span></span>'+
+          '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+'</span>'+
+          (localOid?'<span class="mono" title="'+esc(localOid)+'">'+esc(shortOid(localOid))+'</span>':'')+
+        '</div>'+
+      '</div>'+
+      '<div class="repo-stats">'+
+        '<div class="repo-stat"><div class="n">'+(counters.lands_ok||0)+"</div><div class=\"l\">lands ok</div></div>"+
+        '<div class="repo-stat"><div class="n" style="color:'+((counters.lands_failed||0)?"var(--red)":"inherit")+'">'+(counters.lands_failed||0)+"</div><div class=\"l\">failed</div></div>"+
+        '<div class="repo-stat"><div class="n">'+(counters.peer_pushes||0)+"</div><div class=\"l\">psync</div></div>"+
+      '</div>'+
+      '<div class="repo-actions">'+
+        '<a class="btn btn-sm" href="'+codeHref+'">Code</a>'+
+        '<a class="btn btn-sm" href="'+commitHref+'">Commits</a>'+
+        '<a class="btn btn-sm" href="'+changesHref+'">Changes</a>'+
+      '</div>'+
+    "</article>";
+  }).join("")+"</div>";
+}
+
+/* ============================================================
+   Repo router
+   ============================================================ */
+async function routeRepo(view,o,r,rest,query){
+  var key=o+"/"+r;
+  renderLoading(view);
+  var cfg;
+  try{ cfg=await getConfig(o,r); }
+  catch(e){ renderError(view,e,function(){route();}); return; }
+
+  var section=rest[0]||"code";
+  try{
+    if(section==="tree" || section==="code" || section===undefined){
+      var ref = section==="tree" ? (rest[1]||cfg.default_branch) : cfg.default_branch;
+      // route is /tree/{ref}/{path...}; when section==="code" rest is empty
+      var pathParts = section==="tree" ? rest.slice(2) : [];
+      await renderTree(view,o,r,cfg,ref,pathParts);
+    } else if(section==="blob"){
+      var bref=rest[1]||cfg.default_branch;
+      var bpath=rest.slice(2).map(decodeURIComponentSafe).join("/");
+      await renderBlob(view,o,r,cfg,bref,bpath);
+    } else if(section==="commits"){
+      var cref=rest[1]||cfg.default_branch;
+      await renderCommits(view,o,r,cfg,cref);
+    } else if(section==="commit"){
+      await renderCommitDetail(view,o,r,cfg,rest[1]);
+    } else if(section==="changes"){
+      await renderChanges(view,o,r,cfg,query);
+    } else if(section==="change"){
+      await renderChangeDetail(view,o,r,cfg,rest[1]);
+    } else if(section==="ops"){
+      await renderOps(view,o,r,cfg);
+    } else {
+      renderNotFound(view);
+    }
+  }catch(e){ renderError(view,e,function(){route();}); }
+}
+function decodeURIComponentSafe(s){ try{return decodeURIComponent(s);}catch(e){return s;} }
+
+function notFoundHtml(){ return '<div class="card card-pad"><div class="empty"><div class="big">404</div>Not found</div></div>'; }
+function renderNotFound(view){ view.innerHTML=notFoundHtml(); }
+
+/* ---------- Ref selector + clone bar ---------- */
+async function refBar(o,r,cfg,currentRef,mode){
+  var refs=[];
+  try{ refs=await getRefs(o,r); }catch(e){ refs=[]; }
+  var branches=branchList(refs), tags=tagList(refs);
+  var opts='';
+  if(branches.length){
+    opts+='<optgroup label="Branches">'+branches.map(function(b){
+      return '<option value="'+esc(b.name)+'"'+(b.name===currentRef?" selected":"")+">"+esc(b.name)+"</option>";
+    }).join("")+"</optgroup>";
+  }
+  if(tags.length){
+    opts+='<optgroup label="Tags">'+tags.map(function(t){
+      return '<option value="'+esc(t.name)+'"'+(t.name===currentRef?" selected":"")+">"+esc(t.name)+"</option>";
+    }).join("")+"</optgroup>";
+  }
+  if(!branches.length&&!tags.length){
+    opts='<option value="'+esc(currentRef)+'" selected>'+esc(currentRef)+"</option>";
+  }
+  var cloneUrl="https://"+location.host+"/"+enc(o)+"/"+enc(r)+".git";
+  return '<div class="clone-bar">'+
+    '<select class="ref-select" data-act="ref-select" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-mode="'+esc(mode||"tree")+'" aria-label="Select ref">'+opts+"</select>"+
+    '<div class="clone-box"><code id="cloneUrl">'+esc(cloneUrl)+'</code>'+
+    '<button class="btn btn-sm" data-act="copy-clone" title="Copy clone URL">Copy</button></div>'+
+  "</div>";
+}
+
+/* ============================================================
+   View 2a — Tree
+   ============================================================ */
+async function renderTree(view,o,r,cfg,ref,pathParts){
+  var path=pathParts.map(decodeURIComponentSafe).join("/");
+  var head=repoHeader(o,r,cfg,"code",ref);
+  view.innerHTML = head + '<div id="refBarHost"></div><div id="treeBody"><div class="loading"><div class="spinner"></div></div></div>'+
+    '<div id="readmeHost" style="margin-top:18px"></div>';
+  $("#refBarHost").innerHTML = await refBar(o,r,cfg,ref,"tree");
+
+  var data;
+  try{
+    data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/tree?ref="+enc(ref)+"&path="+enc(path));
+  }catch(e){
+    $("#treeBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+    return;
+  }
+  paintTree(o,r,cfg,ref,path,data);
+  maybeReadme(o,r,cfg,ref,path,data.entries||[]);
+}
+
+function treeHref(o,r,ref,entryPath){
+  return "#/repo/"+enc(o)+"/"+enc(r)+"/tree/"+enc(ref)+"/"+entryPath.split("/").map(enc).join("/");
+}
+function blobHref(o,r,ref,entryPath){
+  return "#/repo/"+enc(o)+"/"+enc(r)+"/blob/"+enc(ref)+"/"+entryPath.split("/").map(enc).join("/");
+}
+
+function paintTree(o,r,cfg,ref,path,data){
+  var host=$("#treeBody"); if(!host) return;
+  var entries=data.entries||[];
+  var crumbs="";
+  if(path){
+    crumbs='<div class="path-crumbs"><a href="'+repoHref(o,r)+'">'+esc(r)+'</a>';
+    var acc="";
+    path.split("/").forEach(function(seg){
+      acc=acc?acc+"/"+seg:seg;
+      crumbs+='<span class="sep">/</span><a href="'+treeHref(o,r,ref,acc)+'">'+esc(seg)+"</a>";
+    });
+    crumbs+='</div>';
+  }
+
+  var rows;
+  if(!entries.length){
+    rows='<div class="empty"><div class="big">◇</div>This directory is empty.</div>';
+  }else{
+    rows='<div class="tree-head"><span>Name</span><span style="text-align:right">Size</span><span style="text-align:right">OID</span></div>'+
+      entries.map(function(e){
+        var k=kindOf(e.kind);
+        var isDir=k==="tree";
+        var ico = k==="tree"?'<span class="kind-dir">▸</span>': k==="symlink"?'<span class="kind-sym">↗</span>':
+                  k==="submodule"?'<span class="kind-sub">⬡</span>':'<span class="kind-file">•</span>';
+        var href = isDir ? treeHref(o,r,ref,e.path) : blobHref(o,r,ref,e.path);
+        var size = k==="tree"||k==="submodule" ? "—" : fmtBytes(e.size);
+        return '<div class="tree-row'+(isDir?" is-dir":"")+'" data-href="'+esc(href)+'">'+
+          '<div class="tree-name">'+ico+'<a href="'+esc(href)+'">'+esc(e.name)+"</a></div>"+
+          '<div class="tree-size">'+esc(size)+"</div>"+
+          '<div class="tree-oid"><span class="mono" title="'+esc(e.oid)+'">'+esc(shortOid(e.oid))+"</span></div>"+
+        "</div>";
+      }).join("");
+  }
+  var trunc = data.truncated_at ? '<div class="banner warn">Tree listing capped at '+data.truncated_at+' entries.</div>' : "";
+  host.innerHTML = crumbs + '<div class="card" style="overflow:hidden">'+trunc+rows+"</div>";
+
+  // row click (delegated via data-href) — anchors handle their own clicks
+  $$(".tree-row",host).forEach(function(row){
+    row.addEventListener("click",function(e){
+      if(e.target.closest("a")) return;
+      var h=row.getAttribute("data-href"); if(h) go(h);
+    });
+  });
+}
+
+async function maybeReadme(o,r,cfg,ref,path,entries){
+  var host=$("#readmeHost"); if(!host) return;
+  var readme=entries.find(function(e){ return /^readme(\.[a-z0-9]+)?$/i.test(e.name); });
+  if(!readme) return;
+  var readmePath=readme.path;
+  try{
+    var data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(ref)+"&path="+enc(readmePath)+"&max_bytes=262144");
+    var p=data.payload||{};
+    if(kindOf(p.kind)!=="text" || typeof p.text!=="string") return;
+    var html=renderMarkdown(p.text);
+    host.innerHTML='<div class="card"><div class="file-head"><span class="fname">'+esc(readme.name)+"</span>"+
+      '<span class="file-meta">'+fmtBytes(data.size)+"</span></div>"+
+      '<div class="card-pad md">'+html+"</div></div>";
+  }catch(e){ /* README is optional */ }
+}
+
+/* ============================================================
+   View 2b — Blob
+   ============================================================ */
+async function renderBlob(view,o,r,cfg,ref,path){
+  var head=repoHeader(o,r,cfg,"code",ref);
+  view.innerHTML = head + '<div id="refBarHost"></div><div id="blobBody"><div class="loading"><div class="spinner"></div></div></div>';
+  $("#refBarHost").innerHTML = await refBar(o,r,cfg,ref,"blob");
+
+  var data;
+  try{
+    data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(ref)+"&path="+enc(path));
+  }catch(e){
+    $("#blobBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+    return;
+  }
+  var payload=data.payload||{};
+  var pk=kindOf(payload.kind);
+  var back=treeHref(o,r,ref,path.split("/").slice(0,-1).join("/"));
+  var name=path.split("/").pop();
+
+  if(pk==="binary"){
+    $("#blobBody").innerHTML='<div class="card"><div class="file-head"><span class="fname">'+esc(name)+"</span>"+
+      '<span class="file-meta">'+fmtBytes(data.size)+"</span></div>"+
+      '<div class="banner bad"><span>◼</span><div><strong>Binary file.</strong> This file is not previewable as text ('+fmtBytes(data.size)+").</div></div></div>";
+    return;
+  }
+  var text=typeof payload.text==="string"?payload.text:"";
+  var lineCount=text.replace(/\n$/,"").split("\n").length;
+  var lang=langFor(name);
+  var highlighted=highlightCode(text,lang);
+  var lines=highlighted.split("\n");
+  var maxRender=4000;
+  var truncatedRender=lines.length>maxRender;
+  if(truncatedRender) lines=lines.slice(0,maxRender);
+
+  var truncBanner = payload.truncated_at!=null
+    ? '<div class="banner warn"><span>✂</span><div>Preview truncated at '+fmtBytes(payload.truncated_at)+" of "+fmtBytes(data.size)+".</div></div>" : "";
+  var renderBanner = truncatedRender ? '<div class="banner warn"><span>✂</span><div>Rendering first '+maxRender+" lines for performance.</div></div>" : "";
+
+  var rows=lines.map(function(h,i){
+    return '<div class="code-line"><span class="ln">'+(i+1)+'</span><span class="lc">'+(h||"&nbsp;")+"</span></div>";
+  }).join("");
+
+  $("#blobBody").innerHTML=
+    '<div class="path-crumbs"><a href="'+repoHref(o,r)+'">'+esc(r)+"</a>"+
+      path.split("/").map(function(seg,i,arr){
+        var acc=arr.slice(0,i+1).join("/");
+        return '<span class="sep">/</span>'+(i===arr.length-1?'<span class="cur">'+esc(seg)+"</span>":'<a href="'+treeHref(o,r,ref,acc)+'">'+esc(seg)+"</a>");
+      }).join("")+"</div>"+
+    '<div class="code-shell">'+
+      '<div class="file-head">'+
+        '<span class="fname">'+esc(name)+"</span>"+
+        '<span class="file-meta">'+lineCount+" lines · "+fmtBytes(data.size)+(lang?" · "+esc(lang):"")+"</span>"+
+        '<div style="flex:1"></div>'+
+        '<button class="btn btn-sm" data-act="copy-text" data-copy-id="blobText">Copy</button>'+
+        '<a class="btn btn-sm" href="'+back+'">Back to tree</a>'+
+      "</div>"+
+      truncBanner+renderBanner+
+      '<div class="code-scroll"><pre class="code" id="blobText">'+rows+"</pre></div>"+
+    "</div>";
+}
+
+function langFor(name){
+  var m=/\.([a-z0-9]+)$/i.exec(name); var ext=m?m[1].toLowerCase():"";
+  var map={rs:"rust",go:"go",ts:"typescript",tsx:"typescript",js:"javascript",jsx:"javascript",
+    py:"python",sh:"shell",bash:"shell",zsh:"shell",json:"json",toml:"toml",yaml:"yaml",yml:"yaml",
+    sql:"sql",md:"markdown",html:"html",css:"css",c:"c",h:"c",cpp:"cpp",cc:"cpp",hpp:"cpp",
+    java:"java",kt:"kotlin",rb:"ruby",php:"php",swift:"swift",proto:"proto",lock:"text"};
+  return map[ext]||"";
+}
+
+/* ---------- Syntax highlighter (tokenize raw, escape each token) ---------- */
+var KEYWORDS={
+  rust:["fn","let","mut","pub","struct","enum","impl","trait","mod","use","return","if","else","match","for","while","loop","in","as","ref","self","Self","const","static","type","where","async","await","move","dyn","break","continue","crate","super"],
+  go:["func","package","import","var","const","type","struct","interface","map","chan","go","defer","range","return","if","else","for","switch","case","default","select","break","continue","fallthrough","nil","true","false","make","new","len","cap"],
+  typescript:["const","let","var","function","return","if","else","for","while","do","switch","case","default","break","continue","new","class","extends","implements","interface","type","enum","export","import","from","async","await","try","catch","finally","throw","typeof","instanceof","in","of","void","null","undefined","true","false","this","super","public","private","protected","readonly","static","get","set"],
+  javascript:["const","let","var","function","return","if","else","for","while","do","switch","case","default","break","continue","new","class","extends","export","import","from","async","await","try","catch","finally","throw","typeof","instanceof","in","of","void","null","undefined","true","false","this"],
+  python:["def","class","return","if","elif","else","for","while","in","not","and","or","is","None","True","False","import","from","as","with","try","except","finally","raise","yield","lambda","pass","break","continue","global","nonlocal","async","await","print"],
+  shell:["if","then","else","elif","fi","for","in","do","done","while","case","esac","function","return","exit","export","local","readonly","shift","source","alias","set"],
+  json:["true","false","null"],
+  toml:["true","false"],
+  yaml:["true","false","null","yes","no"],
+  sql:["select","from","where","insert","into","values","update","set","delete","create","table","alter","drop","join","left","right","inner","outer","on","group","by","order","having","limit","offset","as","and","or","not","null","distinct","case","when","then","else","end","primary","key","foreign","references","index","union","all"],
+  markdown:[], html:["doctype"], css:["important"], c:["int","char","void","struct","enum","typedef","return","if","else","for","while","switch","case","break","continue","const","static","sizeof"],
+  cpp:["int","char","void","bool","struct","class","enum","typedef","return","if","else","for","while","switch","case","break","continue","const","static","sizeof","namespace","using","template","typename","public","private","protected","new","delete","this","nullptr","auto"],
+  java:["public","private","protected","class","interface","enum","extends","implements","static","final","void","int","long","boolean","String","return","if","else","for","while","new","try","catch","finally","throw","throws","import","package","this","super","null","true","false"],
+  text:[]
+};
+
+function highlightCode(code, lang){
+  if(!code) return "";
+  var kw=(KEYWORDS[lang]||[]);
+  var commentSrc, stringSrc;
+  if(lang==="python"||lang==="shell"||lang==="yaml"||lang==="toml") commentSrc="#[^\\n]*";
+  else if(lang==="sql") commentSrc="--[^\\n]*";
+  else if(lang==="markdown") commentSrc="";
+  else commentSrc="//[^\\n]*";
+  var blockComment = (lang==="python"||lang==="shell"||lang==="yaml") ? "" : "/\\*[\\s\\S]*?\\*/";
+  stringSrc = '"(?:[^"\\\\\\n]|\\\\.)*"|\'(?:[^\'\\\\\\n]|\\\\.)*\'|`(?:[^`\\\\]|\\\\.)*`';
+  var numberSrc="\\b0x[0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b";
+  var kwSrc = kw.length ? "\\b(?:"+kw.join("|")+")\\b" : "(?!)";
+  var patterns=[];
+  if(commentSrc) patterns.push("(?<cLine>"+commentSrc+")");
+  if(blockComment) patterns.push("(?<cBlock>"+blockComment+")");
+  patterns.push("(?<str>"+stringSrc+")");
+  patterns.push("(?<num>"+numberSrc+")");
+  patterns.push("(?<kw>"+kwSrc+")");
+  var re=new RegExp(patterns.join("|"),"g");
+  var out="", last=0, m;
+  while((m=re.exec(code))!==null){
+    if(m.index>last) out+=esc(code.slice(last,m.index));
+    var g=m.groups||{};
+    var cls="";
+    if(g.cLine||g.cBlock) cls="tok-c";
+    else if(g.str) cls="tok-s";
+    else if(g.num) cls="tok-n";
+    else if(g.kw) cls="tok-k";
+    out += cls ? '<span class="'+cls+'">'+esc(m[0])+"</span>" : esc(m[0]);
+    last=m.index+m[0].length;
+    if(m[0].length===0) re.lastIndex++;
+  }
+  if(last<code.length) out+=esc(code.slice(last));
+  return out;
+}
+
+/* ============================================================
+   Markdown (XSS-safe: escape first, whitelist links)
+   ============================================================ */
+function safeUrl(u){
+  if(!u) return null;
+  u=String(u).trim();
+  if(/^https?:\/\//i.test(u)) return u;
+  if(/^\/\//.test(u)) return null;                 // protocol-relative
+  if(/^\/(?!\/)/.test(u)) return u;               // root-relative
+  if(/^#/.test(u)) return u;
+  if(/^[a-z][a-z0-9+.-]*:/i.test(u)) return null; // any other scheme
+  if(/^[\w.~-]+(?:\/[^\s?#]*)*(?:[?#][^\s]*)?$/.test(u)) return u; // relative
+  return null;
+}
+function renderInline(rawEscaped){
+  // rawEscaped is already HTML-escaped
+  var tokens=[];
+  function stash(html){ tokens.push(html); return "\u0001T"+(tokens.length-1)+"\u0001"; }
+  var s=rawEscaped;
+  // inline code
+  s=s.replace(/`([^`\n]+)`/g,function(_,c){ return stash("<code>"+c+"</code>"); });
+  // markdown links
+  s=s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,function(_,text,url){
+    var u=safeUrl(url);
+    if(!u) return text;
+    return stash('<a href="'+u+'" rel="noopener noreferrer">'+text+"</a>");
+  });
+  // bold then italic
+  s=s.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");
+  s=s.replace(/__([^_]+)__/g,"<strong>$1</strong>");
+  s=s.replace(/(^|[^*])\*([^*\n]+)\*/g,"$1<em>$2</em>");
+  s=s.replace(/(^|[^_])_([^_\n]+)_/g,"$1<em>$2</em>");
+  // bare safe urls
+  s=s.replace(/\b(https?:\/\/[^\s<]+)/g,function(u){
+    return stash('<a href="'+u+'" rel="noopener noreferrer">'+u+"</a>");
+  });
+  s=s.replace(/\u0001T(\d+)\u0001/g,function(_,i){ return tokens[Number(i)]; });
+  return s;
+}
+function renderMarkdown(src){
+  if(!src) return "";
+  var codeBlocks=[];
+  var text=src.replace(/```([^\n`]*)\n?([\s\S]*?)```/g,function(_,lang,code){
+    var i=codeBlocks.length;
+    codeBlocks.push({lang:lang.trim(), code:code.replace(/\n$/,"")});
+    return "\n\u0002CODE"+i+"\u0002\n";
+  });
+  text=esc(text);
+  var lines=text.split("\n");
+  var html="", i=0;
+  function isBlockStart(l){
+    return /^\s{0,3}#{1,6}\s/.test(l) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l) ||
+      /^\s{0,3}>\s?/.test(l) || /^\s*[-*+]\s+/.test(l) || /^\s*\d+[.)]\s+/.test(l) ||
+      /^\u0002CODE\d+\u0002$/.test(l);
+  }
+  while(i<lines.length){
+    var line=lines[i];
+    var cm=line.match(/^\u0002CODE(\d+)\u0002$/);
+    if(cm){
+      var cb=codeBlocks[Number(cm[1])];
+      var hl=highlightCode(cb.code, langFor("x."+(cb.lang||"txt")) || cb.lang);
+      html+='<pre><code>'+hl+"</code></pre>";
+      i++; continue;
+    }
+    if(!line.trim()){ i++; continue; }
+    var h=line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
+    if(h){ var lvl=h[1].length; html+="<h"+lvl+">"+renderInline(h[2])+"</h"+lvl+">"; i++; continue; }
+    if(/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)){ html+="<hr>"; i++; continue; }
+    if(/^\s{0,3}>/.test(line)){
+      var q=[]; while(i<lines.length && /^\s{0,3}>/.test(lines[i])){ q.push(lines[i].replace(/^\s{0,3}>\s?/,"")); i++; }
+      html+="<blockquote>"+renderInline(q.join(" "))+"</blockquote>"; continue;
+    }
+    // tables
+    if(line.indexOf("|")>=0 && i+1<lines.length && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i+1]) && lines[i+1].indexOf("-")>=0){
+      var splitRow=function(r){ return r.replace(/^\s*\|/,"").replace(/\|\s*$/,"").split("|").map(function(c){return c.trim();}); };
+      var head=splitRow(line); i+=2; var rows=[];
+      while(i<lines.length && lines[i].indexOf("|")>=0 && lines[i].trim()){ rows.push(splitRow(lines[i])); i++; }
+      html+="<table><thead><tr>"+head.map(function(c){return "<th>"+renderInline(c)+"</th>";}).join("")+"</tr></thead><tbody>"+
+        rows.map(function(r){ return "<tr>"+head.map(function(_,j){return "<td>"+renderInline(r[j]||"")+"</td>";}).join("")+"</tr>"; }).join("")+
+        "</tbody></table>"; continue;
+    }
+    // lists
+    if(/^\s*[-*+]\s+/.test(line)){
+      var items=[];
+      while(i<lines.length && /^\s*[-*+]\s+/.test(lines[i])){ items.push(lines[i].replace(/^\s*[-*+]\s+/,"")); i++; }
+      html+="<ul>"+items.map(function(x){return "<li>"+renderInline(x)+"</li>";}).join("")+"</ul>"; continue;
+    }
+    if(/^\s*\d+[.)]\s+/.test(line)){
+      var oitems=[];
+      while(i<lines.length && /^\s*\d+[.)]\s+/.test(lines[i])){ oitems.push(lines[i].replace(/^\s*\d+[.)]\s+/,"")); i++; }
+      html+="<ol>"+oitems.map(function(x){return "<li>"+renderInline(x)+"</li>";}).join("")+"</ol>"; continue;
+    }
+    // paragraph
+    var para=[];
+    while(i<lines.length && lines[i].trim() && !isBlockStart(lines[i])){ para.push(lines[i].trim()); i++; }
+    if(para.length) html+="<p>"+renderInline(para.join(" "))+"</p>";
+    else i++;
+  }
+  return html;
+}
+
+/* ============================================================
+   View 3 — Commits
+   ============================================================ */
+async function renderCommits(view,o,r,cfg,ref){
+  var head=repoHeader(o,r,cfg,"commits",ref);
+  view.innerHTML=head+'<div id="refBarHost"></div><div id="commitsBody"><div class="loading"><div class="spinner"></div></div></div>';
+  $("#refBarHost").innerHTML=await refBar(o,r,cfg,ref,"commits");
+  state.commitPage={o:o,r:r,ref:ref,skip:0,items:[],next:null};
+  await loadCommitsPage(true);
+}
+async function loadCommitsPage(reset){
+  var cp=state.commitPage; if(!cp) return;
+  var body=$("#commitsBody");
+  if(reset){ cp.skip=0; cp.items=[]; cp.next=null; }
+  try{
+    var data=await api("/api/v1/repos/"+enc(cp.o)+"/"+enc(cp.r)+"/commits?ref="+enc(cp.ref)+"&limit=30&skip="+cp.skip);
+    cp.items=cp.items.concat(data.commits||[]);
+    cp.next=data.next_skip;
+    cp.skip = (data.next_skip!=null)?data.next_skip:cp.skip;
+    paintCommits(cp);
+  }catch(e){
+    if(body) body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+  }
+}
+function paintCommits(cp){
+  var host=$("#commitsBody"); if(!host) return;
+  var html='<div class="card">'+cp.items.map(function(c){
+    var detail="#/repo/"+enc(cp.o)+"/"+enc(cp.r)+"/commit/"+enc(c.oid);
+    return '<div class="commit-row"><div class="commit-glyph">◦</div><div class="commit-body">'+
+      '<div class="commit-subject"><a href="'+detail+'">'+esc(c.subject||"(no subject)")+"</a></div>"+
+      '<div class="commit-meta">'+
+        '<span class="sha-chip" data-act="copy" data-copy="'+esc(c.oid)+'" title="Copy full OID">'+esc(c.short_oid)+"</span>"+
+        '<span>'+esc(c.author_name)+(c.author_email?" &lt;"+esc(c.author_email)+"&gt;":"")+"</span>"+
+        '<span title='+JSON.stringify(fmtTime(c.authored_at))+">"+esc(fmtAgo(c.authored_at))+"</span>"+
+        (c.parents&&c.parents.length?'<span class="parent-chip">parent '+(c.parents.length>1?"×"+c.parents.length+" ":"")+esc(shortOid(c.parents[0]))+"</span>":"<span class='parent-chip'>root</span>")+
+      "</div></div></div>";
+  }).join("")+"</div>";
+  if(cp.next!=null){
+    html+='<div class="center-load"><button class="btn" data-act="more-commits">Load more</button></div>';
+  }else if(cp.items.length){
+    html+='<div class="center-load faint" style="font-size:12.5px">End of history</div>';
+  }
+  if(!cp.items.length) html='<div class="card card-pad"><div class="empty">No commits found for this ref.</div></div>';
+  host.innerHTML=html;
+}
+
+async function renderCommitDetail(view,o,r,cfg,sha){
+  var head=repoHeader(o,r,cfg,"commits",cfg.default_branch);
+  view.innerHTML=head+'<div id="commitDetail"><div class="loading"><div class="spinner"></div></div></div>';
+  try{
+    var meta=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/git/commits/"+enc(sha));
+    var diff=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits/"+enc(sha)+"/diff");
+    var parents=(meta.parents||[]);
+    var parentHtml=parents.length?parents.map(function(p){
+      return '<a class="sha-chip" href="#/repo/'+enc(o)+"/"+enc(r)+'/commit/'+enc(p)+'">'+esc(shortOid(p))+"</a>";
+    }).join(" "):'<span class="faint">root commit</span>';
+    $("#commitDetail").innerHTML=
+      '<div class="card commit-detail-head">'+
+        '<div class="commit-subject" style="font-size:18px">'+esc(meta.subject)+"</div>"+
+        '<div class="meta-grid">'+
+          '<span class="k">Commit</span><span class="v mono"><span class="sha-chip" data-act="copy" data-copy="'+esc(meta.oid)+'">'+esc(meta.oid)+"</span></span>"+
+          '<span class="k">Author</span><span class="v">'+esc(meta.author_name)+" &lt;"+esc(meta.author_email)+"&gt;</span>"+
+          '<span class="k">Authored</span><span class="v">'+esc(fmtTime(meta.author_date))+"</span>"+
+          '<span class="k">Parents</span><span class="v">'+parentHtml+"</span>"+
+        "</div>"+
+        (meta.body?'<pre class="commit-message">'+esc(meta.body)+"</pre>":"")+
+      "</div>"+
+      '<div style="height:18px"></div>'+
+      '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+"</div>"+
+      renderDiff(diff.diff||"", diff.truncated_at);
+  }catch(e){ $("#commitDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+}
+
+/* ============================================================
+   Diff renderer
+   ============================================================ */
+function renderDiff(diffText, truncatedAt){
+  if(!diffText) return '<div class="card card-pad"><div class="empty">No diff content.</div></div>';
+  var files=[];
+  var current=null;
+  diffText.split("\n").forEach(function(line){
+    if(line.indexOf("diff --git ")===0){
+      current={header:line, lines:[]}; files.push(current);
+    } else if(current){ current.lines.push(line); }
+  });
+  var truncBanner = truncatedAt!=null ? '<div class="banner warn">Diff truncated at '+truncatedAt+" bytes.</div>" : "";
+  var body=files.map(function(f){
+    var m=/^diff --git a\/(.*?) b\/(.*)$/.exec(f.header);
+    var label=m?m[2]:f.header.replace("diff --git ","");
+    var rows=[];
+    var oldN=null, newN=null;
+    f.lines.forEach(function(line){
+      var hm=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if(hm){ oldN=Number(hm[1]); newN=Number(hm[2]); rows.push(diffRow("hunk","","",line)); return; }
+      if(line.indexOf("+++ ")===0 || line.indexOf("--- ")===0){ rows.push(diffRow("meta","","",line)); return; }
+      if(line.indexOf("\\ No newline")===0){ rows.push(diffRow("nonl","","",line)); return; }
+      if(line.charAt(0)==="+"){ rows.push(diffRow("add","",newN,line)); if(newN!=null)newN++; }
+      else if(line.charAt(0)==="-"){ rows.push(diffRow("del",oldN,"",line)); if(oldN!=null)oldN++; }
+      else if(line.charAt(0)===" "){ rows.push(diffRow("ctx",oldN,newN,line)); if(oldN!=null)oldN++; if(newN!=null)newN++; }
+      else { rows.push(diffRow("meta","","",line)); }
+    });
+    return '<section class="diff-file"><div class="diff-file-head"><span class="fp">'+esc(label)+"</span></div>"+
+      '<div class="diff-body"><div>'+rows.join("")+"</div></div></section>";
+  }).join("");
+  return truncBanner+body;
+}
+function diffRow(cls,oldN,newN,line){
+  var sign = cls==="add"?"+":cls==="del"?"−":cls==="ctx"?" ":"";
+  var content = line;
+  if(cls==="add"||cls==="del"||cls==="ctx") content=line.slice(1);
+  return '<div class="diff-line '+cls+'"><span class="old">'+(oldN!=null?oldN:"")+'</span>'+
+    '<span class="new">'+(newN!=null?newN:"")+'</span><span class="sign">'+esc(sign)+"</span>"+
+    '<span class="code">'+esc(content)+"</span></div>";
+}
+
+/* ============================================================
+   View 4 — Changes
+   ============================================================ */
+var changeFilter="all";
+async function renderChanges(view,o,r,cfg,query){
+  var active=(query.state||"all");
+  if(["all","open","queued","merged","closed"].indexOf(active)<0) active="all";
+  changeFilter=active;
+  var head=repoHeader(o,r,cfg,"changes",cfg.default_branch);
+  view.innerHTML=head+
+    '<div class="filter-bar" id="stateFilter">'+["all","open","queued","merged","closed"].map(function(s){
+      return '<button class="filter-chip'+(s===active?" active":"")+'" data-act="change-filter" data-state="'+s+'">'+s+"</button>";
+    }).join("")+'</div><div id="changesBody"><div class="loading"><div class="spinner"></div></div></div>';
+  await loadChanges(o,r,active);
+}
+async function loadChanges(o,r,state){
+  var body=$("#changesBody");
+  var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes"+(state==="all"?"":"?state="+enc(state));
+  try{
+    var list=await api(url);
+    if(!Array.isArray(list)||!list.length){
+      body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(state)+" changes.</div></div>";
+      return;
+    }
+    body.innerHTML='<div class="card">'+list.map(function(c){
+      var st=kindOf(c.state)||c.state||"open";
+      return '<div class="change-row state-'+esc(st)+'"><span class="state-dot"></span><div style="flex:1;min-width:0">'+
+        '<div class="change-title"><a href="#/repo/'+enc(o)+"/"+enc(r)+'/change/'+c.number+'">#'+c.number+" "+esc(c.title||"(untitled)")+"</a> "+
+        '<span class="state-badge state-'+esc(st)+'">'+esc(st)+"</span></div>"+
+        '<div class="change-meta"><span>'+esc((c.author&&c.author.login)||"unknown")+"</span>"+
+        '<span>'+esc(fmtAgo(c.updated_at))+"</span>"+
+        (c.head_oid?'<span class="mono">'+esc(shortOid(c.head_oid))+"</span>":"")+
+        (c.train_position?'<span>train #'+c.train_position+"</span>":"")+
+        "</div></div></div>";
+    }).join("")+"</div>";
+  }catch(e){ body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+}
+
+async function renderChangeDetail(view,o,r,cfg,n){
+  var head=repoHeader(o,r,cfg,"changes",cfg.default_branch);
+  view.innerHTML=head+'<div id="changeDetail"><div class="loading"><div class="spinner"></div></div></div>';
+  try{
+    var detail=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n));
+    var c=detail.change||detail;
+    var atts=detail.attestations||[];
+    var checkRuns=[];
+    if(c.head_oid){
+      try{ var cr=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits/"+enc(c.head_oid)+"/check-runs"); checkRuns=cr.check_runs||[]; }catch(e){}
+    }
+    var diff=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/diff");
+    var st=kindOf(c.state)||c.state||"open";
+    var canLand = atLeast(state.me&&state.me.role,"maintainer") && (st==="open"||st==="queued");
+    var checksHtml = renderChecks(checkRuns, atts);
+    $("#changeDetail").innerHTML=
+      '<div class="card change-detail-head" style="padding:20px 22px">'+
+        '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">'+
+          '<h2 style="margin:0;font-size:20px;letter-spacing:-.02em;flex:1;min-width:240px">#'+c.number+" "+esc(c.title||"(untitled)")+"</h2>"+
+          '<span class="state-badge state-'+esc(st)+'">'+esc(st)+"</span>"+
+        "</div>"+
+        '<div class="change-meta" style="margin-top:10px">'+
+          "<span>author <strong>"+esc((c.author&&c.author.login)||"unknown")+"</strong></span>"+
+          "<span>updated "+esc(fmtTime(c.updated_at))+"</span>"+
+          (c.base_oid?'<span class="mono">base '+esc(shortOid(c.base_oid))+"</span>":"")+
+          (c.head_oid?'<span class="mono">head '+esc(shortOid(c.head_oid))+"</span>":"")+
+        "</div>"+
+        (c.mergeability&&c.mergeability.kind? '<div class="banner '+(c.mergeability.kind==="clean"?"ok":"warn")+'" style="margin-top:14px;border-radius:10px">mergeability: '+esc(kindOf(c.mergeability.kind))+"</div>":"")+
+        (canLand?'<div style="margin-top:16px"><button class="btn btn-primary" data-act="land" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'">Land Change</button></div>':"")+
+      "</div>"+
+      '<div style="height:18px"></div>'+
+      '<div class="grid" style="grid-template-columns:1fr;gap:16px">'+checksHtml+"</div>"+
+      '<div style="height:18px"></div>'+
+      '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+"</div>"+
+      renderDiff(diff.diff||"",diff.truncated_at);
+  }catch(e){ $("#changeDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+}
+
+function renderChecks(checkRuns, atts){
+  var rows=[];
+  (checkRuns||[]).forEach(function(cr){
+    var name=cr.name||cr.check_name||cr.title||cr.rule_id||"check";
+    var verdict=kindOf(cr.verdict)||cr.verdict||cr.state||cr.status||"";
+    var cls = /pass|success|ok|clean|accept/i.test(String(verdict))?"ok":/fail|error|reject|block/i.test(String(verdict))?"bad":"warn";
+    rows.push("<tr><td>"+esc(name)+'</td><td><span class="pill '+cls+'">'+esc(verdict||"—")+"</span></td><td class='muted'>"+esc(cr.summary||cr.detail||"")+"</td></tr>");
+  });
+  (atts||[]).forEach(function(a){
+    var name=a.kind||a.type||a.attestation_type||"attestation";
+    var verdict=kindOf(a.verdict)||a.verdict||a.status||"attested";
+    rows.push("<tr><td>"+esc(name)+'</td><td><span class="pill ok">'+esc(verdict)+"</span></td><td class='muted'>"+esc(a.summary||"")+"</td></tr>");
+  });
+  var table = rows.length ?
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Check / Attestation</th><th>Verdict</th><th>Detail</th></tr></thead><tbody>'+rows.join("")+"</tbody></table></div>"
+    : '<div class="empty" style="padding:24px">No check runs or attestations recorded.</div>';
+  return '<div class="card card-pad"><div class="section-title">Check Runs &amp; Attestations</div>'+table+"</div>";
+}
+
+/* ============================================================
+   View 5 — Ops
+   ============================================================ */
+async function renderOps(view,o,r,cfg){
+  var head=repoHeader(o,r,cfg,"ops",cfg.default_branch);
+  view.innerHTML=head+
+    '<div class="ops-grid">'+
+      '<section class="card card-pad" id="peerCard"><div class="section-title">PeerReconcile</div><div id="peerBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad"><div class="section-title">Active Leases</div><div id="leasesBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad"><div class="section-title">Conflict Radar</div><div id="radarBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad"><div class="section-title">Merge Train</div><div id="trainBody"><div class="spinner"></div></div></section>'+
+    "</div>"+
+    '<div style="height:16px"></div>'+
+    '<section class="card card-pad"><div class="section-title">Live Event Log</div>'+
+      '<div class="log-box" id="eventLog" aria-live="polite"></div>'+
+    "</section>";
+
+  loadPeer(o,r);
+  loadLeases(o,r);
+  loadRadar(o,r);
+  loadTrain(o,r);
+  connectEvents(o,r);
+}
+
+async function loadPeer(o,r){
+  var host=$("#peerBody"); if(!host) return;
+  try{
+    var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/peer");
+    state.peers[o+"/"+r]=p;
+    var pill=peerPill(p);
+    var canWrite=atLeast(state.me&&state.me.role,"write");
+    host.innerHTML=
+      '<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
+        '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
+        (canWrite?'<button class="btn btn-sm btn-primary" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>':"")+
+      "</div>"+
+      '<div class="kv">'+
+        kv("State", kindOf(p.state)||p.state||"—")+
+        kv("Relation", kindOf(p.relation)||p.relation||"—")+
+        kv("Local OID", p.local_oid?('<span class="mono">'+esc(p.local_oid)+"</span>"):"—")+
+        kv("Peer OID", p.peer_oid?('<span class="mono">'+esc(p.peer_oid)+"</span>"):"—")+
+        kv("Last synced", p.last_synced_oid?('<span class="mono">'+esc(p.last_synced_oid)+"</span>"):"—")+
+        kv("Last attempt", p.last_sync_at?esc(fmtTime(p.last_sync_at)):"—")+
+        kv("Failures", String(p.consecutive_failures||0))+
+        (p.last_error?kv("Last error",esc(p.last_error)):"")+
+        kv("Peer URL", p.peer_url?esc(p.peer_url):"—")+
+      "</div>";
+  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+}
+function kv(k,v){ return '<span class="k">'+esc(k)+'</span><span class="v">'+v+"</span>"; }
+
+async function loadLeases(o,r){
+  var host=$("#leasesBody"); if(!host) return;
+  try{
+    var list=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/leases");
+    if(!Array.isArray(list)||!list.length){ host.innerHTML='<div class="empty" style="padding:20px">No active leases.</div>'; return; }
+    host.innerHTML=list.map(function(l){
+      return '<div class="lease-item"><div style="font-weight:650" class="mono">'+esc(l.lease_id||l.id||"lease")+"</div>"+
+        '<div class="muted" style="font-size:12.5px;margin-top:3px">'+esc(l.holder||l.actor||l.login||"")+
+          (l.paths&&l.paths.length?" · "+esc((l.paths||[]).join(", ")):"")+" · "+esc(fmtTime(l.expires_at||l.expires||l.created_at))+"</div></div>";
+    }).join("");
+  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+}
+
+async function loadRadar(o,r){
+  var host=$("#radarBody"); if(!host) return;
+  try{
+    var rep=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/radar");
+    var overlaps=rep.pair_overlaps||[]; var hot=rep.hotspot_contention||[];
+    var html='<div class="kv">'+
+      kv("Active changes",String(rep.active_changes||0))+
+      kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+
+      kv("Overlapping pairs",String(overlaps.length))+
+      kv("Hotspot contention",String(hot.length))+"</div>";
+    if(overlaps.length){
+      html+='<div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">'+overlaps.slice(0,10).map(function(p){
+        var paths=(p.shared_paths||p.conflict_paths||[]);
+        return '<div class="lease-item" style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">'+
+          '<div style="font-size:12.5px"><a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_a+'">#'+p.change_a+'</a> <span class="faint">×</span> '+
+          '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_b+'">#'+p.change_b+'</a></div>'+
+          '<div class="muted" style="font-size:12px;margin-top:4px">'+esc(p.title_a||"")+' <span class="faint">/</span> '+esc(p.title_b||"")+'</div>'+
+          (paths.length?'<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:5px">'+paths.slice(0,6).map(function(x){
+            return '<span class="pill warn" style="font-size:10.5px;padding:2px 8px">'+esc(x)+"</span>";
+          }).join("")+(paths.length>6?'<span class="faint" style="font-size:11px">+'+(paths.length-6)+"</span>":"")+"</div>":"")+
+        "</div>";
+      }).join("")+"</div>";
+    }
+    if(hot.length){
+      html+='<div style="margin-top:12px">'+hot.slice(0,8).map(function(h){
+        return '<div class="lease-item" style="font-size:12.5px"><span class="mono">'+esc(h.hotspot)+'</span> <span class="faint">changes '+(h.changes||[]).join(", ")+"</span></div>";
+      }).join("")+"</div>";
+    }
+    host.innerHTML=html;
+  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+}
+
+async function loadTrain(o,r){
+  var host=$("#trainBody"); if(!host) return;
+  try{
+    var rep=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/train");
+    var entries=rep.entries||[];
+    var html='<div class="kv">'+
+      kv("Clean",String(rep.clean_count||0))+kv("Blocked",String(rep.blocked_count||0))+
+      kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+"</div>";
+    if(entries.length){
+      html+='<div class="table-wrap" style="margin-top:10px"><table class="data-table"><thead><tr><th>#</th><th>Change</th><th>Status</th></tr></thead><tbody>'+
+        entries.map(function(e){
+          var st=kindOf(e.status)||e.status||"";
+          return "<tr><td>"+e.position+"</td><td>#"+e.change_number+" "+esc(e.title||"")+"</td><td>"+esc(st)+"</td></tr>";
+        }).join("")+"</tbody></table></div>";
+    }else{
+      html+='<div class="empty" style="padding:18px">Train is empty.</div>';
+    }
+    host.innerHTML=html;
+  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+}
+
+function connectEvents(o,r){
+  var log=$("#eventLog"); if(!log) return;
+  var controller=new AbortController(); state.sse=controller;
+  var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/events";
+  fetch(url,{headers:authHeaders({Accept:"text/event-stream"}), signal:controller.signal})
+    .then(function(res){
+      if(!res.ok) throw new Error("events "+res.status);
+      var reader=res.body.getReader(); var dec=new TextDecoder(); var buf="";
+      function pump(){
+        return reader.read().then(function(chunk){
+          if(chunk.done){ appendLog("stream closed","warn"); return; }
+          buf+=dec.decode(chunk.value,{stream:true});
+          var frames=buf.split("\n\n"); buf=frames.pop();
+          frames.forEach(function(frame){
+            var dataLines=frame.split("\n").filter(function(l){return l.indexOf("data:")===0;})
+              .map(function(l){return l.slice(5).trim();});
+            if(dataLines.length) appendLog(dataLines.join(" "));
+          });
+          return pump();
+        });
+      }
+      return pump();
+    })
+    .catch(function(e){ if(e.name!=="AbortError") appendLog("event stream error: "+e.message,"error"); });
+  appendLog("connected to "+url,"info");
+}
+function appendLog(msg,kind){
+  var log=$("#eventLog"); if(!log) return;
+  var line=el("div","log-line"+(kind?" ev-"+kind:""));
+  var t=new Date().toISOString().slice(11,19);
+  line.innerHTML='<span class="t">'+t+"</span>"+esc(msg);
+  log.appendChild(line);
+  while(log.childNodes.length>300) log.removeChild(log.firstChild);
+  log.scrollTop=log.scrollHeight;
+}
+
+/* ============================================================
+   Copy + global actions
+   ============================================================ */
+async function copyText(text){
+  try{
+    if(navigator.clipboard && window.isSecureContext){ await navigator.clipboard.writeText(text); }
+    else{
+      var ta=document.createElement("textarea"); ta.value=text; ta.style.position="fixed"; ta.style.opacity="0";
+      document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove();
+    }
+    toast("Copied to clipboard");
+  }catch(e){ toast("Copy failed","error"); }
+}
+
+document.addEventListener("click", async function(e){
+  var copyEl=e.target.closest("[data-act='copy'],[data-act='copy-clone'],[data-act='copy-text']");
+  if(copyEl){
+    if(copyEl.dataset.act==="copy-text"){
+      var node=document.getElementById(copyEl.dataset.copyId);
+      if(node) copyText(node.innerText);
+    }else if(copyEl.dataset.act==="copy-clone"){
+      var u=$("#cloneUrl"); if(u) copyText(u.textContent);
+    }else{
+      copyText(copyEl.dataset.copy||"");
+    }
+    return;
+  }
+  var actEl=e.target.closest("[data-act]"); if(!actEl) return;
+  var act=actEl.dataset.act;
+  if(act==="more-commits"){ await loadCommitsPage(false); }
+  else if(act==="change-filter"){
+    var s=actEl.dataset.state;
+    $$("#stateFilter .filter-chip").forEach(function(c){ c.classList.toggle("active", c.dataset.state===s); });
+    var r=parseHash();
+    var o=r.parts[1], rn=r.parts[2];
+    await loadChanges(o,rn,s);
+  }
+  else if(act==="sync-peer"){
+    var o=actEl.dataset.o, rr=actEl.dataset.r;
+    actEl.disabled=true; actEl.textContent="Syncing…";
+    try{
+      var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(rr)+"/peer/sync",{method:"POST"});
+      toast("Peer sync complete: "+(kindOf(p.state)||kindOf(p.relation)||"ok"));
+      await loadPeer(o,rr);
+    }catch(err){ toast("Sync failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Sync Peer Now"; }
+  }
+  else if(act==="land"){
+    var lo=actEl.dataset.o, lr=actEl.dataset.r, ln=actEl.dataset.n;
+    var ok=await confirmDialog({title:"Land change #"+ln+"?", body:"This will merge the change into the target branch and update the Data Plane. This action is recorded.", confirmText:"Land Change"});
+    if(!ok) return;
+    actEl.disabled=true; actEl.textContent="Landing…";
+    try{
+      await api("/api/v1/repos/"+enc(lo)+"/"+enc(lr)+"/changes/"+enc(ln)+"/land",{method:"POST", json:{}});
+      toast("Change #"+ln+" landed");
+      route();
+    }catch(err){
+      toast("Land failed: "+err.message,"error");
+      actEl.disabled=false; actEl.textContent="Land Change";
+    }
+  }
+});
+
+document.addEventListener("change", function(e){
+  var sel=e.target.closest("[data-act='ref-select']"); if(!sel) return;
+  var o=sel.dataset.o, r=sel.dataset.r, mode=sel.dataset.mode, ref=sel.value;
+  if(mode==="blob"){ /* stay on current blob path if possible */
+    var h=parseHash(); var p=h.parts;
+    // parts: ["repo", o, r, "blob", ref, ...path] -> path starts at index 5
+    var curPath=p.slice(5).map(decodeURIComponentSafe).join("/");
+    go("#/repo/"+enc(o)+"/"+enc(r)+"/blob/"+enc(ref)+"/"+curPath.split("/").map(enc).join("/"));
+  }else if(mode==="commits"){
+    go("#/repo/"+enc(o)+"/"+enc(r)+"/commits/"+enc(ref));
+  }else{
+    var th=parseHash(); var tp=th.parts;
+    // parts: ["repo", o, r, "tree", ref, ...path] -> path starts at index 5
+    var treePath=tp.slice(5).map(decodeURIComponentSafe).join("/");
+    go("#/repo/"+enc(o)+"/"+enc(r)+"/tree/"+enc(ref)+(treePath?"/"+treePath.split("/").map(enc).join("/"):""));
+  }
+});
+
+/* "/" focuses search on overview; Esc clears */
+document.addEventListener("keydown", function(e){
+  var tag=(document.activeElement&&document.activeElement.tagName||"").toLowerCase();
+  var typing=tag==="input"||tag==="textarea"||tag==="select";
+  if(e.key==="/" && !typing && state.me && parseHash().parts.length===0){
+    e.preventDefault(); var s=$("#repoSearch"); if(s) s.focus();
+  }
+  if(e.key==="Escape" && document.activeElement&&document.activeElement.id==="repoSearch"){
+    var s2=$("#repoSearch"); s2.value=""; s2.dispatchEvent(new Event("input")); s2.blur();
+  }
+});
+
+/* ============================================================
+   Boot
+   ============================================================ */
+initTheme();
+(async function boot(){
+  // Always probe whoami: strict mode answers 401 (clean login screen), while
+  // open/dev-open mode answers 200 anonymously and the console enters directly.
+  try{
+    var me=await api("/api/v1/auth/whoami");
+    enterApp(me);
+  }catch(e){
+    if(e && e.status===401){ showLogin(); }
+    else {
+      // Network/other error: still show login so the user can retry token.
+      showLogin("Unable to reach graft server: "+(e && e.message ? e.message : e));
+    }
+  }
+})();
+
+})();
+</script>
+</body>
+</html>

@@ -21,11 +21,13 @@ use graft_core::wire::{
     BatchMergeTreeRequest, BatchMergeTreeResponse, COBListRequest, COBListResponse,
     COBWriteRequest, COBWriteResponse, CommitInfoRequest, CommitMeta, CommitTreeRequest,
     CommitTreeResponse, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest,
-    FailoverResponse, LandRequest, LandResponse, MaintainRequest, MaintainResponse,
-    PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobRequest,
-    ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest,
-    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
-    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
+    FailoverResponse, LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse,
+    ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse, PatchDiffRequest,
+    PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
+    ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref,
+    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::error::{CpError, CpResult};
@@ -281,6 +283,25 @@ impl DataPlaneClient for DataPlaneRouter {
 
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
         route_simple!(self, read_blob, req)
+    }
+
+    fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
+        route_simple!(self, list_tree, req)
+    }
+
+    fn read_blob_preview(
+        &self,
+        req: ReadBlobPreviewRequest,
+    ) -> Result<ReadBlobPreviewResponse, RpcError> {
+        route_simple!(self, read_blob_preview, req)
+    }
+
+    fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
+        route_simple!(self, list_commits, req)
+    }
+
+    fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
+        route_simple!(self, patch_diff, req)
     }
 
     fn batch_merge_tree(
