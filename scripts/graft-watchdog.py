@@ -99,6 +99,7 @@ def http_req(
         else urllib.request.build_opener()
     )
     req = urllib.request.Request(url, data=body, method=method)
+    req.add_header("User-Agent", "graft-watchdog/1.0")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     t0 = time.perf_counter()
@@ -455,7 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cp-state-warn-mib", type=float, default=64.0)
     p.add_argument("--metrics-ms-warn", type=float, default=150.0)
     p.add_argument("--shadow-max-age-s", type=int, default=900)
-    p.add_argument("--shadow-ms-warn", type=int, default=15000)
+    p.add_argument("--shadow-ms-warn", type=int, default=30000)
     p.add_argument("--cooldown-s", type=int, default=1800)
     p.add_argument("--webhook-file", default="")
     p.add_argument("--hc-bin", default="")
