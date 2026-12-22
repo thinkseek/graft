@@ -443,6 +443,27 @@ def post_webhook(webhook_file: Path, payload: dict[str, Any], dry_run: bool) -> 
     return f"ok:{st}" if 200 <= st < 300 else f"err:{st}:{err[:80]}"
 
 
+def post_monitor_report(report_url: str, token_file: Path, sample: dict[str, Any], dry_run: bool) -> str:
+    if not report_url:
+        return "skipped:no_url"
+    token = read_secret_file(token_file)
+    if not token:
+        return "skipped:no_token"
+    if dry_run:
+        return "dry_run:report"
+    payload = dict(sample)
+    payload["at_ms"] = int(time.time() * 1000)
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    st, _ms, _h, _b, err = http_req(
+        report_url,
+        method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        body=body,
+        timeout=10.0,
+    )
+    return f"ok:{st}" if 200 <= st < 300 else f"err:{st}:{err[:80]}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Graft long-term monitor, L1 healer & Guardian alerter")
     p.add_argument("--home", default="/data01/graft")
@@ -459,6 +480,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shadow-ms-warn", type=int, default=30000)
     p.add_argument("--cooldown-s", type=int, default=1800)
     p.add_argument("--webhook-file", default="")
+    p.add_argument("--report-url", default="")
+    p.add_argument("--report-token-file", default="")
     p.add_argument("--hc-bin", default="")
     p.add_argument("--no-heal", action="store_true")
     p.add_argument("--dry-run", action="store_true")
@@ -686,6 +709,13 @@ def main() -> int:
     if not args.dry_run:
         append_history(history_path, sample)
 
+    report_token_file = (
+        Path(args.report_token_file)
+        if args.report_token_file
+        else (home / "config" / "monitor-ingest.token")
+    )
+    reported = post_monitor_report(args.report_url, report_token_file, sample, args.dry_run)
+
     # 8. L2 Guardian Escalation with per-fingerprint cooldown
     escalated: dict[str, str] = {}
     if alerts:
@@ -730,7 +760,7 @@ def main() -> int:
 
     print(
         json.dumps(
-            {"sample": sample, "escalated": escalated},
+            {"sample": sample, "reported": reported, "escalated": escalated},
             separators=(",", ":"),
         )
     )
