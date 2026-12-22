@@ -15,6 +15,8 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use graft_core::tls::ClientTransportStream;
+
 /// A completed HTTP response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
@@ -50,9 +52,33 @@ impl fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
+/// Transport scheme for [`Origin`]. Closed ADT (no bool flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http {},
+    Https {},
+}
+
+impl Scheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Scheme::Http {} => "http",
+            Scheme::Https {} => "https",
+        }
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Scheme::Http {} => 80,
+            Scheme::Https {} => 443,
+        }
+    }
+}
+
 /// Parsed origin portion of a base URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Origin {
+    scheme: Scheme,
     host: String,
     port: u16,
     /// Optional path prefix, e.g. `/graft` (no trailing slash).
@@ -94,11 +120,31 @@ impl HttpClient {
     /// The configured base URL as supplied by the caller.
     pub fn base_url(&self) -> String {
         format!(
-            "http://{}{}{}",
+            "{}://{}{}{}",
+            self.origin.scheme.as_str(),
             format_host(&self.origin.host),
-            port_suffix(self.origin.port),
+            port_suffix(self.origin.scheme, self.origin.port),
             self.origin.prefix
         )
+    }
+
+    fn connect(
+        &self,
+        read_timeout: Duration,
+        write_timeout: Duration,
+    ) -> Result<ClientTransportStream, HttpError> {
+        let tcp = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
+            .map_err(|e| HttpError::Connect(e.to_string()))?;
+        tcp.set_read_timeout(Some(read_timeout))
+            .map_err(|e| HttpError::Io(e.to_string()))?;
+        tcp.set_write_timeout(Some(write_timeout))
+            .map_err(|e| HttpError::Io(e.to_string()))?;
+        match self.origin.scheme {
+            Scheme::Http {} => Ok(ClientTransportStream::Plain(tcp)),
+            Scheme::Https {} => {
+                graft_core::tls::connect_tls(tcp, &self.origin.host).map_err(HttpError::Connect)
+            }
+        }
     }
 
     /// Perform a request to `path` (an absolute API path beginning with `/`).
@@ -133,21 +179,14 @@ impl HttpClient {
         content_type: &str,
     ) -> Result<Response, HttpError> {
         let target = format!("{}{}", self.origin.prefix, path);
-        let mut stream = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
-            .map_err(|e| HttpError::Connect(e.to_string()))?;
         // Match the Go client's generous 5-minute overall budget with per-read
         // timeouts; loopback tests complete instantly.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(300)))
-            .map_err(|e| HttpError::Io(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(300)))
-            .map_err(|e| HttpError::Io(e.to_string()))?;
+        let mut stream = self.connect(Duration::from_secs(300), Duration::from_secs(300))?;
 
         let host_header = format!(
             "{}{}",
             format_host(&self.origin.host),
-            port_suffix(self.origin.port)
+            port_suffix(self.origin.scheme, self.origin.port)
         );
         let mut request = Vec::with_capacity(256 + body.map_or(0, <[u8]>::len));
         write!(request, "{method} {target} HTTP/1.1\r\n").map_err(io_err)?;
@@ -187,18 +226,11 @@ impl HttpClient {
     /// `--timeout` budget instead of blocking forever on a quiet stream.
     pub fn open_sse(&self, path: &str) -> Result<SseConnection, HttpError> {
         let target = format!("{}{}", self.origin.prefix, path);
-        let stream = TcpStream::connect((self.origin.host.as_str(), self.origin.port))
-            .map_err(|e| HttpError::Connect(e.to_string()))?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(|e| HttpError::Io(e.to_string()))?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(30)))
-            .map_err(|e| HttpError::Io(e.to_string()))?;
+        let mut stream = self.connect(Duration::from_millis(200), Duration::from_secs(30))?;
         let host_header = format!(
             "{}{}",
             format_host(&self.origin.host),
-            port_suffix(self.origin.port)
+            port_suffix(self.origin.scheme, self.origin.port)
         );
         let mut request = Vec::with_capacity(256);
         write!(request, "GET {target} HTTP/1.1\r\n").map_err(io_err)?;
@@ -212,7 +244,6 @@ impl HttpClient {
             write!(request, "Authorization: Bearer {}\r\n", self.token).map_err(io_err)?;
         }
         request.extend_from_slice(b"\r\n");
-        let mut stream = stream;
         stream.write_all(&request).map_err(io_err)?;
         stream.flush().map_err(io_err)?;
         let mut reader = BufReader::new(stream);
@@ -229,7 +260,7 @@ pub struct SseConnection {
     /// HTTP status code (200 for a live stream).
     pub status: u16,
     /// Buffered body reader.
-    pub reader: BufReader<TcpStream>,
+    pub reader: BufReader<ClientTransportStream>,
 }
 
 #[derive(Debug)]
@@ -295,8 +326,8 @@ fn io_err<E: std::fmt::Display>(e: E) -> HttpError {
     HttpError::Io(e.to_string())
 }
 
-fn port_suffix(port: u16) -> String {
-    if port == 80 {
+fn port_suffix(scheme: Scheme, port: u16) -> String {
+    if port == scheme.default_port() {
         String::new()
     } else {
         format!(":{port}")
@@ -313,14 +344,21 @@ fn format_host(host: &str) -> String {
 }
 
 fn parse_base_url(raw: &str) -> Result<Origin, HttpError> {
-    let rest = raw
+    let (scheme, rest) = if let Some(r) = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("HTTPS://"))
+    {
+        (Scheme::Https {}, r)
+    } else if let Some(r) = raw
         .strip_prefix("http://")
         .or_else(|| raw.strip_prefix("HTTP://"))
-        .ok_or_else(|| {
-            HttpError::InvalidUrl(format!(
-                "only http:// URLs are supported by the stdlib client: {raw:?}"
-            ))
-        })?;
+    {
+        (Scheme::Http {}, r)
+    } else {
+        return Err(HttpError::InvalidUrl(format!(
+            "only http:// and https:// URLs are supported: {raw:?}"
+        )));
+    };
     if rest.is_empty() {
         return Err(HttpError::InvalidUrl(format!("empty host in {raw:?}")));
     }
@@ -333,6 +371,7 @@ fn parse_base_url(raw: &str) -> Result<Origin, HttpError> {
         return Err(HttpError::InvalidUrl(format!("empty host in {raw:?}")));
     }
 
+    let default_port = scheme.default_port();
     let (host, port) = if let Some(bracket_end) = authority.find(']') {
         let host = authority
             .strip_prefix('[')
@@ -344,7 +383,7 @@ fn parse_base_url(raw: &str) -> Result<Origin, HttpError> {
             .map(|p| p.parse::<u16>())
             .transpose()
             .map_err(|_| HttpError::InvalidUrl(format!("invalid port in {raw:?}")))?
-            .unwrap_or(80);
+            .unwrap_or(default_port);
         (host.to_owned(), port)
     } else {
         match authority.rsplit_once(':') {
@@ -354,7 +393,7 @@ fn parse_base_url(raw: &str) -> Result<Origin, HttpError> {
                     .map_err(|_| HttpError::InvalidUrl(format!("invalid port in {raw:?}")))?;
                 (host.to_owned(), port)
             }
-            _ => (authority.to_owned(), 80),
+            _ => (authority.to_owned(), default_port),
         }
     };
 
@@ -363,7 +402,12 @@ fn parse_base_url(raw: &str) -> Result<Origin, HttpError> {
     }
 
     let prefix = path_part.trim_end_matches('/').to_owned();
-    Ok(Origin { host, port, prefix })
+    Ok(Origin {
+        scheme,
+        host,
+        port,
+        prefix,
+    })
 }
 
 /// Read one header line, stripping the trailing CR/LF.
@@ -603,7 +647,10 @@ mod tests {
         assert_eq!(c.base_url(), "http://host.example/graft");
         let c = HttpClient::new("http://host.example:8080/base", "").unwrap();
         assert_eq!(c.base_url(), "http://host.example:8080/base");
-        assert!(HttpClient::new("https://host.example", "").is_err());
+        let c = HttpClient::new("https://graft.chenllm.com/", "").unwrap();
+        assert_eq!(c.base_url(), "https://graft.chenllm.com");
+        let c = HttpClient::new("https://spawn.chenllm.com:8443/graft/", "").unwrap();
+        assert_eq!(c.base_url(), "https://spawn.chenllm.com:8443/graft");
         assert!(HttpClient::new("ftp://host", "").is_err());
     }
 

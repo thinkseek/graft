@@ -5,15 +5,19 @@
 //! `graftd --role all-in-one` mount the Data Plane's Git Smart HTTP and other
 //! routes on the exact same listener.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, Principal, Role, Timestamp,
@@ -120,27 +124,170 @@ pub fn serve_with_tls(
     })
 }
 
+const KEEP_ALIVE_MAX: usize = 256;
+const KEEP_ALIVE_IDLE_SECS: u64 = 30;
+const GZIP_MIN_BYTES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepAliveMode {
+    KeepAlive {},
+    Close {},
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseEncoding {
+    Identity {},
+    Gzip {},
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamFate {
+    Reusable {},
+    MustClose {},
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConnCtx {
+    keep_alive: KeepAliveMode,
+    encoding: ResponseEncoding,
+    fate: StreamFate,
+}
+
+impl Default for ConnCtx {
+    fn default() -> Self {
+        Self {
+            keep_alive: KeepAliveMode::Close {},
+            encoding: ResponseEncoding::Identity {},
+            fate: StreamFate::MustClose {},
+        }
+    }
+}
+
+thread_local! {
+    static CONN_CTX: RefCell<ConnCtx> = RefCell::new(ConnCtx::default());
+}
+
+fn set_conn_ctx(ctx: ConnCtx) {
+    CONN_CTX.with(|c| *c.borrow_mut() = ctx);
+}
+
+fn get_conn_ctx() -> ConnCtx {
+    CONN_CTX.with(|c| *c.borrow())
+}
+
+fn mark_stream_must_close() {
+    CONN_CTX.with(|c| c.borrow_mut().fate = StreamFate::MustClose {});
+}
+
+fn client_wants_keep_alive(version: &str, req: &RawHttpRequest) -> bool {
+    let conn = header(req, "Connection").unwrap_or("");
+    let has_close = conn
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case("close"));
+    let has_keep = conn
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case("keep-alive"));
+    if version.eq_ignore_ascii_case("HTTP/1.1") {
+        !has_close
+    } else {
+        has_keep && !has_close
+    }
+}
+
+fn client_accepts_gzip(req: &RawHttpRequest) -> bool {
+    header(req, "Accept-Encoding").is_some_and(|v| {
+        v.split(',').any(|part| {
+            let mut segs = part.split(';');
+            let coding = segs.next().unwrap_or("").trim();
+            if !coding.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            // Respect explicit `q=0` opt-out.
+            !segs.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
+        })
+    })
+}
+
+fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::fast());
+    enc.write_all(raw).ok()?;
+    enc.finish().ok()
+}
+
+fn is_compressible_type(content_type: &str) -> bool {
+    let ct = content_type.split(';').next().unwrap_or("").trim();
+    ct.starts_with("text/")
+        || ct.eq_ignore_ascii_case("application/json")
+        || ct.eq_ignore_ascii_case("application/javascript")
+}
+
+fn is_full_hex_oid(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn handle_connection(
     cp: Arc<ControlPlane>,
     fallback: Option<FallbackHandler>,
     stream: TcpStream,
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
 ) -> Result<(), ()> {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let transport = match tls {
         Some(cfg) => graft_core::tls::accept_tls(stream, cfg).map_err(|_| ())?,
         None => TransportStream::Plain(stream),
     };
-    let (req, mut stream) = read_request(transport).map_err(|_| ())?;
-    let handled = dispatch(&cp, &mut stream, &req);
-    if !handled {
-        if let Some(fb) = &fallback
-            && fb(&mut stream, &req)
-        {
-            return Ok(());
+    let mut reader = BufReader::new(transport);
+    for req_idx in 0..KEEP_ALIVE_MAX {
+        let timeout = if req_idx == 0 {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(KEEP_ALIVE_IDLE_SECS)
+        };
+        let _ = reader.get_ref().set_read_timeout(Some(timeout));
+        let Ok((req, version)) = read_request_from(&mut reader) else {
+            break;
+        };
+        let (path, _) = split_target(&req.target);
+        let can_keep = req_idx + 1 < KEEP_ALIVE_MAX
+            && client_wants_keep_alive(&version, &req)
+            && !is_git_smart_http_path(path);
+        let encoding = if client_accepts_gzip(&req) {
+            ResponseEncoding::Gzip {}
+        } else {
+            ResponseEncoding::Identity {}
+        };
+        set_conn_ctx(ConnCtx {
+            keep_alive: if can_keep {
+                KeepAliveMode::KeepAlive {}
+            } else {
+                KeepAliveMode::Close {}
+            },
+            encoding,
+            fate: if can_keep {
+                StreamFate::Reusable {}
+            } else {
+                StreamFate::MustClose {}
+            },
+        });
+        let stream = reader.get_mut();
+        let handled = dispatch(&cp, stream, &req);
+        if !handled {
+            mark_stream_must_close();
+            if let Some(fb) = &fallback
+                && fb(stream, &req)
+            {
+                break;
+            }
+            set_conn_ctx(ConnCtx::default());
+            send_error(stream, 404, "not found");
+            break;
         }
-        send_error(&mut stream, 404, "not found");
+        if get_conn_ctx().fate != (StreamFate::Reusable {}) {
+            break;
+        }
     }
+    set_conn_ctx(ConnCtx::default());
     Ok(())
 }
 
@@ -185,6 +332,7 @@ fn proxy_git_smart_http(
     if !is_git_smart_http_path(path) {
         return false;
     }
+    mark_stream_must_close();
     match forward_http_to_dp(&cp.dp_http_base, req) {
         Ok(response) => {
             let _ = stream.write_all(&response);
@@ -263,18 +411,23 @@ fn forward_http_to_dp(base: &str, req: &RawHttpRequest) -> Result<Vec<u8>, Strin
 
 const MAX_BODY: usize = 64 << 20;
 
-fn read_request(stream: TransportStream) -> Result<(RawHttpRequest, TransportStream), String> {
-    let mut reader = BufReader::new(stream);
+fn read_request_from(
+    reader: &mut BufReader<TransportStream>,
+) -> Result<(RawHttpRequest, String), String> {
     let mut line = String::new();
-    reader
+    let n = reader
         .read_line(&mut line)
         .map_err(|e| format!("read request line: {e}"))?;
+    if n == 0 {
+        return Err("eof".to_string());
+    }
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 3 {
         return Err("malformed request line".to_string());
     }
     let method = parts[0].to_string();
     let target = parts[1].to_string();
+    let version = parts[2].to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: Option<usize> = None;
@@ -314,7 +467,7 @@ fn read_request(stream: TransportStream) -> Result<(RawHttpRequest, TransportStr
     }
 
     let body = if chunked {
-        read_chunked(&mut reader)?
+        read_chunked(reader)?
     } else if let Some(len) = content_length {
         if len > MAX_BODY {
             return Err("request body too large".to_string());
@@ -328,7 +481,6 @@ fn read_request(stream: TransportStream) -> Result<(RawHttpRequest, TransportStr
         Vec::new()
     };
 
-    let stream = reader.into_inner();
     Ok((
         RawHttpRequest {
             method,
@@ -336,7 +488,7 @@ fn read_request(stream: TransportStream) -> Result<(RawHttpRequest, TransportStr
             headers,
             body,
         },
-        stream,
+        version,
     ))
 }
 
@@ -400,6 +552,15 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+fn connection_header_lines() -> &'static str {
+    let ctx = get_conn_ctx();
+    if ctx.keep_alive == (KeepAliveMode::KeepAlive {}) && ctx.fate == (StreamFate::Reusable {}) {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=256\r\n"
+    } else {
+        "Connection: close\r\n"
+    }
+}
+
 fn send_bytes(
     stream: &mut TransportStream,
     status: u16,
@@ -407,23 +568,59 @@ fn send_bytes(
     extra_headers: &[(String, String)],
     body: &[u8],
 ) {
+    let already_encoded = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding"));
+    let has_vary = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Vary"));
+    let compressed = if !already_encoded
+        && get_conn_ctx().encoding == (ResponseEncoding::Gzip {})
+        && body.len() >= GZIP_MIN_BYTES
+        && is_compressible_type(content_type)
+    {
+        gzip_bytes(body).filter(|gz| gz.len() < body.len())
+    } else {
+        None
+    };
+    let wire_body = compressed.as_deref().unwrap_or(body);
+
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}",
         reason_phrase(status),
-        body.len()
+        wire_body.len(),
+        connection_header_lines(),
     );
+    if compressed.is_some() {
+        head.push_str("Content-Encoding: gzip\r\n");
+        if !has_vary {
+            head.push_str("Vary: Accept-Encoding\r\n");
+        }
+    }
     for (k, v) in extra_headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
-    let _ = stream.flush();
+    if stream.write_all(head.as_bytes()).is_err()
+        || (!wire_body.is_empty() && stream.write_all(wire_body).is_err())
+        || stream.flush().is_err()
+    {
+        mark_stream_must_close();
+    }
 }
 
 fn send_json<T: Serialize>(stream: &mut TransportStream, status: u16, value: &T) {
+    send_json_with_headers(stream, status, &[], value);
+}
+
+fn send_json_with_headers<T: Serialize>(
+    stream: &mut TransportStream,
+    status: u16,
+    extra_headers: &[(String, String)],
+    value: &T,
+) {
     match serde_json::to_vec(value) {
-        Ok(body) => send_bytes(stream, status, "application/json", &[], &body),
+        Ok(body) => send_bytes(stream, status, "application/json", extra_headers, &body),
         Err(e) => send_error(stream, 500, &e.to_string()),
     }
 }
@@ -472,22 +669,54 @@ fn send_head_only(
     content_length: usize,
 ) {
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\n",
-        reason_phrase(status)
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\n{}",
+        reason_phrase(status),
+        connection_header_lines(),
     );
     for (k, v) in extra_headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.flush();
+    if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
+        mark_stream_must_close();
+    }
+}
+
+struct WebUiAssets {
+    raw: &'static [u8],
+    gzipped: Vec<u8>,
+    etag: String,
+}
+
+fn web_ui_assets() -> &'static WebUiAssets {
+    static ASSETS: OnceLock<WebUiAssets> = OnceLock::new();
+    ASSETS.get_or_init(|| {
+        let raw = include_str!("web_ui.html").as_bytes();
+        let digest = Sha256::digest(raw);
+        let mut hex = String::with_capacity(16);
+        for b in &digest[..8] {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let etag = format!("\"graft-ui-{hex}\"");
+        let gzipped = gzip_bytes(raw).unwrap_or_default();
+        WebUiAssets { raw, gzipped, etag }
+    })
+}
+
+fn if_none_match_hits(req: &RawHttpRequest, etag: &str) -> bool {
+    header(req, "If-None-Match").is_some_and(|raw| {
+        raw.split(',').any(|part| {
+            let token = part.trim().trim_start_matches("W/");
+            token == "*" || token == etag
+        })
+    })
 }
 
 /// Embedded single-file web console. The HTML/CSS/JS is compiled into the
 /// binary via `include_str!`; it carries no repository names, tokens or
-/// server secrets. A strict CSP and hardening headers are emitted on every
-/// shell response.
-fn serve_web_ui(stream: &mut TransportStream, head_only: bool) {
+/// server secrets. Emits strong `ETag` (`304 Not Modified`), pre-compressed
+/// `gzip` when accepted, and strict CSP/security headers.
+fn serve_web_ui(stream: &mut TransportStream, req: &RawHttpRequest, head_only: bool) {
     // The CSP keyword `unsafe-inline` is assembled from split literals so the
     // source-level zero-`unsafe` gate does not mistake the directive name for
     // an unsafe-code block. The emitted header value is exactly the required
@@ -498,14 +727,28 @@ fn serve_web_ui(stream: &mut TransportStream, head_only: bool) {
          script-src 'self' '{inline}'; connect-src 'self'; img-src 'self' data:; \
          font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
-    let body = include_str!("web_ui.html");
-    let headers = vec![
+    let assets = web_ui_assets();
+    let mut headers = vec![
         ("Cache-Control".to_string(), "no-cache".to_string()),
+        ("ETag".to_string(), assets.etag.clone()),
+        ("Vary".to_string(), "Accept-Encoding".to_string()),
         ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
         ("X-Frame-Options".to_string(), "DENY".to_string()),
         ("Referrer-Policy".to_string(), "no-referrer".to_string()),
         ("Content-Security-Policy".to_string(), csp),
     ];
+    if if_none_match_hits(req, &assets.etag) {
+        send_head_only(stream, 304, "text/html; charset=utf-8", &headers, 0);
+        return;
+    }
+    let use_gzip =
+        get_conn_ctx().encoding == (ResponseEncoding::Gzip {}) && !assets.gzipped.is_empty();
+    let body = if use_gzip {
+        headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
+        assets.gzipped.as_slice()
+    } else {
+        assets.raw
+    };
     if head_only {
         send_head_only(
             stream,
@@ -515,13 +758,7 @@ fn serve_web_ui(stream: &mut TransportStream, head_only: bool) {
             body.len(),
         );
     } else {
-        send_bytes(
-            stream,
-            200,
-            "text/html; charset=utf-8",
-            &headers,
-            body.as_bytes(),
-        );
+        send_bytes(stream, 200, "text/html; charset=utf-8", &headers, body);
     }
 }
 
@@ -652,7 +889,7 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     // (`/<owner>/<repo>.git/*`) or any /api route. The shell itself embeds no
     // repository names or secrets; the browser bootstraps via whoami.
     if (m == "GET" || m == "HEAD") && (path == "/" || path == "/index.html") {
-        serve_web_ui(stream, m == "HEAD");
+        serve_web_ui(stream, req, m == "HEAD");
         return true;
     }
 
@@ -1691,6 +1928,7 @@ fn handle_browse_tree(
     };
     let rev = browse_ref(q, &cfg.default_branch);
     let path = q.get("path").cloned().unwrap_or_default();
+    let immutable = is_full_hex_oid(&rev);
     let req = graft_core::wire::ListTreeRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
@@ -1698,6 +1936,15 @@ fn handle_browse_tree(
         path,
     };
     match cp.dp.list_tree(req) {
+        Ok(resp) if immutable => send_json_with_headers(
+            stream,
+            200,
+            &[(
+                "Cache-Control".to_string(),
+                "private, max-age=31536000, immutable".to_string(),
+            )],
+            &resp,
+        ),
         Ok(resp) => send_json(stream, 200, &resp),
         Err(e) => send_rpc_error(stream, e),
     }
@@ -1736,6 +1983,7 @@ fn handle_browse_blob(
         },
         None => 524_288,
     };
+    let immutable = is_full_hex_oid(&rev);
     let req = graft_core::wire::ReadBlobPreviewRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
@@ -1744,6 +1992,15 @@ fn handle_browse_blob(
         max_bytes,
     };
     match cp.dp.read_blob_preview(req) {
+        Ok(resp) if immutable => send_json_with_headers(
+            stream,
+            200,
+            &[(
+                "Cache-Control".to_string(),
+                "private, max-age=31536000, immutable".to_string(),
+            )],
+            &resp,
+        ),
         Ok(resp) => send_json(stream, 200, &resp),
         Err(e) => send_rpc_error(stream, e),
     }
@@ -1828,7 +2085,17 @@ fn handle_commit_diff(
         head: meta.oid,
         max_bytes: 524_288,
     };
+    let immutable = is_full_hex_oid(sha);
     match cp.dp.patch_diff(req) {
+        Ok(resp) if immutable => send_json_with_headers(
+            stream,
+            200,
+            &[(
+                "Cache-Control".to_string(),
+                "private, max-age=31536000, immutable".to_string(),
+            )],
+            &resp,
+        ),
         Ok(resp) => send_json(stream, 200, &resp),
         Err(e) => send_rpc_error(stream, e),
     }
@@ -2022,14 +2289,43 @@ fn handle_list_changes(
     q: &HashMap<String, String>,
 ) {
     let state = q.get("state").map(String::as_str).unwrap_or("");
-    let result = if state.is_empty() {
-        cp.store.list_changes(owner, repo, None)
+    let state_filter = if state.is_empty() {
+        None
     } else {
         match parse_change_state(state) {
-            Some(k) => cp.store.list_changes(owner, repo, Some(k)),
-            None => Ok(Vec::new()),
+            Some(k) => Some(k),
+            None => {
+                send_json(stream, 200, &Vec::<graft_core::model::Change>::new());
+                return;
+            }
         }
     };
+    let offset = q
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.clamp(1, 500));
+    let compact = q
+        .get("compact")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let detail = if compact {
+        crate::store::ChangeDetailLevel::Compact {}
+    } else {
+        crate::store::ChangeDetailLevel::Full {}
+    };
+    let result = cp.store.list_changes_paged(
+        owner,
+        repo,
+        crate::store::ChangeListQuery {
+            state: state_filter,
+            offset,
+            limit,
+            detail,
+        },
+    );
     match result {
         Ok(changes) => send_json(stream, 200, &changes),
         Err(e) => send_store_error(stream, &e),
@@ -2671,6 +2967,7 @@ fn handle_events_sse(
     // delivered (the CLI `events watch` default).
     let explicit_since = q.get("since").map(|v| v.parse::<i64>().unwrap_or(0));
 
+    mark_stream_must_close();
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;

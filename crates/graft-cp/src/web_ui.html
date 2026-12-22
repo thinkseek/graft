@@ -218,8 +218,10 @@ main{padding:26px 0 70px}
 pre.code{margin:0; padding:14px 0; font-size:13px; line-height:1.65; tab-size:4; min-width:max-content}
 .code-line{display:grid; grid-template-columns:56px minmax(0,1fr); min-width:0}
 .code-line:hover{background:color-mix(in srgb,var(--accent) 5%,transparent)}
+.code-line.hl{background:color-mix(in srgb,var(--amber) 18%,transparent)}
 .ln{user-select:none; text-align:right; padding-right:16px; color:var(--faint); font-size:12px;
-  border-right:1px solid var(--code-border); position:sticky; left:0; background:var(--code-bg)}
+  border-right:1px solid var(--code-border); position:sticky; left:0; background:var(--code-bg); cursor:pointer}
+.ln:hover{color:var(--accent)}
 .lc{padding-left:16px; padding-right:20px; white-space:pre}
 .tok-k{color:#c792ea} .tok-s{color:#a5d6a7} .tok-c{color:#6b7670;font-style:italic}
 .tok-n{color:#f2b866} .tok-f{color:#7fb4e8} .tok-t{color:#79d29f}
@@ -228,9 +230,20 @@ html[data-theme="light"] .tok-c{color:#8a948e} html[data-theme="light"] .tok-n{c
 html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{color:#0f7b4c}
 
 .banner{display:flex; gap:11px; align-items:flex-start; padding:13px 18px; font-size:13.5px; border-bottom:1px solid var(--border)}
+.banner.ok{background:var(--accent-soft); color:var(--accent)}
 .banner.warn{background:var(--amber-soft); color:var(--amber)}
 .banner.info{background:var(--blue-soft); color:var(--blue)}
 .banner.bad{background:var(--red-soft); color:var(--red)}
+.token-reveal{background:var(--code-bg); border:1px solid var(--accent); border-radius:10px; padding:11px 13px;
+  font-family:var(--mono); font-size:12px; word-break:break-all; margin:8px 0 12px; color:var(--ink)}
+.diff-jump{display:flex; flex-wrap:wrap; gap:7px; margin-bottom:14px}
+.diff-jump-chip{display:inline-flex; align-items:center; gap:7px; padding:5px 10px; border-radius:8px;
+  border:1px solid var(--border); background:var(--surface); color:var(--ink); font-family:var(--mono); font-size:12px; cursor:pointer}
+.diff-jump-chip:hover{border-color:var(--accent)}
+.diff-stat-add{color:var(--accent); font-weight:700} .diff-stat-del{color:var(--red); font-weight:700}
+.diff-file-head{cursor:pointer}
+.diff-file.collapsed .diff-body{display:none}
+.pill-row{display:flex; flex-wrap:wrap; gap:6px; margin-top:8px}
 
 /* markdown */
 .md{font-size:15px; line-height:1.7}
@@ -717,7 +730,7 @@ function changeApprovalRef(sourceRef, targetBranch){
   return s;
 }
 
-/* Approve-change modal: reason/note plus the exact bound ref/head. */
+/* Approve-change modal: reason/note + TTL + one-time raw_token reveal. */
 function openApproveChangeModal(o,r,n,head,ref,targetBranch){
   var fullRef=changeApprovalRef(ref,targetBranch);
   var bodyHtml =
@@ -729,20 +742,32 @@ function openApproveChangeModal(o,r,n,head,ref,targetBranch){
         '<div class="field-err" id="apRefErr" hidden></div>'+
       "</div>"+
       '<div class="field">'+
+        '<label for="apTtl">Expiration TTL</label>'+
+        '<select class="input" id="apTtl">'+
+          '<option value="300" selected>5 minutes (300s)</option>'+
+          '<option value="1800">30 minutes (1800s)</option>'+
+          '<option value="3600">1 hour (3600s)</option>'+
+          '<option value="86400">24 hours (86400s)</option>'+
+        "</select>"+
+      "</div>"+
+      '<div class="field">'+
         '<label for="apReason">Reason / note (optional)</label>'+
         '<textarea class="input" id="apReason" rows="3" maxlength="600" placeholder="e.g. checks green, reviewed protected paths"></textarea>'+
       "</div>"+
     "</form>";
 
+  var approved=false;
   var shell=openFormModal({
     title:"Approve change #"+n,
     confirmText:"Approve Change",
     focusSelector:"#apReason",
     bodyHtml:bodyHtml,
     onSubmit:async function(sh){
+      if(approved){ sh.close(); route(); return; }
       var modal=sh.modal;
       var refVal=$("#apRef",modal).value.trim();
       var reason=$("#apReason",modal).value.trim();
+      var ttlSecs=Number($("#apTtl",modal).value)||300;
       var refOk=refVal.length>0;
       var headOk=/^[0-9a-fA-F]{40}$/.test(String(head||""));
       setFieldError($("#apRefField",modal), $("#apRefErr",modal), refOk?"":"Ref is required.");
@@ -752,19 +777,38 @@ function openApproveChangeModal(o,r,n,head,ref,targetBranch){
         return;
       }
       sh.setBusy(true, "Approving…");
+      var res;
       try{
-        await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/approvals",{
+        res=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/approvals",{
           method:"POST",
-          json:{ref:refVal, head_oid:head, reason:reason, ttl_secs:300}
+          json:{ref:refVal, head_oid:head, reason:reason, ttl_secs:ttlSecs}
         });
       }catch(err){
         sh.showError(err.message || "Approval rejected");
         sh.setBusy(false);
         return;
       }
-      sh.close();
       toast("Change #"+n+" approved");
-      route();
+      var rawTok=(res && (res.token || res.raw_token)) || "";
+      if(!rawTok){
+        sh.close();
+        route();
+        return;
+      }
+      approved=true;
+      var pushCmd="git push -o approval="+rawTok+" origin HEAD:"+refVal;
+      var bodyEl=modal.querySelector(".modal-body");
+      bodyEl.innerHTML =
+        '<p style="margin:0 0 8px">One-time approval token issued (shown once; save or copy now):</p>'+
+        '<div class="token-reveal">'+esc(rawTok)+'</div>'+
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">'+
+          '<button class="btn btn-sm btn-primary" type="button" data-act="copy" data-copy="'+esc(rawTok)+'">Copy token</button>'+
+          '<button class="btn btn-sm" type="button" data-act="copy" data-copy="'+esc(pushCmd)+'">Copy push command</button>'+
+        "</div>"+
+        '<div class="faint" style="font-size:12px">Command: <span class="mono">'+esc(pushCmd)+"</span></div>";
+      sh.setBusy(false, "Done");
+      var cancelBtn=modal.querySelector("[data-cancel]");
+      if(cancelBtn) cancelBtn.hidden=true;
     }
   });
   var form=$("#approveChangeForm",shell.modal);
@@ -797,6 +841,10 @@ var state = {
   repos: [], metrics:null,
   configs: {}, refs: {}, peers: {},
   commitPage: null,
+  changesPage: null,
+  blobRawText: "",
+  blobMdRaw: false,
+  routeGen: 0,
   sse: null
 };
 try{
@@ -922,24 +970,37 @@ window.addEventListener("hashchange", route);
 function route(){
   if(!state.me) return; // login gate handles boot
   if(state.sse){ try{ state.sse.abort(); }catch(e){} state.sse=null; }
+  state.routeGen++;
+  var gen=state.routeGen;
   var r=parseHash();
   var p=r.parts;
   var view=$("#view");
-  window.scrollTo(0,0);
-  if(p.length===0){ renderOverview(view); return; }
-  if(p[0]==="repo" && p.length>=3){
-    var o=p[1], repo=p[2], rest=p.slice(3);
-    routeRepo(view,o,repo,rest,r.query);
+  if(p.length===0){
+    document.title="graft · Decentralized Git Platform";
+    renderOverview(view, gen);
     return;
   }
+  if(p[0]==="repo" && p.length>=3){
+    var o=p[1], repo=p[2], rest=p.slice(3);
+    document.title=o+"/"+repo+" · graft";
+    routeRepo(view,o,repo,rest,r.query,gen);
+    return;
+  }
+  document.title="Not found · graft";
   renderNotFound(view);
 }
 
-function repoHref(o,r){ return "#/repo/"+enc(o)+"/"+enc(r); }
+function repoHref(o,r,ref){
+  return ref ? "#/repo/"+enc(o)+"/"+enc(r)+"/tree/"+enc(ref) : "#/repo/"+enc(o)+"/"+enc(r);
+}
 function tabHref(o,r,tab,ref){
-  if(tab==="code") return repoHref(o,r);
+  if(tab==="code") return repoHref(o,r,ref);
   if(tab==="commits") return "#/repo/"+enc(o)+"/"+enc(r)+"/commits/"+enc(ref||"HEAD");
   return "#/repo/"+enc(o)+"/"+enc(r)+"/"+tab;
+}
+
+function gitCloneUrl(o,r){
+  return location.origin + (BASE || "") + "/" + enc(o) + "/" + enc(r) + ".git";
 }
 
 /* ============================================================
@@ -965,7 +1026,7 @@ function tagList(refs){ return refs.filter(function(x){return x.name.indexOf("re
 function repoTabs(o,r,active,ref){
   var tabs=[["code","Code"],["commits","Commits"],["changes","Changes"],["ops","Peer & Ops"]];
   return '<nav class="tabs" role="tablist" aria-label="Repository sections">'+tabs.map(function(t){
-    var href = t[0]==="code" ? repoHref(o,r)
+    var href = t[0]==="code" ? repoHref(o,r,ref)
       : t[0]==="commits" ? tabHref(o,r,"commits",ref)
       : "#/repo/"+enc(o)+"/"+enc(r)+"/"+t[0];
     return '<a class="tab'+(active===t[0]?" active":"")+'" role="tab" aria-selected="'+(active===t[0])+'" href="'+href+'">'+t[1]+"</a>";
@@ -991,7 +1052,7 @@ function renderError(view,err,retry){
 /* ============================================================
    View 1 — Overview
    ============================================================ */
-async function renderOverview(view){
+async function renderOverview(view, gen){
   var canCreate = atLeast(state.me && state.me.role, "write");
   view.innerHTML =
     '<div class="statusbar card" id="statusbar"><div class="spinner" style="width:16px;height:16px"></div></div>'+
@@ -1002,24 +1063,35 @@ async function renderOverview(view){
     '<div class="repo-list" id="repoList"><div class="loading"><div class="spinner"></div></div></div>';
 
   var search=$("#repoSearch");
-  var filter="";
-  search.addEventListener("input",function(){ filter=search.value.trim().toLowerCase(); paintRepos(); });
+  search.addEventListener("input",function(){ paintRepos(); });
 
   try{
     var results=await Promise.allSettled([ api("/api/v1/metrics"), api("/api/v1/repos") ]);
+    if(gen!==state.routeGen) return;
     var metrics = results[0].status==="fulfilled"?results[0].value:null;
     var repos = results[1].status==="fulfilled"?results[1].value:[];
     state.metrics=metrics; state.repos=Array.isArray(repos)?repos:[];
     paintStatusBar(metrics, state.repos);
-    // live per-repo peer status
-    await Promise.all(state.repos.map(function(cfg){
-      return api("/api/v1/repos/"+enc(cfg.owner)+"/"+enc(cfg.name)+"/peer")
-        .then(function(p){ state.peers[cfg.owner+"/"+cfg.name]=p; })
-        .catch(function(){});
-    }));
+    // Reuse peer snapshots already included in /api/v1/metrics (eliminates N+1 requests).
+    var seenPeers={};
+    ((metrics&&metrics.repos)||[]).forEach(function(s){
+      if(s.peer){ state.peers[s.repo]=s.peer; seenPeers[s.repo]=true; }
+    });
     paintRepos();
+    var missing=state.repos.filter(function(cfg){
+      var key=cfg.owner+"/"+cfg.name;
+      return !seenPeers[key] && cfg.mode==="primary" && cfg.upstream_url;
+    });
+    if(missing.length){
+      await Promise.all(missing.map(function(cfg){
+        return api("/api/v1/repos/"+enc(cfg.owner)+"/"+enc(cfg.name)+"/peer")
+          .then(function(p){ state.peers[cfg.owner+"/"+cfg.name]=p; })
+          .catch(function(){});
+      }));
+      if(gen===state.routeGen) paintRepos();
+    }
   }catch(e){
-    renderError(view,e,function(){route();});
+    if(gen===state.routeGen) renderError(view,e,function(){route();});
   }
 }
 
@@ -1114,41 +1186,40 @@ function paintRepos(){
 /* ============================================================
    Repo router
    ============================================================ */
-async function routeRepo(view,o,r,rest,query){
-  var key=o+"/"+r;
+async function routeRepo(view,o,r,rest,query,gen){
   renderLoading(view);
   var cfg;
   try{ cfg=await getConfig(o,r); }
-  catch(e){ renderError(view,e,function(){route();}); return; }
+  catch(e){ if(gen===state.routeGen) renderError(view,e,function(){route();}); return; }
+  if(gen!==state.routeGen) return;
 
   var section=rest[0]||"code";
   try{
     if(section==="tree" || section==="code" || section===undefined){
       var ref = section==="tree" ? (rest[1]||cfg.default_branch) : cfg.default_branch;
-      // route is /tree/{ref}/{path...}; when section==="code" rest is empty
+      // parseHash() already URI-decoded every path segment; do not double-decode.
       var pathParts = section==="tree" ? rest.slice(2) : [];
-      await renderTree(view,o,r,cfg,ref,pathParts);
+      await renderTree(view,o,r,cfg,ref,pathParts,gen);
     } else if(section==="blob"){
       var bref=rest[1]||cfg.default_branch;
-      var bpath=rest.slice(2).map(decodeURIComponentSafe).join("/");
-      await renderBlob(view,o,r,cfg,bref,bpath);
+      var bpath=rest.slice(2).join("/");
+      await renderBlob(view,o,r,cfg,bref,bpath,query,gen);
     } else if(section==="commits"){
       var cref=rest[1]||cfg.default_branch;
-      await renderCommits(view,o,r,cfg,cref);
+      await renderCommits(view,o,r,cfg,cref,query,gen);
     } else if(section==="commit"){
-      await renderCommitDetail(view,o,r,cfg,rest[1]);
+      await renderCommitDetail(view,o,r,cfg,rest[1],gen);
     } else if(section==="changes"){
-      await renderChanges(view,o,r,cfg,query);
+      await renderChanges(view,o,r,cfg,query,gen);
     } else if(section==="change"){
-      await renderChangeDetail(view,o,r,cfg,rest[1]);
+      await renderChangeDetail(view,o,r,cfg,rest[1],gen);
     } else if(section==="ops"){
-      await renderOps(view,o,r,cfg);
+      await renderOps(view,o,r,cfg,gen);
     } else {
       renderNotFound(view);
     }
-  }catch(e){ renderError(view,e,function(){route();}); }
+  }catch(e){ if(gen===state.routeGen) renderError(view,e,function(){route();}); }
 }
-function decodeURIComponentSafe(s){ try{return decodeURIComponent(s);}catch(e){return s;} }
 
 function notFoundHtml(){ return '<div class="card card-pad"><div class="empty"><div class="big">404</div>Not found</div></div>'; }
 function renderNotFound(view){ view.innerHTML=notFoundHtml(); }
@@ -1171,9 +1242,10 @@ async function refBar(o,r,cfg,currentRef,mode){
   }
   if(!branches.length&&!tags.length){
     opts='<option value="'+esc(currentRef)+'" selected>'+esc(currentRef)+"</option>";
+  } else if(!branches.some(function(b){return b.name===currentRef;}) && !tags.some(function(t){return t.name===currentRef;})){
+    opts='<option value="'+esc(currentRef)+'" selected>'+esc(shortOid(currentRef)||currentRef)+"</option>"+opts;
   }
-  var cloneHost = BASE ? "graft.chenllm.com" : location.host;
-  var cloneUrl="https://"+cloneHost+"/"+enc(o)+"/"+enc(r)+".git";
+  var cloneUrl=gitCloneUrl(o,r);
   return '<div class="clone-bar">'+
     '<select class="ref-select" data-act="ref-select" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-mode="'+esc(mode||"tree")+'" aria-label="Select ref">'+opts+"</select>"+
     '<div class="clone-box"><code id="cloneUrl">'+esc(cloneUrl)+'</code>'+
@@ -1184,17 +1256,18 @@ async function refBar(o,r,cfg,currentRef,mode){
 /* ============================================================
    View 2a — Tree
    ============================================================ */
-async function renderTree(view,o,r,cfg,ref,pathParts){
-  var path=pathParts.map(decodeURIComponentSafe).join("/");
+async function renderTree(view,o,r,cfg,ref,pathParts,gen){
+  var path=pathParts.join("/");
+  if(path) document.title=path+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"code",ref);
   view.innerHTML = head + '<div id="refBarHost"></div><div id="treeBody"><div class="loading"><div class="spinner"></div></div></div>'+
     '<div id="readmeHost" style="margin-top:18px"></div>';
-  $("#refBarHost").innerHTML = await refBar(o,r,cfg,ref,"tree");
+  var barHtml=await refBar(o,r,cfg,ref,"tree");
+  if(gen!==state.routeGen) return;
+  $("#refBarHost").innerHTML = barHtml;
 
   // A brand-new repository has no refs at all: render push guidance instead
   // of issuing a tree request that would 404 on the missing default branch.
-  // Only gate when the refs call succeeded with an empty list (a failed refs
-  // fetch leaves no cache entry and falls through to the tree error path).
   var refsCache=state.refs[o+"/"+r];
   if(!path && Array.isArray(refsCache) && !refsCache.length){
     paintEmptyRepo(o,r,cfg);
@@ -1205,18 +1278,18 @@ async function renderTree(view,o,r,cfg,ref,pathParts){
   try{
     data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/tree?ref="+enc(ref)+"&path="+enc(path));
   }catch(e){
-    $("#treeBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+    if(gen===state.routeGen) $("#treeBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
     return;
   }
+  if(gen!==state.routeGen) return;
   paintTree(o,r,cfg,ref,path,data);
-  maybeReadme(o,r,cfg,ref,path,data.entries||[]);
+  maybeReadme(o,r,cfg,ref,path,data.entries||[],gen);
 }
 
 function paintEmptyRepo(o,r,cfg){
   var host=$("#treeBody"); if(!host) return;
   var branch=cfg.default_branch||"main";
-  var cloneHost = BASE ? "graft.chenllm.com" : location.host;
-  var url="https://"+cloneHost+"/"+enc(o)+"/"+enc(r)+".git";
+  var url=gitCloneUrl(o,r);
   var cmds="git init\n"+
     "git checkout -b "+branch+"\n"+
     "git add .\n"+
@@ -1233,7 +1306,7 @@ function paintEmptyRepo(o,r,cfg){
 }
 
 function treeHref(o,r,ref,entryPath){
-  return "#/repo/"+enc(o)+"/"+enc(r)+"/tree/"+enc(ref)+"/"+entryPath.split("/").map(enc).join("/");
+  return "#/repo/"+enc(o)+"/"+enc(r)+"/tree/"+enc(ref)+(entryPath?"/"+entryPath.split("/").map(enc).join("/"):"");
 }
 function blobHref(o,r,ref,entryPath){
   return "#/repo/"+enc(o)+"/"+enc(r)+"/blob/"+enc(ref)+"/"+entryPath.split("/").map(enc).join("/");
@@ -1244,13 +1317,13 @@ function paintTree(o,r,cfg,ref,path,data){
   var entries=data.entries||[];
   var crumbs="";
   if(path){
-    crumbs='<div class="path-crumbs"><a href="'+repoHref(o,r)+'">'+esc(r)+'</a>';
+    crumbs='<div class="path-crumbs"><a href="'+repoHref(o,r,ref)+'">'+esc(r)+'</a>';
     var acc="";
     path.split("/").forEach(function(seg){
       acc=acc?acc+"/"+seg:seg;
       crumbs+='<span class="sep">/</span><a href="'+treeHref(o,r,ref,acc)+'">'+esc(seg)+"</a>";
     });
-    crumbs+='</div>';
+    crumbs+=' <a class="btn btn-sm" style="margin-left:auto" href="#/repo/'+enc(o)+"/"+enc(r)+"/commits/"+enc(ref)+"?path="+enc(path)+'">History</a></div>';
   }
 
   var rows;
@@ -1261,10 +1334,18 @@ function paintTree(o,r,cfg,ref,path,data){
       entries.map(function(e){
         var k=kindOf(e.kind);
         var isDir=k==="tree";
-        var ico = k==="tree"?'<span class="kind-dir">▸</span>': k==="symlink"?'<span class="kind-sym">↗</span>':
-                  k==="submodule"?'<span class="kind-sub">⬡</span>':'<span class="kind-file">•</span>';
+        var isSub=k==="submodule";
+        var ico = isDir?'<span class="kind-dir">▸</span>': k==="symlink"?'<span class="kind-sym">↗</span>':
+                  isSub?'<span class="kind-sub">⬡</span>':'<span class="kind-file">•</span>';
+        var size = isDir||isSub ? "—" : fmtBytes(e.size);
+        if(isSub){
+          return '<div class="tree-row" style="cursor:default">'+
+            '<div class="tree-name">'+ico+'<span>'+esc(e.name)+' <span class="mode-badge">submodule</span></span></div>'+
+            '<div class="tree-size">—</div>'+
+            '<div class="tree-oid"><button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(e.oid)+'" title="Copy submodule commit OID">'+esc(shortOid(e.oid))+"</button></div>"+
+          "</div>";
+        }
         var href = isDir ? treeHref(o,r,ref,e.path) : blobHref(o,r,ref,e.path);
-        var size = k==="tree"||k==="submodule" ? "—" : fmtBytes(e.size);
         return '<div class="tree-row'+(isDir?" is-dir":"")+'" data-href="'+esc(href)+'">'+
           '<div class="tree-name">'+ico+'<a href="'+esc(href)+'">'+esc(e.name)+"</a></div>"+
           '<div class="tree-size">'+esc(size)+"</div>"+
@@ -1275,25 +1356,25 @@ function paintTree(o,r,cfg,ref,path,data){
   var trunc = data.truncated_at ? '<div class="banner warn">Tree listing capped at '+data.truncated_at+' entries.</div>' : "";
   host.innerHTML = crumbs + '<div class="card" style="overflow:hidden">'+trunc+rows+"</div>";
 
-  // row click (delegated via data-href) — anchors handle their own clicks
-  $$(".tree-row",host).forEach(function(row){
+  $$(".tree-row[data-href]",host).forEach(function(row){
     row.addEventListener("click",function(e){
-      if(e.target.closest("a")) return;
+      if(e.target.closest("a,button")) return;
       var h=row.getAttribute("data-href"); if(h) go(h);
     });
   });
 }
 
-async function maybeReadme(o,r,cfg,ref,path,entries){
+async function maybeReadme(o,r,cfg,ref,path,entries,gen){
   var host=$("#readmeHost"); if(!host) return;
   var readme=entries.find(function(e){ return /^readme(\.[a-z0-9]+)?$/i.test(e.name); });
   if(!readme) return;
   var readmePath=readme.path;
   try{
     var data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(ref)+"&path="+enc(readmePath)+"&max_bytes=262144");
+    if(gen!==state.routeGen) return;
     var p=data.payload||{};
     if(kindOf(p.kind)!=="text" || typeof p.text!=="string") return;
-    var html=renderMarkdown(p.text);
+    var html=renderMarkdown(p.text, {o:o, r:r, ref:ref, baseDir:path});
     host.innerHTML='<div class="card"><div class="file-head"><span class="fname">'+esc(readme.name)+"</span>"+
       '<span class="file-meta">'+fmtBytes(data.size)+"</span></div>"+
       '<div class="card-pad md">'+html+"</div></div>";
@@ -1303,48 +1384,69 @@ async function maybeReadme(o,r,cfg,ref,path,entries){
 /* ============================================================
    View 2b — Blob
    ============================================================ */
-async function renderBlob(view,o,r,cfg,ref,path){
+async function renderBlob(view,o,r,cfg,ref,path,query,gen){
+  document.title=(path||"blob")+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"code",ref);
   view.innerHTML = head + '<div id="refBarHost"></div><div id="blobBody"><div class="loading"><div class="spinner"></div></div></div>';
-  $("#refBarHost").innerHTML = await refBar(o,r,cfg,ref,"blob");
+  var barHtml=await refBar(o,r,cfg,ref,"blob");
+  if(gen!==state.routeGen) return;
+  $("#refBarHost").innerHTML = barHtml;
 
   var data;
   try{
     data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(ref)+"&path="+enc(path));
   }catch(e){
-    $("#blobBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+    if(gen===state.routeGen) $("#blobBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
     return;
   }
+  if(gen!==state.routeGen) return;
   var payload=data.payload||{};
   var pk=kindOf(payload.kind);
-  var back=treeHref(o,r,ref,path.split("/").slice(0,-1).join("/"));
+  var dirPath=path.split("/").slice(0,-1).join("/");
+  var back=treeHref(o,r,ref,dirPath);
   var name=path.split("/").pop();
 
   if(pk==="binary"){
+    state.blobRawText="";
     $("#blobBody").innerHTML='<div class="card"><div class="file-head"><span class="fname">'+esc(name)+"</span>"+
       '<span class="file-meta">'+fmtBytes(data.size)+"</span></div>"+
       '<div class="banner bad"><span>◼</span><div><strong>Binary file.</strong> This file is not previewable as text ('+fmtBytes(data.size)+").</div></div></div>";
     return;
   }
   var text=typeof payload.text==="string"?payload.text:"";
+  state.blobRawText=text;
+  var isMd=/\.(md|markdown)$/i.test(name);
+  var showMd=isMd && !(query && query.raw==="1");
+  var hlLine=Number(query && query.line)||0;
   var lineCount=text.replace(/\n$/,"").split("\n").length;
   var lang=langFor(name);
-  var highlighted=highlightCode(text,lang);
-  var lines=highlighted.split("\n");
-  var maxRender=4000;
-  var truncatedRender=lines.length>maxRender;
-  if(truncatedRender) lines=lines.slice(0,maxRender);
-
   var truncBanner = payload.truncated_at!=null
     ? '<div class="banner warn"><span>✂</span><div>Preview truncated at '+fmtBytes(payload.truncated_at)+" of "+fmtBytes(data.size)+".</div></div>" : "";
-  var renderBanner = truncatedRender ? '<div class="banner warn"><span>✂</span><div>Rendering first '+maxRender+" lines for performance.</div></div>" : "";
 
-  var rows=lines.map(function(h,i){
-    return '<div class="code-line"><span class="ln">'+(i+1)+'</span><span class="lc">'+(h||"&nbsp;")+"</span></div>";
-  }).join("");
+  var contentHtml="";
+  var renderBanner="";
+  if(showMd){
+    contentHtml='<div class="card-pad md">'+renderMarkdown(text, {o:o, r:r, ref:ref, baseDir:dirPath})+"</div>";
+  } else {
+    var lines=highlightLines(text,lang);
+    var maxRender=4000;
+    var truncatedRender=lines.length>maxRender;
+    if(truncatedRender) lines=lines.slice(0,maxRender);
+    renderBanner = truncatedRender ? '<div class="banner warn"><span>✂</span><div>Rendering first '+maxRender+" lines for performance.</div></div>" : "";
+    var rows=lines.map(function(h,i){
+      var ln=i+1;
+      return '<div class="code-line'+(ln===hlLine?" hl":"")+'" id="L'+ln+'"><span class="ln" data-act="line-link" data-line="'+ln+'" title="Copy line permalink">'+ln+'</span><span class="lc">'+(h||"&nbsp;")+"</span></div>";
+    }).join("");
+    contentHtml='<div class="code-scroll"><pre class="code" id="blobText">'+rows+"</pre></div>";
+  }
+
+  var mdToggle = isMd
+    ? '<a class="btn btn-sm" href="'+blobHref(o,r,ref,path)+(showMd?"?raw=1":"")+'">'+(showMd?"Source":"Rendered")+"</a>"
+    : "";
+  var histHref="#/repo/"+enc(o)+"/"+enc(r)+"/commits/"+enc(ref)+"?path="+enc(path);
 
   $("#blobBody").innerHTML=
-    '<div class="path-crumbs"><a href="'+repoHref(o,r)+'">'+esc(r)+"</a>"+
+    '<div class="path-crumbs"><a href="'+repoHref(o,r,ref)+'">'+esc(r)+"</a>"+
       path.split("/").map(function(seg,i,arr){
         var acc=arr.slice(0,i+1).join("/");
         return '<span class="sep">/</span>'+(i===arr.length-1?'<span class="cur">'+esc(seg)+"</span>":'<a href="'+treeHref(o,r,ref,acc)+'">'+esc(seg)+"</a>");
@@ -1354,12 +1456,19 @@ async function renderBlob(view,o,r,cfg,ref,path){
         '<span class="fname">'+esc(name)+"</span>"+
         '<span class="file-meta">'+lineCount+" lines · "+fmtBytes(data.size)+(lang?" · "+esc(lang):"")+"</span>"+
         '<div style="flex:1"></div>'+
+        mdToggle+
+        '<button class="btn btn-sm" data-act="copy" data-copy="'+esc(path)+'" title="Copy relative file path">Copy path</button>'+
         '<button class="btn btn-sm" data-act="copy-text" data-copy-id="blobText">Copy</button>'+
+        '<a class="btn btn-sm" href="'+histHref+'">History</a>'+
         '<a class="btn btn-sm" href="'+back+'">Back to tree</a>'+
       "</div>"+
-      truncBanner+renderBanner+
-      '<div class="code-scroll"><pre class="code" id="blobText">'+rows+"</pre></div>"+
+      truncBanner+renderBanner+contentHtml+
     "</div>";
+
+  if(hlLine>0){
+    var target=$("#L"+hlLine);
+    if(target) target.scrollIntoView({block:"center"});
+  }
 }
 
 function langFor(name){
@@ -1389,46 +1498,97 @@ var KEYWORDS={
   text:[]
 };
 
-function highlightCode(code, lang){
-  if(!code) return "";
+/* Line-safe syntax highlighter: closes every span within each line so
+   multi-line block comments never break .code-line DOM trees, and treats
+   single-quoted tokens in Rust as char literals rather than matching across
+   two lifetimes like `fn f<'a, 'b>`. */
+function buildLineRegex(lang){
   var kw=(KEYWORDS[lang]||[]);
-  var commentSrc, stringSrc;
+  var commentSrc;
   if(lang==="python"||lang==="shell"||lang==="yaml"||lang==="toml") commentSrc="#[^\\n]*";
   else if(lang==="sql") commentSrc="--[^\\n]*";
   else if(lang==="markdown") commentSrc="";
   else commentSrc="//[^\\n]*";
-  var blockComment = (lang==="python"||lang==="shell"||lang==="yaml") ? "" : "/\\*[\\s\\S]*?\\*/";
-  stringSrc = '"(?:[^"\\\\\\n]|\\\\.)*"|\'(?:[^\'\\\\\\n]|\\\\.)*\'|`(?:[^`\\\\]|\\\\.)*`';
+  var supportsBlock = !(lang==="python"||lang==="shell"||lang==="yaml"||lang==="toml"||lang==="markdown");
+  var singleQ = lang==="rust"
+    ? "'(?:\\\\.|[^'\\\\])'"
+    : "'(?:[^'\\\\\\n]|\\\\.)*'";
+  var stringSrc = '"(?:[^"\\\\\\n]|\\\\.)*"|' + singleQ + '|`(?:[^`\\\\\\n]|\\\\.)*`';
   var numberSrc="\\b0x[0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b";
   var kwSrc = kw.length ? "\\b(?:"+kw.join("|")+")\\b" : "(?!)";
   var patterns=[];
   if(commentSrc) patterns.push("(?<cLine>"+commentSrc+")");
-  if(blockComment) patterns.push("(?<cBlock>"+blockComment+")");
+  if(supportsBlock) patterns.push("(?<cBlockStart>/\\*)");
   patterns.push("(?<str>"+stringSrc+")");
   patterns.push("(?<num>"+numberSrc+")");
   patterns.push("(?<kw>"+kwSrc+")");
-  var re=new RegExp(patterns.join("|"),"g");
-  var out="", last=0, m;
-  while((m=re.exec(code))!==null){
-    if(m.index>last) out+=esc(code.slice(last,m.index));
-    var g=m.groups||{};
-    var cls="";
-    if(g.cLine||g.cBlock) cls="tok-c";
-    else if(g.str) cls="tok-s";
-    else if(g.num) cls="tok-n";
-    else if(g.kw) cls="tok-k";
-    out += cls ? '<span class="'+cls+'">'+esc(m[0])+"</span>" : esc(m[0]);
-    last=m.index+m[0].length;
-    if(m[0].length===0) re.lastIndex++;
-  }
-  if(last<code.length) out+=esc(code.slice(last));
-  return out;
+  return {re: new RegExp(patterns.join("|"),"g"), supportsBlock: supportsBlock};
+}
+
+function highlightLines(code, lang){
+  if(!code) return [""];
+  var spec=buildLineRegex(lang);
+  var rawLines=code.split("\n");
+  var inBlock=false;
+  return rawLines.map(function(line){
+    var out="", pos=0;
+    while(pos<line.length){
+      if(inBlock){
+        var end=line.indexOf("*/", pos);
+        if(end<0){
+          out+='<span class="tok-c">'+esc(line.slice(pos))+"</span>";
+          pos=line.length;
+        }else{
+          out+='<span class="tok-c">'+esc(line.slice(pos,end+2))+"</span>";
+          pos=end+2;
+          inBlock=false;
+        }
+        continue;
+      }
+      spec.re.lastIndex=pos;
+      var m=spec.re.exec(line);
+      if(!m){ out+=esc(line.slice(pos)); break; }
+      if(m.index>pos) out+=esc(line.slice(pos,m.index));
+      var g=m.groups||{};
+      if(g.cBlockStart){
+        var close=line.indexOf("*/", m.index+2);
+        if(close<0){
+          out+='<span class="tok-c">'+esc(line.slice(m.index))+"</span>";
+          inBlock=true;
+          pos=line.length;
+        }else{
+          out+='<span class="tok-c">'+esc(line.slice(m.index,close+2))+"</span>";
+          pos=close+2;
+        }
+        continue;
+      }
+      var cls = g.cLine ? "tok-c" : g.str ? "tok-s" : g.num ? "tok-n" : g.kw ? "tok-k" : "";
+      out += cls ? '<span class="'+cls+'">'+esc(m[0])+"</span>" : esc(m[0]);
+      pos=m.index+m[0].length;
+      if(m[0].length===0) pos++;
+    }
+    return out;
+  });
+}
+
+function highlightCode(code, lang){
+  return highlightLines(code, lang).join("\n");
 }
 
 /* ============================================================
    Markdown (XSS-safe: escape first, whitelist links)
    ============================================================ */
-function safeUrl(u){
+function resolveRepoRelPath(baseDir, rel){
+  var parts=(baseDir?baseDir.split("/"):[]).concat(rel.split("/"));
+  var out=[];
+  parts.forEach(function(seg){
+    if(!seg || seg===".") return;
+    if(seg===".."){ if(out.length) out.pop(); }
+    else out.push(seg);
+  });
+  return out.join("/");
+}
+function safeUrl(u, ctx){
   if(!u) return null;
   u=String(u).trim();
   if(/^https?:\/\//i.test(u)) return u;
@@ -1436,10 +1596,17 @@ function safeUrl(u){
   if(/^\/(?!\/)/.test(u)) return u;               // root-relative
   if(/^#/.test(u)) return u;
   if(/^[a-z][a-z0-9+.-]*:/i.test(u)) return null; // any other scheme
-  if(/^[\w.~-]+(?:\/[^\s?#]*)*(?:[?#][^\s]*)?$/.test(u)) return u; // relative
+  if(/^[\w.~-]+(?:\/[^\s?#]*)*(?:[?#][^\s]*)?$/.test(u)){
+    if(ctx && ctx.o && ctx.r && ctx.ref){
+      var clean=u.split(/[?#]/)[0];
+      var resolved=resolveRepoRelPath(ctx.baseDir||"", clean);
+      if(resolved) return blobHref(ctx.o, ctx.r, ctx.ref, resolved);
+    }
+    return u;
+  }
   return null;
 }
-function renderInline(rawEscaped){
+function renderInline(rawEscaped, ctx){
   // rawEscaped is already HTML-escaped
   var tokens=[];
   function stash(html){ tokens.push(html); return "\u0001T"+(tokens.length-1)+"\u0001"; }
@@ -1448,9 +1615,10 @@ function renderInline(rawEscaped){
   s=s.replace(/`([^`\n]+)`/g,function(_,c){ return stash("<code>"+c+"</code>"); });
   // markdown links
   s=s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,function(_,text,url){
-    var u=safeUrl(url);
+    var u=safeUrl(url, ctx);
     if(!u) return text;
-    return stash('<a href="'+u+'" rel="noopener noreferrer">'+text+"</a>");
+    var ext=/^https?:\/\//i.test(u) ? ' rel="noopener noreferrer" target="_blank"' : "";
+    return stash('<a href="'+esc(u)+'"'+ext+">"+text+"</a>");
   });
   // bold then italic
   s=s.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>");
@@ -1459,12 +1627,12 @@ function renderInline(rawEscaped){
   s=s.replace(/(^|[^_])_([^_\n]+)_/g,"$1<em>$2</em>");
   // bare safe urls
   s=s.replace(/\b(https?:\/\/[^\s<]+)/g,function(u){
-    return stash('<a href="'+u+'" rel="noopener noreferrer">'+u+"</a>");
+    return stash('<a href="'+u+'" rel="noopener noreferrer" target="_blank">'+u+"</a>");
   });
   s=s.replace(/\u0001T(\d+)\u0001/g,function(_,i){ return tokens[Number(i)]; });
   return s;
 }
-function renderMarkdown(src){
+function renderMarkdown(src, ctx){
   if(!src) return "";
   var codeBlocks=[];
   var text=src.replace(/```([^\n`]*)\n?([\s\S]*?)```/g,function(_,lang,code){
@@ -1491,36 +1659,36 @@ function renderMarkdown(src){
     }
     if(!line.trim()){ i++; continue; }
     var h=line.match(/^\s{0,3}(#{1,6})\s+(.*)$/);
-    if(h){ var lvl=h[1].length; html+="<h"+lvl+">"+renderInline(h[2])+"</h"+lvl+">"; i++; continue; }
+    if(h){ var lvl=h[1].length; html+="<h"+lvl+">"+renderInline(h[2],ctx)+"</h"+lvl+">"; i++; continue; }
     if(/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)){ html+="<hr>"; i++; continue; }
     if(/^\s{0,3}>/.test(line)){
       var q=[]; while(i<lines.length && /^\s{0,3}>/.test(lines[i])){ q.push(lines[i].replace(/^\s{0,3}>\s?/,"")); i++; }
-      html+="<blockquote>"+renderInline(q.join(" "))+"</blockquote>"; continue;
+      html+="<blockquote>"+renderInline(q.join(" "),ctx)+"</blockquote>"; continue;
     }
     // tables
     if(line.indexOf("|")>=0 && i+1<lines.length && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i+1]) && lines[i+1].indexOf("-")>=0){
       var splitRow=function(r){ return r.replace(/^\s*\|/,"").replace(/\|\s*$/,"").split("|").map(function(c){return c.trim();}); };
       var head=splitRow(line); i+=2; var rows=[];
       while(i<lines.length && lines[i].indexOf("|")>=0 && lines[i].trim()){ rows.push(splitRow(lines[i])); i++; }
-      html+="<table><thead><tr>"+head.map(function(c){return "<th>"+renderInline(c)+"</th>";}).join("")+"</tr></thead><tbody>"+
-        rows.map(function(r){ return "<tr>"+head.map(function(_,j){return "<td>"+renderInline(r[j]||"")+"</td>";}).join("")+"</tr>"; }).join("")+
+      html+="<table><thead><tr>"+head.map(function(c){return "<th>"+renderInline(c,ctx)+"</th>";}).join("")+"</tr></thead><tbody>"+
+        rows.map(function(r){ return "<tr>"+head.map(function(_,j){return "<td>"+renderInline(r[j]||"",ctx)+"</td>";}).join("")+"</tr>"; }).join("")+
         "</tbody></table>"; continue;
     }
     // lists
     if(/^\s*[-*+]\s+/.test(line)){
       var items=[];
       while(i<lines.length && /^\s*[-*+]\s+/.test(lines[i])){ items.push(lines[i].replace(/^\s*[-*+]\s+/,"")); i++; }
-      html+="<ul>"+items.map(function(x){return "<li>"+renderInline(x)+"</li>";}).join("")+"</ul>"; continue;
+      html+="<ul>"+items.map(function(x){return "<li>"+renderInline(x,ctx)+"</li>";}).join("")+"</ul>"; continue;
     }
     if(/^\s*\d+[.)]\s+/.test(line)){
       var oitems=[];
       while(i<lines.length && /^\s*\d+[.)]\s+/.test(lines[i])){ oitems.push(lines[i].replace(/^\s*\d+[.)]\s+/,"")); i++; }
-      html+="<ol>"+oitems.map(function(x){return "<li>"+renderInline(x)+"</li>";}).join("")+"</ol>"; continue;
+      html+="<ol>"+oitems.map(function(x){return "<li>"+renderInline(x,ctx)+"</li>";}).join("")+"</ol>"; continue;
     }
     // paragraph
     var para=[];
     while(i<lines.length && lines[i].trim() && !isBlockStart(lines[i])){ para.push(lines[i].trim()); i++; }
-    if(para.length) html+="<p>"+renderInline(para.join(" "))+"</p>";
+    if(para.length) html+="<p>"+renderInline(para.join(" "),ctx)+"</p>";
     else i++;
   }
   return html;
@@ -1529,25 +1697,38 @@ function renderMarkdown(src){
 /* ============================================================
    View 3 — Commits
    ============================================================ */
-async function renderCommits(view,o,r,cfg,ref){
+async function renderCommits(view,o,r,cfg,ref,query,gen){
+  var filterPath=(query && query.path)||"";
+  document.title="Commits · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"commits",ref);
-  view.innerHTML=head+'<div id="refBarHost"></div><div id="commitsBody"><div class="loading"><div class="spinner"></div></div></div>';
-  $("#refBarHost").innerHTML=await refBar(o,r,cfg,ref,"commits");
-  state.commitPage={o:o,r:r,ref:ref,skip:0,items:[],next:null};
+  view.innerHTML=head+'<div id="refBarHost"></div>'+
+    (filterPath?'<div class="banner info" style="border-radius:10px;margin-bottom:14px"><span>Filtering history for <span class="mono">'+esc(filterPath)+'</span></span><a class="btn btn-sm" style="margin-left:auto" href="#/repo/'+enc(o)+"/"+enc(r)+"/commits/"+enc(ref)+'">Clear filter</a></div>':"")+
+    '<div id="commitsBody"><div class="loading"><div class="spinner"></div></div></div>';
+  var barHtml=await refBar(o,r,cfg,ref,"commits");
+  if(gen!==state.routeGen) return;
+  $("#refBarHost").innerHTML=barHtml;
+  state.commitPage={o:o,r:r,ref:ref,path:filterPath,skip:0,items:[],next:null,loading:false,gen:gen};
   await loadCommitsPage(true);
 }
 async function loadCommitsPage(reset){
-  var cp=state.commitPage; if(!cp) return;
+  var cp=state.commitPage; if(!cp || cp.loading) return;
+  cp.loading=true;
+  var moreBtn=$("[data-act='more-commits']");
+  if(moreBtn){ moreBtn.disabled=true; moreBtn.textContent="Loading…"; }
   var body=$("#commitsBody");
   if(reset){ cp.skip=0; cp.items=[]; cp.next=null; }
   try{
-    var data=await api("/api/v1/repos/"+enc(cp.o)+"/"+enc(cp.r)+"/commits?ref="+enc(cp.ref)+"&limit=30&skip="+cp.skip);
+    var url="/api/v1/repos/"+enc(cp.o)+"/"+enc(cp.r)+"/commits?ref="+enc(cp.ref)+"&limit=30&skip="+cp.skip+(cp.path?"&path="+enc(cp.path):"");
+    var data=await api(url);
+    if(cp.gen!==state.routeGen) return;
     cp.items=cp.items.concat(data.commits||[]);
     cp.next=data.next_skip;
     cp.skip = (data.next_skip!=null)?data.next_skip:cp.skip;
     paintCommits(cp);
   }catch(e){
-    if(body) body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+    if(cp.gen===state.routeGen && body) body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+  }finally{
+    cp.loading=false;
   }
 }
 function paintCommits(cp){
@@ -1557,9 +1738,9 @@ function paintCommits(cp){
     return '<div class="commit-row"><div class="commit-glyph">◦</div><div class="commit-body">'+
       '<div class="commit-subject"><a href="'+detail+'">'+esc(c.subject||"(no subject)")+"</a></div>"+
       '<div class="commit-meta">'+
-        '<span class="sha-chip" data-act="copy" data-copy="'+esc(c.oid)+'" title="Copy full OID">'+esc(c.short_oid)+"</span>"+
+        '<button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(c.oid)+'" title="Copy full OID">'+esc(c.short_oid)+"</button>"+
         '<span>'+esc(c.author_name)+(c.author_email?" &lt;"+esc(c.author_email)+"&gt;":"")+"</span>"+
-        '<span title='+JSON.stringify(fmtTime(c.authored_at))+">"+esc(fmtAgo(c.authored_at))+"</span>"+
+        '<span title="'+esc(fmtTime(c.authored_at))+'">'+esc(fmtAgo(c.authored_at))+"</span>"+
         (c.parents&&c.parents.length?'<span class="parent-chip">parent '+(c.parents.length>1?"×"+c.parents.length+" ":"")+esc(shortOid(c.parents[0]))+"</span>":"<span class='parent-chip'>root</span>")+
       "</div></div></div>";
   }).join("")+"</div>";
@@ -1572,21 +1753,29 @@ function paintCommits(cp){
   host.innerHTML=html;
 }
 
-async function renderCommitDetail(view,o,r,cfg,sha){
+async function renderCommitDetail(view,o,r,cfg,sha,gen){
+  document.title=shortOid(sha)+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"commits",cfg.default_branch);
   view.innerHTML=head+'<div id="commitDetail"><div class="loading"><div class="spinner"></div></div></div>';
   try{
-    var meta=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/git/commits/"+enc(sha));
-    var diff=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits/"+enc(sha)+"/diff");
+    var results=await Promise.all([
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/git/commits/"+enc(sha)),
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits/"+enc(sha)+"/diff")
+    ]);
+    if(gen!==state.routeGen) return;
+    var meta=results[0], diff=results[1];
     var parents=(meta.parents||[]);
     var parentHtml=parents.length?parents.map(function(p){
       return '<a class="sha-chip" href="#/repo/'+enc(o)+"/"+enc(r)+'/commit/'+enc(p)+'">'+esc(shortOid(p))+"</a>";
     }).join(" "):'<span class="faint">root commit</span>';
     $("#commitDetail").innerHTML=
       '<div class="card commit-detail-head">'+
-        '<div class="commit-subject" style="font-size:18px">'+esc(meta.subject)+"</div>"+
+        '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">'+
+          '<div class="commit-subject" style="font-size:18px;flex:1;min-width:220px">'+esc(meta.subject)+"</div>"+
+          '<a class="btn btn-sm" href="'+treeHref(o,r,meta.oid||sha,"")+'">Browse files</a>'+
+        "</div>"+
         '<div class="meta-grid">'+
-          '<span class="k">Commit</span><span class="v mono"><span class="sha-chip" data-act="copy" data-copy="'+esc(meta.oid)+'">'+esc(meta.oid)+"</span></span>"+
+          '<span class="k">Commit</span><span class="v mono"><button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(meta.oid)+'">'+esc(meta.oid)+"</button></span>"+
           '<span class="k">Author</span><span class="v">'+esc(meta.author_name)+" &lt;"+esc(meta.author_email)+"&gt;</span>"+
           '<span class="k">Authored</span><span class="v">'+esc(fmtTime(meta.author_date))+"</span>"+
           '<span class="k">Parents</span><span class="v">'+parentHtml+"</span>"+
@@ -1596,7 +1785,7 @@ async function renderCommitDetail(view,o,r,cfg,sha){
       '<div style="height:18px"></div>'+
       '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+"</div>"+
       renderDiff(diff.diff||"", diff.truncated_at);
-  }catch(e){ $("#commitDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+  }catch(e){ if(gen===state.routeGen) $("#commitDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
 }
 
 /* ============================================================
@@ -1608,11 +1797,21 @@ function renderDiff(diffText, truncatedAt){
   var current=null;
   diffText.split("\n").forEach(function(line){
     if(line.indexOf("diff --git ")===0){
-      current={header:line, lines:[]}; files.push(current);
-    } else if(current){ current.lines.push(line); }
+      current={header:line, lines:[], adds:0, dels:0}; files.push(current);
+    } else if(current){
+      current.lines.push(line);
+      if(line.charAt(0)==="+" && line.indexOf("+++ ")!==0) current.adds++;
+      else if(line.charAt(0)==="-" && line.indexOf("--- ")!==0) current.dels++;
+    }
   });
-  var truncBanner = truncatedAt!=null ? '<div class="banner warn">Diff truncated at '+truncatedAt+" bytes.</div>" : "";
-  var body=files.map(function(f){
+  var truncBanner = truncatedAt!=null ? '<div class="banner warn">Diff truncated at '+fmtBytes(truncatedAt)+".</div>" : "";
+  var jumpBar = files.length > 1 ? '<div class="diff-jump">'+files.map(function(f,idx){
+    var m=/^diff --git a\/(.*?) b\/(.*)$/.exec(f.header);
+    var label=m?m[2]:f.header.replace("diff --git ","");
+    return '<button class="diff-jump-chip" type="button" data-act="diff-jump" data-idx="'+idx+'">'+
+      '<span>'+esc(label)+'</span><span class="diff-stat-add">+'+f.adds+'</span><span class="diff-stat-del">-'+f.dels+"</span></button>";
+  }).join("")+"</div>" : "";
+  var body=files.map(function(f,idx){
     var m=/^diff --git a\/(.*?) b\/(.*)$/.exec(f.header);
     var label=m?m[2]:f.header.replace("diff --git ","");
     var rows=[];
@@ -1627,10 +1826,13 @@ function renderDiff(diffText, truncatedAt){
       else if(line.charAt(0)===" "){ rows.push(diffRow("ctx",oldN,newN,line)); if(oldN!=null)oldN++; if(newN!=null)newN++; }
       else { rows.push(diffRow("meta","","",line)); }
     });
-    return '<section class="diff-file"><div class="diff-file-head"><span class="fp">'+esc(label)+"</span></div>"+
+    return '<section class="diff-file" id="diff-file-'+idx+'"><div class="diff-file-head" data-act="toggle-diff" title="Collapse/expand file diff">'+
+      '<span class="fp">'+esc(label)+'</span><span style="flex:1"></span>'+
+      '<span class="mono" style="font-size:12px"><span class="diff-stat-add">+'+f.adds+'</span> <span class="diff-stat-del">-'+f.dels+'</span></span>'+
+      "</div>"+
       '<div class="diff-body"><div>'+rows.join("")+"</div></div></section>";
   }).join("");
-  return truncBanner+body;
+  return truncBanner+jumpBar+body;
 }
 function diffRow(cls,oldN,newN,line){
   var sign = cls==="add"?"+":cls==="del"?"−":cls==="ctx"?" ":"";
@@ -1644,59 +1846,88 @@ function diffRow(cls,oldN,newN,line){
 /* ============================================================
    View 4 — Changes
    ============================================================ */
-var changeFilter="all";
-async function renderChanges(view,o,r,cfg,query){
-  var active=(query.state||"all");
-  if(["all","open","queued","merged","closed"].indexOf(active)<0) active="all";
+var changeFilter="open";
+async function renderChanges(view,o,r,cfg,query,gen){
+  document.title="Changes · "+o+"/"+r+" · graft";
+  var active=(query.state||"open");
+  if(["open","queued","merged","closed","all"].indexOf(active)<0) active="open";
   changeFilter=active;
   var head=repoHeader(o,r,cfg,"changes",cfg.default_branch);
   view.innerHTML=head+
-    '<div class="filter-bar" id="stateFilter">'+["all","open","queued","merged","closed"].map(function(s){
+    '<div class="filter-bar" id="stateFilter">'+["open","queued","merged","closed","all"].map(function(s){
       return '<button class="filter-chip'+(s===active?" active":"")+'" data-act="change-filter" data-state="'+s+'">'+s+"</button>";
     }).join("")+'</div><div id="changesBody"><div class="loading"><div class="spinner"></div></div></div>';
-  await loadChanges(o,r,active);
+  state.changesPage={o:o, r:r, st:active, offset:0, items:[], hasMore:false, loading:false, gen:gen};
+  await loadChangesPage(true);
 }
-async function loadChanges(o,r,state){
+async function loadChangesPage(reset){
+  var pg=state.changesPage; if(!pg || pg.loading) return;
+  pg.loading=true;
+  var moreBtn=$("[data-act='more-changes']");
+  if(moreBtn){ moreBtn.disabled=true; moreBtn.textContent="Loading…"; }
+  if(reset){ pg.offset=0; pg.items=[]; pg.hasMore=false; }
+  var pageSize=50;
   var body=$("#changesBody");
-  var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes"+(state==="all"?"":"?state="+enc(state));
+  var url="/api/v1/repos/"+enc(pg.o)+"/"+enc(pg.r)+"/changes?compact=1&limit="+pageSize+"&offset="+pg.offset+(pg.st==="all"?"":"&state="+enc(pg.st));
   try{
     var list=await api(url);
-    if(!Array.isArray(list)||!list.length){
-      body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(state)+" changes.</div></div>";
-      return;
-    }
-    body.innerHTML='<div class="card">'+list.map(function(c){
-      var st=kindOf(c.state)||c.state||"open";
-      return '<div class="change-row state-'+esc(st)+'"><span class="state-dot"></span><div style="flex:1;min-width:0">'+
-        '<div class="change-title"><a href="#/repo/'+enc(o)+"/"+enc(r)+'/change/'+c.number+'">#'+c.number+" "+esc(c.title||"(untitled)")+"</a> "+
-        '<span class="state-badge state-'+esc(st)+'">'+esc(st)+"</span></div>"+
-        '<div class="change-meta"><span>'+esc((c.author&&c.author.login)||"unknown")+"</span>"+
-        '<span>'+esc(fmtAgo(c.updated_at))+"</span>"+
-        (c.head_oid?'<span class="mono">'+esc(shortOid(c.head_oid))+"</span>":"")+
-        (c.train_position?'<span>train #'+c.train_position+"</span>":"")+
-        "</div></div></div>";
-    }).join("")+"</div>";
-  }catch(e){ body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+    if(pg.gen!==state.routeGen) return;
+    list=Array.isArray(list)?list:[];
+    pg.items=pg.items.concat(list);
+    pg.offset+=list.length;
+    pg.hasMore=list.length===pageSize;
+    paintChanges(pg);
+  }catch(e){
+    if(pg.gen===state.routeGen && body) body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+  }finally{
+    pg.loading=false;
+  }
+}
+function paintChanges(pg){
+  var body=$("#changesBody"); if(!body) return;
+  if(!pg.items.length){
+    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(pg.st)+" changes.</div></div>";
+    return;
+  }
+  var html='<div class="card">'+pg.items.map(function(c){
+    var st=kindOf(c.state)||c.state||"open";
+    var mk=c.mergeability&&kindOf(c.mergeability.kind);
+    return '<div class="change-row state-'+esc(st)+'"><span class="state-dot"></span><div style="flex:1;min-width:0">'+
+      '<div class="change-title"><a href="#/repo/'+enc(pg.o)+"/"+enc(pg.r)+'/change/'+c.number+'">#'+c.number+" "+esc(c.title||"(untitled)")+"</a> "+
+      '<span class="state-badge state-'+esc(st)+'">'+esc(st)+"</span>"+
+      (c.draft?' <span class="mode-badge">draft</span>':"")+
+      (mk==="conflict"?' <span class="pill bad" style="font-size:10.5px;padding:1px 7px">conflict</span>':"")+"</div>"+
+      '<div class="change-meta"><span>'+esc((c.author&&c.author.login)||"unknown")+"</span>"+
+      '<span>'+esc(fmtAgo(c.updated_at))+"</span>"+
+      (c.head_oid?'<span class="mono">'+esc(shortOid(c.head_oid))+"</span>":"")+
+      (c.train_position?'<span>train #'+c.train_position+"</span>":"")+
+      "</div></div></div>";
+  }).join("")+"</div>";
+  if(pg.hasMore){
+    html+='<div class="center-load"><button class="btn" data-act="more-changes">Load more</button></div>';
+  }
+  body.innerHTML=html;
 }
 
-async function renderChangeDetail(view,o,r,cfg,n){
+async function renderChangeDetail(view,o,r,cfg,n,gen){
+  document.title="#"+n+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"changes",cfg.default_branch);
   view.innerHTML=head+'<div id="changeDetail"><div class="loading"><div class="spinner"></div></div></div>';
   try{
-    var detail=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n));
+    var results=await Promise.all([
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)),
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/diff").catch(function(){return {diff:"",files_changed:0};})
+    ]);
+    if(gen!==state.routeGen) return;
+    var detail=results[0], diff=results[1];
     var c=detail.change||detail;
     var atts=detail.attestations||[];
-    var checkRuns=[];
-    if(c.head_oid){
-      try{ var cr=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits/"+enc(c.head_oid)+"/check-runs"); checkRuns=cr.check_runs||[]; }catch(e){}
-    }
-    var diff=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/diff");
     var st=kindOf(c.state)||c.state||"open";
     var actionable=(st==="open"||st==="queued");
     var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
     var canLand = canMaintain && actionable;
     var canApprove = canMaintain && actionable;
-    var checksHtml = renderChecks(checkRuns, atts);
+    var checksHtml = renderChecks(atts);
     var approvalsHtml = renderApprovals(detail.approvals||[], c);
     var actionsHtml = (canLand||canApprove) ?
       '<div class="change-actions">'+
@@ -1705,19 +1936,36 @@ async function renderChangeDetail(view,o,r,cfg,n){
           'data-head="'+esc(c.head_oid||"")+'" data-ref="'+esc(c.source_ref||"")+'" data-target="'+esc(c.target_branch||"")+'">Approve</button>' : "")+
         (canLand ? '<button class="btn btn-primary" data-act="land" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'">Land Change</button>' : "")+
       "</div>" : "";
+    var mk=c.mergeability&&kindOf(c.mergeability.kind);
+    var mergeBannerCls = mk==="clean"?"ok":mk==="conflict"?"bad":"warn";
+    var mergeExtra = (c.mergeability&&c.mergeability.conflict_paths&&c.mergeability.conflict_paths.length)
+      ? " · conflicts: "+c.mergeability.conflict_paths.slice(0,8).join(", ")
+      : (c.mergeability&&c.mergeability.reason ? " · "+c.mergeability.reason : "");
+    var pills=[];
+    (c.protected_hits||[]).forEach(function(p){ pills.push('<span class="pill bad">protected: '+esc(p)+"</span>"); });
+    (c.hotspot_hits||[]).slice(0,8).forEach(function(h){ pills.push('<span class="pill warn">hotspot: '+esc(h)+"</span>"); });
+    (c.blast_modules||[]).slice(0,8).forEach(function(m){ pills.push('<span class="pill info">mod: '+esc(m)+"</span>"); });
+    var upLink = (c.upstream_url && /^https?:\/\//i.test(c.upstream_url))
+      ? '<span><a href="'+esc(c.upstream_url)+'" rel="noopener noreferrer" target="_blank">upstream ↗</a></span>' : "";
+
     $("#changeDetail").innerHTML=
       '<div class="card change-detail-head" style="padding:20px 22px">'+
         '<div style="display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap">'+
           '<h2 style="margin:0;font-size:20px;letter-spacing:-.02em;flex:1;min-width:240px">#'+c.number+" "+esc(c.title||"(untitled)")+"</h2>"+
           '<span class="state-badge state-'+esc(st)+'">'+esc(st)+"</span>"+
+          (c.draft?'<span class="mode-badge">draft</span>':"")+
         "</div>"+
         '<div class="change-meta" style="margin-top:10px">'+
           "<span>author <strong>"+esc((c.author&&c.author.login)||"unknown")+"</strong></span>"+
+          (c.source_ref?'<span class="mono">'+esc(c.source_ref.replace(/^refs\/heads\//,""))+' → '+esc(c.target_branch||cfg.default_branch)+"</span>":"")+
           "<span>updated "+esc(fmtTime(c.updated_at))+"</span>"+
           (c.base_oid?'<span class="mono">base '+esc(shortOid(c.base_oid))+"</span>":"")+
           (c.head_oid?'<span class="mono">head '+esc(shortOid(c.head_oid))+"</span>":"")+
+          (c.train_position?'<span>train #'+c.train_position+"</span>":"")+
+          upLink+
         "</div>"+
-        (c.mergeability&&c.mergeability.kind? '<div class="banner '+(c.mergeability.kind==="clean"?"ok":"warn")+'" style="margin-top:14px;border-radius:10px">mergeability: '+esc(kindOf(c.mergeability.kind))+"</div>":"")+
+        (mk? '<div class="banner '+mergeBannerCls+'" style="margin-top:14px;border-radius:10px">mergeability: '+esc(mk)+esc(mergeExtra)+"</div>":"")+
+        (pills.length?'<div class="pill-row">'+pills.join("")+"</div>":"")+
         actionsHtml+
       "</div>"+
       '<div style="height:18px"></div>'+
@@ -1725,7 +1973,7 @@ async function renderChangeDetail(view,o,r,cfg,n){
       '<div style="height:18px"></div>'+
       '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+"</div>"+
       renderDiff(diff.diff||"",diff.truncated_at);
-  }catch(e){ $("#changeDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
+  }catch(e){ if(gen===state.routeGen) $("#changeDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
 }
 
 /* Parse RFC3339 (including nano fractional digits) to epoch ms safely. */
@@ -1770,21 +2018,16 @@ function renderApprovals(approvals, c){
     "</tr></thead><tbody>"+rows+"</tbody></table></div></div>";
 }
 
-function renderChecks(checkRuns, atts){
-  var rows=[];
-  (checkRuns||[]).forEach(function(cr){
-    var name=cr.name||cr.check_name||cr.title||cr.rule_id||"check";
-    var verdict=kindOf(cr.verdict)||cr.verdict||cr.state||cr.status||"";
-    var cls = /pass|success|ok|clean|accept/i.test(String(verdict))?"ok":/fail|error|reject|block/i.test(String(verdict))?"bad":"warn";
-    rows.push("<tr><td>"+esc(name)+'</td><td><span class="pill '+cls+'">'+esc(verdict||"—")+"</span></td><td class='muted'>"+esc(cr.summary||cr.detail||"")+"</td></tr>");
-  });
-  (atts||[]).forEach(function(a){
-    var name=a.kind||a.type||a.attestation_type||"attestation";
-    var verdict=kindOf(a.verdict)||a.verdict||a.status||"attested";
-    rows.push("<tr><td>"+esc(name)+'</td><td><span class="pill ok">'+esc(verdict)+"</span></td><td class='muted'>"+esc(a.summary||"")+"</td></tr>");
+function renderChecks(atts){
+  var rows=(atts||[]).map(function(a){
+    var name=a.check_id||a.name||"check";
+    var verdict=kindOf(a.verdict)||a.verdict||"unknown";
+    var cls=/^pass$/i.test(verdict)?"ok":/^(fail|infra_error)$/i.test(verdict)?"bad":"warn";
+    var baseBadge=a.base_also_failed?' <span class="pill warn" style="font-size:10.5px;padding:1px 7px">base also failed</span>':"";
+    return "<tr><td class='mono'>"+esc(name)+'</td><td><span class="pill '+cls+'">'+esc(verdict)+"</span>"+baseBadge+"</td><td class='muted'>"+esc(a.summary||"")+"</td></tr>";
   });
   var table = rows.length ?
-    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Check / Attestation</th><th>Verdict</th><th>Detail</th></tr></thead><tbody>'+rows.join("")+"</tbody></table></div>"
+    '<div class="table-wrap"><table class="data-table"><thead><tr><th>Check ID</th><th>Verdict</th><th>Detail</th></tr></thead><tbody>'+rows.join("")+"</tbody></table></div>"
     : '<div class="empty" style="padding:24px">No check runs or attestations recorded.</div>';
   return '<div class="card card-pad"><div class="section-title">Check Runs &amp; Attestations</div>'+table+"</div>";
 }
@@ -1792,7 +2035,8 @@ function renderChecks(checkRuns, atts){
 /* ============================================================
    View 5 — Ops
    ============================================================ */
-async function renderOps(view,o,r,cfg){
+async function renderOps(view,o,r,cfg,gen){
+  document.title="Ops · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"ops",cfg.default_branch);
   view.innerHTML=head+
     '<div class="ops-grid">'+
@@ -1806,20 +2050,24 @@ async function renderOps(view,o,r,cfg){
       '<div class="log-box" id="eventLog" aria-live="polite"></div>'+
     "</section>";
 
-  loadPeer(o,r);
-  loadLeases(o,r);
-  loadRadar(o,r);
-  loadTrain(o,r);
-  connectEvents(o,r);
+  loadPeer(o,r,gen);
+  loadLeases(o,r,gen);
+  loadRadar(o,r,gen);
+  loadTrain(o,r,gen);
+  connectEvents(o,r,gen);
 }
 
-async function loadPeer(o,r){
+async function loadPeer(o,r,gen){
   var host=$("#peerBody"); if(!host) return;
   try{
     var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/peer");
+    if(gen!==undefined && gen!==state.routeGen) return;
     state.peers[o+"/"+r]=p;
     var pill=peerPill(p);
     var canWrite=atLeast(state.me&&state.me.role,"write");
+    var divRow = (p.diverged_change_number>0)
+      ? kv("Diverged PR", '<a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+p.diverged_change_number+'">#'+p.diverged_change_number+"</a>"+(p.diverged_archive_ref?' <span class="mono faint">'+esc(p.diverged_archive_ref)+"</span>":""))
+      : "";
     host.innerHTML=
       '<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
         '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
@@ -1828,6 +2076,7 @@ async function loadPeer(o,r){
       '<div class="kv">'+
         kv("State", kindOf(p.state)||p.state||"—")+
         kv("Relation", kindOf(p.relation)||p.relation||"—")+
+        divRow+
         kv("Local OID", p.local_oid?('<span class="mono">'+esc(p.local_oid)+"</span>"):"—")+
         kv("Peer OID", p.peer_oid?('<span class="mono">'+esc(p.peer_oid)+"</span>"):"—")+
         kv("Last synced", p.last_synced_oid?('<span class="mono">'+esc(p.last_synced_oid)+"</span>"):"—")+
@@ -1836,42 +2085,71 @@ async function loadPeer(o,r){
         (p.last_error?kv("Last error",esc(p.last_error)):"")+
         kv("Peer URL", p.peer_url?esc(p.peer_url):"—")+
       "</div>";
-  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+  }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 function kv(k,v){ return '<span class="k">'+esc(k)+'</span><span class="v">'+v+"</span>"; }
 
-async function loadLeases(o,r){
+function formatHolder(h){
+  if(!h) return "unknown";
+  if(typeof h==="string") return h;
+  var login=h.login||"", agent=h.agent_id||"";
+  if(login && agent) return login+" ("+agent+")";
+  return login || agent || kindOf(h.kind) || "unknown";
+}
+
+async function loadLeases(o,r,gen){
   var host=$("#leasesBody"); if(!host) return;
   try{
     var list=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/leases");
+    if(gen!==undefined && gen!==state.routeGen) return;
     if(!Array.isArray(list)||!list.length){ host.innerHTML='<div class="empty" style="padding:20px">No active leases.</div>'; return; }
+    var canWrite=atLeast(state.me&&state.me.role,"write");
     host.innerHTML=list.map(function(l){
-      return '<div class="lease-item"><div style="font-weight:650" class="mono">'+esc(l.lease_id||l.id||"lease")+"</div>"+
-        '<div class="muted" style="font-size:12.5px;margin-top:3px">'+esc(l.holder||l.actor||l.login||"")+
-          (l.paths&&l.paths.length?" · "+esc((l.paths||[]).join(", ")):"")+" · "+esc(fmtTime(l.expires_at||l.expires||l.created_at))+"</div></div>";
+      var lid=l.id||l.lease_id||"lease";
+      var scopeKind=kindOf(l.scope_kind)||l.scope_kind||"scope";
+      var scopeVal=l.scope_value||"";
+      return '<div class="lease-item" style="display:flex;align-items:flex-start;gap:10px">'+
+        '<div style="flex:1;min-width:0">'+
+          '<div><span class="pill info" style="font-size:11px;padding:2px 8px">'+esc(scopeKind)+': '+esc(scopeVal)+'</span> <span class="mono faint" style="font-size:11.5px">'+esc(lid)+"</span></div>"+
+          '<div class="muted" style="font-size:12.5px;margin-top:4px">'+esc(formatHolder(l.holder))+" · expires "+esc(fmtTime(l.expires_at))+"</div>"+
+        "</div>"+
+        (canWrite?'<button class="btn btn-sm btn-danger" type="button" data-act="release-lease" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-id="'+esc(lid)+'">Release</button>':"")+
+      "</div>";
     }).join("");
-  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+  }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 
-async function loadRadar(o,r){
+async function loadRadar(o,r,gen){
   var host=$("#radarBody"); if(!host) return;
   try{
     var rep=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/radar");
+    if(gen!==undefined && gen!==state.routeGen) return;
     var overlaps=rep.pair_overlaps||[]; var hot=rep.hotspot_contention||[];
+    var conflictsCount=overlaps.filter(function(p){
+      var ck=kindOf(p.conflict);
+      return ck==="semantic_conflict"||ck==="mechanical_only";
+    }).length;
     var html='<div class="kv">'+
       kv("Active changes",String(rep.active_changes||0))+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+
-      kv("Overlapping pairs",String(overlaps.length))+
+      kv("Overlapping pairs",String(overlaps.length)+(conflictsCount?' (<span style="color:var(--red)">'+conflictsCount+" conflicts</span>)":""))+
       kv("Hotspot contention",String(hot.length))+"</div>";
     if(overlaps.length){
       html+='<div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">'+overlaps.slice(0,10).map(function(p){
-        var paths=(p.shared_paths||p.conflict_paths||[]);
+        var ck=kindOf(p.conflict);
+        var isSem=ck==="semantic_conflict", isMech=ck==="mechanical_only";
+        var pillCls=isSem?"bad":isMech?"warn":"info";
+        var pillTxt=isSem?"conflict":isMech?"mechanical":"overlap";
+        var paths=(p.conflict_paths&&p.conflict_paths.length)?p.conflict_paths:(p.shared_paths||[]);
         return '<div class="lease-item" style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">'+
-          '<div style="font-size:12.5px"><a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_a+'">#'+p.change_a+'</a> <span class="faint">×</span> '+
-          '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_b+'">#'+p.change_b+'</a></div>'+
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">'+
+            '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_a+'">#'+p.change_a+'</a> <span class="faint">×</span> '+
+            '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_b+'">#'+p.change_b+'</a>'+
+            '<span class="pill '+pillCls+'" style="font-size:10.5px;padding:1px 7px">'+pillTxt+"</span>"+
+          "</div>"+
           '<div class="muted" style="font-size:12px;margin-top:4px">'+esc(p.title_a||"")+' <span class="faint">/</span> '+esc(p.title_b||"")+'</div>'+
           (paths.length?'<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:5px">'+paths.slice(0,6).map(function(x){
-            return '<span class="pill warn" style="font-size:10.5px;padding:2px 8px">'+esc(x)+"</span>";
+            return '<span class="pill '+pillCls+'" style="font-size:10.5px;padding:2px 8px">'+esc(x)+"</span>";
           }).join("")+(paths.length>6?'<span class="faint" style="font-size:11px">+'+(paths.length-6)+"</span>":"")+"</div>":"")+
         "</div>";
       }).join("")+"</div>";
@@ -1882,64 +2160,105 @@ async function loadRadar(o,r){
       }).join("")+"</div>";
     }
     host.innerHTML=html;
-  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+  }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 
-async function loadTrain(o,r){
+async function loadTrain(o,r,gen){
   var host=$("#trainBody"); if(!host) return;
   try{
     var rep=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/train");
+    if(gen!==undefined && gen!==state.routeGen) return;
     var entries=rep.entries||[];
-    var html='<div class="kv">'+
+    var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
+    var html=(canMaintain && entries.length ? '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">'+
+      '<button class="btn btn-sm" type="button" data-act="train-materialize" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Materialize</button>'+
+      '<button class="btn btn-sm btn-primary" type="button" data-act="train-execute" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Execute Train</button>'+
+    "</div>" : "")+
+    '<div class="kv">'+
       kv("Clean",String(rep.clean_count||0))+kv("Blocked",String(rep.blocked_count||0))+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+"</div>";
     if(entries.length){
       html+='<div class="table-wrap" style="margin-top:10px"><table class="data-table"><thead><tr><th>#</th><th>Change</th><th>Status</th></tr></thead><tbody>'+
         entries.map(function(e){
           var st=kindOf(e.status)||e.status||"";
-          return "<tr><td>"+e.position+"</td><td>#"+e.change_number+" "+esc(e.title||"")+"</td><td>"+esc(st)+"</td></tr>";
+          var cls=st==="clean"?"ok":st==="blocked"?"bad":"warn";
+          var detail=e.reason?' <span class="faint" style="font-size:11.5px">'+esc(e.reason)+"</span>":"";
+          return "<tr><td>"+e.position+'</td><td><a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+e.change_number+" "+esc(e.title||"")+"</a>"+detail+'</td><td><span class="pill '+cls+'" style="font-size:10.5px;padding:1px 7px">'+esc(st)+"</span></td></tr>";
         }).join("")+"</tbody></table></div>";
     }else{
       html+='<div class="empty" style="padding:18px">Train is empty.</div>';
     }
     host.innerHTML=html;
-  }catch(e){ host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
+  }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 
-function connectEvents(o,r){
+function connectEvents(o,r,gen){
   var log=$("#eventLog"); if(!log) return;
-  var controller=new AbortController(); state.sse=controller;
-  var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/events";
-  fetch(BASE+url,{credentials:"same-origin", headers:authHeaders({Accept:"text/event-stream"}), signal:controller.signal})
-    .then(function(res){
-      if(!res.ok) throw new Error("events "+res.status);
-      var reader=res.body.getReader(); var dec=new TextDecoder(); var buf="";
-      function pump(){
-        return reader.read().then(function(chunk){
-          if(chunk.done){ appendLog("stream closed","warn"); return; }
-          buf+=dec.decode(chunk.value,{stream:true});
-          var frames=buf.split("\n\n"); buf=frames.pop();
-          frames.forEach(function(frame){
-            var dataLines=frame.split("\n").filter(function(l){return l.indexOf("data:")===0;})
-              .map(function(l){return l.slice(5).trim();});
-            if(dataLines.length) appendLog(dataLines.join(" "));
+  var lastSeq=0;
+  var refreshTimer=null;
+  function scheduleOpsRefresh(){
+    if(refreshTimer) return;
+    refreshTimer=setTimeout(function(){
+      refreshTimer=null;
+      if(gen!==state.routeGen) return;
+      loadPeer(o,r,gen);
+      loadLeases(o,r,gen);
+      loadRadar(o,r,gen);
+      loadTrain(o,r,gen);
+    }, 600);
+  }
+  function openStream(){
+    if(gen!==state.routeGen) return;
+    var controller=new AbortController(); state.sse=controller;
+    var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/events"+(lastSeq>0?"?since="+lastSeq:"");
+    fetch(BASE+url,{credentials:"same-origin", headers:authHeaders({Accept:"text/event-stream"}), signal:controller.signal})
+      .then(function(res){
+        if(!res.ok) throw new Error("events "+res.status);
+        appendLog("connected to "+url,"info");
+        var reader=res.body.getReader(); var dec=new TextDecoder(); var buf="";
+        function pump(){
+          return reader.read().then(function(chunk){
+            if(chunk.done){
+              appendLog("stream closed — reconnecting…","warn");
+              setTimeout(openStream, 2000);
+              return;
+            }
+            buf+=dec.decode(chunk.value,{stream:true});
+            var frames=buf.split("\n\n"); buf=frames.pop();
+            frames.forEach(function(frame){
+              var lines=frame.split("\n");
+              var idLine=lines.find(function(l){return l.indexOf("id:")===0;});
+              if(idLine){ var n=Number(idLine.slice(3).trim()); if(n>lastSeq) lastSeq=n; }
+              var dataLines=lines.filter(function(l){return l.indexOf("data:")===0;})
+                .map(function(l){return l.slice(5).trim();});
+              if(dataLines.length){
+                appendLog(dataLines.join(" "));
+                scheduleOpsRefresh();
+              }
+            });
+            return pump();
           });
-          return pump();
-        });
-      }
-      return pump();
-    })
-    .catch(function(e){ if(e.name!=="AbortError") appendLog("event stream error: "+e.message,"error"); });
-  appendLog("connected to "+url,"info");
+        }
+        return pump();
+      })
+      .catch(function(e){
+        if(e.name!=="AbortError"){
+          appendLog("event stream error: "+e.message,"error");
+          if(gen===state.routeGen) setTimeout(openStream, 3000);
+        }
+      });
+  }
+  openStream();
 }
 function appendLog(msg,kind){
   var log=$("#eventLog"); if(!log) return;
+  var nearBottom=(log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
   var line=el("div","log-line"+(kind?" ev-"+kind:""));
   var t=new Date().toISOString().slice(11,19);
   line.innerHTML='<span class="t">'+t+"</span>"+esc(msg);
   log.appendChild(line);
   while(log.childNodes.length>300) log.removeChild(log.firstChild);
-  log.scrollTop=log.scrollHeight;
+  if(nearBottom) log.scrollTop=log.scrollHeight;
 }
 
 /* ============================================================
@@ -1960,8 +2279,9 @@ document.addEventListener("click", async function(e){
   var copyEl=e.target.closest("[data-act='copy'],[data-act='copy-clone'],[data-act='copy-text']");
   if(copyEl){
     if(copyEl.dataset.act==="copy-text"){
-      var node=document.getElementById(copyEl.dataset.copyId);
-      if(node) copyText(node.innerText);
+      // Copy exact raw blob text without interleaved line numbers or DOM truncation.
+      if(copyEl.dataset.copyId==="blobText"){ copyText(state.blobRawText); }
+      else { var node=document.getElementById(copyEl.dataset.copyId); if(node) copyText(node.innerText); }
     }else if(copyEl.dataset.act==="copy-clone"){
       var u=$("#cloneUrl"); if(u) copyText(u.textContent);
     }else{
@@ -1979,18 +2299,65 @@ document.addEventListener("click", async function(e){
     );
   }
   else if(act==="more-commits"){ await loadCommitsPage(false); }
+  else if(act==="more-changes"){ await loadChangesPage(false); }
+  else if(act==="line-link"){
+    var ln=actEl.dataset.line;
+    $$(".code-line.hl").forEach(function(el){ el.classList.remove("hl"); });
+    var row=actEl.closest(".code-line"); if(row) row.classList.add("hl");
+    var baseHash=location.hash.split("?")[0];
+    var link=location.origin+location.pathname+baseHash+"?line="+ln;
+    history.replaceState(null,"",baseHash+"?line="+ln);
+    copyText(link);
+  }
+  else if(act==="diff-jump"){
+    var sec=$("#diff-file-"+actEl.dataset.idx);
+    if(sec){ sec.classList.remove("collapsed"); sec.scrollIntoView({behavior:"smooth",block:"start"}); }
+  }
+  else if(act==="toggle-diff"){
+    var df=actEl.closest(".diff-file"); if(df) df.classList.toggle("collapsed");
+  }
   else if(act==="change-filter"){
     var s=actEl.dataset.state;
-    $$("#stateFilter .filter-chip").forEach(function(c){ c.classList.toggle("active", c.dataset.state===s); });
     var r=parseHash();
     var o=r.parts[1], rn=r.parts[2];
-    await loadChanges(o,rn,s);
+    go("#/repo/"+enc(o)+"/"+enc(rn)+"/changes?state="+enc(s));
+  }
+  else if(act==="release-lease"){
+    var lo2=actEl.dataset.o, lr2=actEl.dataset.r, lid=actEl.dataset.id;
+    actEl.disabled=true;
+    try{
+      await api("/api/v1/repos/"+enc(lo2)+"/"+enc(lr2)+"/leases/"+enc(lid),{method:"DELETE"});
+      toast("Lease released");
+      await loadLeases(lo2,lr2);
+    }catch(err){ toast("Release failed: "+err.message,"error"); actEl.disabled=false; }
+  }
+  else if(act==="train-materialize"){
+    var to=actEl.dataset.o, tr=actEl.dataset.r;
+    actEl.disabled=true; actEl.textContent="Materializing…";
+    try{
+      await api("/api/v1/repos/"+enc(to)+"/"+enc(tr)+"/train/materialize",{method:"POST",json:{}});
+      toast("Train materialized");
+      await loadTrain(to,tr);
+    }catch(err){ toast("Materialize failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Materialize"; }
+  }
+  else if(act==="train-execute"){
+    var eo=actEl.dataset.o, er=actEl.dataset.r;
+    var okExec=await confirmDialog({title:"Execute merge train?", body:"This will attempt to land queued clean changes whose exact-head proofs pass.", confirmText:"Execute Train"});
+    if(!okExec) return;
+    actEl.disabled=true; actEl.textContent="Executing…";
+    try{
+      var eresp=await api("/api/v1/repos/"+enc(eo)+"/"+enc(er)+"/train/execute",{method:"POST",json:{}});
+      toast("Train executed: "+(eresp.landed_count||0)+" landed");
+      delete state.refs[eo+"/"+er];
+      await loadTrain(eo,er);
+    }catch(err){ toast("Execute failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Execute Train"; }
   }
   else if(act==="sync-peer"){
     var o=actEl.dataset.o, rr=actEl.dataset.r;
     actEl.disabled=true; actEl.textContent="Syncing…";
     try{
       var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(rr)+"/peer/sync",{method:"POST"});
+      delete state.refs[o+"/"+rr];
       toast("Peer sync complete: "+(kindOf(p.state)||kindOf(p.relation)||"ok"));
       await loadPeer(o,rr);
     }catch(err){ toast("Sync failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Sync Peer Now"; }
@@ -2002,6 +2369,7 @@ document.addEventListener("click", async function(e){
     actEl.disabled=true; actEl.textContent="Landing…";
     try{
       await api("/api/v1/repos/"+enc(lo)+"/"+enc(lr)+"/changes/"+enc(ln)+"/land",{method:"POST", json:{}});
+      delete state.refs[lo+"/"+lr];
       toast("Change #"+ln+" landed");
       route();
     }catch(err){
@@ -2016,15 +2384,13 @@ document.addEventListener("change", function(e){
   var o=sel.dataset.o, r=sel.dataset.r, mode=sel.dataset.mode, ref=sel.value;
   if(mode==="blob"){ /* stay on current blob path if possible */
     var h=parseHash(); var p=h.parts;
-    // parts: ["repo", o, r, "blob", ref, ...path] -> path starts at index 5
-    var curPath=p.slice(5).map(decodeURIComponentSafe).join("/");
+    var curPath=p.slice(5).join("/");
     go("#/repo/"+enc(o)+"/"+enc(r)+"/blob/"+enc(ref)+"/"+curPath.split("/").map(enc).join("/"));
   }else if(mode==="commits"){
     go("#/repo/"+enc(o)+"/"+enc(r)+"/commits/"+enc(ref));
   }else{
     var th=parseHash(); var tp=th.parts;
-    // parts: ["repo", o, r, "tree", ref, ...path] -> path starts at index 5
-    var treePath=tp.slice(5).map(decodeURIComponentSafe).join("/");
+    var treePath=tp.slice(5).join("/");
     go("#/repo/"+enc(o)+"/"+enc(r)+"/tree/"+enc(ref)+(treePath?"/"+treePath.split("/").map(enc).join("/"):""));
   }
 });

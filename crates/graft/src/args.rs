@@ -300,6 +300,8 @@ pub struct CheckRecordArgs {
     pub repo: RepoRef,
     /// Exact head OID the check ran against.
     pub head: String,
+    /// Exact base OID the check ran against (required for #32 exact proof gate).
+    pub base: String,
     /// Stable check identifier.
     pub check: String,
     /// Verdict (`pass` / `fail` / `pending`).
@@ -609,6 +611,10 @@ const FLAG_SPECS: &[FlagSpec] = &[
     },
     FlagSpec {
         name: "head",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "base",
         kind: ValueKind::String,
     },
     FlagSpec {
@@ -1080,6 +1086,7 @@ fn parse_check(
                 global: global.clone(),
                 repo,
                 head,
+                base: bag.string("base").unwrap_or_default(),
                 check,
                 status,
                 policy_hash: bag.string("policy-hash").unwrap_or_default(),
@@ -1178,10 +1185,13 @@ fn parse_events(
 
 /// Parse raw argv tokens (excluding the program name) into a command.
 pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
-    // `--version`/`-V` are handled before lexing so the short alias does not
-    // need a value kind in the flag table.
+    // `--version`/`-V` and `-h` are handled before lexing so short aliases do
+    // not need entries in the long-flag table.
     if args.iter().any(|a| a == "--version" || a == "-V") {
         return Ok(Command::Version);
+    }
+    if args.iter().any(|a| a == "-h") {
+        return Ok(Command::Help);
     }
     let lexed = lex(args)?;
     if lexed.flags.iter().any(|(name, _)| name == "help") {

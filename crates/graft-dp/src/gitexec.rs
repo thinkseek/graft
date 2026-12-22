@@ -2036,20 +2036,86 @@ fn cat_file_type(git_dir: &str, extra_env: &[String], spec: &str) -> Result<Stri
     Ok(out.stdout_lossy().trim().to_string())
 }
 
-fn cat_file_size(git_dir: &str, extra_env: &[String], spec: &str) -> Result<u64, BrowseError> {
-    let out = run(
-        git_dir,
-        extra_env,
-        &["cat-file".into(), "-s".into(), spec.into()],
-    )
-    .map_err(BrowseError::internal)?;
-    if out.code != 0 {
+/// Single-fork `git cat-file --batch` blob reader: resolves object type, exact
+/// size, and up to `cap` raw bytes in one subprocess (replacing 3 separate
+/// `cat-file -t` / `-s` / `blob` forks).
+struct BatchBlob {
+    size: u64,
+    data: Vec<u8>,
+    truncated: bool,
+}
+
+fn cat_file_batch_blob(
+    git_dir: &str,
+    extra_env: &[String],
+    spec: &str,
+    path: &str,
+    cap: usize,
+) -> Result<BatchBlob, BrowseError> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["--git-dir", git_dir, "cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_env(&mut cmd, extra_env);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| BrowseError::internal(format!("spawn git cat-file --batch: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(spec.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BrowseError::internal("missing stdout on git cat-file --batch"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut header = String::new();
+    let n = reader
+        .read_line(&mut header)
+        .map_err(|e| BrowseError::internal(format!("read cat-file header: {e}")))?;
+    if n == 0 {
+        kill_wait(child);
         return Err(BrowseError::not_found(format!("object {spec:?} not found")));
     }
-    out.stdout_lossy()
-        .trim()
-        .parse::<u64>()
-        .map_err(|e| BrowseError::internal(format!("invalid blob size: {e}")))
+    let header_trimmed = header.trim_end_matches(['\r', '\n']);
+    let parts: Vec<&str> = header_trimmed.split_whitespace().collect();
+    if parts.len() < 3 || parts.last() == Some(&"missing") {
+        kill_wait(child);
+        return Err(BrowseError::not_found(format!("object {spec:?} not found")));
+    }
+    let obj_type = parts[1];
+    if obj_type != "blob" {
+        kill_wait(child);
+        return Err(BrowseError::not_found(format!(
+            "path {path:?} is a {obj_type}, not a file"
+        )));
+    }
+    let size: u64 = parts[2]
+        .parse()
+        .map_err(|e| BrowseError::internal(format!("invalid blob size: {e}")))?;
+    let truncated = size > cap as u64;
+    let to_read = if truncated { cap } else { size as usize };
+    let mut data = Vec::with_capacity(to_read.min(64 * 1024));
+    reader
+        .take(to_read as u64)
+        .read_to_end(&mut data)
+        .map_err(|e| BrowseError::internal(format!("read cat-file blob: {e}")))?;
+    if truncated {
+        kill_wait(child);
+    } else {
+        let _ = child.wait();
+    }
+    Ok(BatchBlob {
+        size,
+        data,
+        truncated,
+    })
 }
 
 /// List one tree with `ls-tree -l -z`, NUL-delimited and raw-path safe.
@@ -2168,28 +2234,16 @@ pub fn read_blob_preview(
     let cap = req.max_bytes.clamp(1, 1_048_576);
     let oid = resolve_commit_oid(git_dir, extra_env, &req.rev)?;
     let spec = format!("{oid}:{path}");
-    let obj_type = cat_file_type(git_dir, extra_env, &spec)?;
-    if obj_type != "blob" {
-        return Err(BrowseError::not_found(format!(
-            "path {path:?} is a {obj_type}, not a file"
-        )));
-    }
-    let size = cat_file_size(git_dir, extra_env, &spec)?;
-
-    let capped = run_capped(
-        git_dir,
-        extra_env,
-        &["cat-file".into(), "blob".into(), spec.clone()],
-        cap,
-    )?;
-    let data = capped.data;
+    let batch = cat_file_batch_blob(git_dir, extra_env, &spec, &path, cap)?;
+    let size = batch.size;
+    let data = batch.data;
 
     // NUL is an unambiguous binary marker. Otherwise validate UTF-8, trimming
     // up to 3 trailing bytes that may be the head of a cut multi-byte char.
     let has_nul = data.contains(&0);
     let mut valid_len = data.len();
     if !has_nul {
-        if capped.truncated {
+        if batch.truncated {
             let mut trimmed = 0usize;
             while trimmed < 3 && std::str::from_utf8(&data[..valid_len]).is_err() {
                 valid_len -= 1;
@@ -2217,7 +2271,7 @@ pub fn read_blob_preview(
 
     let text = String::from_utf8(data[..valid_len].to_vec())
         .map_err(|e| BrowseError::internal(format!("blob UTF-8 conversion: {e}")))?;
-    let truncated_at = if capped.truncated {
+    let truncated_at = if batch.truncated {
         Some(cap as u64)
     } else {
         None

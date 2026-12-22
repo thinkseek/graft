@@ -83,8 +83,8 @@ fn main() -> ExitCode {
 fn is_repo_scoped_invocation(argv: &[String]) -> bool {
     // Locate the top-level command token (global flags may precede it).
     let heads = [
-        "repo", "lease", "check", "artifact", "events", "shadow", "radar", "train", "changes",
-        "pulls", "change", "land", "maintain",
+        "repo", "lease", "check", "artifact", "events", "shadow", "peer", "radar", "train",
+        "changes", "pulls", "change", "land", "maintain",
     ];
     let Some(idx) = argv.iter().position(|a| heads.contains(&a.as_str())) else {
         return false;
@@ -102,6 +102,7 @@ fn is_repo_scoped_invocation(argv: &[String]) -> bool {
         "artifact" => matches!(sub, Some("put" | "list" | "get")),
         "events" => matches!(sub, Some("watch")),
         "shadow" => matches!(sub, Some("sync" | "status" | "report")),
+        "peer" => matches!(sub, Some("status" | "sync")),
         _ => false,
     }
 }
@@ -172,7 +173,7 @@ fn parse_origin_url(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod inference_tests {
-    use super::parse_origin_url;
+    use super::{is_repo_scoped_invocation, parse_origin_url};
 
     #[test]
     fn parses_common_origin_forms() {
@@ -193,5 +194,13 @@ mod inference_tests {
             Some("ai/dropin")
         );
         assert_eq!(parse_origin_url("not-a-url"), None);
+    }
+
+    #[test]
+    fn peer_subcommands_participate_in_origin_inference() {
+        let s: Vec<String> = ["peer", "status"].into_iter().map(String::from).collect();
+        let y: Vec<String> = ["peer", "sync"].into_iter().map(String::from).collect();
+        assert!(is_repo_scoped_invocation(&s));
+        assert!(is_repo_scoped_invocation(&y));
     }
 }

@@ -15,8 +15,8 @@ use graft_core::model::{
     Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, DaemonMetrics,
     DataPlaneNode, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair,
     PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval,
-    RadarReport, RepoConfig, RepoMetrics, RepoMetricsSnapshot, Role, ShadowSnapshot, ShadowStatus,
-    Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
+    RadarReport, RepoConfig, RepoMetrics, Role, ShadowSnapshot, ShadowStatus, Timestamp,
+    TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
@@ -85,6 +85,35 @@ struct CachedGithubPrs {
     prs: Vec<GithubPR>,
 }
 
+/// Immutable cache key for [`TrustedPolicy`] pinned to `(repo, base_oid)` and
+/// the policy-relevant fields of [`RepoConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PolicyCacheKey {
+    repo: String,
+    base_oid: String,
+    default_branch: String,
+    hotspot_paths: Vec<String>,
+    reject_ai_trailer: bool,
+}
+
+/// Cache key for [`RadarReport`] pinned to base, policy hash, and active
+/// change head/path fingerprints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RadarCacheKey {
+    base_oid: String,
+    policy_hash: String,
+    changes: Vec<(i64, String, ChangeStateKind, usize)>,
+}
+
+/// Cache key for [`TrainReport`] pinned to base, policy hash, and active
+/// change ordering / head / draft / eviction state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrainCacheKey {
+    base_oid: String,
+    policy_hash: String,
+    changes: Vec<(i64, String, ChangeStateKind, bool, String)>,
+}
+
 struct Candidate {
     idx_a: usize,
     idx_b: usize,
@@ -129,6 +158,9 @@ pub struct ControlPlane {
     /// Token registry (records hold only SHA-256 digests).
     pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
+    policy_cache: Mutex<HashMap<PolicyCacheKey, TrustedPolicy>>,
+    radar_cache: Mutex<HashMap<String, (RadarCacheKey, RadarReport)>>,
+    train_cache: Mutex<HashMap<String, (TrainCacheKey, TrainReport)>>,
     shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Serializes (epoch assignment + DP apply) per repo so monotonic fencing
     /// epochs reach the DP in order even under concurrent pushes (#44).
@@ -162,6 +194,9 @@ impl ControlPlane {
             dp_http_base: String::new(),
             trust_proxy: false,
             pr_cache: Mutex::new(HashMap::new()),
+            policy_cache: Mutex::new(HashMap::new()),
+            radar_cache: Mutex::new(HashMap::new()),
+            train_cache: Mutex::new(HashMap::new()),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
@@ -327,16 +362,17 @@ impl ControlPlane {
         self.store.delete_repo(owner, name)
     }
 
-    /// Build the whole-daemon observability document.
+    /// Build the whole-daemon observability document without cloning change
+    /// lists or shadow history.
     #[must_use]
     pub fn daemon_metrics(&self) -> DaemonMetrics {
-        let states = self.store.all_states();
+        let rows = self.store.metrics_rows();
         let mut totals = RepoMetrics::default();
-        let mut repos = Vec::with_capacity(states.len());
+        let mut repos = Vec::with_capacity(rows.len());
         let mut unhealthy_peers = Vec::new();
 
-        for st in &states {
-            let m = &st.metrics;
+        for row in rows {
+            let m = &row.snapshot.counters;
             totals.git_fetches = totals.git_fetches.saturating_add(m.git_fetches);
             totals.git_pushes = totals.git_pushes.saturating_add(m.git_pushes);
             totals.changes_queued = totals.changes_queued.saturating_add(m.changes_queued);
@@ -357,38 +393,18 @@ impl ControlPlane {
                 .shadow_sync_failed
                 .saturating_add(m.shadow_sync_failed);
 
-            let open_changes = st
-                .changes
-                .iter()
-                .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
-                .count() as u64;
-            let merged_changes = st
-                .changes
-                .iter()
-                .filter(|c| c.state == ChangeStateKind::Merged)
-                .count() as u64;
-
-            let is_primary_upstream = st.config.mode == graft_core::model::RepoModeKind::Primary
-                && !st.config.upstream_url.trim().is_empty();
-            if is_primary_upstream {
-                let unhealthy = st.peer.as_ref().is_some_and(|p| {
+            if row.is_primary_upstream {
+                let unhealthy = row.snapshot.peer.as_ref().is_some_and(|p| {
                     p.consecutive_failures > 0
                         || matches!(p.state, PeerSyncState::Diverged {})
                         || matches!(p.state, PeerSyncState::Failed {})
                 });
                 if unhealthy {
-                    unhealthy_peers.push(st.config.full_name());
+                    unhealthy_peers.push(row.snapshot.repo.clone());
                 }
             }
 
-            repos.push(RepoMetricsSnapshot {
-                repo: st.config.full_name(),
-                mode: st.config.mode,
-                counters: st.metrics.clone(),
-                open_changes,
-                merged_changes,
-                peer: st.peer.clone(),
-            });
+            repos.push(row.snapshot);
         }
 
         DaemonMetrics {
@@ -439,6 +455,29 @@ impl ControlPlane {
         base_oid: &str,
         git_env: &[String],
     ) -> TrustedPolicy {
+        let cacheable = git_env.is_empty() && !base_oid.is_empty() && base_oid != ZERO_OID;
+        let cache_key = if cacheable {
+            let key = PolicyCacheKey {
+                repo: cfg.full_name(),
+                base_oid: base_oid.to_string(),
+                default_branch: cfg.default_branch.clone(),
+                hotspot_paths: cfg.hotspot_paths.clone(),
+                reject_ai_trailer: cfg.reject_ai_trailer,
+            };
+            if let Some(hit) = self
+                .policy_cache
+                .lock()
+                .expect("policy cache poisoned")
+                .get(&key)
+                .cloned()
+            {
+                return hit;
+            }
+            Some(key)
+        } else {
+            None
+        };
+
         let mut core_raw = String::new();
         let mut attrs_raw = String::new();
         let mut overlay_raw = String::new();
@@ -474,7 +513,15 @@ impl ControlPlane {
                 overlay_raw = r.content;
             }
         }
-        build_trusted_policy(cfg, &core_raw, &attrs_raw, &overlay_raw)
+        let tp = build_trusted_policy(cfg, &core_raw, &attrs_raw, &overlay_raw);
+        if let Some(key) = cache_key {
+            let mut cache = self.policy_cache.lock().expect("policy cache poisoned");
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(key, tp.clone());
+        }
+        tp
     }
 
     /// Authorize a Data Plane Git operation and build the virtual-ref view.
@@ -811,6 +858,24 @@ impl ControlPlane {
         let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
 
         let changes = self.active_changes(owner, name)?;
+        let repo_key = cfg.full_name();
+        let radar_key = RadarCacheKey {
+            base_oid: base_oid.clone(),
+            policy_hash: tp.policy_hash.clone(),
+            changes: changes
+                .iter()
+                .map(|c| (c.number, c.head_oid.clone(), c.state, c.touched_paths.len()))
+                .collect(),
+        };
+        if let Some((cached_key, cached_rep)) = self
+            .radar_cache
+            .lock()
+            .expect("radar cache poisoned")
+            .get(&repo_key)
+            && *cached_key == radar_key
+        {
+            return Ok(cached_rep.clone());
+        }
 
         let mut path_sets: Vec<StringSet> = Vec::with_capacity(changes.len());
         let mut hotspots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
@@ -951,15 +1016,20 @@ impl ControlPlane {
         }
         contention.sort_by(|a, b| a.hotspot.cmp(&b.hotspot));
 
-        Ok(RadarReport {
-            repo: cfg.full_name(),
+        let report = RadarReport {
+            repo: repo_key.clone(),
             base_branch: cfg.default_branch,
             base_oid,
             active_changes: changes.len() as i64,
             pair_overlaps: pairs,
             hotspot_contention: contention,
             generated_at: timex::now(),
-        })
+        };
+        self.radar_cache
+            .lock()
+            .expect("radar cache poisoned")
+            .insert(repo_key, (radar_key, report.clone()));
+        Ok(report)
     }
 
     // -- train -------------------------------------------------------------
@@ -1013,6 +1083,32 @@ impl ControlPlane {
                 _ => a.number.cmp(&b.number),
             }
         });
+        let repo_key = cfg.full_name();
+        let train_key = TrainCacheKey {
+            base_oid: base_res.oid.clone(),
+            policy_hash: tp.policy_hash.clone(),
+            changes: changes
+                .iter()
+                .map(|c| {
+                    (
+                        c.number,
+                        c.head_oid.clone(),
+                        c.state,
+                        c.draft,
+                        c.train_evicted_head_oid.clone(),
+                    )
+                })
+                .collect(),
+        };
+        if let Some((cached_key, cached_rep)) = self
+            .train_cache
+            .lock()
+            .expect("train cache poisoned")
+            .get(&repo_key)
+            && *cached_key == train_key
+        {
+            return Ok(cached_rep.clone());
+        }
 
         let mut cur_tree = tree_oid;
         let mut pos: i64 = 0;
@@ -1140,6 +1236,10 @@ impl ControlPlane {
             });
         }
         report.final_tree_oid = cur_tree;
+        self.train_cache
+            .lock()
+            .expect("train cache poisoned")
+            .insert(repo_key, (train_key, report.clone()));
         Ok(report)
     }
 
@@ -1980,7 +2080,10 @@ impl ControlPlane {
                     .unwrap_or(0)
                     .saturating_add(1);
                 st.last_sync_at = timex::now();
-                self.store.update_peer_status(owner, name, st.clone())?;
+                self.store
+                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                        m.peer_reconcile_failed += 1
+                    })?;
                 self.store.emit(
                     &key,
                     "peer.sync_failed",
@@ -1990,7 +2093,6 @@ impl ControlPlane {
                         "state": st.state.kind_str(),
                     }),
                 );
-                self.count_metric(owner, name, |m| m.peer_reconcile_failed += 1);
                 return Ok(st);
             }
         };
@@ -2010,8 +2112,10 @@ impl ControlPlane {
                 st.last_synced_oid = probe.local_oid.clone();
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
-                self.store.update_peer_status(owner, name, st.clone())?;
-                self.count_metric(owner, name, |m| m.peer_reconcile_ok += 1);
+                self.store
+                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                        m.peer_reconcile_ok += 1
+                    })?;
                 Ok(st)
             }
             PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
@@ -2028,13 +2132,15 @@ impl ControlPlane {
                     st.state = PeerSyncState::Failed {};
                     st.last_error = e.to_string();
                     st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                    self.store.update_peer_status(owner, name, st.clone())?;
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_failed += 1
+                        })?;
                     self.store.emit(
                         &key,
                         "peer.sync_failed",
                         serde_json::json!({"error": e.to_string(), "phase": "fast_forward"}),
                     );
-                    self.count_metric(owner, name, |m| m.peer_reconcile_failed += 1);
                     return Ok(st);
                 }
                 st.state = PeerSyncState::Synced {};
@@ -2042,11 +2148,11 @@ impl ControlPlane {
                 st.last_synced_oid = probe.peer_oid.clone();
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
-                self.store.update_peer_status(owner, name, st.clone())?;
-                self.count_metric(owner, name, |m| {
-                    m.peer_reconcile_ok += 1;
-                    m.peer_fast_forwards += 1;
-                });
+                self.store
+                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                        m.peer_reconcile_ok += 1;
+                        m.peer_fast_forwards += 1;
+                    })?;
                 self.store.emit(
                     &key,
                     "peer.fast_forwarded",
@@ -2072,11 +2178,15 @@ impl ControlPlane {
                         st.last_synced_oid = probe.local_oid.clone();
                         st.consecutive_failures = 0;
                         st.last_error = String::new();
-                        self.store.update_peer_status(owner, name, st.clone())?;
-                        self.count_metric(owner, name, |m| {
-                            m.peer_reconcile_ok += 1;
-                            m.peer_pushes += 1;
-                        });
+                        self.store.update_peer_status_and_metrics(
+                            owner,
+                            name,
+                            st.clone(),
+                            |m| {
+                                m.peer_reconcile_ok += 1;
+                                m.peer_pushes += 1;
+                            },
+                        )?;
                         self.store.emit(
                             &key,
                             "peer.pushed",
@@ -2088,8 +2198,12 @@ impl ControlPlane {
                         st.state = PeerSyncState::PendingPush {};
                         st.last_error = e.to_string();
                         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                        self.store.update_peer_status(owner, name, st.clone())?;
-                        self.count_metric(owner, name, |m| m.peer_reconcile_failed += 1);
+                        self.store.update_peer_status_and_metrics(
+                            owner,
+                            name,
+                            st.clone(),
+                            |m| m.peer_reconcile_failed += 1,
+                        )?;
                         self.store.emit(
                             &key,
                             "peer.sync_failed",
@@ -2127,8 +2241,10 @@ impl ControlPlane {
                     st.diverged_archive_ref = p.diverged_archive_ref.clone();
                     st.diverged_change_number = p.diverged_change_number;
                     st.last_diverged_peer_oid = p.last_diverged_peer_oid.clone();
-                    self.store.update_peer_status(owner, name, st.clone())?;
-                    self.count_metric(owner, name, |m| m.peer_reconcile_ok += 1);
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_ok += 1
+                        })?;
                     return Ok(st);
                 }
 
@@ -2172,11 +2288,11 @@ impl ControlPlane {
                 st.last_diverged_peer_oid = probe.peer_oid.clone();
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
-                self.store.update_peer_status(owner, name, st.clone())?;
-                self.count_metric(owner, name, |m| {
-                    m.peer_reconcile_ok += 1;
-                    m.peer_diverged += 1;
-                });
+                self.store
+                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                        m.peer_reconcile_ok += 1;
+                        m.peer_diverged += 1;
+                    })?;
                 self.store.emit(
                     &key,
                     "peer.diverged",
@@ -3084,6 +3200,20 @@ impl ControlPlane {
 
         if is_github && opts.github_api == GitHubApiMode::Enabled {
             let open_nums: HashSet<i64> = prs.iter().map(|p| p.number).collect();
+            let existing_by_num: HashMap<i64, Change> = self
+                .store
+                .list_changes(owner, name, Some(ChangeStateKind::Open))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.number, c))
+                .collect();
+            let tp = self.load_trusted_policy(&cfg, &fetched.base_oid, &[]);
+
+            let mut upserts: Vec<Change> = Vec::with_capacity(prs.len());
+            let mut eval_indices: Vec<usize> = Vec::new();
+            let mut merge_jobs: Vec<MergeTreeJob> = Vec::new();
+            let base_ready = !fetched.base_oid.is_empty() && fetched.base_oid != ZERO_OID;
+
             for pr in &prs {
                 let head_oid = fetched
                     .pr_heads
@@ -3091,14 +3221,46 @@ impl ControlPlane {
                     .cloned()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| pr.head.sha.clone());
-                let c = Change {
+                let target_branch = if pr.base.ref_name.is_empty() {
+                    cfg.default_branch.clone()
+                } else {
+                    pr.base.ref_name.clone()
+                };
+                // Incremental reuse: when base_oid, head_oid, target_branch and
+                // non-Unchecked mergeability already match the stored change,
+                // skip redundant dp.diff + dp.batch_merge_tree forks.
+                if let Some(prev) = existing_by_num.get(&pr.number)
+                    && base_ready
+                    && prev.base_oid == fetched.base_oid
+                    && prev.head_oid == head_oid
+                    && prev.target_branch == target_branch
+                    && prev.mergeability.kind != MergeabilityKind::Unchecked
+                    && prev.mergeability.base_oid == fetched.base_oid
+                    && prev.mergeability.head_oid == head_oid
+                {
+                    let mut reused = prev.clone();
+                    reused.title = pr.title.clone();
+                    reused.source_ref = format!("refs/heads/{}", pr.head.ref_name);
+                    reused.draft = pr.draft;
+                    reused.author = Principal {
+                        kind: PrincipalKind::Human,
+                        login: pr.user.login.clone(),
+                        ..zero_principal()
+                    };
+                    reused.upstream_url = pr.html_url.clone();
+                    reused.updated_at = pr.updated_at.clone();
+                    upserts.push(reused);
+                    continue;
+                }
+
+                let mut c = Change {
                     number: pr.number,
                     change_id: format!("gh-pr-{}", pr.number),
                     title: pr.title.clone(),
                     source_ref: format!("refs/heads/{}", pr.head.ref_name),
-                    target_branch: pr.base.ref_name.clone(),
+                    target_branch: target_branch.clone(),
                     base_oid: fetched.base_oid.clone(),
-                    head_oid,
+                    head_oid: head_oid.clone(),
                     state: ChangeStateKind::Open,
                     draft: pr.draft,
                     author: Principal {
@@ -3110,30 +3272,112 @@ impl ControlPlane {
                     updated_at: pr.updated_at.clone(),
                     ..zero_change()
                 };
-                // Evaluation is best-effort: persist the raw change if DP fails.
-                let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
-                    Ok((ev, _)) => ev,
-                    Err(_) => c,
-                };
-                let _ = self.store.upsert_change(owner, name, evaluated);
+                if base_ready
+                    && target_branch == cfg.default_branch
+                    && !head_oid.is_empty()
+                    && head_oid != ZERO_OID
+                {
+                    if let Ok(diff) = self.dp.diff(DiffRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        base: fetched.base_oid.clone(),
+                        head: head_oid.clone(),
+                        git_env: Vec::new(),
+                    }) {
+                        let blast = analyze_blast(&tp, &diff.all);
+                        c.touched_paths = diff.all;
+                        c.deleted_paths = diff.deleted;
+                        c.blast_modules = blast.modules;
+                        c.core_paths = blast.core_paths;
+                        c.hotspot_hits = blast.hotspot_hits;
+                        c.protected_hits = blast.protected_paths;
+                    }
+                    eval_indices.push(upserts.len());
+                    merge_jobs.push(MergeTreeJob {
+                        merge_base: String::new(),
+                        tree_a: fetched.base_oid.clone(),
+                        tree_b: head_oid,
+                    });
+                    upserts.push(c);
+                } else {
+                    let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
+                        Ok((ev, _)) => ev,
+                        Err(_) => c,
+                    };
+                    upserts.push(evaluated);
+                }
             }
-            if let Ok(existing) = self
-                .store
-                .list_changes(owner, name, Some(ChangeStateKind::Open))
-            {
-                for ex in existing {
-                    if ex.change_id.starts_with("gh-pr-") && !open_nums.contains(&ex.number) {
-                        let mut closed = ex;
-                        closed.state = ChangeStateKind::Closed;
-                        closed.updated_at = timex::now();
-                        if let Ok(saved) = self.store.upsert_change(owner, name, closed) {
-                            // #31: closing a change releases its author's leases.
-                            let _ = self.store.auto_release_for_change(owner, name, &saved);
+
+            if !merge_jobs.is_empty() {
+                match self.dp.batch_merge_tree(BatchMergeTreeRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    git_env: Vec::new(),
+                    jobs: merge_jobs,
+                }) {
+                    Ok(batch) => {
+                        for (k, idx) in eval_indices.iter().enumerate() {
+                            let c = &mut upserts[*idx];
+                            if let Some(mr) = batch.results.get(k)
+                                && mr.error.is_empty()
+                            {
+                                if mr.clean {
+                                    c.mergeability = Mergeability {
+                                        kind: MergeabilityKind::Clean,
+                                        base_oid: fetched.base_oid.clone(),
+                                        head_oid: c.head_oid.clone(),
+                                        result_tree_oid: mr.tree_oid.clone(),
+                                        ..zero_mergeability()
+                                    };
+                                } else {
+                                    let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
+                                    c.mergeability = Mergeability {
+                                        kind: MergeabilityKind::Conflict,
+                                        base_oid: fetched.base_oid.clone(),
+                                        head_oid: c.head_oid.clone(),
+                                        result_tree_oid: mr.tree_oid.clone(),
+                                        conflict_paths: mr.conflict_paths.clone(),
+                                        mechanical_only: mechanical,
+                                        reason: String::new(),
+                                    };
+                                }
+                            } else {
+                                let reason = batch
+                                    .results
+                                    .get(k)
+                                    .map(|r| r.error.clone())
+                                    .unwrap_or_default();
+                                c.mergeability = Mergeability {
+                                    kind: MergeabilityKind::Unchecked,
+                                    base_oid: fetched.base_oid.clone(),
+                                    head_oid: c.head_oid.clone(),
+                                    reason,
+                                    ..zero_mergeability()
+                                };
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let reason = e.to_string();
+                        for idx in eval_indices {
+                            let c = &mut upserts[idx];
+                            c.mergeability = Mergeability {
+                                kind: MergeabilityKind::Unchecked,
+                                base_oid: fetched.base_oid.clone(),
+                                head_oid: c.head_oid.clone(),
+                                reason: reason.clone(),
+                                ..zero_mergeability()
+                            };
                         }
                     }
                 }
             }
+
+            let _ = self
+                .store
+                .sync_changes_batch(owner, name, upserts, Some(&open_nums));
         } else if opts.fetch_all_kept == FetchAllKept::On {
+            let mut upserts: Vec<Change> = Vec::new();
             for r in &fetched.kept_refs {
                 if r.name == format!("refs/heads/{}", cfg.default_branch) {
                     continue;
@@ -3175,8 +3419,9 @@ impl ControlPlane {
                     Ok((ev, _)) => ev,
                     Err(_) => c,
                 };
-                let _ = self.store.upsert_change(owner, name, evaluated);
+                upserts.push(evaluated);
             }
+            let _ = self.store.sync_changes_batch(owner, name, upserts, None);
         }
 
         let open_changes = self
@@ -3296,7 +3541,6 @@ impl ControlPlane {
         if !fetched.pr_fetch_warnings.is_empty() {
             status.last_error = fetched.pr_fetch_warnings.join("; ");
         }
-        let _ = self.store.update_shadow(owner, name, status.clone());
         let snapshot = ShadowSnapshot {
             synced_at: now,
             base_oid: fetched.base_oid,
@@ -3313,10 +3557,9 @@ impl ControlPlane {
             sync_duration_ms: dur_ms,
             alerted_prs,
         };
-        let _ = self
-            .store
-            .record_shadow_snapshot(owner, name, snapshot, &alerted_map);
-        self.count_metric(owner, name, |m| m.shadow_sync_ok += 1);
+        let _ =
+            self.store
+                .finalize_shadow_sync(owner, name, status.clone(), snapshot, &alerted_map);
         Ok(status)
     }
 
@@ -3526,21 +3769,25 @@ impl ControlPlaneClient for ControlPlane {
 
 // -- background loops -------------------------------------------------------
 
-/// Handle for a spawned background loop.
+/// Handle for one or more spawned background loops.
 pub struct LoopHandle {
     stop: Arc<AtomicBool>,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl LoopHandle {
-    /// Signal the loop to stop at the next tick boundary.
+    /// Signal the loop(s) to stop at the next tick boundary.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Wait for the loop thread to finish.
+    /// Wait for every loop thread to finish.
     pub fn join(&self) {
-        if let Some(h) = self.thread.lock().expect("loop handle poisoned").take() {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.threads.lock().expect("loop handle poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
             let _ = h.join();
         }
     }
@@ -3549,7 +3796,11 @@ impl LoopHandle {
 impl Drop for LoopHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.thread.lock().expect("loop handle poisoned").take() {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.threads.lock().expect("loop handle poisoned");
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
             let _ = h.join();
         }
     }
@@ -3569,7 +3820,84 @@ fn sleep_until_stop(stop: &AtomicBool, total: Duration) -> bool {
     !stop.load(Ordering::SeqCst)
 }
 
-/// Spawn the periodic shadow-sync loop.
+/// Reconcile Primary+upstream repos with bounded parallelism (up to 4 workers)
+/// so multi-repo fleets converge in one round-trip instead of serially.
+fn run_peer_reconcile_pass(cp: &ControlPlane, stop: &AtomicBool) {
+    let targets: Vec<RepoConfig> = cp
+        .store
+        .list_repos()
+        .into_iter()
+        .filter(|cfg| {
+            cfg.mode == graft_core::model::RepoModeKind::Primary && !cfg.upstream_url.is_empty()
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let workers = targets.len().min(4);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(cfg) = targets.get(idx) else {
+                    return;
+                };
+                match cp.reconcile_peer(&cfg.owner, &cfg.name) {
+                    Ok(st) => timex::log_line(format!(
+                        "peer reconcile {} ok: state={} relation={} local={} peer={} failures={}",
+                        cfg.full_name(),
+                        st.state.kind_str(),
+                        st.relation.kind_str(),
+                        short_oid(&st.local_oid),
+                        short_oid(&st.peer_oid),
+                        st.consecutive_failures
+                    )),
+                    Err(e) => timex::log_line(format!(
+                        "peer reconcile {} failed: {e}",
+                        cfg.full_name()
+                    )),
+                }
+            });
+        }
+    });
+}
+
+/// Run one pass of non-Primary shadow syncs independently of PeerReconcile.
+fn run_shadow_sync_pass(cp: &ControlPlane, opts: &ShadowSyncOptions, stop: &AtomicBool) {
+    for cfg in cp.store.list_repos() {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if cfg.upstream_url.is_empty() || cfg.mode == graft_core::model::RepoModeKind::Primary {
+            continue;
+        }
+        match cp.shadow_sync(&cfg.owner, &cfg.name, opts.clone()) {
+            Ok(st) => timex::log_line(format!(
+                "shadow sync {} ok: refs={} (hidden={} pruned_prs={} etag={}) prs={} clean={} conflict={} overlaps={} train_clean={}/{}",
+                cfg.full_name(),
+                st.upstream_ref_count,
+                st.hidden_ref_count,
+                st.pruned_pr_refs,
+                st.etag_hit,
+                st.open_pr_count,
+                st.clean_pr_count,
+                st.conflict_pr_count,
+                st.overlap_pair_count,
+                st.train_clean_count,
+                st.train_clean_count + st.train_blocked_count
+            )),
+            Err(e) => timex::log_line(format!("shadow sync {} failed: {e}", cfg.full_name())),
+        }
+    }
+}
+
+/// Spawn decoupled background sync loops: a fast bounded-parallel PeerReconcile
+/// loop (woken immediately by lands) and an independent Shadow sync loop so
+/// heavy shadow mirrors never delay Primary peer pushes.
 #[must_use]
 pub fn start_shadow_loop(
     cp: Arc<ControlPlane>,
@@ -3578,58 +3906,11 @@ pub fn start_shadow_loop(
     opts: ShadowSyncOptions,
 ) -> LoopHandle {
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_t = stop.clone();
-    let thread = std::thread::spawn(move || {
-        let run_once = |cp: &ControlPlane, opts: &ShadowSyncOptions, stop: &AtomicBool| {
-            for cfg in cp.store.list_repos() {
-                if stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                if cfg.upstream_url.is_empty() {
-                    continue;
-                }
-                if cfg.mode == graft_core::model::RepoModeKind::Primary {
-                    // Symmetric PeerReconcile convergence (lossless, no force).
-                    match cp.reconcile_peer(&cfg.owner, &cfg.name) {
-                        Ok(st) => timex::log_line(format!(
-                            "peer reconcile {} ok: state={} relation={} local={} peer={} failures={}",
-                            cfg.full_name(),
-                            st.state.kind_str(),
-                            st.relation.kind_str(),
-                            short_oid(&st.local_oid),
-                            short_oid(&st.peer_oid),
-                            st.consecutive_failures
-                        )),
-                        Err(e) => timex::log_line(format!(
-                            "peer reconcile {} failed: {e}",
-                            cfg.full_name()
-                        )),
-                    }
-                    continue;
-                }
-                match cp.shadow_sync(&cfg.owner, &cfg.name, opts.clone()) {
-                    Ok(st) => timex::log_line(format!(
-                        "shadow sync {} ok: refs={} (hidden={} pruned_prs={} etag={}) prs={} clean={} conflict={} overlaps={} train_clean={}/{}",
-                        cfg.full_name(),
-                        st.upstream_ref_count,
-                        st.hidden_ref_count,
-                        st.pruned_pr_refs,
-                        st.etag_hit,
-                        st.open_pr_count,
-                        st.clean_pr_count,
-                        st.conflict_pr_count,
-                        st.overlap_pair_count,
-                        st.train_clean_count,
-                        st.train_clean_count + st.train_blocked_count
-                    )),
-                    Err(e) => {
-                        timex::log_line(format!("shadow sync {} failed: {e}", cfg.full_name()))
-                    }
-                }
-            }
-        };
-        // True when any Primary+upstream repo is awaiting a retry, so the loop
-        // polls at most every 5s instead of the full configured interval.
+
+    // Loop 1: Primary PeerReconcile (woken immediately on land/train).
+    let stop_peer = stop.clone();
+    let cp_peer = Arc::clone(&cp);
+    let peer_thread = std::thread::spawn(move || {
         let fast_poll_needed = |cp: &ControlPlane| -> bool {
             cp.store.list_repos().into_iter().any(|cfg| {
                 cfg.mode == graft_core::model::RepoModeKind::Primary
@@ -3645,28 +3926,40 @@ pub fn start_shadow_loop(
             })
         };
         if run_on_start {
-            run_once(&cp, &opts, &stop_t);
+            run_peer_reconcile_pass(&cp_peer, &stop_peer);
         }
         loop {
-            if stop_t.load(Ordering::SeqCst) {
+            if stop_peer.load(Ordering::SeqCst) {
                 break;
             }
-            let timeout = if fast_poll_needed(&cp) {
+            let timeout = if fast_poll_needed(&cp_peer) {
                 interval.min(Duration::from_secs(5))
             } else {
                 interval
             };
-            // Returns immediately on a land/train wake or after `timeout`.
-            cp.wait_peer_wake(&stop_t, timeout);
-            if stop_t.load(Ordering::SeqCst) {
+            cp_peer.wait_peer_wake(&stop_peer, timeout);
+            if stop_peer.load(Ordering::SeqCst) {
                 break;
             }
-            run_once(&cp, &opts, &stop_t);
+            run_peer_reconcile_pass(&cp_peer, &stop_peer);
         }
     });
+
+    // Loop 2: Shadow read-only / write-through sync (independent of peer wakes).
+    let stop_shadow = stop.clone();
+    let cp_shadow = cp;
+    let shadow_thread = std::thread::spawn(move || {
+        if run_on_start {
+            run_shadow_sync_pass(&cp_shadow, &opts, &stop_shadow);
+        }
+        while sleep_until_stop(&stop_shadow, interval) {
+            run_shadow_sync_pass(&cp_shadow, &opts, &stop_shadow);
+        }
+    });
+
     LoopHandle {
         stop,
-        thread: Mutex::new(Some(thread)),
+        threads: Mutex::new(vec![peer_thread, shadow_thread]),
     }
 }
 
@@ -3715,7 +4008,7 @@ pub fn start_maintenance_loop(
     });
     LoopHandle {
         stop,
-        thread: Mutex::new(Some(thread)),
+        threads: Mutex::new(vec![thread]),
     }
 }
 

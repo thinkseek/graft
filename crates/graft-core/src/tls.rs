@@ -10,12 +10,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use rustls::ServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 
 /// Load a Rustls server config from a PEM certificate chain and private key.
@@ -154,4 +154,107 @@ pub fn accept_tls(stream: TcpStream, cfg: Arc<ServerConfig>) -> Result<Transport
         .complete_io(&mut tls.sock)
         .map_err(|e| format!("tls handshake: {e}"))?;
     Ok(TransportStream::Tls(Box::new(tls)))
+}
+
+/// A client TCP stream that is either plain HTTP or a completed Rustls TLS
+/// session. Closed ADT matching [`TransportStream`].
+pub enum ClientTransportStream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Read for ClientTransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ClientTransportStream::Plain(s) => s.read(buf),
+            ClientTransportStream::Tls(t) => t.read(buf),
+        }
+    }
+}
+
+impl Write for ClientTransportStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            ClientTransportStream::Plain(s) => s.write(buf),
+            ClientTransportStream::Tls(t) => t.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            ClientTransportStream::Plain(s) => s.flush(),
+            ClientTransportStream::Tls(t) => t.flush(),
+        }
+    }
+}
+
+const SYSTEM_CA_PATHS: &[&str] = &[
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+];
+
+fn build_client_config(ca_path: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+    let mut roots = RootCertStore::empty();
+    let mut loaded = 0usize;
+    let candidates: Vec<PathBuf> = match ca_path {
+        Some(p) => vec![p.to_path_buf()],
+        None => SYSTEM_CA_PATHS.iter().map(PathBuf::from).collect(),
+    };
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(iter) = CertificateDer::pem_file_iter(&path) else {
+            continue;
+        };
+        for cert in iter.flatten() {
+            if roots.add(cert).is_ok() {
+                loaded += 1;
+            }
+        }
+        if loaded > 0 {
+            break;
+        }
+    }
+    if loaded == 0 {
+        return Err(
+            "no trusted TLS root certificates found (set SSL_CERT_FILE or install system CA bundle)"
+                .to_string(),
+        );
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls client versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+fn default_client_config() -> Result<Arc<ClientConfig>, String> {
+    if let Ok(explicit) = std::env::var("SSL_CERT_FILE")
+        && !explicit.trim().is_empty()
+    {
+        return build_client_config(Some(Path::new(explicit.trim())));
+    }
+    static CACHED: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CACHED.get_or_init(|| build_client_config(None)).clone()
+}
+
+/// Complete a client-side TLS handshake over an already-connected `TcpStream`.
+pub fn connect_tls(stream: TcpStream, host: &str) -> Result<ClientTransportStream, String> {
+    let cfg = default_client_config()?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| format!("invalid TLS server name {host:?}: {e}"))?;
+    let conn = rustls::ClientConnection::new(cfg, server_name)
+        .map_err(|e| format!("tls client conn: {e}"))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    tls.conn
+        .complete_io(&mut tls.sock)
+        .map_err(|e| format!("tls client handshake: {e}"))?;
+    Ok(ClientTransportStream::Tls(Box::new(tls)))
 }

@@ -68,6 +68,7 @@ pub struct DataPlane {
     hook_token: String,
     inner: RwLock<Inner>,
     shadow_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
 }
 
 impl DataPlane {
@@ -101,6 +102,7 @@ impl DataPlane {
                 epochs: BTreeMap::new(),
             }),
             shadow_locks: Mutex::new(BTreeMap::new()),
+            epoch_locks: Mutex::new(BTreeMap::new()),
         };
         dp.load_persisted_epochs();
         Ok(dp)
@@ -361,13 +363,32 @@ impl DataPlane {
         Ok(())
     }
 
+    fn epoch_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .epoch_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     fn check_epoch(&self, owner: &str, name: &str, epoch: u64) -> Result<(), RpcError> {
         if epoch == 0 {
             return Ok(());
         }
         let key = format!("{owner}/{name}");
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let cur = inner.epochs.get(&key).cloned().unwrap_or_default();
+        // Serialize per-repo epoch persistence without holding the global
+        // `inner` write lock across disk fsyncs.
+        let lock = self.epoch_lock(&key);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            inner.epochs.get(&key).cloned().unwrap_or_default()
+        };
         if epoch < cur.epoch {
             return Err(RpcError::StaleEpoch(format!(
                 "got {epoch} < current {} for {key}",
@@ -379,7 +400,11 @@ impl DataPlane {
             next.epoch = epoch;
             self.save_epoch_locked(owner, name, &next)
                 .map_err(|e| RpcError::Internal(format!("persist fencing epoch: {e}")))?;
-            inner.epochs.insert(key, next);
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .epochs
+                .insert(key, next);
         }
         Ok(())
     }
@@ -393,12 +418,27 @@ impl DataPlane {
         let branch = if branch.is_empty() { "main" } else { branch };
         let bdir = self.bundles_dir(owner, name);
         fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
+        let git_dir = self.git_dir(owner, name).display().to_string();
         let bundle_path = bdir.join("base.bundle");
-        let size = gitexec::create_bundle(
-            &self.git_dir(owner, name).display().to_string(),
-            branch,
-            &bundle_path.display().to_string(),
-        )?;
+        let list_path = bdir.join("list");
+        let oid_path = bdir.join("base.oid");
+        let head_oid = gitexec::resolve_ref(&git_dir, &[], &format!("refs/heads/{branch}"))
+            .ok()
+            .and_then(|(oid, found)| found.then_some(oid));
+
+        // Skip expensive multi-hundred-MiB bundle regeneration and preserve
+        // client `creationToken` caches when the branch tip has not moved.
+        if let Some(ref oid) = head_oid
+            && bundle_path.is_file()
+            && list_path.is_file()
+            && let Ok(prev_oid) = fs::read_to_string(&oid_path)
+            && prev_oid.trim() == oid
+            && let Ok(meta) = fs::metadata(&bundle_path)
+        {
+            return Ok((meta.len() as i64, self.default_bundle_uri(owner, name)));
+        }
+
+        let size = gitexec::create_bundle(&git_dir, branch, &bundle_path.display().to_string())?;
         let base = self.base_url();
         let bundle_url = format!("{base}/{owner}/{name}/bundles/base.bundle");
         let token = SystemTime::now()
@@ -411,7 +451,13 @@ impl DataPlane {
         );
         let list_tmp = bdir.join("list.tmp");
         fs::write(&list_tmp, list_content).map_err(|e| e.to_string())?;
-        fs::rename(&list_tmp, bdir.join("list")).map_err(|e| e.to_string())?;
+        fs::rename(&list_tmp, &list_path).map_err(|e| e.to_string())?;
+        if let Some(oid) = head_oid {
+            let oid_tmp = bdir.join("base.oid.tmp");
+            if fs::write(&oid_tmp, format!("{oid}\n")).is_ok() {
+                let _ = fs::rename(&oid_tmp, &oid_path);
+            }
+        }
         let uri = self.default_bundle_uri(owner, name);
         Ok((size, uri))
     }
@@ -844,7 +890,26 @@ impl DataPlaneClient for DataPlane {
         // peer surfaces as an error here and the CP records durable retry.
         let remote_heads = gitexec::ls_remote_heads(&req.peer_url).map_err(internal_err)?;
         let peer_ref = format!("refs/heads/{}", req.branch);
-        let peer_present = remote_heads.iter().any(|r| r.name == peer_ref);
+        let remote_oid = remote_heads
+            .iter()
+            .find(|r| r.name == peer_ref)
+            .map(|r| r.oid.clone());
+        let peer_present = remote_oid.is_some();
+
+        // Zero-fetch fast path: when `ls-remote` already reports the exact same
+        // OID as our local branch tip, skip the redundant `git fetch` HTTPS
+        // round-trip entirely.
+        if let Some(ref roid) = remote_oid
+            && local_found
+            && !local_oid.is_empty()
+            && *roid == local_oid
+        {
+            return Ok(PeerProbeResponse {
+                local_oid: local_oid.clone(),
+                peer_oid: local_oid,
+                relation: PeerRelation::Equal {},
+            });
+        }
 
         let mut peer_oid = String::new();
         if peer_present {
@@ -858,9 +923,9 @@ impl DataPlaneClient for DataPlane {
             }
             // Fall back to the ls-remote OID if the staging resolve is odd.
             if peer_oid.is_empty()
-                && let Some(r) = remote_heads.iter().find(|r| r.name == peer_ref)
+                && let Some(roid) = remote_oid
             {
-                peer_oid = r.oid.clone();
+                peer_oid = roid;
             }
         }
 

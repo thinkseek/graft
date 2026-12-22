@@ -219,7 +219,7 @@ impl Api {
     ) -> Result<Outcome, CliError> {
         let mut path = repo_suffix(&args.repo, "/pulls");
         if !args.state.is_empty() {
-            path.push('?');
+            path.push_str("?state=");
             path.push_str(&encode_query(&args.state));
         }
         self.simple_get(global, &path, command)
@@ -364,6 +364,37 @@ impl Api {
             "detail": server_detail,
         }));
 
+        // Verify auth against `/api/v1/auth/whoami` when the daemon is up so
+        // strict-mode misconfigurations surface immediately instead of false-green.
+        if server_ok {
+            match self.http.request("GET", "/api/v1/auth/whoami", None) {
+                Ok(resp) if resp.status == 200 => {
+                    let who: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+                    let login = who.get("login").and_then(Value::as_str).unwrap_or("ok");
+                    let role = who.get("role").and_then(Value::as_str).unwrap_or("");
+                    let detail = if role.is_empty() {
+                        format!("authenticated as {login}")
+                    } else {
+                        format!("authenticated as {login} (role={role})")
+                    };
+                    checks.push(json!({"name": "auth", "ok": true, "detail": detail}));
+                }
+                Ok(resp) if resp.status == 404 => {
+                    // Older daemon without whoami endpoint; do not fail doctor.
+                }
+                Ok(resp) => {
+                    checks.push(json!({
+                        "name": "auth",
+                        "ok": false,
+                        "detail": format!("whoami returned HTTP {} (check --token / GRAFT_TOKEN)", resp.status),
+                    }));
+                }
+                Err(error) => {
+                    checks.push(json!({"name": "auth", "ok": false, "detail": error.to_string()}));
+                }
+            }
+        }
+
         // Client build identity is always known at compile time.
         checks.push(json!({
             "name": "graft",
@@ -504,6 +535,7 @@ impl Api {
     ) -> Result<Outcome, CliError> {
         let payload = AttestationBody {
             check_id: &args.check,
+            base_oid: &args.base,
             head_oid: &args.head,
             verdict: &args.status,
             policy_hash: &args.policy_hash,
@@ -632,7 +664,8 @@ impl Api {
             None
         };
 
-        let mut out = String::new();
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
         let mut count: u64 = 0;
         let mut raw_line: Vec<u8> = Vec::new();
         let mut sse_id = String::new();
@@ -650,16 +683,18 @@ impl Api {
                     let line = String::from_utf8_lossy(&raw_line);
                     let line = line.trim_end_matches(['\r', '\n']);
                     if line.is_empty() {
-                        // Blank line dispatches one complete SSE event.
+                        // Blank line dispatches one complete SSE event immediately
+                        // to stdout (streaming instead of buffering until EOF).
                         if !data.is_empty() || !sse_event.is_empty() {
                             count += 1;
-                            if global.json {
-                                out.push_str(data.trim());
-                                out.push('\n');
+                            let rendered = if global.json {
+                                format!("{}\n", data.trim())
                             } else {
-                                out.push_str(&render::event_line(&sse_id, &sse_event, &data));
-                                out.push('\n');
-                            }
+                                format!("{}\n", render::event_line(&sse_id, &sse_event, &data))
+                            };
+                            let mut handle = stdout.lock();
+                            let _ = handle.write_all(rendered.as_bytes());
+                            let _ = handle.flush();
                             if args.limit > 0 && count >= args.limit {
                                 break;
                             }
@@ -692,7 +727,7 @@ impl Api {
                 Err(e) => return Err(CliError::Transport(HttpError::Io(e.to_string()))),
             }
         }
-        Ok(Outcome::text(out))
+        Ok(Outcome::text(String::new()))
     }
 }
 
@@ -779,6 +814,8 @@ struct RenewBody {
 #[derive(Serialize)]
 struct AttestationBody<'a> {
     check_id: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    base_oid: &'a str,
     head_oid: &'a str,
     verdict: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -1024,14 +1061,19 @@ mod tests {
 
     #[test]
     fn doctor_reports_healthy_against_mock_and_real_git() {
-        let mock = MockServer::start(|req| {
-            assert_eq!(req.target, "/healthz");
-            MockReply::json(200, r#"{"ok":true,"role":"all_in_one"}"#)
+        let mock = MockServer::start(|req| match req.target.as_str() {
+            "/healthz" => MockReply::json(200, r#"{"ok":true,"role":"all_in_one"}"#),
+            "/api/v1/auth/whoami" => MockReply::json(
+                200,
+                r#"{"login":"dev","role":"admin","authenticated":true}"#,
+            ),
+            other => panic!("unexpected doctor target: {other}"),
         });
         let command = parse_cmd(&["doctor"], &mock.base_url);
         let outcome = api_for(&mock).execute(&command).unwrap();
         assert!(outcome.ok);
         assert!(outcome.text.contains("[PASS] graftd"));
+        assert!(outcome.text.contains("[PASS] auth"));
         assert!(outcome.text.contains("[PASS] git"));
     }
 
@@ -1048,5 +1090,57 @@ mod tests {
     fn encode_query_handles_special_chars() {
         assert_eq!(encode_query("open"), "open");
         assert_eq!(encode_query("a b&c"), "a%20b%26c");
+    }
+
+    #[test]
+    fn changes_state_uses_keyed_query_and_check_record_sends_base_oid() {
+        let mock = MockServer::start(|req| {
+            if req.method == "GET" {
+                assert_eq!(req.target, "/api/v1/repos/o/r/pulls?state=open");
+                return MockReply::json(200, "[]");
+            }
+            MockReply::json(
+                201,
+                r#"{"id":"att-1","check_id":"ci","verdict":"pass","head_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            )
+        });
+        let c1 = parse_cmd(
+            &["changes", "--repo", "o/r", "--state", "open"],
+            &mock.base_url,
+        );
+        let o1 = api_for(&mock).execute(&c1).unwrap();
+        assert!(o1.ok);
+
+        let c2 = parse_cmd(
+            &[
+                "check",
+                "record",
+                "--repo",
+                "o/r",
+                "--head",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "--base",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "--check",
+                "ci",
+                "--status",
+                "pass",
+                "--policy-hash",
+                "sha256:abc",
+            ],
+            &mock.base_url,
+        );
+        let o2 = api_for(&mock).execute(&c2).unwrap();
+        assert!(o2.ok);
+        let body = recorded_json(&mock, 1);
+        assert_eq!(body["base_oid"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(body["head_oid"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(body["policy_hash"], "sha256:abc");
+
+        // `-h` alias parses as Help.
+        assert_eq!(
+            parse(&["-h".to_owned()], Env::from_values(None, None)).unwrap(),
+            Command::Help
+        );
     }
 }

@@ -72,7 +72,8 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
     };
     match command {
         Command::RepoList(_) => render_repo_list(&value),
-        Command::RepoCreate(_) | Command::RepoUpdate(_) => render_repo_create(&value),
+        Command::RepoCreate(_) => render_repo_mutation(&value, "Created"),
+        Command::RepoUpdate(_) => render_repo_mutation(&value, "Updated"),
         Command::RepoDelete(_) => render_repo_delete(&value),
         Command::Metrics(_) => render_metrics(&value),
         Command::Changes(_) => render_changes(&value),
@@ -81,7 +82,8 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
         Command::Train(_) => render_train(&value),
         Command::Land(_) => render_land(&value),
         Command::LeaseList(_) => render_lease_list(&value),
-        Command::LeaseClaim(_) | Command::LeaseRenew(_) => render_lease_claim(&value),
+        Command::LeaseClaim(_) => render_lease_mutation(&value, "claimed"),
+        Command::LeaseRenew(_) => render_lease_mutation(&value, "renewed"),
         Command::LeaseRelease(_) => render_lease_release(&value),
         Command::CheckRecord(_) => render_check_record(&value),
         Command::CheckList(_) => render_check_list(&value),
@@ -190,12 +192,12 @@ fn render_repo_list(value: &Value) -> String {
     out
 }
 
-fn render_repo_create(value: &Value) -> String {
+fn render_repo_mutation(value: &Value, verb: &str) -> String {
     let owner = as_str(value, "owner");
     let name = as_str(value, "name");
     let mode = as_str(value, "mode");
     let branch = as_str(value, "default_branch");
-    let mut out = format!("Created repository {owner}/{name}");
+    let mut out = format!("{verb} repository {owner}/{name}");
     if !mode.is_empty() {
         out.push_str(&format!(" ({mode})"));
     }
@@ -423,8 +425,19 @@ fn render_lease_list(value: &Value) -> String {
             .and_then(|h| h.get("login"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let agent_id = lease
+            .get("holder")
+            .and_then(|h| h.get("agent_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let holder = match (login.is_empty(), agent_id.is_empty()) {
+            (false, false) => format!("{login}/{agent_id}"),
+            (false, true) => login.to_owned(),
+            (true, false) => agent_id.to_owned(),
+            (true, true) => "-".to_owned(),
+        };
         let expires = as_str(lease, "expires_at");
-        out.push_str(&format!("{id}  {kind}:{scope}  holder={login}"));
+        out.push_str(&format!("{id}  {kind}:{scope}  holder={holder}"));
         if !expires.is_empty() {
             out.push_str(&format!("  expires={expires}"));
         }
@@ -433,12 +446,12 @@ fn render_lease_list(value: &Value) -> String {
     out
 }
 
-fn render_lease_claim(value: &Value) -> String {
+fn render_lease_mutation(value: &Value, verb: &str) -> String {
     let id = as_str(value, "id");
     let kind = as_str(value, "scope_kind");
     let scope = as_str(value, "scope_value");
     let expires = as_str(value, "expires_at");
-    let mut out = format!("Lease {id} claimed for {kind}:{scope}");
+    let mut out = format!("Lease {id} {verb} for {kind}:{scope}");
     if !expires.is_empty() {
         out.push_str(&format!(" (expires {expires})"));
     }

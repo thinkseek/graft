@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -930,4 +930,126 @@ fn web_ui_shell_and_browse_e2e() {
     // Health remains green.
     let (code, _, _) = http_call(addr, "GET", "/healthz", &[], None, &[]).unwrap();
     assert_eq!(code, 200);
+
+    // =====================================================================
+    // 9. Transport optimizations: ETag 304, gzip, Keep-Alive, immutable
+    //    SHA cache headers, and compact/paginated changes listing.
+    // =====================================================================
+    let (sc_etag, hdrs_etag, raw_html) = http_call(addr, "GET", "/", &[], None, &[]).unwrap();
+    assert_eq!(sc_etag, 200);
+    let etag = header(&hdrs_etag, "etag")
+        .expect("GET / must emit strong ETag")
+        .to_string();
+    assert!(etag.starts_with("\"graft-ui-"), "unexpected etag: {etag}");
+
+    // Matching If-None-Match yields 304 Not Modified with empty body.
+    let (sc_304, _, body_304) = http_call(
+        addr,
+        "GET",
+        "/",
+        &[("If-None-Match", etag.as_str())],
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sc_304, 304, "ETag match must yield 304");
+    assert!(body_304.is_empty(), "304 body must be empty");
+
+    // Accept-Encoding: gzip serves pre-compressed shell (< 40% of raw size).
+    let (sc_gz, hdrs_gz, gz_body) =
+        http_call(addr, "GET", "/", &[("Accept-Encoding", "gzip")], None, &[]).unwrap();
+    assert_eq!(sc_gz, 200);
+    assert_eq!(header(&hdrs_gz, "content-encoding"), Some("gzip"));
+    assert!(
+        gz_body.len() * 2 < raw_html.len(),
+        "gzip shell ({}) should be <50% of raw ({})",
+        gz_body.len(),
+        raw_html.len()
+    );
+
+    // 40-hex SHA blob & commit diff emit immutable Cache-Control.
+    let bearer_admin = format!("Bearer {TOKEN}");
+    let (sc_imm, hdrs_imm, _) = http_call(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/blob?ref={child_oid}&path=README.md"),
+        &[],
+        Some(bearer_admin.as_str()),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(sc_imm, 200);
+    assert!(
+        header(&hdrs_imm, "cache-control")
+            .unwrap_or("")
+            .contains("immutable"),
+        "SHA blob should be immutable: {hdrs_imm:?}"
+    );
+
+    // Compact + paginated changes endpoint strips touched_paths.
+    let (code, compact_list) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes?compact=1&limit=1&offset=0"),
+        Some(TOKEN),
+        None,
+    );
+    assert_eq!(code, 200);
+    let arr = compact_list.as_array().expect("compact array");
+    assert_eq!(arr.len(), 1);
+    assert!(
+        arr[0].get("touched_paths").is_none()
+            || arr[0]["touched_paths"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "compact listing must omit touched_paths: {}",
+        arr[0]
+    );
+
+    // HTTP/1.1 Keep-Alive: two sequential requests on one single TcpStream.
+    let mut ka = TcpStream::connect(addr).expect("connect keep-alive");
+    ka.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    ka.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    ka.flush().unwrap();
+    let mut ka_reader = BufReader::new(ka);
+    let mut status1 = String::new();
+    ka_reader.read_line(&mut status1).unwrap();
+    assert!(status1.contains("200"), "req1 status: {status1}");
+    let mut ka_seen = false;
+    let mut cl1 = 0usize;
+    loop {
+        let mut h = String::new();
+        ka_reader.read_line(&mut h).unwrap();
+        if h == "\r\n" || h == "\n" || h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.trim().split_once(':') {
+            if k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("keep-alive") {
+                ka_seen = true;
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                cl1 = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    assert!(
+        ka_seen,
+        "HTTP/1.1 response must advertise Connection: keep-alive"
+    );
+    let mut b1 = vec![0u8; cl1];
+    ka_reader.read_exact(&mut b1).unwrap();
+
+    // Second request on the exact same TCP connection with Connection: close.
+    ka_reader
+        .get_mut()
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    ka_reader.get_mut().flush().unwrap();
+    let mut status2 = String::new();
+    ka_reader.read_line(&mut status2).unwrap();
+    assert!(
+        status2.contains("200"),
+        "second request on reused keep-alive socket failed: {status2}"
+    );
 }

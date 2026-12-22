@@ -6,11 +6,12 @@
 //! `RepoState` struct; Go `null` slices and zero-value enum strings are
 //! tolerated via [`crate::compat`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
-use std::sync::{RwLock, atomic};
+use std::sync::{Arc, Mutex, RwLock, atomic};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -18,8 +19,8 @@ use sha2::{Digest, Sha256};
 use graft_core::model::{
     ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
     LeaseScopeKind, PeerStatus, Principal, ProtectedApproval, RepoConfig, RepoMetrics,
-    RepoModeKind, RepoPatch, ShadowReport, ShadowSnapshot, ShadowStatus, path_prefix_overlaps,
-    validate_repo_mode_transition,
+    RepoMetricsSnapshot, RepoModeKind, RepoPatch, ShadowReport, ShadowSnapshot, ShadowStatus,
+    path_prefix_overlaps, validate_repo_mode_transition,
 };
 
 use crate::compat::normalize_go_json;
@@ -74,6 +75,44 @@ pub struct RepoState {
     pub spawn_task_epochs: std::collections::BTreeMap<String, u64>,
 }
 
+/// Maximum deduplicated alert strings retained per drift-ledger record or PR
+/// alert bucket. Prevents megabyte-scale amplification on wide hotspot PRs.
+const MAX_DRIFT_ALERTS_PER_RECORD: usize = 16;
+
+/// Compact runtime sidecar persisted to `<owner>/<name>.runtime.json` (~600B)
+/// so frequent metric ticks and no-op PeerReconcile heartbeats never rewrite
+/// the full repository state document while remaining crash-durable.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct RuntimeSidecar {
+    #[serde(default)]
+    metrics: RepoMetrics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer: Option<PeerStatus>,
+}
+
+/// Zero-clone projection returned by [`Store::metrics_rows`].
+#[derive(Debug, Clone)]
+pub struct RepoMetricsRow {
+    pub snapshot: RepoMetricsSnapshot,
+    pub is_primary_upstream: bool,
+}
+
+/// Detail level for [`Store::list_changes_paged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeDetailLevel {
+    Full {},
+    Compact {},
+}
+
+/// Filter and pagination parameters for listing changes.
+#[derive(Debug, Clone, Copy)]
+pub struct ChangeListQuery {
+    pub state: Option<ChangeStateKind>,
+    pub offset: usize,
+    pub limit: Option<usize>,
+    pub detail: ChangeDetailLevel,
+}
+
 /// In-memory subscription map for one repository.
 type SubMap = HashMap<u64, SyncSender<Event>>;
 
@@ -86,9 +125,15 @@ struct Inner {
 }
 
 /// Thread-safe coordination store.
+///
+/// Lock ordering invariant (deadlock-free): always acquire a per-repo persist
+/// lock (`persist_lock`) BEFORE acquiring `inner` when a mutation writes to
+/// disk, and release `inner` BEFORE streaming JSON to disk so no repository's
+/// I/O can block readers or other repositories.
 pub struct Store {
     root: PathBuf,
     inner: RwLock<Inner>,
+    persist_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     tmp_counter: atomic::AtomicU64,
 }
 
@@ -97,8 +142,9 @@ impl Store {
     pub fn open(data_dir: impl AsRef<Path>) -> CpResult<Self> {
         let root = data_dir.as_ref().to_path_buf();
         let base = root.join("cp-state");
+        let runtime_base = root.join("cp-runtime");
         fs::create_dir_all(&base)?;
-        let repos = load_all(&base)?;
+        let repos = load_all(&base, &runtime_base)?;
         Ok(Self {
             root,
             inner: RwLock::new(Inner {
@@ -108,6 +154,7 @@ impl Store {
                 seq: 0,
                 next_sub: 0,
             }),
+            persist_locks: Mutex::new(HashMap::new()),
             tmp_counter: atomic::AtomicU64::new(0),
         })
     }
@@ -125,13 +172,29 @@ impl Store {
             .join(format!("{name}.json"))
     }
 
-    fn persist(&self, st: &RepoState) -> CpResult<()> {
-        let sp = self.state_path(&st.config.owner, &st.config.name);
-        let dir = sp
+    fn runtime_path(&self, owner: &str, name: &str) -> PathBuf {
+        self.root
+            .join("cp-runtime")
+            .join(owner)
+            .join(format!("{name}.json"))
+    }
+
+    fn persist_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .persist_locks
+            .lock()
+            .expect("store persist_locks poisoned");
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> CpResult<()> {
+        let dir = path
             .parent()
             .ok_or_else(|| CpError::storage("state path has no parent"))?;
         fs::create_dir_all(dir)?;
-        let raw = serde_json::to_string_pretty(st)?;
         let n = self.tmp_counter.fetch_add(1, atomic::Ordering::Relaxed);
         let tmp_name = format!(
             "state-{}-{}-{n}.tmp",
@@ -139,22 +202,42 @@ impl Store {
             timex::unix_nanos()
         );
         let tmp = dir.join(tmp_name);
-        {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp)?;
+        let write_res = (|| -> CpResult<()> {
+            let f = fs::File::create(&tmp)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
             }
-            f.write_all(raw.as_bytes())?;
-            f.flush()?;
+            let mut w = BufWriter::with_capacity(64 * 1024, f);
+            serde_json::to_writer(&mut w, value)?;
+            w.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        if let Err(e) = fs::rename(&tmp, &sp) {
+        if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
         Ok(())
+    }
+
+    fn write_state_file(&self, st: &RepoState) -> CpResult<()> {
+        let sp = self.state_path(&st.config.owner, &st.config.name);
+        self.write_json_atomic(&sp, st)
+    }
+
+    fn write_runtime_file(
+        &self,
+        owner: &str,
+        name: &str,
+        sidecar: &RuntimeSidecar,
+    ) -> CpResult<()> {
+        let rp = self.runtime_path(owner, name);
+        self.write_json_atomic(&rp, sidecar)
     }
 
     // -- repos -------------------------------------------------------------
@@ -164,10 +247,8 @@ impl Store {
         cfg.normalize()
             .map_err(|e| CpError::Invalid(e.to_string()))?;
         let key = cfg.full_name();
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        if inner.repos.contains_key(&key) {
-            return Err(CpError::AlreadyExists(format!("repository {key}")));
-        }
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
         let st = RepoState {
             config: cfg.clone(),
             ref_epoch: 1,
@@ -186,7 +267,17 @@ impl Store {
             spawn_quorum_term: 0,
             spawn_task_epochs: std::collections::BTreeMap::new(),
         };
-        self.persist(&st)?;
+        {
+            let inner = self.inner.read().expect("store lock poisoned");
+            if inner.repos.contains_key(&key) {
+                return Err(CpError::AlreadyExists(format!("repository {key}")));
+            }
+        }
+        self.write_state_file(&st)?;
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        if inner.repos.contains_key(&key) {
+            return Err(CpError::AlreadyExists(format!("repository {key}")));
+        }
         inner.repos.insert(key.clone(), st);
         self.publish_locked(
             &mut inner,
@@ -226,67 +317,71 @@ impl Store {
     /// temp-file + rename path and a `repo.updated` event is published.
     pub fn update_repo(&self, owner: &str, name: &str, patch: &RepoPatch) -> CpResult<RepoConfig> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (candidate, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
 
-        // Immutable identity: a supplied owner/name must match the URL.
-        if let Some(new_owner) = &patch.owner
-            && new_owner != owner
-        {
-            return Err(CpError::Invalid(format!(
-                "owner is immutable: URL owner {owner:?} but patch supplies {new_owner:?}"
-            )));
-        }
-        if let Some(new_name) = &patch.name
-            && new_name != name
-        {
-            return Err(CpError::Invalid(format!(
-                "name is immutable: URL name {name:?} but patch supplies {new_name:?}"
-            )));
-        }
+            // Immutable identity: a supplied owner/name must match the URL.
+            if let Some(new_owner) = &patch.owner
+                && new_owner != owner
+            {
+                return Err(CpError::Invalid(format!(
+                    "owner is immutable: URL owner {owner:?} but patch supplies {new_owner:?}"
+                )));
+            }
+            if let Some(new_name) = &patch.name
+                && new_name != name
+            {
+                return Err(CpError::Invalid(format!(
+                    "name is immutable: URL name {name:?} but patch supplies {new_name:?}"
+                )));
+            }
 
-        let old = st.config.clone();
-        let mut candidate = old.clone();
-        apply_repo_patch(&mut candidate, patch)?;
+            let old = st.config.clone();
+            let mut candidate = old.clone();
+            apply_repo_patch(&mut candidate, patch)?;
 
-        if candidate.default_branch.trim().is_empty() {
-            return Err(CpError::Invalid(
-                "default_branch must be non-empty".to_owned(),
-            ));
-        }
-        validate_repo_mode_transition(old.mode, candidate.mode, &candidate.upstream_url)
-            .map_err(CpError::Invalid)?;
-        candidate
-            .normalize()
-            .map_err(|e| CpError::Invalid(e.to_string()))?;
+            if candidate.default_branch.trim().is_empty() {
+                return Err(CpError::Invalid(
+                    "default_branch must be non-empty".to_owned(),
+                ));
+            }
+            validate_repo_mode_transition(old.mode, candidate.mode, &candidate.upstream_url)
+                .map_err(CpError::Invalid)?;
+            candidate
+                .normalize()
+                .map_err(|e| CpError::Invalid(e.to_string()))?;
 
-        // Validation succeeded: commit the candidate, persist, and announce.
-        st.config = candidate.clone();
-        // A cutover to Primary must not leave a stale shadow_read_only snapshot
-        // serving `/shadow/status`. Drop it so the endpoint reports no status
-        // (the HTTP layer maps the absent snapshot to 404).
-        if candidate.mode == RepoModeKind::Primary {
-            st.shadow = None;
-        }
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "repo.updated",
-            serde_json::to_value(&candidate)?,
-        );
+            // Validation succeeded: commit the candidate and announce.
+            st.config = candidate.clone();
+            // A cutover to Primary must not leave a stale shadow_read_only snapshot
+            // serving `/shadow/status`. Drop it so the endpoint reports no status
+            // (the HTTP layer maps the absent snapshot to 404).
+            if candidate.mode == RepoModeKind::Primary {
+                st.shadow = None;
+            }
+            let snapshot = st.clone();
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "repo.updated",
+                serde_json::to_value(&candidate)?,
+            );
+            (candidate, snapshot)
+        };
+        self.write_state_file(&snapshot)?;
         Ok(candidate)
     }
 
     // -- metrics -----------------------------------------------------------
 
-    /// Apply one or more counter increments to a repo and persist the document
-    /// atomically. The closure receives the durable [`RepoMetrics`] so callers
-    /// can bump several counters in a single persist (e.g. a train execution
-    /// plus its landed changes).
+    /// Apply one or more counter increments to a repo and persist ONLY the tiny
+    /// `.runtime.json` sidecar atomically (outside the global store lock).
     pub fn bump_metrics(
         &self,
         owner: &str,
@@ -294,39 +389,82 @@ impl Store {
         apply: impl FnOnce(&mut RepoMetrics),
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        apply(&mut st.metrics);
-        self.persist(st)
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let sidecar = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            apply(&mut st.metrics);
+            RuntimeSidecar {
+                metrics: st.metrics.clone(),
+                peer: st.peer.clone(),
+            }
+        };
+        self.write_runtime_file(owner, name, &sidecar)
     }
 
-    /// Clone every persisted repo state (used to build the metrics document).
+    /// Build lightweight per-repo metrics rows without cloning changes or
+    /// shadow history (O(repos + changes count), zero multi-MiB heap churn).
     #[must_use]
-    pub fn all_states(&self) -> Vec<RepoState> {
+    pub fn metrics_rows(&self) -> Vec<RepoMetricsRow> {
         let inner = self.inner.read().expect("store lock poisoned");
-        let mut out: Vec<RepoState> = inner.repos.values().cloned().collect();
-        out.sort_by_key(|st| st.config.full_name());
+        let mut out: Vec<RepoMetricsRow> = inner
+            .repos
+            .values()
+            .map(|st| {
+                let mut open_changes = 0u64;
+                let mut merged_changes = 0u64;
+                for c in &st.changes {
+                    match c.state {
+                        ChangeStateKind::Open | ChangeStateKind::Queued => open_changes += 1,
+                        ChangeStateKind::Merged => merged_changes += 1,
+                        ChangeStateKind::Closed => {}
+                    }
+                }
+                let is_primary_upstream = st.config.mode == RepoModeKind::Primary
+                    && !st.config.upstream_url.trim().is_empty();
+                RepoMetricsRow {
+                    snapshot: RepoMetricsSnapshot {
+                        repo: st.config.full_name(),
+                        mode: st.config.mode,
+                        counters: st.metrics.clone(),
+                        open_changes,
+                        merged_changes,
+                        peer: st.peer.clone(),
+                    },
+                    is_primary_upstream,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.snapshot.repo.cmp(&b.snapshot.repo));
         out
     }
 
-    /// Unregister a repository and delete ONLY its CP state document
-    /// (`cp-state/<owner>/<repo>.json`). The Data Plane bare ODB directory on
-    /// disk is intentionally never touched, so this is a safe metadata delete
-    /// with zero Git-data loss risk.
+    /// Unregister a repository and delete ONLY its CP state documents
+    /// (`cp-state/<owner>/<repo>.json` and `.runtime.json`). The Data Plane
+    /// bare ODB directory on disk is intentionally never touched.
     pub fn delete_repo(&self, owner: &str, name: &str) -> CpResult<String> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        if inner.repos.remove(&key).is_none() {
-            return Err(CpError::NotFound(key));
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            if inner.repos.remove(&key).is_none() {
+                return Err(CpError::NotFound(key));
+            }
+            inner.events.remove(&key);
+            inner.subs.remove(&key);
         }
-        inner.events.remove(&key);
-        inner.subs.remove(&key);
         let state_file = self.state_path(owner, name);
         if state_file.is_file() {
             fs::remove_file(&state_file)?;
+        }
+        let runtime_file = self.runtime_path(owner, name);
+        if runtime_file.is_file() {
+            let _ = fs::remove_file(&runtime_file);
         }
         Ok(key)
     }
@@ -336,13 +474,18 @@ impl Store {
     /// Persist a newly issued one-time approval.
     pub fn add_approval(&self, approval: ProtectedApproval) -> CpResult<()> {
         let key = repo_key(&approval.owner, &approval.name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        st.approvals.push(approval);
-        self.persist(st)
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            st.approvals.push(approval);
+            st.clone()
+        };
+        self.write_state_file(&snapshot)
     }
 
     /// Find a matching unconsumed, unexpired approval without consuming it.
@@ -383,28 +526,35 @@ impl Store {
         now_unix: i64,
     ) -> CpResult<bool> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let mut consumed = false;
-        for a in &mut st.approvals {
-            if !a.consumed
-                && a.token_sha256 == token_sha256
-                && a.ref_name == ref_name
-                && a.head_oid == head_oid
-                && !a.expires_at.is_expired_at(now_unix)
-            {
-                a.consumed = true;
-                consumed = true;
-                break;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let mut consumed = false;
+            for a in &mut st.approvals {
+                if !a.consumed
+                    && a.token_sha256 == token_sha256
+                    && a.ref_name == ref_name
+                    && a.head_oid == head_oid
+                    && !a.expires_at.is_expired_at(now_unix)
+                {
+                    a.consumed = true;
+                    consumed = true;
+                    break;
+                }
             }
+            if consumed { Some(st.clone()) } else { None }
+        };
+        if let Some(snap) = snapshot {
+            self.write_state_file(&snap)?;
+            Ok(true)
+        } else {
+            Ok(false)
         }
-        if consumed {
-            self.persist(st)?;
-        }
-        Ok(consumed)
     }
 
     /// List approvals for a repo (metadata only; digests are not secrets).
@@ -424,30 +574,44 @@ impl Store {
     /// Mint the next monotonic fencing epoch.
     pub fn next_ref_epoch(&self, owner: &str, name: &str) -> CpResult<u64> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        st.ref_epoch += 1;
-        let epoch = st.ref_epoch;
-        self.persist(st)?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (epoch, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            st.ref_epoch += 1;
+            (st.ref_epoch, st.clone())
+        };
+        self.write_state_file(&snapshot)?;
         Ok(epoch)
     }
 
     /// Raise the epoch to at least `term` (Quorum failover).
     pub fn advance_ref_epoch(&self, owner: &str, name: &str, term: u64) -> CpResult<u64> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        if term > st.ref_epoch {
-            st.ref_epoch = term;
-            self.persist(st)?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (epoch, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let snap = if term > st.ref_epoch {
+                st.ref_epoch = term;
+                Some(st.clone())
+            } else {
+                None
+            };
+            (st.ref_epoch, snap)
+        };
+        if let Some(snap) = snapshot {
+            self.write_state_file(&snap)?;
         }
-        Ok(st.ref_epoch)
+        Ok(epoch)
     }
 
     /// Read the current fencing epoch.
@@ -468,16 +632,26 @@ impl Store {
     /// failovers and never by DP ref-mutation churn.
     pub fn advance_spawn_quorum_term(&self, owner: &str, name: &str, term: u64) -> CpResult<u64> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        if term > st.spawn_quorum_term {
-            st.spawn_quorum_term = term;
-            self.persist(st)?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (cur, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let snap = if term > st.spawn_quorum_term {
+                st.spawn_quorum_term = term;
+                Some(st.clone())
+            } else {
+                None
+            };
+            (st.spawn_quorum_term, snap)
+        };
+        if let Some(snap) = snapshot {
+            self.write_state_file(&snap)?;
         }
-        Ok(st.spawn_quorum_term)
+        Ok(cur)
     }
 
     /// The fencing floor for one Spawn task: the controller failover term and
@@ -501,91 +675,143 @@ impl Store {
         epoch: u64,
     ) -> CpResult<u64> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
-        if epoch > prev {
-            st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
-            self.persist(st)?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (effective, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
+            let snap = if epoch > prev {
+                st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
+                Some(st.clone())
+            } else {
+                None
+            };
+            (prev.max(epoch), snap)
+        };
+        if let Some(snap) = snapshot {
+            self.write_state_file(&snap)?;
         }
-        Ok(prev.max(epoch))
+        Ok(effective)
     }
 
     // -- changes -----------------------------------------------------------
 
     /// Insert or update a change, assigning a number / change id as needed.
-    pub fn upsert_change(&self, owner: &str, name: &str, mut c: Change) -> CpResult<Change> {
+    /// Closed changes are compacted before storage so historical path lists do
+    /// not bloat state files; the returned [`Change`] keeps its full fields so
+    /// immediate callers (such as lease auto-release) still observe them.
+    pub fn upsert_change(&self, owner: &str, name: &str, c: Change) -> CpResult<Change> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (returned, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let (saved, event_kind) = {
+                let st = inner
+                    .repos
+                    .get_mut(&key)
+                    .ok_or_else(|| CpError::NotFound(key.clone()))?;
+                apply_change_upsert_locked(st, c)
+            };
+            let snapshot = inner
+                .repos
+                .get(&key)
+                .expect("repo verified present")
+                .clone();
+            self.publish_locked(&mut inner, &key, event_kind, serde_json::to_value(&saved)?);
+            (saved, snapshot)
+        };
+        self.write_state_file(&snapshot)?;
+        Ok(returned)
+    }
 
-        if c.updated_at.is_zero() {
-            c.updated_at = timex::now();
-        }
-        if c.target_branch.is_empty() {
-            c.target_branch = st.config.default_branch.clone();
-        }
-
-        let mut matched = None;
-        for (i, existing) in st.changes.iter().enumerate() {
-            let match_num = c.number > 0 && existing.number == c.number;
-            let match_id = !c.change_id.is_empty() && existing.change_id == c.change_id;
-            let match_ref = c.number == 0
-                && c.change_id.is_empty()
-                && !c.source_ref.is_empty()
-                && existing.source_ref == c.source_ref
-                && matches!(
-                    existing.state,
-                    ChangeStateKind::Open | ChangeStateKind::Queued
-                );
-            if match_num || match_id || match_ref {
-                matched = Some(i);
-                break;
+    /// Batch-upsert open shadow PRs and close disappeared `gh-pr-*` changes in
+    /// one lock acquisition and at most one atomic state write (instead of N+1
+    /// full-file writes per shadow tick). Leases belonging to newly closed PRs
+    /// are released atomically before the closed changes are compacted.
+    pub fn sync_changes_batch(
+        &self,
+        owner: &str,
+        name: &str,
+        upserts: Vec<Change>,
+        open_gh_pr_nums: Option<&HashSet<i64>>,
+    ) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let mut events: Vec<(&'static str, serde_json::Value)> = Vec::new();
+            let mut dirty = false;
+            {
+                let st = inner
+                    .repos
+                    .get_mut(&key)
+                    .ok_or_else(|| CpError::NotFound(key.clone()))?;
+                for c in upserts {
+                    let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c);
+                    if changed {
+                        dirty = true;
+                        events.push((event_kind, serde_json::to_value(&saved)?));
+                    }
+                }
+                if let Some(open_nums) = open_gh_pr_nums {
+                    let now = timex::now();
+                    let mut closed_full: Vec<Change> = Vec::new();
+                    for existing in &mut st.changes {
+                        if existing.state == ChangeStateKind::Open
+                            && existing.change_id.starts_with("gh-pr-")
+                            && !open_nums.contains(&existing.number)
+                        {
+                            existing.state = ChangeStateKind::Closed;
+                            existing.updated_at = now.clone();
+                            closed_full.push(existing.clone());
+                            compact_closed_change(existing);
+                            dirty = true;
+                        }
+                    }
+                    for closed in &closed_full {
+                        events.push(("change.updated", serde_json::to_value(closed)?));
+                        let matching: Vec<Lease> = st
+                            .leases
+                            .iter()
+                            .filter(|l| lease_matches_change(l, closed, &now))
+                            .cloned()
+                            .collect();
+                        if !matching.is_empty() {
+                            let ids: HashSet<&str> =
+                                matching.iter().map(|l| l.id.as_str()).collect();
+                            st.leases.retain(|l| !ids.contains(l.id.as_str()));
+                            for lease in &matching {
+                                events.push(("lease.released", serde_json::to_value(lease)?));
+                            }
+                        }
+                    }
+                }
             }
-        }
-
-        if let Some(i) = matched {
-            let existing_num = st.changes[i].number;
-            let existing_id = st.changes[i].change_id.clone();
-            c.number = existing_num;
-            if c.change_id.is_empty() {
-                c.change_id = existing_id;
+            for (kind, payload) in events {
+                self.publish_locked(&mut inner, &key, kind, payload);
             }
-            st.changes[i] = c.clone();
-            self.persist(st)?;
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "change.updated",
-                serde_json::to_value(&c)?,
-            );
-            return Ok(c);
+            if dirty {
+                Some(
+                    inner
+                        .repos
+                        .get(&key)
+                        .expect("repo verified present")
+                        .clone(),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = snapshot {
+            self.write_state_file(&snap)?;
         }
-
-        if c.number <= 0 {
-            c.number = st.next_change_number;
-            st.next_change_number += 1;
-        } else if c.number >= st.next_change_number {
-            st.next_change_number = c.number + 1;
-        }
-        if c.change_id.is_empty() {
-            c.change_id = format!("chg-{}", c.number);
-        }
-        st.changes.push(c.clone());
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "change.created",
-            serde_json::to_value(&c)?,
-        );
-        Ok(c)
+        Ok(())
     }
 
     /// Get one change by number.
@@ -610,19 +836,52 @@ impl Store {
         name: &str,
         state_filter: Option<ChangeStateKind>,
     ) -> CpResult<Vec<Change>> {
+        self.list_changes_paged(
+            owner,
+            name,
+            ChangeListQuery {
+                state: state_filter,
+                offset: 0,
+                limit: None,
+                detail: ChangeDetailLevel::Full {},
+            },
+        )
+    }
+
+    /// List changes with optional state filter, pagination, and compact
+    /// projection (strips large `touched_paths` / `deleted_paths` arrays).
+    pub fn list_changes_paged(
+        &self,
+        owner: &str,
+        name: &str,
+        query: ChangeListQuery,
+    ) -> CpResult<Vec<Change>> {
         let key = repo_key(owner, name);
         let inner = self.inner.read().expect("store lock poisoned");
         let st = inner
             .repos
             .get(&key)
             .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let mut out: Vec<Change> = st
+        let mut refs: Vec<&Change> = st
             .changes
             .iter()
-            .filter(|c| state_filter.is_none_or(|s| c.state == s))
-            .cloned()
+            .filter(|c| query.state.is_none_or(|s| c.state == s))
             .collect();
-        out.sort_by_key(|c| c.number);
+        refs.sort_by_key(|c| c.number);
+        let iter = refs.into_iter().skip(query.offset);
+        let slice: Vec<&Change> = match query.limit {
+            Some(lim) => iter.take(lim).collect(),
+            None => iter.collect(),
+        };
+        let mut out = Vec::with_capacity(slice.len());
+        for c in slice {
+            let mut item = c.clone();
+            if query.detail == (ChangeDetailLevel::Compact {}) {
+                item.touched_paths.clear();
+                item.deleted_paths.clear();
+            }
+            out.push(item);
+        }
         Ok(out)
     }
 
@@ -648,53 +907,64 @@ impl Store {
             ttl
         };
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let now = timex::now();
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (lease, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let now = timex::now();
 
-        // Drop expired leases in place.
-        st.leases.retain(|l| timex::after(&l.expires_at, &now));
+            // Drop expired leases in place.
+            st.leases.retain(|l| timex::after(&l.expires_at, &now));
 
-        for i in 0..st.leases.len() {
-            let existing = st.leases[i].clone();
-            if !scopes_overlap(
-                existing.scope_kind,
-                &existing.scope_value,
-                req.scope_kind,
-                &req.scope_value,
-            ) {
-                continue;
+            let mut renewed_lease = None;
+            for i in 0..st.leases.len() {
+                let existing = st.leases[i].clone();
+                if !scopes_overlap(
+                    existing.scope_kind,
+                    &existing.scope_value,
+                    req.scope_kind,
+                    &req.scope_value,
+                ) {
+                    continue;
+                }
+                if same_holder(&existing.holder, &req.holder) {
+                    st.leases[i].expires_at = expiry(ttl);
+                    renewed_lease = Some(st.leases[i].clone());
+                    break;
+                }
+                return Err(CpError::LeaseConflict(Box::new(existing)));
             }
-            if same_holder(&existing.holder, &req.holder) {
-                st.leases[i].expires_at = expiry(ttl);
-                let renewed = st.leases[i].clone();
-                self.persist(st)?;
+
+            if let Some(renewed) = renewed_lease {
+                let snapshot = st.clone();
                 self.publish_locked(
                     &mut inner,
                     &key,
                     "lease.renewed",
                     serde_json::to_value(&renewed)?,
                 );
-                return Ok(renewed);
+                (renewed, snapshot)
+            } else {
+                req.id = format!("lease-{}", timex::unix_nanos());
+                req.acquired_at = now;
+                req.expires_at = expiry(ttl);
+                st.leases.push(req.clone());
+                let snapshot = st.clone();
+                self.publish_locked(
+                    &mut inner,
+                    &key,
+                    "lease.acquired",
+                    serde_json::to_value(&req)?,
+                );
+                (req, snapshot)
             }
-            return Err(CpError::LeaseConflict(Box::new(existing)));
-        }
-
-        req.id = format!("lease-{}", timex::unix_nanos());
-        req.acquired_at = now.clone();
-        req.expires_at = expiry(ttl);
-        st.leases.push(req.clone());
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "lease.acquired",
-            serde_json::to_value(&req)?,
-        );
-        Ok(req)
+        };
+        self.write_state_file(&snapshot)?;
+        Ok(lease)
     }
 
     /// List currently-active leases.
@@ -734,24 +1004,29 @@ impl Store {
     /// Release a lease by id.
     pub fn release_lease(&self, owner: &str, name: &str, lease_id: &str) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let pos = st.leases.iter().position(|l| l.id == lease_id);
-        let Some(pos) = pos else {
-            return Err(CpError::NotFound(format!("lease {lease_id}")));
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let pos = st.leases.iter().position(|l| l.id == lease_id);
+            let Some(pos) = pos else {
+                return Err(CpError::NotFound(format!("lease {lease_id}")));
+            };
+            let removed = st.leases.remove(pos);
+            let snapshot = st.clone();
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "lease.released",
+                serde_json::to_value(&removed)?,
+            );
+            snapshot
         };
-        let removed = st.leases.remove(pos);
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "lease.released",
-            serde_json::to_value(&removed)?,
-        );
-        Ok(())
+        self.write_state_file(&snapshot)
     }
 
     /// Renew an active lease held by `caller` (#31).
@@ -773,34 +1048,40 @@ impl Store {
             ttl_seconds.max(1) as u64
         };
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let now = timex::now();
-        let pos = st
-            .leases
-            .iter()
-            .position(|l| l.id == lease_id)
-            .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))?;
-        if !timex::after(&st.leases[pos].expires_at, &now) {
-            return Err(CpError::NotFound(format!("lease {lease_id} expired")));
-        }
-        if !same_holder(&st.leases[pos].holder, caller) {
-            return Err(CpError::Forbidden(format!(
-                "lease {lease_id} is held by another principal"
-            )));
-        }
-        st.leases[pos].expires_at = expiry(Duration::from_secs(ttl_secs));
-        let renewed = st.leases[pos].clone();
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "lease.renewed",
-            serde_json::to_value(&renewed)?,
-        );
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (renewed, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let now = timex::now();
+            let pos = st
+                .leases
+                .iter()
+                .position(|l| l.id == lease_id)
+                .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))?;
+            if !timex::after(&st.leases[pos].expires_at, &now) {
+                return Err(CpError::NotFound(format!("lease {lease_id} expired")));
+            }
+            if !same_holder(&st.leases[pos].holder, caller) {
+                return Err(CpError::Forbidden(format!(
+                    "lease {lease_id} is held by another principal"
+                )));
+            }
+            st.leases[pos].expires_at = expiry(Duration::from_secs(ttl_secs));
+            let renewed = st.leases[pos].clone();
+            let snapshot = st.clone();
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "lease.renewed",
+                serde_json::to_value(&renewed)?,
+            );
+            (renewed, snapshot)
+        };
+        self.write_state_file(&snapshot)?;
         Ok(renewed)
     }
 
@@ -816,32 +1097,38 @@ impl Store {
         change: &Change,
     ) -> CpResult<Vec<Lease>> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let now = timex::now();
-        let matching: Vec<Lease> = st
-            .leases
-            .iter()
-            .filter(|l| lease_matches_change(l, change, &now))
-            .cloned()
-            .collect();
-        if matching.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids: std::collections::HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
-        st.leases.retain(|l| !ids.contains(l.id.as_str()));
-        self.persist(st)?;
-        for lease in &matching {
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "lease.released",
-                serde_json::to_value(lease)?,
-            );
-        }
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (matching, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let now = timex::now();
+            let matching: Vec<Lease> = st
+                .leases
+                .iter()
+                .filter(|l| lease_matches_change(l, change, &now))
+                .cloned()
+                .collect();
+            if matching.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
+            st.leases.retain(|l| !ids.contains(l.id.as_str()));
+            let snapshot = st.clone();
+            for lease in &matching {
+                self.publish_locked(
+                    &mut inner,
+                    &key,
+                    "lease.released",
+                    serde_json::to_value(lease)?,
+                );
+            }
+            (matching, snapshot)
+        };
+        self.write_state_file(&snapshot)?;
         Ok(matching)
     }
 
@@ -891,45 +1178,51 @@ impl Store {
             return Err(CpError::invalid("invalid attestation"));
         }
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (att, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
 
-        if att.recorded_at.is_zero() {
-            att.recorded_at = timex::now();
-        }
-        if att.id.is_empty() {
-            let preimage = format!(
-                "{}|{}|{}|{}|{}",
-                att.check_id,
-                att.base_oid,
-                att.head_oid,
-                att.policy_hash,
-                att.recorded_at.to_rfc3339_nano_utc()
+            if att.recorded_at.is_zero() {
+                att.recorded_at = timex::now();
+            }
+            if att.id.is_empty() {
+                let preimage = format!(
+                    "{}|{}|{}|{}|{}",
+                    att.check_id,
+                    att.base_oid,
+                    att.head_oid,
+                    att.policy_hash,
+                    att.recorded_at.to_rfc3339_nano_utc()
+                );
+                let digest = Sha256::digest(preimage.as_bytes());
+                // Go uses hex.EncodeToString(sum[:8]) -> 16 hex chars.
+                att.id = format!("att-{}", hex_encode(&digest.as_slice()[..8]));
+            }
+            if att.verdict == graft_core::model::AttestationVerdictKind::Fail
+                && !att.base_oid.is_empty()
+                && att.base_oid != att.head_oid
+                && let Some(latest_base) =
+                    latest_attestation_locked(&st.attestations, &att.base_oid, &att.check_id)
+                && latest_base.verdict == graft_core::model::AttestationVerdictKind::Fail
+            {
+                att.base_also_failed = true;
+            }
+            st.attestations.push(att.clone());
+            let snapshot = st.clone();
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "attestation.recorded",
+                serde_json::to_value(&att)?,
             );
-            let digest = Sha256::digest(preimage.as_bytes());
-            // Go uses hex.EncodeToString(sum[:8]) -> 16 hex chars.
-            att.id = format!("att-{}", hex_encode(&digest.as_slice()[..8]));
-        }
-        if att.verdict == graft_core::model::AttestationVerdictKind::Fail
-            && !att.base_oid.is_empty()
-            && att.base_oid != att.head_oid
-            && let Some(latest_base) =
-                latest_attestation_locked(&st.attestations, &att.base_oid, &att.check_id)
-            && latest_base.verdict == graft_core::model::AttestationVerdictKind::Fail
-        {
-            att.base_also_failed = true;
-        }
-        st.attestations.push(att.clone());
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "attestation.recorded",
-            serde_json::to_value(&att)?,
-        );
+            (att, snapshot)
+        };
+        self.write_state_file(&snapshot)?;
         Ok(att)
     }
 
@@ -1016,20 +1309,25 @@ impl Store {
     /// Record artifact metadata (the byte blob lives in the Data Plane CAS).
     pub fn add_artifact(&self, owner: &str, name: &str, meta: ArtifactMeta) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        st.artifacts.push(meta.clone());
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "artifact.stored",
-            serde_json::to_value(&meta)?,
-        );
-        Ok(())
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            st.artifacts.push(meta.clone());
+            let snapshot = st.clone();
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "artifact.stored",
+                serde_json::to_value(&meta)?,
+            );
+            snapshot
+        };
+        self.write_state_file(&snapshot)
     }
 
     /// List artifact metadata, newest-last (append order).
@@ -1045,20 +1343,25 @@ impl Store {
     /// Replace the current shadow status.
     pub fn update_shadow(&self, owner: &str, name: &str, status: ShadowStatus) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        st.shadow = Some(status.clone());
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "shadow.synced",
-            serde_json::to_value(&status)?,
-        );
-        Ok(())
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            st.shadow = Some(status.clone());
+            let snapshot = st.clone();
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "shadow.synced",
+                serde_json::to_value(&status)?,
+            );
+            snapshot
+        };
+        self.write_state_file(&snapshot)
     }
 
     /// Read the persisted shadow status only, returning `None` when no sync
@@ -1124,23 +1427,87 @@ impl Store {
         Ok(st.peer.clone())
     }
 
-    /// Atomically persist the PeerReconcile status and broadcast it.
+    /// Atomically persist the PeerReconcile status into the tiny `.runtime.json`
+    /// sidecar and broadcast it.
     pub fn update_peer_status(&self, owner: &str, name: &str, status: PeerStatus) -> CpResult<()> {
+        self.update_peer_status_and_metrics(owner, name, status, |_| {})
+    }
+
+    /// Atomically update both PeerReconcile status and durable counters in a
+    /// single `.runtime.json` write (~600B) outside the global store lock.
+    pub fn update_peer_status_and_metrics(
+        &self,
+        owner: &str,
+        name: &str,
+        status: PeerStatus,
+        apply_metrics: impl FnOnce(&mut RepoMetrics),
+    ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        st.peer = Some(status.clone());
-        self.persist(st)?;
-        self.publish_locked(
-            &mut inner,
-            &key,
-            "peer.status",
-            serde_json::to_value(&status)?,
-        );
-        Ok(())
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let sidecar = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            st.peer = Some(status.clone());
+            apply_metrics(&mut st.metrics);
+            let sidecar = RuntimeSidecar {
+                metrics: st.metrics.clone(),
+                peer: st.peer.clone(),
+            };
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "peer.status",
+                serde_json::to_value(&status)?,
+            );
+            sidecar
+        };
+        self.write_runtime_file(owner, name, &sidecar)
+    }
+
+    /// Atomically commit the end-of-tick shadow status, rolling snapshot,
+    /// bounded drift ledger, and `shadow_sync_ok` counter in one state write +
+    /// one tiny runtime sidecar write.
+    pub fn finalize_shadow_sync(
+        &self,
+        owner: &str,
+        name: &str,
+        status: ShadowStatus,
+        snap: ShadowSnapshot,
+        active_alerts: &BTreeMap<i64, Vec<String>>,
+    ) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (snapshot, sidecar) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let (snapshot, sidecar) = {
+                let st = inner
+                    .repos
+                    .get_mut(&key)
+                    .ok_or_else(|| CpError::NotFound(key.clone()))?;
+                st.shadow = Some(status.clone());
+                apply_shadow_snapshot_locked(st, snap, active_alerts);
+                st.metrics.shadow_sync_ok += 1;
+                let sidecar = RuntimeSidecar {
+                    metrics: st.metrics.clone(),
+                    peer: st.peer.clone(),
+                };
+                (st.clone(), sidecar)
+            };
+            self.publish_locked(
+                &mut inner,
+                &key,
+                "shadow.synced",
+                serde_json::to_value(&status)?,
+            );
+            (snapshot, sidecar)
+        };
+        self.write_state_file(&snapshot)?;
+        self.write_runtime_file(owner, name, &sidecar)
     }
 
     /// Append a bounded snapshot and reconcile the drift-prediction ledger.
@@ -1149,55 +1516,21 @@ impl Store {
         owner: &str,
         name: &str,
         snap: ShadowSnapshot,
-        active_alerts: &std::collections::BTreeMap<i64, Vec<String>>,
+        active_alerts: &BTreeMap<i64, Vec<String>>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get_mut(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-
-        let open_set: std::collections::BTreeSet<i64> = st
-            .changes
-            .iter()
-            .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
-            .map(|c| c.number)
-            .collect();
-
-        let prev_keys: Vec<i64> = st.alerted_pr_notes.keys().copied().collect();
-        for pr_num in prev_keys {
-            if active_alerts.contains_key(&pr_num) {
-                continue;
-            }
-            let prev_alerts = st.alerted_pr_notes.remove(&pr_num).unwrap_or_default();
-            let outcome = if open_set.contains(&pr_num) {
-                "conflict_resolved"
-            } else {
-                "closed_or_merged_after_alert"
-            };
-            st.drift_ledger.push(DriftHitRecord {
-                observed_at: snap.synced_at.clone(),
-                pr_number: pr_num,
-                base_oid: snap.base_oid.clone(),
-                previous_alerts: prev_alerts,
-                outcome: outcome.to_string(),
-            });
-        }
-        for (pr_num, notes) in active_alerts {
-            st.alerted_pr_notes.insert(*pr_num, notes.clone());
-        }
-
-        st.shadow_history.push(snap);
-        if st.shadow_history.len() > 500 {
-            let drain = st.shadow_history.len() - 500;
-            st.shadow_history.drain(0..drain);
-        }
-        if st.drift_ledger.len() > 500 {
-            let drain = st.drift_ledger.len() - 500;
-            st.drift_ledger.drain(0..drain);
-        }
-        self.persist(st)
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let snapshot = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            apply_shadow_snapshot_locked(st, snap, active_alerts);
+            st.clone()
+        };
+        self.write_state_file(&snapshot)
     }
 
     /// Build the rolling shadow report.
@@ -1353,6 +1686,179 @@ impl Store {
 }
 
 // -- free helpers ---------------------------------------------------------
+
+/// Strip bulky per-file analysis arrays from archived `Closed` changes so
+/// historical PR records stay compact while preserving counts, OIDs, titles,
+/// authors, and mergeability verdicts.
+fn compact_closed_change(c: &mut Change) {
+    if c.state == ChangeStateKind::Closed {
+        c.touched_paths.clear();
+        c.touched_paths.shrink_to_fit();
+        c.deleted_paths.clear();
+        c.deleted_paths.shrink_to_fit();
+        c.blast_modules.clear();
+        c.blast_modules.shrink_to_fit();
+        c.core_paths.clear();
+        c.core_paths.shrink_to_fit();
+        c.hotspot_hits.clear();
+        c.hotspot_hits.shrink_to_fit();
+        c.protected_hits.clear();
+        c.protected_hits.shrink_to_fit();
+    }
+}
+
+/// Deduplicate and bound alert note lists to prevent megabyte drift records.
+fn bound_alerts(alerts: &mut Vec<String>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    alerts.retain(|a| seen.insert(a.clone()));
+    if alerts.len() > MAX_DRIFT_ALERTS_PER_RECORD {
+        alerts.truncate(MAX_DRIFT_ALERTS_PER_RECORD);
+    }
+    alerts.shrink_to_fit();
+}
+
+/// Compact legacy bloated state in place during `Store::open`.
+fn compact_repo_state(st: &mut RepoState) {
+    for c in &mut st.changes {
+        compact_closed_change(c);
+    }
+    for rec in &mut st.drift_ledger {
+        bound_alerts(&mut rec.previous_alerts);
+    }
+    for notes in st.alerted_pr_notes.values_mut() {
+        bound_alerts(notes);
+    }
+}
+
+fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, &'static str) {
+    if c.updated_at.is_zero() {
+        c.updated_at = timex::now();
+    }
+    if c.target_branch.is_empty() {
+        c.target_branch = st.config.default_branch.clone();
+    }
+    let matched = find_matching_change_idx(&st.changes, &c);
+    if let Some(i) = matched {
+        let existing_num = st.changes[i].number;
+        let existing_id = st.changes[i].change_id.clone();
+        c.number = existing_num;
+        if c.change_id.is_empty() {
+            c.change_id = existing_id;
+        }
+        let mut stored = c.clone();
+        compact_closed_change(&mut stored);
+        st.changes[i] = stored;
+        return (c, "change.updated");
+    }
+    if c.number <= 0 {
+        c.number = st.next_change_number;
+        st.next_change_number += 1;
+    } else if c.number >= st.next_change_number {
+        st.next_change_number = c.number + 1;
+    }
+    if c.change_id.is_empty() {
+        c.change_id = format!("chg-{}", c.number);
+    }
+    let mut stored = c.clone();
+    compact_closed_change(&mut stored);
+    st.changes.push(stored);
+    (c, "change.created")
+}
+
+fn apply_change_upsert_if_changed_locked(
+    st: &mut RepoState,
+    mut c: Change,
+) -> (Change, &'static str, bool) {
+    if c.updated_at.is_zero() {
+        c.updated_at = timex::now();
+    }
+    if c.target_branch.is_empty() {
+        c.target_branch = st.config.default_branch.clone();
+    }
+    if let Some(i) = find_matching_change_idx(&st.changes, &c) {
+        c.number = st.changes[i].number;
+        if c.change_id.is_empty() {
+            c.change_id = st.changes[i].change_id.clone();
+        }
+        let mut stored = c.clone();
+        compact_closed_change(&mut stored);
+        if st.changes[i] == stored {
+            return (c, "change.updated", false);
+        }
+        st.changes[i] = stored;
+        return (c, "change.updated", true);
+    }
+    let (saved, kind) = apply_change_upsert_locked(st, c);
+    (saved, kind, true)
+}
+
+fn find_matching_change_idx(changes: &[Change], c: &Change) -> Option<usize> {
+    for (i, existing) in changes.iter().enumerate() {
+        let match_num = c.number > 0 && existing.number == c.number;
+        let match_id = !c.change_id.is_empty() && existing.change_id == c.change_id;
+        let match_ref = c.number == 0
+            && c.change_id.is_empty()
+            && !c.source_ref.is_empty()
+            && existing.source_ref == c.source_ref
+            && matches!(
+                existing.state,
+                ChangeStateKind::Open | ChangeStateKind::Queued
+            );
+        if match_num || match_id || match_ref {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn apply_shadow_snapshot_locked(
+    st: &mut RepoState,
+    snap: ShadowSnapshot,
+    active_alerts: &BTreeMap<i64, Vec<String>>,
+) {
+    let open_set: BTreeSet<i64> = st
+        .changes
+        .iter()
+        .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
+        .map(|c| c.number)
+        .collect();
+
+    let prev_keys: Vec<i64> = st.alerted_pr_notes.keys().copied().collect();
+    for pr_num in prev_keys {
+        if active_alerts.contains_key(&pr_num) {
+            continue;
+        }
+        let mut prev_alerts = st.alerted_pr_notes.remove(&pr_num).unwrap_or_default();
+        bound_alerts(&mut prev_alerts);
+        let outcome = if open_set.contains(&pr_num) {
+            "conflict_resolved"
+        } else {
+            "closed_or_merged_after_alert"
+        };
+        st.drift_ledger.push(DriftHitRecord {
+            observed_at: snap.synced_at.clone(),
+            pr_number: pr_num,
+            base_oid: snap.base_oid.clone(),
+            previous_alerts: prev_alerts,
+            outcome: outcome.to_string(),
+        });
+    }
+    for (pr_num, notes) in active_alerts {
+        let mut bounded = notes.clone();
+        bound_alerts(&mut bounded);
+        st.alerted_pr_notes.insert(*pr_num, bounded);
+    }
+
+    st.shadow_history.push(snap);
+    if st.shadow_history.len() > 500 {
+        let drain = st.shadow_history.len() - 500;
+        st.shadow_history.drain(0..drain);
+    }
+    if st.drift_ledger.len() > 500 {
+        let drain = st.drift_ledger.len() - 500;
+        st.drift_ledger.drain(0..drain);
+    }
+}
 
 /// Copy every `Some` field of `patch` onto `candidate`. Identity fields are
 /// intentionally not applied here (the caller validates them against the URL).
@@ -1514,7 +2020,7 @@ pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {
     true
 }
 
-fn load_all(base: &Path) -> CpResult<HashMap<String, RepoState>> {
+fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoState>> {
     let mut repos = HashMap::new();
     let owners = match fs::read_dir(base) {
         Ok(it) => it,
@@ -1527,6 +2033,7 @@ fn load_all(base: &Path) -> CpResult<HashMap<String, RepoState>> {
             continue;
         }
         let owner_dir = owner_entry.path();
+        let owner_name = owner_entry.file_name();
         let files = match fs::read_dir(&owner_dir) {
             Ok(it) => it,
             Err(_) => continue,
@@ -1551,6 +2058,18 @@ fn load_all(base: &Path) -> CpResult<HashMap<String, RepoState>> {
             if st.next_change_number <= 0 {
                 st.next_change_number = 1;
             }
+            // Overlay crash-durable runtime sidecar (metrics + peer status) if
+            // present in `cp-runtime/<owner>/<name>.json` (kept outside
+            // `cp-state/` so rollbacks to older binaries never fail on it).
+            let rp = runtime_base.join(&owner_name).join(f.file_name());
+            if rp.is_file()
+                && let Ok(rraw) = fs::read(&rp)
+                && let Ok(sidecar) = serde_json::from_slice::<RuntimeSidecar>(&rraw)
+            {
+                st.metrics = sidecar.metrics;
+                st.peer = sidecar.peer;
+            }
+            compact_repo_state(&mut st);
             let key = st.config.full_name();
             repos.insert(key, st);
         }
@@ -1640,6 +2159,155 @@ mod tests {
         let saved2 = store.upsert_change("o", "r", c2).unwrap();
         assert_eq!(saved2.number, 1);
         assert_eq!(store.list_changes("o", "r", None).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_change_compaction_drift_cap_runtime_sidecar_and_paging() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store.create_repo(RepoConfig::new("o", "r", None)).unwrap();
+
+        let make_change = |num: i64, state: ChangeStateKind, paths: Vec<String>| Change {
+            number: num,
+            change_id: format!("gh-pr-{num}"),
+            title: format!("pr {num}"),
+            source_ref: format!("refs/heads/p{num}"),
+            target_branch: "main".into(),
+            base_oid: "a".repeat(40),
+            head_oid: "b".repeat(40),
+            state,
+            draft: false,
+            author: Principal {
+                kind: graft_core::model::PrincipalKind::Human,
+                login: "dev".into(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: None,
+            },
+            claim_issue: String::new(),
+            touched_paths: paths.clone(),
+            deleted_paths: paths,
+            blast_modules: vec!["mod".into()],
+            core_paths: vec![],
+            hotspot_hits: vec!["hot".into()],
+            protected_hits: vec![],
+            mergeability: graft_core::model::Mergeability {
+                kind: graft_core::model::MergeabilityKind::Clean,
+                base_oid: "a".repeat(40),
+                head_oid: "b".repeat(40),
+                result_tree_oid: "c".repeat(40),
+                conflict_paths: vec![],
+                mechanical_only: false,
+                reason: String::new(),
+            },
+            train_position: 0,
+            speculative_tree_oid: String::new(),
+            speculative_commit_oid: String::new(),
+            train_evicted_head_oid: String::new(),
+            merged_commit_oid: String::new(),
+            upstream_url: String::new(),
+            upstream_pr_number: 0,
+            updated_at: timex::now(),
+        };
+
+        // Open change retains paths; closed change compacts bulky arrays while
+        // keeping its record and count intact.
+        let open_paths: Vec<String> = (0..10).map(|i| format!("src/f{i}.rs")).collect();
+        store
+            .upsert_change(
+                "o",
+                "r",
+                make_change(1, ChangeStateKind::Open, open_paths.clone()),
+            )
+            .unwrap();
+        let closed_returned = store
+            .upsert_change(
+                "o",
+                "r",
+                make_change(2, ChangeStateKind::Closed, open_paths.clone()),
+            )
+            .unwrap();
+        // Immediate caller still sees uncompacted paths for lease auto-release.
+        assert_eq!(closed_returned.touched_paths.len(), 10);
+        // Persisted/stored closed change is compacted.
+        let stored_closed = store.get_change("o", "r", 2).unwrap();
+        assert!(stored_closed.touched_paths.is_empty());
+        assert!(stored_closed.deleted_paths.is_empty());
+        assert!(stored_closed.hotspot_hits.is_empty());
+
+        // Compact + paged listing strips paths from open changes too.
+        let paged = store
+            .list_changes_paged(
+                "o",
+                "r",
+                ChangeListQuery {
+                    state: None,
+                    offset: 0,
+                    limit: Some(1),
+                    detail: ChangeDetailLevel::Compact {},
+                },
+            )
+            .unwrap();
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].number, 1);
+        assert!(paged[0].touched_paths.is_empty());
+
+        // Drift alerts are deduplicated and capped at MAX_DRIFT_ALERTS_PER_RECORD.
+        let mut alerts = BTreeMap::new();
+        alerts.insert(
+            99,
+            (0..50)
+                .map(|i| format!("alert {}", i % 25))
+                .collect::<Vec<_>>(),
+        );
+        let snap = ShadowSnapshot {
+            synced_at: timex::now(),
+            base_oid: "a".repeat(40),
+            repo_disk_bytes: 0,
+            hidden_ref_count: 0,
+            open_pr_count: 1,
+            conflict_pr_count: 0,
+            overlap_pair_count: 0,
+            hotspot_contention: 0,
+            train_clean_count: 1,
+            train_blocked_count: 0,
+            etag_hit: false,
+            pruned_pr_refs: 0,
+            sync_duration_ms: 1,
+            alerted_prs: vec![99],
+        };
+        store
+            .record_shadow_snapshot("o", "r", snap.clone(), &alerts)
+            .unwrap();
+        store
+            .record_shadow_snapshot("o", "r", snap, &BTreeMap::new())
+            .unwrap();
+        let rep = store.get_shadow_report("o", "r").unwrap();
+        assert_eq!(rep.drift_ledger.len(), 1);
+        assert_eq!(
+            rep.drift_ledger[0].previous_alerts.len(),
+            MAX_DRIFT_ALERTS_PER_RECORD
+        );
+
+        // Runtime sidecar persists metrics + peer status across Store::open.
+        store
+            .bump_metrics("o", "r", |m| {
+                m.git_fetches += 7;
+                m.peer_reconcile_ok += 3;
+            })
+            .unwrap();
+        let rows = store.metrics_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].snapshot.open_changes, 1);
+        assert_eq!(rows[0].snapshot.counters.git_fetches, 7);
+
+        let reopened = Store::open(&dir).unwrap();
+        let rows2 = reopened.metrics_rows();
+        assert_eq!(rows2[0].snapshot.counters.git_fetches, 7);
+        assert_eq!(rows2[0].snapshot.counters.peer_reconcile_ok, 3);
+        assert_eq!(reopened.list_changes("o", "r", None).unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
