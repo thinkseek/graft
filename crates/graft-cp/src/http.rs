@@ -104,17 +104,44 @@ pub fn serve_with_tls(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_t = stop.clone();
     let thread = std::thread::spawn(move || {
+        // Reusable bounded worker pool with on-demand overflow for long-lived
+        // SSE/Smart-HTTP streams. Keeps thread count and glibc malloc arenas
+        // small under steady request traffic while never stalling streaming.
+        const BASE_WORKERS: usize = 12;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(0);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for _ in 0..BASE_WORKERS {
+            let rx_w = Arc::clone(&shared_rx);
+            let cp_w = cp.clone();
+            let fb_w = fallback.clone();
+            let tls_w = tls.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let stream = match rx_w.lock().expect("http worker rx poisoned").recv() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    let _ = handle_connection(cp_w.clone(), fb_w.clone(), stream, tls_w.clone());
+                }
+            });
+        }
         for stream in listener.incoming() {
             if stop_t.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            let cp = cp.clone();
-            let fallback = fallback.clone();
-            let tls = tls.clone();
-            std::thread::spawn(move || {
-                let _ = handle_connection(cp, fallback, stream, tls);
-            });
+            match tx.try_send(stream) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(s)) => {
+                    let cp = cp.clone();
+                    let fallback = fallback.clone();
+                    let tls = tls.clone();
+                    std::thread::spawn(move || {
+                        let _ = handle_connection(cp, fallback, s, tls);
+                    });
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+            }
         }
     });
     Ok(BoundServer {

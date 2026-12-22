@@ -381,12 +381,55 @@ pub fn init_bare(
 // Refs
 // ---------------------------------------------------------------------------
 
+/// True when `rev` is a safe direct ref path under `refs/` (no traversal or
+/// revision expression operators) eligible for lock-free loose-ref fast-path.
+fn is_direct_ref_name(rev: &str) -> bool {
+    rev.starts_with("refs/")
+        && !rev.contains("..")
+        && !rev.bytes().any(|b| {
+            matches!(
+                b,
+                b'^' | b'~'
+                    | b'@'
+                    | b':'
+                    | b'\\'
+                    | b'*'
+                    | b'?'
+                    | b'['
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+            )
+        })
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Resolve a revision to an OID. `Ok((oid, false))` for an unknown revision.
+///
+/// Fast-paths plain loose refs (`refs/...`) via a direct file read when no
+/// custom `extra_env` is present and the repo does not use reftable, avoiding a
+/// `git rev-parse` subprocess on hot read/cache-check paths. Falls back to
+/// `git rev-parse` for packed refs, reftable, symbolic refs, and expressions.
 pub fn resolve_ref(
     git_dir: &str,
     extra_env: &[String],
     rev: &str,
 ) -> Result<(String, bool), String> {
+    if extra_env.is_empty() && is_direct_ref_name(rev) {
+        let dir = Path::new(git_dir);
+        if !dir.join("reftable").is_dir()
+            && let Ok(raw) = fs::read_to_string(dir.join(rev))
+        {
+            let trimmed = raw.trim();
+            if is_hex_oid(trimmed) {
+                return Ok((trimmed.to_string(), true));
+            }
+        }
+    }
     let out = run(
         git_dir,
         extra_env,
@@ -455,6 +498,44 @@ pub fn ls_remote_heads(upstream_url: &str) -> Result<Vec<Ref>, String> {
         &["ls-remote".into(), "--heads".into(), upstream_url.into()],
     )?;
     Ok(parse_ref_lines(&out, '\t'))
+}
+
+/// List remote `refs/heads/*` plus specific `refs/pull/<n>/head` refs in a
+/// single `git ls-remote` roundtrip (chunked if >100 PRs). Missing PR refs are
+/// simply absent from the returned map, avoiding futile `git fetch` bisection.
+pub fn ls_remote_heads_and_prs(
+    upstream_url: &str,
+    pr_numbers: &[i64],
+) -> Result<(Vec<Ref>, std::collections::BTreeMap<i64, String>), String> {
+    if pr_numbers.is_empty() {
+        return Ok((
+            ls_remote_heads(upstream_url)?,
+            std::collections::BTreeMap::new(),
+        ));
+    }
+    let mut heads = Vec::new();
+    let mut pr_oids = std::collections::BTreeMap::new();
+    for (chunk_idx, chunk) in pr_numbers.chunks(100).enumerate() {
+        let mut args = vec!["ls-remote".to_string(), upstream_url.to_string()];
+        if chunk_idx == 0 {
+            args.push("refs/heads/*".to_string());
+        }
+        for n in chunk {
+            args.push(format!("refs/pull/{n}/head"));
+        }
+        let out = must_run("", &[], &args)?;
+        for r in parse_ref_lines(&out, '\t') {
+            if r.name.starts_with("refs/heads/") {
+                heads.push(r);
+            } else if let Some(rest) = r.name.strip_prefix("refs/pull/")
+                && let Some(num_str) = rest.strip_suffix("/head")
+                && let Ok(n) = num_str.parse::<i64>()
+            {
+                pr_oids.insert(n, r.oid);
+            }
+        }
+    }
+    Ok((heads, pr_oids))
 }
 
 fn parse_ref_lines(out: &str, sep: char) -> Vec<Ref> {

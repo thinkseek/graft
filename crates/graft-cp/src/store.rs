@@ -79,15 +79,28 @@ pub struct RepoState {
 /// alert bucket. Prevents megabyte-scale amplification on wide hotspot PRs.
 const MAX_DRIFT_ALERTS_PER_RECORD: usize = 16;
 
-/// Compact runtime sidecar persisted to `<owner>/<name>.runtime.json` (~600B)
-/// so frequent metric ticks and no-op PeerReconcile heartbeats never rewrite
-/// the full repository state document while remaining crash-durable.
+/// Compact runtime sidecar persisted to `cp-runtime/<owner>/<name>.json`
+/// (~300–600 B) so frequent metric ticks, ref-epoch bumps, and no-op
+/// PeerReconcile heartbeats never rewrite the full repository state document
+/// while remaining crash-durable and rollback-safe.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct RuntimeSidecar {
     #[serde(default)]
     metrics: RepoMetrics,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer: Option<PeerStatus>,
+    #[serde(default)]
+    ref_epoch: u64,
+}
+
+impl RuntimeSidecar {
+    fn from_state(st: &RepoState) -> Self {
+        Self {
+            metrics: st.metrics.clone(),
+            peer: st.peer.clone(),
+            ref_epoch: st.ref_epoch,
+        }
+    }
 }
 
 /// Zero-clone projection returned by [`Store::metrics_rows`].
@@ -398,10 +411,7 @@ impl Store {
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             apply(&mut st.metrics);
-            RuntimeSidecar {
-                metrics: st.metrics.clone(),
-                peer: st.peer.clone(),
-            }
+            RuntimeSidecar::from_state(st)
         };
         self.write_runtime_file(owner, name, &sidecar)
     }
@@ -576,16 +586,16 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (epoch, snapshot) = {
+        let (epoch, sidecar) = {
             let mut inner = self.inner.write().expect("store lock poisoned");
             let st = inner
                 .repos
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             st.ref_epoch += 1;
-            (st.ref_epoch, st.clone())
+            (st.ref_epoch, RuntimeSidecar::from_state(st))
         };
-        self.write_state_file(&snapshot)?;
+        self.write_runtime_file(owner, name, &sidecar)?;
         Ok(epoch)
     }
 
@@ -594,22 +604,22 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (epoch, snapshot) = {
+        let (epoch, sidecar) = {
             let mut inner = self.inner.write().expect("store lock poisoned");
             let st = inner
                 .repos
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            let snap = if term > st.ref_epoch {
+            let sc = if term > st.ref_epoch {
                 st.ref_epoch = term;
-                Some(st.clone())
+                Some(RuntimeSidecar::from_state(st))
             } else {
                 None
             };
-            (st.ref_epoch, snap)
+            (st.ref_epoch, sc)
         };
-        if let Some(snap) = snapshot {
-            self.write_state_file(&snap)?;
+        if let Some(sc) = sidecar {
+            self.write_runtime_file(owner, name, &sc)?;
         }
         Ok(epoch)
     }
@@ -827,6 +837,86 @@ impl Store {
             .find(|c| c.number == number)
             .cloned()
             .ok_or_else(|| CpError::NotFound(format!("change #{number}")))
+    }
+
+    /// List only active (`Open` | `Queued`) changes sorted by number without
+    /// cloning historical `Closed` / `Merged` records.
+    pub fn list_active_changes(&self, owner: &str, name: &str) -> CpResult<Vec<Change>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let mut out: Vec<Change> = st
+            .changes
+            .iter()
+            .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
+            .cloned()
+            .collect();
+        out.sort_by_key(|c| c.number);
+        Ok(out)
+    }
+
+    /// Close stale open `graft-peer` divergence changes (`peer-diverged-*`) on
+    /// `branch`, optionally keeping `keep_number`. No-op (zero disk write) when
+    /// none match.
+    pub fn close_stale_peer_diverged_changes(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        keep_number: Option<i64>,
+        reason: &str,
+    ) -> CpResult<usize> {
+        let key = repo_key(owner, name);
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let (closed_count, snapshot) = {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get_mut(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let now = timex::now();
+            let mut closed_nums: Vec<i64> = Vec::new();
+            for c in &mut st.changes {
+                if !matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued) {
+                    continue;
+                }
+                if keep_number.is_some_and(|k| c.number == k) {
+                    continue;
+                }
+                if c.author.login == "graft-peer"
+                    && c.change_id.starts_with("peer-diverged-")
+                    && c.target_branch == branch
+                {
+                    c.state = ChangeStateKind::Closed;
+                    c.mergeability.reason = reason.to_string();
+                    c.updated_at = now.clone();
+                    compact_closed_change(c);
+                    closed_nums.push(c.number);
+                }
+            }
+            if closed_nums.is_empty() {
+                (0, None)
+            } else {
+                let snap = st.clone();
+                for num in &closed_nums {
+                    self.publish_locked(
+                        &mut inner,
+                        &key,
+                        "change.closed",
+                        serde_json::json!({"number": num, "reason": reason}),
+                    );
+                }
+                (closed_nums.len(), Some(snap))
+            }
+        };
+        if let Some(snap) = snapshot {
+            self.write_state_file(&snap)?;
+        }
+        Ok(closed_count)
     }
 
     /// List changes, optionally filtered by state, sorted by number.
@@ -1453,10 +1543,7 @@ impl Store {
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             st.peer = Some(status.clone());
             apply_metrics(&mut st.metrics);
-            let sidecar = RuntimeSidecar {
-                metrics: st.metrics.clone(),
-                peer: st.peer.clone(),
-            };
+            let sidecar = RuntimeSidecar::from_state(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -1492,10 +1579,7 @@ impl Store {
                 st.shadow = Some(status.clone());
                 apply_shadow_snapshot_locked(st, snap, active_alerts);
                 st.metrics.shadow_sync_ok += 1;
-                let sidecar = RuntimeSidecar {
-                    metrics: st.metrics.clone(),
-                    peer: st.peer.clone(),
-                };
+                let sidecar = RuntimeSidecar::from_state(st);
                 (st.clone(), sidecar)
             };
             self.publish_locked(
@@ -2049,18 +2133,33 @@ fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoSt
                 continue;
             }
             let sp = f.path();
-            let raw = fs::read(&sp)?;
-            let mut value: serde_json::Value = serde_json::from_slice(&raw)
-                .map_err(|e| CpError::Corrupt(format!("corrupt state {}: {e}", sp.display())))?;
-            normalize_go_json(&mut value);
-            let mut st: RepoState = serde_json::from_value(value)
-                .map_err(|e| CpError::Corrupt(format!("corrupt state {}: {e}", sp.display())))?;
+            // Fast path: stream directly into `RepoState` without building a
+            // giant `serde_json::Value` DOM (~5x lower startup peak heap).
+            // Fall back to `Value` + `normalize_go_json` only for legacy Go
+            // state files that use null slices or empty enum tags.
+            let direct = fs::File::open(&sp).ok().and_then(|file| {
+                let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                serde_json::from_reader::<_, RepoState>(reader).ok()
+            });
+            let mut st: RepoState = match direct {
+                Some(s) => s,
+                None => {
+                    let raw = fs::read(&sp)?;
+                    let mut value: serde_json::Value =
+                        serde_json::from_slice(&raw).map_err(|e| {
+                            CpError::Corrupt(format!("corrupt state {}: {e}", sp.display()))
+                        })?;
+                    normalize_go_json(&mut value);
+                    serde_json::from_value(value).map_err(|e| {
+                        CpError::Corrupt(format!("corrupt state {}: {e}", sp.display()))
+                    })?
+                }
+            };
             if st.next_change_number <= 0 {
                 st.next_change_number = 1;
             }
-            // Overlay crash-durable runtime sidecar (metrics + peer status) if
-            // present in `cp-runtime/<owner>/<name>.json` (kept outside
-            // `cp-state/` so rollbacks to older binaries never fail on it).
+            // Overlay crash-durable runtime sidecar (metrics + peer status +
+            // monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
             let rp = runtime_base.join(&owner_name).join(f.file_name());
             if rp.is_file()
                 && let Ok(rraw) = fs::read(&rp)
@@ -2068,6 +2167,7 @@ fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoSt
             {
                 st.metrics = sidecar.metrics;
                 st.peer = sidecar.peer;
+                st.ref_epoch = st.ref_epoch.max(sidecar.ref_epoch);
             }
             compact_repo_state(&mut st);
             let key = st.config.full_name();
@@ -2291,13 +2391,34 @@ mod tests {
             MAX_DRIFT_ALERTS_PER_RECORD
         );
 
-        // Runtime sidecar persists metrics + peer status across Store::open.
+        // Runtime sidecar persists metrics + peer status + ref_epoch across Store::open.
         store
             .bump_metrics("o", "r", |m| {
                 m.git_fetches += 7;
                 m.peer_reconcile_ok += 3;
             })
             .unwrap();
+        let bumped_epoch = store.next_ref_epoch("o", "r").unwrap();
+        assert_eq!(bumped_epoch, 2);
+        assert_eq!(store.list_active_changes("o", "r").unwrap().len(), 1);
+
+        // Superseding / closing stale peer-diverged changes leaves other open changes intact.
+        let mut pdiv = make_change(3, ChangeStateKind::Open, vec!["a.rs".into()]);
+        pdiv.change_id = "peer-diverged-abc123456789".into();
+        pdiv.target_branch = "main".into();
+        pdiv.author.login = "graft-peer".into();
+        store.upsert_change("o", "r", pdiv).unwrap();
+        assert_eq!(store.list_active_changes("o", "r").unwrap().len(), 2);
+        let closed_n = store
+            .close_stale_peer_diverged_changes("o", "r", "main", None, "resolved")
+            .unwrap();
+        assert_eq!(closed_n, 1);
+        assert_eq!(store.list_active_changes("o", "r").unwrap().len(), 1);
+        assert_eq!(
+            store.get_change("o", "r", 3).unwrap().state,
+            ChangeStateKind::Closed
+        );
+
         let rows = store.metrics_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].snapshot.open_changes, 1);
@@ -2307,7 +2428,8 @@ mod tests {
         let rows2 = reopened.metrics_rows();
         assert_eq!(rows2[0].snapshot.counters.git_fetches, 7);
         assert_eq!(rows2[0].snapshot.counters.peer_reconcile_ok, 3);
-        assert_eq!(reopened.list_changes("o", "r", None).unwrap().len(), 2);
+        assert_eq!(reopened.current_ref_epoch("o", "r").unwrap(), 2);
+        assert_eq!(reopened.list_changes("o", "r", None).unwrap().len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

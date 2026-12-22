@@ -5,7 +5,7 @@
 //! It holds no business state beyond the persisted fencing epochs and the
 //! injected control-plane handle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -69,6 +69,7 @@ pub struct DataPlane {
     inner: RwLock<Inner>,
     shadow_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    ensured_repos: Mutex<HashMap<String, (String, String, String)>>,
 }
 
 impl DataPlane {
@@ -103,6 +104,7 @@ impl DataPlane {
             }),
             shadow_locks: Mutex::new(BTreeMap::new()),
             epoch_locks: Mutex::new(BTreeMap::new()),
+            ensured_repos: Mutex::new(HashMap::new()),
         };
         dp.load_persisted_epochs();
         Ok(dp)
@@ -614,16 +616,35 @@ impl DataPlaneClient for DataPlane {
             &req.default_branch
         };
         let hdir = self.hooks_dir(&req.owner, &req.name);
+        let git_dir_path = self.git_dir(&req.owner, &req.name);
         let base = self.base_url();
+        let key = format!("{}/{}", req.owner, req.name);
+        let desired = (branch.to_string(), req.bundle_uri.clone(), base.clone());
+        if self
+            .ensured_repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|cur| *cur == desired)
+            && git_dir_path.join("HEAD").is_file()
+            && hdir.join("pre-receive").is_file()
+        {
+            return Ok(());
+        }
         hooks::install_hooks(&hdir, &self.hook_binary, &req.owner, &req.name, &base)
             .map_err(internal_err)?;
         gitexec::init_bare(
-            &self.git_dir(&req.owner, &req.name).display().to_string(),
+            &git_dir_path.display().to_string(),
             branch,
             &hdir.display().to_string(),
             &req.bundle_uri,
         )
-        .map_err(internal_err)
+        .map_err(internal_err)?;
+        self.ensured_repos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, desired);
+        Ok(())
     }
 
     fn list_refs(&self, key: RepoKey) -> Result<Vec<graft_core::wire::Ref>, RpcError> {
@@ -976,7 +997,9 @@ impl DataPlaneClient for DataPlane {
             ));
         }
 
-        let remote_heads = gitexec::ls_remote_heads(&req.upstream_url).map_err(internal_err)?;
+        let (remote_heads, remote_pr_oids) =
+            gitexec::ls_remote_heads_and_prs(&req.upstream_url, &req.pr_numbers)
+                .map_err(internal_err)?;
         let mut hidden_counts: BTreeMap<String, i64> = BTreeMap::new();
         let mut kept_refs = Vec::new();
         let mut hidden_total = 0i64;
@@ -989,45 +1012,86 @@ impl DataPlaneClient for DataPlane {
             }
         }
 
-        let mut fetch_args = vec![
-            "fetch".to_string(),
-            "--no-tags".to_string(),
-            "--prune".to_string(),
-        ];
-        if req.shallow_depth > 0 {
-            fetch_args.push(format!("--depth={}", req.shallow_depth));
+        let local_refs: HashMap<String, String> = gitexec::list_refs(&git_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.name, r.oid))
+            .collect();
+        let branch_ref = format!("refs/heads/{}", req.default_branch);
+        let remote_branch_oid = remote_heads
+            .iter()
+            .find(|r| r.name == branch_ref)
+            .map(|r| r.oid.as_str());
+
+        let mut branch_refspecs: Vec<String> = Vec::new();
+        if remote_branch_oid.is_none()
+            || local_refs.get(&branch_ref).map(String::as_str) != remote_branch_oid
+        {
+            branch_refspecs.push(format!("+{branch_ref}:{branch_ref}"));
         }
-        fetch_args.push(req.upstream_url.clone());
-        fetch_args.push(format!(
-            "+refs/heads/{}:refs/heads/{}",
-            req.default_branch, req.default_branch
-        ));
         if req.fetch_all_kept {
             for r in &kept_refs {
-                if r.name == format!("refs/heads/{}", req.default_branch) {
+                if r.name == branch_ref {
                     continue;
                 }
-                fetch_args.push(format!("+{}:{}", r.name, r.name));
+                if local_refs.get(&r.name).map(String::as_str) != Some(r.oid.as_str()) {
+                    branch_refspecs.push(format!("+{}:{}", r.name, r.name));
+                }
             }
         }
-        gitexec::must_run(&git_dir, &[], &fetch_args).map_err(internal_err)?;
 
-        let base_oid =
-            gitexec::resolve_ref(&git_dir, &[], &format!("refs/heads/{}", req.default_branch))
+        let mut did_fetch = false;
+        if !branch_refspecs.is_empty() {
+            let mut fetch_args = vec![
+                "fetch".to_string(),
+                "--no-tags".to_string(),
+                "--prune".to_string(),
+            ];
+            if req.shallow_depth > 0 {
+                fetch_args.push(format!("--depth={}", req.shallow_depth));
+            }
+            fetch_args.push(req.upstream_url.clone());
+            fetch_args.extend(branch_refspecs);
+            gitexec::must_run(&git_dir, &[], &fetch_args).map_err(internal_err)?;
+            did_fetch = true;
+        }
+
+        let base_oid = if !did_fetch && let Some(local_oid) = local_refs.get(&branch_ref) {
+            local_oid.clone()
+        } else {
+            gitexec::resolve_ref(&git_dir, &[], &branch_ref)
                 .map(|(o, _)| o)
-                .unwrap_or_default();
+                .unwrap_or_default()
+        };
 
         let mut pr_heads: BTreeMap<i64, String> = BTreeMap::new();
         let active_prs: BTreeSet<i64> = req.pr_numbers.iter().copied().collect();
         let mut pr_warnings = Vec::new();
-        if !req.pr_numbers.is_empty() {
-            pr_warnings = gitexec::fetch_pr_refs_bisect(
+        let mut changed_prs: Vec<i64> = Vec::new();
+        for &n in &req.pr_numbers {
+            match remote_pr_oids.get(&n) {
+                None => pr_warnings.push(format!(
+                    "PR #{n} not advertised by upstream (refs/pull/{n}/head missing)"
+                )),
+                Some(remote_oid) => {
+                    let local_ref = format!("refs/graft/upstream-pr/{n}");
+                    if local_refs.get(&local_ref).map(String::as_str) == Some(remote_oid.as_str()) {
+                        pr_heads.insert(n, remote_oid.clone());
+                    } else {
+                        changed_prs.push(n);
+                    }
+                }
+            }
+        }
+        if !changed_prs.is_empty() {
+            pr_warnings.extend(gitexec::fetch_pr_refs_bisect(
                 &git_dir,
                 &req.upstream_url,
                 req.shallow_depth,
-                &req.pr_numbers,
-            );
-            for n in &req.pr_numbers {
+                &changed_prs,
+            ));
+            did_fetch = true;
+            for n in &changed_prs {
                 if let Ok((oid, true)) =
                     gitexec::resolve_ref(&git_dir, &[], &format!("refs/graft/upstream-pr/{n}"))
                 {
@@ -1037,24 +1101,24 @@ impl DataPlaneClient for DataPlane {
         }
 
         let mut pruned = 0i64;
-        if let Ok(existing) = gitexec::list_refs(&git_dir) {
-            for r in existing {
-                let Some(rest) = r.name.strip_prefix("refs/graft/upstream-pr/") else {
-                    continue;
-                };
-                let num: Result<i64, _> = rest.parse();
-                match num {
-                    Ok(n) if active_prs.contains(&n) => {}
-                    _ => {
-                        if gitexec::delete_ref(&git_dir, &r.name).is_ok() {
-                            pruned += 1;
-                        }
+        for name in local_refs.keys() {
+            let Some(rest) = name.strip_prefix("refs/graft/upstream-pr/") else {
+                continue;
+            };
+            let num: Result<i64, _> = rest.parse();
+            match num {
+                Ok(n) if active_prs.contains(&n) => {}
+                _ => {
+                    if gitexec::delete_ref(&git_dir, name).is_ok() {
+                        pruned += 1;
                     }
                 }
             }
         }
 
-        gitexec::write_commit_graph(&git_dir);
+        if did_fetch {
+            gitexec::write_commit_graph(&git_dir);
+        }
         let repo_disk_bytes = gitexec::dir_disk_bytes(&git_dir);
 
         Ok(ShadowFetchResponse {

@@ -974,8 +974,60 @@ fn test_peer_reconcile_diverged_archive_merge_and_converge() {
         "exactly one peer-diverged change: {list}"
     );
 
-    // Land the diverged change -> genuine 2-parent merge containing A and B.
-    let (lcode, landed) = land_change(addr, &tokens.maintainer, owner, repo, n);
+    // Peer advances again while still diverged -> supersedes old change #n so
+    // only one open peer-diverged change exists (no orphan leak).
+    fs::write(peer_work.join("b2.txt"), "B2-content\n").unwrap();
+    git_ok(&peer_work, &["add", "."]);
+    git_ok(&peer_work, &["commit", "-m", "peer B2"]);
+    let peer_oid = git_ok(&peer_work, &["rev-parse", "HEAD"]);
+    git_ok(&peer_work, &["push", "origin", "main"]);
+    let (code3, st3) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code3, 200, "second diverge sync: {st3}");
+    assert_eq!(state_kind(&st3), "diverged");
+    let n2 = st3
+        .get("diverged_change_number")
+        .and_then(Value::as_i64)
+        .expect("superseded change number");
+    assert_ne!(n2, n, "new peer tip should create a new change");
+    let (old_code, old_ch) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{owner}/{repo}/changes/{n}"),
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(old_code, 200);
+    let old_ch = old_ch.get("change").cloned().unwrap_or(old_ch);
+    assert_eq!(
+        old_ch.get("state").and_then(Value::as_str),
+        Some("closed"),
+        "superseded peer-diverged change #{n} must auto-close: {old_ch}"
+    );
+    let (_, list_after) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{owner}/{repo}/changes?state=open"),
+        Some(&tokens.writer),
+        None,
+    );
+    let open_pdiv: Vec<&Value> = list_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c.get("change_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with("peer-diverged-"))
+        })
+        .collect();
+    assert_eq!(
+        open_pdiv.len(),
+        1,
+        "only the latest peer-diverged change should stay open: {list_after}"
+    );
+
+    // Land the latest diverged change -> genuine 2-parent merge containing A, B and B2.
+    let (lcode, landed) = land_change(addr, &tokens.maintainer, owner, repo, n2);
     assert_eq!(lcode, 200, "merge land: {landed}");
     let merge_oid = landed
         .get("merged_commit_oid")

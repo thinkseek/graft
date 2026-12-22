@@ -1057,21 +1057,6 @@ impl ControlPlane {
         if !base_res.found || base_res.oid.is_empty() {
             return Ok(report);
         }
-        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            rev: format!("{}^{{tree}}", base_res.oid),
-            git_env: Vec::new(),
-        });
-        let tree_oid = match tree_res {
-            Ok(r) if r.found => r.oid,
-            _ => {
-                return Err(CpError::invalid(format!(
-                    "cannot resolve base tree for {}",
-                    base_res.oid
-                )));
-            }
-        };
         let tp = self.load_trusted_policy(&cfg, &base_res.oid, &[]);
         let mut changes = self.active_changes(owner, name)?;
         changes.sort_by(|a, b| {
@@ -1109,6 +1094,22 @@ impl ControlPlane {
         {
             return Ok(cached_rep.clone());
         }
+
+        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("{}^{{tree}}", base_res.oid),
+            git_env: Vec::new(),
+        });
+        let tree_oid = match tree_res {
+            Ok(r) if r.found => r.oid,
+            _ => {
+                return Err(CpError::invalid(format!(
+                    "cannot resolve base tree for {}",
+                    base_res.oid
+                )));
+            }
+        };
 
         let mut cur_tree = tree_oid;
         let mut pos: i64 = 0;
@@ -2112,6 +2113,16 @@ impl ControlPlane {
                 st.last_synced_oid = probe.local_oid.clone();
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
+                st.diverged_archive_ref.clear();
+                st.diverged_change_number = 0;
+                st.last_diverged_peer_oid.clear();
+                let _ = self.store.close_stale_peer_diverged_changes(
+                    owner,
+                    name,
+                    &branch,
+                    None,
+                    "resolved: branch converged",
+                );
                 self.store
                     .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
                         m.peer_reconcile_ok += 1
@@ -2148,6 +2159,16 @@ impl ControlPlane {
                 st.last_synced_oid = probe.peer_oid.clone();
                 st.consecutive_failures = 0;
                 st.last_error = String::new();
+                st.diverged_archive_ref.clear();
+                st.diverged_change_number = 0;
+                st.last_diverged_peer_oid.clear();
+                let _ = self.store.close_stale_peer_diverged_changes(
+                    owner,
+                    name,
+                    &branch,
+                    None,
+                    "resolved: fast-forwarded to peer",
+                );
                 self.store
                     .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
                         m.peer_reconcile_ok += 1;
@@ -2178,6 +2199,16 @@ impl ControlPlane {
                         st.last_synced_oid = probe.local_oid.clone();
                         st.consecutive_failures = 0;
                         st.last_error = String::new();
+                        st.diverged_archive_ref.clear();
+                        st.diverged_change_number = 0;
+                        st.last_diverged_peer_oid.clear();
+                        let _ = self.store.close_stale_peer_diverged_changes(
+                            owner,
+                            name,
+                            &branch,
+                            None,
+                            "resolved: pushed converged branch to peer",
+                        );
                         self.store.update_peer_status_and_metrics(
                             owner,
                             name,
@@ -2280,6 +2311,13 @@ impl ControlPlane {
                 };
                 let (evaluated, _tp) = self.evaluate_change(owner, name, &[], change)?;
                 let saved = self.store.upsert_change(owner, name, evaluated)?;
+                let _ = self.store.close_stale_peer_diverged_changes(
+                    owner,
+                    name,
+                    &branch,
+                    Some(saved.number),
+                    &format!("superseded by newer peer tip {short8}"),
+                );
 
                 st.state = PeerSyncState::Diverged {};
                 st.relation = PeerRelation::Diverged { merge_base };
@@ -3009,7 +3047,7 @@ impl ControlPlane {
             .to_string();
 
         // Radar overlap warnings against other active changes.
-        if let Ok(active) = self.store.list_changes(owner, name, None) {
+        if let Ok(active) = self.store.list_active_changes(owner, name) {
             let pushed: HashSet<&String> = saved.touched_paths.iter().collect();
             for ex in &active {
                 if !matches!(ex.state, ChangeStateKind::Open | ChangeStateKind::Queued)
@@ -3747,11 +3785,7 @@ impl ControlPlane {
     // -- helpers -----------------------------------------------------------
 
     fn active_changes(&self, owner: &str, name: &str) -> CpResult<Vec<Change>> {
-        let all = self.store.list_changes(owner, name, None)?;
-        Ok(all
-            .into_iter()
-            .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
-            .collect())
+        self.store.list_active_changes(owner, name)
     }
 }
 
@@ -3847,18 +3881,26 @@ fn run_peer_reconcile_pass(cp: &ControlPlane, stop: &AtomicBool) {
                     return;
                 };
                 match cp.reconcile_peer(&cfg.owner, &cfg.name) {
-                    Ok(st) => timex::log_line(format!(
-                        "peer reconcile {} ok: state={} relation={} local={} peer={} failures={}",
-                        cfg.full_name(),
-                        st.state.kind_str(),
-                        st.relation.kind_str(),
-                        short_oid(&st.local_oid),
-                        short_oid(&st.peer_oid),
-                        st.consecutive_failures
-                    )),
+                    Ok(st) => {
+                        let err_suffix = if st.last_error.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" err={}", sanitize_log_error(&st.last_error))
+                        };
+                        timex::log_line(format!(
+                            "peer reconcile {} ok: state={} relation={} local={} peer={} failures={}{err_suffix}",
+                            cfg.full_name(),
+                            st.state.kind_str(),
+                            st.relation.kind_str(),
+                            short_oid(&st.local_oid),
+                            short_oid(&st.peer_oid),
+                            st.consecutive_failures
+                        ));
+                    }
                     Err(e) => timex::log_line(format!(
-                        "peer reconcile {} failed: {e}",
-                        cfg.full_name()
+                        "peer reconcile {} failed: {}",
+                        cfg.full_name(),
+                        sanitize_log_error(&e.to_string())
                     )),
                 }
             });
@@ -3969,6 +4011,39 @@ fn short_oid(oid: &str) -> String {
         oid.to_string()
     } else {
         oid[..12].to_string()
+    }
+}
+
+/// Render an error into a compact single-line log suffix with any embedded
+/// `://userinfo@` credentials stripped.
+fn sanitize_log_error(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(240));
+    let mut rest = raw;
+    while let Some(idx) = rest.find("://") {
+        cleaned.push_str(&rest[..idx + 3]);
+        rest = &rest[idx + 3..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '/' || c == '\'' || c == '"')
+            .unwrap_or(rest.len());
+        let auth = &rest[..end];
+        if let Some(at) = auth.rfind('@') {
+            cleaned.push_str("<redacted>@");
+            cleaned.push_str(&auth[at + 1..]);
+        } else {
+            cleaned.push_str(auth);
+        }
+        rest = &rest[end..];
+    }
+    cleaned.push_str(rest);
+    let single: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.len() <= 240 {
+        single
+    } else {
+        let mut end = 240;
+        while !single.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &single[..end])
     }
 }
 
