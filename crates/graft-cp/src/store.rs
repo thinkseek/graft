@@ -106,6 +106,8 @@ const MAX_DRIFT_ALERTS_PER_RECORD: usize = 16;
 const MAX_ATTESTATIONS_PER_REPO: usize = 2_000;
 const MAX_APPROVALS_PER_REPO: usize = 500;
 const MAX_ARTIFACTS_PER_REPO: usize = 1_000;
+const MAX_ACTIVE_LEASES_PER_REPO: usize = 1_000;
+const MAX_LEASE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Closed authorization context for [`Store::release_lease_with_auth`].
 pub enum LeaseReleaseAuth<'a> {
@@ -1108,7 +1110,7 @@ impl Store {
         let ttl = if ttl.is_zero() {
             Duration::from_secs(2 * 60 * 60)
         } else {
-            ttl
+            ttl.min(Duration::from_secs(MAX_LEASE_TTL_SECS))
         };
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
@@ -1139,6 +1141,9 @@ impl Store {
                 let payload = serde_json::to_value(&renewed)?;
                 Ok((renewed, true, vec![("lease.renewed", payload)]))
             } else {
+                if st.leases.len() >= MAX_ACTIVE_LEASES_PER_REPO {
+                    return Err(CpError::invalid("active lease limit reached"));
+                }
                 req.id = format!("lease-{}", timex::unix_nanos());
                 req.acquired_at = now;
                 req.expires_at = expiry(ttl);
@@ -1235,7 +1240,7 @@ impl Store {
         let ttl_secs = if ttl_seconds <= 0 {
             2 * 60 * 60
         } else {
-            ttl_seconds.max(1) as u64
+            (ttl_seconds.max(1) as u64).min(MAX_LEASE_TTL_SECS)
         };
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
@@ -1617,10 +1622,18 @@ impl Store {
         let sidecar = RuntimeSidecar::from_state(&candidate);
         let snapshot = take_state_snapshot(&mut candidate);
         self.write_state_file(&snapshot)?;
-        self.write_runtime_file(owner, name, &sidecar)?;
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        inner.repos.insert(key.clone(), snapshot.0);
-        self.publish_locked(&mut inner, &key, "shadow.synced", payload);
+        {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            inner.repos.insert(key.clone(), snapshot.0);
+            self.publish_locked(&mut inner, &key, "shadow.synced", payload);
+        }
+        // The authoritative snapshot (including `shadow` and `metrics`) is
+        // already durable and committed in RAM; mirror into the non-authoritative
+        // runtime sidecar best-effort so a sidecar fault can never leave RAM stale
+        // relative to `cp-state`.
+        if let Err(e) = self.write_runtime_file(owner, name, &sidecar) {
+            timex::log_line(format!("runtime sidecar write {owner}/{name} failed: {e}"));
+        }
         Ok(())
     }
 
@@ -2288,15 +2301,17 @@ fn load_all(
             } else {
                 0
             };
-            // Overlay crash-durable runtime sidecar (metrics + peer status +
-            // monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
+            // Overlay crash-durable runtime sidecar (monotonic counters + peer
+            // status + monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
             let rp = runtime_base.join(&owner_name).join(f.file_name());
             if rp.is_file()
                 && let Ok(rraw) = fs::read(&rp)
                 && let Ok(sidecar) = serde_json::from_slice::<RuntimeSidecar>(&rraw)
             {
-                st.metrics = sidecar.metrics;
-                st.peer = sidecar.peer;
+                merge_monotonic_metrics(&mut st.metrics, &sidecar.metrics);
+                if sidecar.peer.is_some() {
+                    st.peer = sidecar.peer;
+                }
                 st.ref_epoch = st.ref_epoch.max(sidecar.ref_epoch);
             }
             compact_repo_state(&mut st);
@@ -2308,6 +2323,22 @@ fn load_all(
         }
     }
     Ok((repos, journal_counts))
+}
+
+fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
+    dst.git_fetches = dst.git_fetches.max(sidecar.git_fetches);
+    dst.git_pushes = dst.git_pushes.max(sidecar.git_pushes);
+    dst.changes_queued = dst.changes_queued.max(sidecar.changes_queued);
+    dst.lands_ok = dst.lands_ok.max(sidecar.lands_ok);
+    dst.lands_failed = dst.lands_failed.max(sidecar.lands_failed);
+    dst.train_executes = dst.train_executes.max(sidecar.train_executes);
+    dst.peer_reconcile_ok = dst.peer_reconcile_ok.max(sidecar.peer_reconcile_ok);
+    dst.peer_reconcile_failed = dst.peer_reconcile_failed.max(sidecar.peer_reconcile_failed);
+    dst.peer_pushes = dst.peer_pushes.max(sidecar.peer_pushes);
+    dst.peer_fast_forwards = dst.peer_fast_forwards.max(sidecar.peer_fast_forwards);
+    dst.peer_diverged = dst.peer_diverged.max(sidecar.peer_diverged);
+    dst.shadow_sync_ok = dst.shadow_sync_ok.max(sidecar.shadow_sync_ok);
+    dst.shadow_sync_failed = dst.shadow_sync_failed.max(sidecar.shadow_sync_failed);
 }
 
 #[cfg(test)]
@@ -2765,6 +2796,96 @@ mod tests {
                 );
             }
             store.unsubscribe("o", "bound", sub_id);
+        }
+
+        // D1 regression: runtime sidecar failure during finalize_shadow_sync
+        // must NOT skip the RAM commit or lose updates on the next mutation.
+        {
+            let rt_dir = dir.join("cp-runtime");
+            fs::create_dir_all(&rt_dir).unwrap();
+            let blocker = rt_dir.join("o");
+            if blocker.is_dir() {
+                fs::remove_dir_all(&blocker).unwrap();
+            }
+            fs::write(&blocker, b"not-a-directory").unwrap();
+
+            let mut status = store.get_shadow("o", "bound").unwrap();
+            status.base_oid = "a".repeat(40);
+            let snap = ShadowSnapshot {
+                synced_at: timex::now(),
+                base_oid: "a".repeat(40),
+                open_pr_count: 1,
+                conflict_pr_count: 0,
+                overlap_pair_count: 0,
+                hotspot_contention: 0,
+                train_clean_count: 1,
+                train_blocked_count: 0,
+                repo_disk_bytes: 1024,
+                hidden_ref_count: 0,
+                pruned_pr_refs: 0,
+                etag_hit: false,
+                sync_duration_ms: 10,
+                alerted_prs: Vec::new(),
+            };
+            store
+                .finalize_shadow_sync("o", "bound", status, snap.clone(), &BTreeMap::new())
+                .unwrap();
+            // Subsequent mutation must preserve the finalized shadow + counter.
+            store
+                .record_shadow_snapshot("o", "bound", snap, &BTreeMap::new())
+                .unwrap();
+            assert!(store.stored_shadow("o", "bound").unwrap().is_some());
+            assert_eq!(
+                store.metrics_rows()[0].snapshot.counters.shadow_sync_ok,
+                1,
+                "shadow_sync_ok must not regress after subsequent mutation"
+            );
+            let _ = fs::remove_file(&blocker);
+            let reopened = Store::open(&dir).unwrap();
+            assert!(reopened.stored_shadow("o", "bound").unwrap().is_some());
+            assert_eq!(
+                reopened.metrics_rows()[0].snapshot.counters.shadow_sync_ok,
+                1
+            );
+        }
+
+        // D2 regression: lease TTL is clamped to MAX_LEASE_TTL_SECS.
+        {
+            let holder = Principal {
+                kind: graft_core::model::PrincipalKind::Agent,
+                login: "ttl-bot".into(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: None,
+            };
+            let lease = store
+                .claim_lease(
+                    "o",
+                    "bound",
+                    Lease {
+                        id: String::new(),
+                        scope_kind: LeaseScopeKind::Issue,
+                        scope_value: "ttl-check".into(),
+                        holder: holder.clone(),
+                        acquired_at: timex::now(),
+                        expires_at: timex::now(),
+                    },
+                    Duration::from_secs(365 * 24 * 60 * 60),
+                )
+                .unwrap();
+            let max_expected = expiry(Duration::from_secs(MAX_LEASE_TTL_SECS + 5));
+            assert!(
+                !timex::after(&lease.expires_at, &max_expected),
+                "lease TTL must be clamped to MAX_LEASE_TTL_SECS"
+            );
+            let renewed = store
+                .renew_lease("o", "bound", &lease.id, &holder, i64::MAX)
+                .unwrap();
+            assert!(
+                !timex::after(&renewed.expires_at, &max_expected),
+                "renewed lease TTL must be clamped to MAX_LEASE_TTL_SECS"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
