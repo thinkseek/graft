@@ -2211,6 +2211,11 @@ impl ControlPlane {
 
         match probe.relation {
             PeerRelation::EmptyBoth {} | PeerRelation::Equal {} => {
+                if !st.staged_oid.is_empty() {
+                    self.cleanup_peer_staging_ref(&cfg, &branch);
+                    st.staged_oid.clear();
+                    st.staged_at = None;
+                }
                 st.state = PeerSyncState::Synced {};
                 st.last_synced_oid = probe.local_oid.clone();
                 st.consecutive_failures = 0;
@@ -2256,6 +2261,11 @@ impl ControlPlane {
                     );
                     return Ok(st);
                 }
+                if !st.staged_oid.is_empty() {
+                    self.cleanup_peer_staging_ref(&cfg, &branch);
+                    st.staged_oid.clear();
+                    st.staged_at = None;
+                }
                 st.state = PeerSyncState::Synced {};
                 st.local_oid = probe.peer_oid.clone();
                 st.last_synced_oid = probe.peer_oid.clone();
@@ -2296,6 +2306,11 @@ impl ControlPlane {
                 });
                 match push {
                     Ok(_) => {
+                        if !st.staged_oid.is_empty() {
+                            self.cleanup_peer_staging_ref(&cfg, &branch);
+                            st.staged_oid.clear();
+                            st.staged_at = None;
+                        }
                         st.state = PeerSyncState::Synced {};
                         st.peer_oid = probe.local_oid.clone();
                         st.last_synced_oid = probe.local_oid.clone();
@@ -2327,27 +2342,13 @@ impl ControlPlane {
                         );
                         Ok(st)
                     }
-                    Err(e) => {
-                        st.state = PeerSyncState::PendingPush {};
-                        st.last_error = e.to_string();
-                        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                        self.store.update_peer_status_and_metrics(
-                            owner,
-                            name,
-                            st.clone(),
-                            |m| m.peer_reconcile_failed += 1,
-                        )?;
-                        self.store.emit(
-                            &key,
-                            "peer.sync_failed",
-                            serde_json::json!({
-                                "error": e.to_string(),
-                                "phase": "push",
-                                "consecutive_failures": st.consecutive_failures,
-                            }),
-                        );
-                        Ok(st)
-                    }
+                    Err(e) => self.handle_peer_push_rejected(
+                        &cfg,
+                        &branch,
+                        &probe.local_oid,
+                        st,
+                        &e.to_string(),
+                    ),
                 }
             }
             PeerRelation::Diverged { merge_base } => {
@@ -2446,6 +2447,137 @@ impl ControlPlane {
                 Ok(st)
             }
         }
+    }
+
+    fn cleanup_peer_staging_ref(&self, cfg: &RepoConfig, branch: &str) {
+        let dest_ref = format!("refs/heads/graft-sync/{branch}");
+        let _ = self.dp.push_upstream(UpstreamPushRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            upstream_url: cfg.upstream_url.clone(),
+            source_ref: String::new(),
+            dest_ref,
+            default_branch: branch.to_string(),
+            policy: UpstreamPushPolicy::StagingRefDelete {},
+        });
+    }
+
+    fn stage_peer_ref_for_checks(&self, cfg: &RepoConfig, branch: &str) -> Result<String, String> {
+        let source_ref = format!("refs/heads/{branch}");
+        let stage_ref = format!("refs/heads/graft-sync/{branch}");
+        let req = UpstreamPushRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            upstream_url: cfg.upstream_url.clone(),
+            source_ref,
+            dest_ref: stage_ref.clone(),
+            default_branch: branch.to_string(),
+            policy: UpstreamPushPolicy::FeatureBranchOnly {},
+        };
+        match self.dp.push_upstream(req.clone()) {
+            Ok(_) => Ok(stage_ref),
+            Err(first_err) => {
+                // If an older unrelated staging ref exists on the peer, delete
+                // our own staging ref (zero `--force`) and recreate it cleanly.
+                let lower = first_err.to_string().to_ascii_lowercase();
+                if lower.contains("non-fast-forward")
+                    || lower.contains("fetch first")
+                    || lower.contains("rejected")
+                {
+                    self.cleanup_peer_staging_ref(cfg, branch);
+                    self.dp
+                        .push_upstream(req)
+                        .map(|_| stage_ref)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err(first_err.to_string())
+                }
+            }
+        }
+    }
+
+    fn record_peer_push_failure(
+        &self,
+        cfg: &RepoConfig,
+        mut st: PeerStatus,
+        phase: &str,
+        error: String,
+    ) -> CpResult<PeerStatus> {
+        let key = cfg.full_name();
+        st.state = PeerSyncState::PendingPush {};
+        st.last_error = error;
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+        self.store
+            .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |m| {
+                m.peer_reconcile_failed += 1
+            })?;
+        self.store.emit(
+            &key,
+            "peer.sync_failed",
+            serde_json::json!({
+                "error": st.last_error,
+                "phase": phase,
+                "consecutive_failures": st.consecutive_failures,
+            }),
+        );
+        Ok(st)
+    }
+
+    fn handle_peer_push_rejected(
+        &self,
+        cfg: &RepoConfig,
+        branch: &str,
+        local_oid: &str,
+        mut st: PeerStatus,
+        err_str: &str,
+    ) -> CpResult<PeerStatus> {
+        if !is_protected_branch_status_rejection(err_str) {
+            return self.record_peer_push_failure(cfg, st, "push", err_str.to_string());
+        }
+        let key = cfg.full_name();
+        let stage_ref = format!("refs/heads/graft-sync/{branch}");
+        if st.staged_oid != local_oid {
+            if let Err(stage_err) = self.stage_peer_ref_for_checks(cfg, branch) {
+                let msg = format!("{err_str}; staging {stage_ref} failed: {stage_err}");
+                return self.record_peer_push_failure(cfg, st, "stage_for_checks", msg);
+            }
+            st.state = PeerSyncState::PendingPush {};
+            st.staged_oid = local_oid.to_string();
+            st.staged_at = Some(timex::now());
+            st.consecutive_failures = 0;
+            st.last_error =
+                format!("staged on {stage_ref} awaiting required peer checks: {err_str}");
+            self.store
+                .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |m| {
+                    m.peer_reconcile_ok += 1
+                })?;
+            self.store.emit(
+                &key,
+                "peer.staged_for_checks",
+                serde_json::json!({
+                    "local_oid": local_oid,
+                    "stage_ref": stage_ref,
+                    "branch": branch,
+                }),
+            );
+            return Ok(st);
+        }
+
+        // Already staged at `local_oid`: stay healthy while external CI runs
+        // within the grace window, then surface as unhealthy if stuck/failed.
+        let elapsed = st.staged_at.as_ref().map_or(i64::MAX, |t| {
+            timex::now().unix_seconds().saturating_sub(t.unix_seconds())
+        });
+        let msg = format!("staged on {stage_ref} awaiting required peer checks: {err_str}");
+        if elapsed <= peer_stage_grace_secs() {
+            st.state = PeerSyncState::PendingPush {};
+            st.consecutive_failures = 0;
+            st.last_error = msg;
+            self.store
+                .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |_| {})?;
+            return Ok(st);
+        }
+        self.record_peer_push_failure(cfg, st, "awaiting_checks_timeout", msg)
     }
 
     // -- hooks -------------------------------------------------------------
@@ -4624,4 +4756,19 @@ pub fn filter_refs(refs: Vec<Ref>, hide_prefixes: &[String], show_all: bool) -> 
                 .any(|p| !p.is_empty() && r.name.starts_with(p))
         })
         .collect()
+}
+
+fn is_protected_branch_status_rejection(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("gh006")
+        || lower.contains("protected branch")
+        || lower.contains("required status check")
+}
+
+fn peer_stage_grace_secs() -> i64 {
+    std::env::var("GRAFT_PEER_STAGE_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&n| n >= 0)
+        .unwrap_or(3600)
 }

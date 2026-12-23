@@ -1079,3 +1079,178 @@ fn test_peer_reconcile_diverged_archive_merge_and_converge() {
     assert_eq!(bare_ok(&peer, &["rev-parse", "main"]), merge_oid);
     let _ = base_oid;
 }
+
+// ---------------------------------------------------------------------------
+// Test 5: protected default branch staging (`refs/heads/graft-sync/<branch>`)
+//         -> external verification -> lossless FF -> automatic staging cleanup
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_peer_reconcile_protected_branch_stages_verifies_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("t5-prot");
+    let tokens = Tokens::new("t5");
+    let (addr, _guard, data) = spawn_daemon(&scratch, &tokens, "0");
+
+    let owner = "peerorg";
+    let repo = "protected";
+    let peer = scratch.path().join("peer.git");
+    init_bare(&peer);
+
+    // Seed common base on both peer and Graft before installing branch protection.
+    create_primary(addr, &tokens.admin, owner, repo, Some(&peer));
+    let graft = graft_bare(&data, owner, repo);
+    let url = auth_url(addr, owner, repo, &tokens.writer);
+
+    let work = init_work(&scratch.path().join("work"));
+    let base_oid = seed_commit(&work, "README.md", "base\n", "base");
+    assert!(
+        git_cmd(&work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&work, &["push", peer.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+
+    // Simulate GitHub's GH006 protected branch check on peer.git: pushes to
+    // refs/heads/main are rejected until `verified/<new_oid>` exists, while
+    // non-protected staging refs (`refs/heads/graft-sync/*`) are accepted.
+    let verified_dir = peer.join("verified");
+    fs::create_dir_all(&verified_dir).unwrap();
+    let hook_path = peer.join("hooks").join("pre-receive");
+    fs::write(
+        &hook_path,
+        format!(
+            "#!/bin/sh\n\
+             while read old new ref; do\n\
+               if [ \"$ref\" = \"refs/heads/main\" ]; then\n\
+                 if [ ! -f \"{}/$new\" ]; then\n\
+                   echo 'remote: error: GH006: Protected branch update failed for refs/heads/main.' >&2\n\
+                   echo 'remote: - Required status check \"n252/verify\" is expected.' >&2\n\
+                   exit 1\n\
+                 fi\n\
+               fi\n\
+             done\n\
+             exit 0\n",
+            verified_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Advance Graft Primary main with commit_1.
+    let commit_1 = seed_commit(&work, "feature.txt", "one\n", "feat: commit 1");
+    assert!(
+        git_cmd(&work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+
+    // First reconcile: main rejected with GH006 -> Graft stages commit_1 on
+    // refs/heads/graft-sync/main without bypassing branch protection.
+    let (code, st1) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code, 200, "stage sync: {st1}");
+    assert_eq!(state_kind(&st1), "pending_push", "state: {st1}");
+    assert_eq!(
+        st1.get("staged_oid").and_then(Value::as_str),
+        Some(commit_1.as_str()),
+        "staged_oid must track staged commit: {st1}"
+    );
+    assert_eq!(
+        st1.get("consecutive_failures").and_then(Value::as_u64),
+        Some(0),
+        "freshly staged commit within verification window must not false-alarm: {st1}"
+    );
+    assert_eq!(
+        bare_ok(&peer, &["rev-parse", "refs/heads/main"]),
+        base_oid,
+        "peer main must remain protected before verification"
+    );
+    assert_eq!(
+        bare_ok(&peer, &["rev-parse", "refs/heads/graft-sync/main"]),
+        commit_1,
+        "peer staging ref must hold exact commit_1 SHA"
+    );
+
+    // Simulate external verifier (`n252/verify`) verifying graft-sync/main and
+    // posting success status for commit_1.
+    fs::write(verified_dir.join(&commit_1), b"pass\n").unwrap();
+
+    // Next reconcile: main push now succeeds under branch protection, SHAs match
+    // byte-for-byte, and refs/heads/graft-sync/main is cleanly deleted.
+    let (code2, st2) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code2, 200, "converge sync: {st2}");
+    assert_eq!(state_kind(&st2), "synced", "converged state: {st2}");
+    assert!(
+        st2.get("staged_oid").is_none()
+            || st2.get("staged_oid").and_then(Value::as_str) == Some(""),
+        "staged_oid must clear after convergence: {st2}"
+    );
+    assert_eq!(bare_ok(&graft, &["rev-parse", "refs/heads/main"]), commit_1);
+    assert_eq!(bare_ok(&peer, &["rev-parse", "refs/heads/main"]), commit_1);
+    let staging_exists = Command::new("git")
+        .args([
+            "--git-dir",
+            peer.to_str().unwrap(),
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/heads/graft-sync/main",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(
+        !staging_exists,
+        "refs/heads/graft-sync/main must be deleted after main converges"
+    );
+
+    // Pre-create a stale unrelated staging ref on peer, land commit_2 on Graft,
+    // and verify Graft replaces refs/heads/graft-sync/main via delete+recreate
+    // (zero `--force`), then converges once commit_2 is verified.
+    let stale_work = init_work(&scratch.path().join("stale-work"));
+    let stale_oid = seed_commit(&stale_work, "unrelated.txt", "stale\n", "stale commit");
+    assert!(
+        git_cmd(
+            &stale_work,
+            &[
+                "push",
+                peer.to_str().unwrap(),
+                "HEAD:refs/heads/graft-sync/main"
+            ]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        bare_ok(&peer, &["rev-parse", "refs/heads/graft-sync/main"]),
+        stale_oid
+    );
+
+    let commit_2 = seed_commit(&work, "feature.txt", "two\n", "feat: commit 2");
+    assert!(
+        git_cmd(&work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+
+    let (code3, st3) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code3, 200, "re-stage sync: {st3}");
+    assert_eq!(state_kind(&st3), "pending_push");
+    assert_eq!(
+        bare_ok(&peer, &["rev-parse", "refs/heads/graft-sync/main"]),
+        commit_2,
+        "stale non-ancestor staging ref must be replaced cleanly"
+    );
+
+    fs::write(verified_dir.join(&commit_2), b"pass\n").unwrap();
+    let (code4, st4) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code4, 200, "converge 2: {st4}");
+    assert_eq!(state_kind(&st4), "synced");
+    assert_eq!(bare_ok(&peer, &["rev-parse", "refs/heads/main"]), commit_2);
+}

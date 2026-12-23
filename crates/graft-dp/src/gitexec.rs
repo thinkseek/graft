@@ -1485,24 +1485,37 @@ pub fn push_upstream(
     if upstream_url.trim().is_empty() {
         return Err("upstream_url is empty".to_string());
     }
-    if !valid_push_ref(source_ref) || !valid_push_ref(dest_ref) {
-        return Err(format!(
-            "invalid upstream refspec {source_ref}:{dest_ref} (refs must be full refs/ names and must not contain a '+' force prefix)"
-        ));
-    }
-    if dest_ref.contains('+') || source_ref.contains('+') {
-        return Err("force-push ('+') refspecs are forbidden".to_string());
-    }
-    let default_ref = format!("refs/heads/{default_branch}");
-    let is_default_branch = !default_branch.is_empty() && dest_ref == default_ref;
-    if is_default_branch && matches!(policy, UpstreamPushPolicy::FeatureBranchOnly {}) {
-        return Err(format!(
-            "shadow_write_through forbids pushing directly to the protected default branch {default_ref}"
-        ));
-    }
-    // DefaultBranchFastForward permits the default branch but the push below
-    // carries no force flag/refspec; a non-fast-forward is rejected by git and
-    // by the symmetric peer, so convergence stays lossless.
+    let refspec = if matches!(policy, UpstreamPushPolicy::StagingRefDelete {}) {
+        if !source_ref.is_empty()
+            || !valid_push_ref(dest_ref)
+            || !dest_ref.starts_with("refs/heads/graft-sync/")
+        {
+            return Err(format!(
+                "StagingRefDelete permits only empty source_ref and refs/heads/graft-sync/* dest_ref (got {source_ref}:{dest_ref})"
+            ));
+        }
+        format!(":{dest_ref}")
+    } else {
+        if !valid_push_ref(source_ref) || !valid_push_ref(dest_ref) {
+            return Err(format!(
+                "invalid upstream refspec {source_ref}:{dest_ref} (refs must be full refs/ names and must not contain a '+' force prefix)"
+            ));
+        }
+        if dest_ref.contains('+') || source_ref.contains('+') {
+            return Err("force-push ('+') refspecs are forbidden".to_string());
+        }
+        let default_ref = format!("refs/heads/{default_branch}");
+        let is_default_branch = !default_branch.is_empty() && dest_ref == default_ref;
+        if is_default_branch && matches!(policy, UpstreamPushPolicy::FeatureBranchOnly {}) {
+            return Err(format!(
+                "shadow_write_through forbids pushing directly to the protected default branch {default_ref}"
+            ));
+        }
+        // DefaultBranchFastForward permits the default branch but the push below
+        // carries no force flag/refspec; a non-fast-forward is rejected by git and
+        // by the symmetric peer, so convergence stays lossless.
+        format!("{source_ref}:{dest_ref}")
+    };
 
     let token = std::env::var("GRAFT_UPSTREAM_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
@@ -1523,7 +1536,7 @@ pub fn push_upstream(
         "--porcelain".to_string(),
         "--".to_string(),
         upstream_url.to_string(),
-        format!("{source_ref}:{dest_ref}"),
+        refspec.clone(),
     ];
 
     let out = run(git_dir, &env, &args)?;
@@ -1533,7 +1546,7 @@ pub fn push_upstream(
         let stdout = out.stdout_lossy();
         let stderr = out.stderr_lossy();
         return Err(format!(
-            "git push --porcelain {source_ref}:{dest_ref} to {upstream_url} failed (exit {}): {stderr}{stdout}",
+            "git push --porcelain {refspec} to {upstream_url} failed (exit {}): {stderr}{stdout}",
             out.code
         ));
     }
