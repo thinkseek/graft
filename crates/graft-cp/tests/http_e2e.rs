@@ -462,3 +462,18 @@ fn fallback_handler_mounts_dp_routes_and_unknown_404() {
     let r = h.request("GET", "/healthz", &[], &[]);
     assert_eq!(r.status, 200);
 }
+
+#[test]
+fn oversized_api_body_returns_http_413() {
+    let h = Harness::start("tok", None);
+    let mut stream = TcpStream::connect(h.addr).unwrap();
+    let req = "POST /api/v1/repos HTTP/1.1\r\nHost: localhost\r\nContent-Length: 73400320\r\nConnection: close\r\n\r\n";
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(
+        raw.starts_with("HTTP/1.1 413 Payload Too Large"),
+        "expected explicit 413, got: {raw}"
+    );
+    assert!(raw.contains("request body too large"), "{raw}");
+}

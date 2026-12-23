@@ -27,6 +27,7 @@ pub fn version_banner(bin: &str) -> String {
 }
 
 pub mod federation;
+pub mod http_body;
 pub mod model;
 pub mod pattern;
 pub mod policy;

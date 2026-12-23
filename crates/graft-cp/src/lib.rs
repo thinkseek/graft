@@ -28,6 +28,9 @@ pub use controlplane::{
     start_maintenance_loop, start_shadow_loop,
 };
 pub use error::{CpError, CpResult};
-pub use http::{BoundServer, FallbackHandler, RawHttpRequest, serve};
+pub use http::{
+    BoundServer, FallbackHandler, RawHttpHead, RawHttpRequest, StreamFallbackHandler, serve,
+    serve_with_tls_and_stream,
+};
 pub use nodes::{DataPlaneRouter, DpClientFactory, NodeRegistry};
 pub use store::{RepoState, Store};

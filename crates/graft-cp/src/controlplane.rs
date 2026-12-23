@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -129,6 +129,47 @@ pub struct ApprovalSpec<'a> {
     pub reason: &'a str,
 }
 
+/// Bounded concurrency semaphore for heavy Git-spawning computations (e.g.
+/// cold `/train` or `/radar` across many distinct repositories simultaneously).
+struct ConcurrencyGate {
+    limit: usize,
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct GatePermit<'a> {
+    gate: &'a ConcurrencyGate,
+}
+
+impl Drop for GatePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().expect("gate lock poisoned");
+        *active = active.saturating_sub(1);
+        self.gate.cv.notify_one();
+    }
+}
+
+impl ConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> GatePermit<'_> {
+        let mut active = self.active.lock().expect("gate lock poisoned");
+        while *active >= self.limit {
+            active = self.cv.wait(active).expect("gate cv poisoned");
+        }
+        *active += 1;
+        GatePermit { gate: self }
+    }
+}
+
+const MAX_CONCURRENT_ANALYSIS: usize = 8;
+
 /// The Control Plane. Coordination truth lives in [`Store`]; all Git work is
 /// delegated to the injected [`DataPlaneClient`].
 pub struct ControlPlane {
@@ -159,8 +200,14 @@ pub struct ControlPlane {
     pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
     policy_cache: Mutex<HashMap<PolicyCacheKey, TrustedPolicy>>,
-    radar_cache: Mutex<HashMap<String, (RadarCacheKey, RadarReport)>>,
-    train_cache: Mutex<HashMap<String, (TrainCacheKey, TrainReport)>>,
+    radar_cache: RwLock<HashMap<String, (RadarCacheKey, Arc<RadarReport>)>>,
+    train_cache: RwLock<HashMap<String, (TrainCacheKey, Arc<TrainReport>)>>,
+    /// Per-repo singleflight locks preventing cold-cache stampedes on `/radar`
+    /// and `/train` under high-concurrency reads.
+    radar_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    train_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Global bound on simultaneous cross-repo radar/train Git recomputations.
+    analysis_gate: ConcurrencyGate,
     shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Serializes (epoch assignment + DP apply) per repo so monotonic fencing
     /// epochs reach the DP in order even under concurrent pushes (#44).
@@ -195,13 +242,24 @@ impl ControlPlane {
             trust_proxy: false,
             pr_cache: Mutex::new(HashMap::new()),
             policy_cache: Mutex::new(HashMap::new()),
-            radar_cache: Mutex::new(HashMap::new()),
-            train_cache: Mutex::new(HashMap::new()),
+            radar_cache: RwLock::new(HashMap::new()),
+            train_cache: RwLock::new(HashMap::new()),
+            radar_locks: Mutex::new(HashMap::new()),
+            train_locks: Mutex::new(HashMap::new()),
+            analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
             started_at: Instant::now(),
         }
+    }
+
+    fn per_repo_lock(table: &Mutex<HashMap<String, Arc<Mutex<()>>>>, key: &str) -> Arc<Mutex<()>> {
+        let mut map = table.lock().expect("repo lock table poisoned");
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     /// Attach a shared node registry (builder style). The daemon wires the
@@ -869,13 +927,28 @@ impl ControlPlane {
         };
         if let Some((cached_key, cached_rep)) = self
             .radar_cache
-            .lock()
+            .read()
             .expect("radar cache poisoned")
             .get(&repo_key)
             && *cached_key == radar_key
         {
-            return Ok(cached_rep.clone());
+            return Ok((**cached_rep).clone());
         }
+
+        // Singleflight per repo + global concurrency cap: concurrent misses
+        // wait on the first computation and immediately read the cached report.
+        let sf_lock = Self::per_repo_lock(&self.radar_locks, &repo_key);
+        let _sf = sf_lock.lock().expect("radar singleflight poisoned");
+        if let Some((cached_key, cached_rep)) = self
+            .radar_cache
+            .read()
+            .expect("radar cache poisoned")
+            .get(&repo_key)
+            && *cached_key == radar_key
+        {
+            return Ok((**cached_rep).clone());
+        }
+        let _permit = self.analysis_gate.acquire();
 
         let mut path_sets: Vec<StringSet> = Vec::with_capacity(changes.len());
         let mut hotspots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
@@ -1026,9 +1099,9 @@ impl ControlPlane {
             generated_at: timex::now(),
         };
         self.radar_cache
-            .lock()
+            .write()
             .expect("radar cache poisoned")
-            .insert(repo_key, (radar_key, report.clone()));
+            .insert(repo_key, (radar_key, Arc::new(report.clone())));
         Ok(report)
     }
 
@@ -1087,13 +1160,28 @@ impl ControlPlane {
         };
         if let Some((cached_key, cached_rep)) = self
             .train_cache
-            .lock()
+            .read()
             .expect("train cache poisoned")
             .get(&repo_key)
             && *cached_key == train_key
         {
-            return Ok(cached_rep.clone());
+            return Ok((**cached_rep).clone());
         }
+
+        // Singleflight per repo + global concurrency cap so N simultaneous
+        // `/train` readers never trigger an N× `git merge-tree` fork storm.
+        let sf_lock = Self::per_repo_lock(&self.train_locks, &repo_key);
+        let _sf = sf_lock.lock().expect("train singleflight poisoned");
+        if let Some((cached_key, cached_rep)) = self
+            .train_cache
+            .read()
+            .expect("train cache poisoned")
+            .get(&repo_key)
+            && *cached_key == train_key
+        {
+            return Ok((**cached_rep).clone());
+        }
+        let _permit = self.analysis_gate.acquire();
 
         let tree_res = self.dp.resolve_ref(ResolveRefRequest {
             owner: owner.to_string(),
@@ -1238,9 +1326,9 @@ impl ControlPlane {
         }
         report.final_tree_oid = cur_tree;
         self.train_cache
-            .lock()
+            .write()
             .expect("train cache poisoned")
-            .insert(repo_key, (train_key, report.clone()));
+            .insert(repo_key, (train_key, Arc::new(report.clone())));
         Ok(report)
     }
 
