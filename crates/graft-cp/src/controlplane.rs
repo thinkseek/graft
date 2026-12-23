@@ -4770,5 +4770,5 @@ fn peer_stage_grace_secs() -> i64 {
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&n| n >= 0)
-        .unwrap_or(3600)
+        .unwrap_or(5400)
 }
