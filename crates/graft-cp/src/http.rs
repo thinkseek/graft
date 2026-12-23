@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,7 +20,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use graft_core::http_body::{
-    BodyFraming, ExpectContinue, FramedBodyReader, finish_chunked, max_git_body_bytes, write_chunk,
+    BodyFraming, BoundedLineErr, ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES,
+    MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES, constant_time_eq_secret, finish_chunked,
+    max_git_body_bytes, read_bounded_line, write_chunk,
 };
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, Principal, Role, Timestamp,
@@ -28,7 +30,7 @@ use graft_core::model::{
 use graft_core::tls::TransportStream;
 use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
 
-use crate::auth::HttpAuth;
+use crate::auth::{HttpAuth, repo_scope_allows};
 use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
 use crate::controlplane::{ControlPlane, PersonaGate, ShadowSyncOptions, parse_change_state};
 use crate::error::CpError;
@@ -126,6 +128,17 @@ struct ServerCtx {
     stream_fallback: Option<StreamFallbackHandler>,
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
     overflow_active: Arc<AtomicUsize>,
+    sse_active: Arc<AtomicUsize>,
+}
+
+const DEFAULT_MAX_SSE_CONNS: usize = 512;
+
+fn max_sse_conns() -> usize {
+    std::env::var("GRAFT_MAX_SSE_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_SSE_CONNS)
 }
 
 struct OverflowPermit {
@@ -186,6 +199,7 @@ pub fn serve_with_tls_and_stream(
         stream_fallback,
         tls,
         overflow_active: Arc::new(AtomicUsize::new(0)),
+        sse_active: Arc::new(AtomicUsize::new(0)),
     });
     let thread = std::thread::spawn(move || {
         // Reusable worker pool with strictly bounded overflow for concurrent
@@ -353,9 +367,20 @@ fn is_full_hex_oid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+enum DispatchOutcome {
+    Handled {},
+    Unhandled {},
+    UpgradeSse {
+        owner: String,
+        repo: String,
+        since: Option<i64>,
+    },
+}
+
 fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let transport = match &ctx.tls {
         Some(cfg) => graft_core::tls::accept_tls(stream, Arc::clone(cfg)).map_err(|_| ())?,
         None => TransportStream::Plain(stream),
@@ -373,8 +398,14 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
             Duration::from_secs(idle_secs)
         };
         let _ = reader.get_ref().set_read_timeout(Some(timeout));
-        let Ok((head, version)) = read_request_head(&mut reader) else {
-            break;
+        let (head, version) = match read_request_head(&mut reader) {
+            Ok(v) => v,
+            Err(HeadReadErr::HeadersTooLarge {}) => {
+                set_conn_ctx(ConnCtx::default());
+                send_error(reader.get_mut(), 431, "request header fields too large");
+                break;
+            }
+            Err(HeadReadErr::Io {}) => break,
         };
         let (path, _) = split_target(&head.target);
 
@@ -431,18 +462,41 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
                 StreamFate::MustClose {}
             },
         });
-        let stream = reader.get_mut();
-        let handled = dispatch(&ctx.cp, stream, &req);
-        if !handled {
-            mark_stream_must_close();
-            if let Some(fb) = &ctx.fallback
-                && fb(stream, &req)
-            {
+        let outcome = dispatch(&ctx.cp, reader.get_mut(), &req);
+        match outcome {
+            DispatchOutcome::UpgradeSse { owner, repo, since } => {
+                // Hand off long-lived SSE streams to a dedicated bounded pool
+                // so open subscribers never pin main HTTP/Git worker threads.
+                let Some(sse_permit) = try_acquire_overflow(&ctx.sse_active, max_sse_conns())
+                else {
+                    set_conn_ctx(ConnCtx::default());
+                    send_error(reader.get_mut(), 503, "too many SSE connections");
+                    break;
+                };
+                let cp_sse = Arc::clone(&ctx.cp);
+                let transport = reader.into_inner();
+                let _ = std::thread::Builder::new()
+                    .stack_size(1024 * 1024)
+                    .spawn(move || {
+                        let _permit = sse_permit;
+                        run_events_sse(&cp_sse, transport, &owner, &repo, since);
+                    });
+                set_conn_ctx(ConnCtx::default());
+                return Ok(());
+            }
+            DispatchOutcome::Handled {} => {}
+            DispatchOutcome::Unhandled {} => {
+                mark_stream_must_close();
+                let stream = reader.get_mut();
+                if let Some(fb) = &ctx.fallback
+                    && fb(stream, &req)
+                {
+                    break;
+                }
+                set_conn_ctx(ConnCtx::default());
+                send_error(stream, 404, "not found");
                 break;
             }
-            set_conn_ctx(ConnCtx::default());
-            send_error(stream, 404, "not found");
-            break;
         }
         if get_conn_ctx().fate != (StreamFate::Reusable {}) {
             break;
@@ -636,19 +690,23 @@ enum BufferedBodyErr {
     Io {},
 }
 
+enum HeadReadErr {
+    HeadersTooLarge {},
+    Io {},
+}
+
 fn read_request_head(
     reader: &mut BufReader<TransportStream>,
-) -> Result<(RawHttpHead, String), String> {
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("read request line: {e}"))?;
-    if n == 0 {
-        return Err("eof".to_string());
-    }
+) -> Result<(RawHttpHead, String), HeadReadErr> {
+    let line = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) | Err(BoundedLineErr::Io(_)) => return Err(HeadReadErr::Io {}),
+        Err(BoundedLineErr::TooLong {}) => return Err(HeadReadErr::HeadersTooLarge {}),
+    };
+    let mut head_bytes = line.len();
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 3 {
-        return Err("malformed request line".to_string());
+        return Err(HeadReadErr::Io {});
     }
     let method = parts[0].to_string();
     let target = parts[1].to_string();
@@ -659,14 +717,23 @@ fn read_request_head(
     let mut chunked = false;
     let mut expect = ExpectContinue::None {};
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let hline = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(BoundedLineErr::TooLong {}) => return Err(HeadReadErr::HeadersTooLarge {}),
+            Err(BoundedLineErr::Io(_)) => return Err(HeadReadErr::Io {}),
+        };
+        head_bytes = head_bytes.saturating_add(hline.len());
+        if head_bytes > MAX_HTTP_HEAD_BYTES {
+            return Err(HeadReadErr::HeadersTooLarge {});
+        }
+        if hline == "\r\n" || hline == "\n" {
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return Err(HeadReadErr::HeadersTooLarge {});
+        }
+        let trimmed = hline.trim_end_matches(['\r', '\n']);
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
@@ -755,6 +822,7 @@ fn reason_phrase(status: u16) -> &'static str {
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -1072,7 +1140,18 @@ fn parse_i64(s: Option<&String>) -> Option<i64> {
 // Dispatch
 // ---------------------------------------------------------------------------
 
-fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpRequest) -> bool {
+fn token_allows_repo(auth: &HttpAuth, owner: &str, name: &str) -> bool {
+    match auth {
+        HttpAuth::Token(rec) => repo_scope_allows(&rec.repos, owner, name),
+        HttpAuth::Anonymous { .. } | HttpAuth::Invalid => true,
+    }
+}
+
+fn dispatch(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+) -> DispatchOutcome {
     let (path, query) = split_target(&req.target);
     let segs = path_segments(path);
     let q = query_map(query);
@@ -1090,22 +1169,16 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                 "commit": graft_core::BUILD_GIT_SHA,
             }),
         );
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // -- embedded web console shell ----------------------------------------
-    // Served BEFORE the /api AuthN/AuthZ block and matched ONLY at the exact
-    // root document paths, so it can never shadow Git Smart HTTP
-    // (`/<owner>/<repo>.git/*`) or any /api route. The shell itself embeds no
-    // repository names or secrets; the browser bootstraps via whoami.
     if (m == "GET" || m == "HEAD") && (path == "/" || path == "/index.html") {
         serve_web_ui(stream, req, m == "HEAD");
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // -- internal CP <-> DP callbacks --------------------------------------
-    // Note: `/api/v1/metrics` is dispatched AFTER the external AuthN/AuthZ gate
-    // below so it requires Role::Read in strict mode.
     if m == "POST"
         && segs.len() == 3
         && segs[0] == "internal"
@@ -1114,7 +1187,7 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     {
         if !internal_authorized(cp, req) {
             send_error(stream, 403, "invalid internal token");
-            return true;
+            return DispatchOutcome::Handled {};
         }
         if segs[2] == "authorize" {
             let req_body: graft_core::wire::AuthorizeGitRequest =
@@ -1122,7 +1195,7 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                     Ok(r) => r,
                     Err(e) => {
                         send_error(stream, 400, &e.to_string());
-                        return true;
+                        return DispatchOutcome::Handled {};
                     }
                 };
             match cp.authorize_git(req_body) {
@@ -1134,7 +1207,7 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                 Ok(r) => r,
                 Err(e) => {
                     send_error(stream, 400, &e.to_string());
-                    return true;
+                    return DispatchOutcome::Handled {};
                 }
             };
             match cp.handle_hook(req_body) {
@@ -1142,11 +1215,8 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                 Err(e) => send_error(stream, 500, &e.to_string()),
             }
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
-
-    // Git Smart HTTP / bundle routes in split control-plane role are streamed
-    // ahead of body buffering inside `handle_connection`.
 
     // -- external API AuthN/AuthZ (#16) -------------------------------------
     let auth = cp.authenticate_http(header(req, "Authorization"));
@@ -1155,11 +1225,6 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
         if cp.auth_mode.is_strict() {
             match &auth {
                 HttpAuth::Invalid => {
-                    // `whoami` is the SPA boot probe and is always called
-                    // (even with no token) so open mode can auto-enter. Its
-                    // 401 must never carry a Basic challenge, which makes
-                    // browsers hang `fetch` on the credential prompt; offer
-                    // the non-interactive Bearer scheme instead.
                     let challenge = if segs == ["api", "v1", "auth", "whoami"] {
                         "Bearer realm=\"graft\""
                     } else {
@@ -1171,7 +1236,7 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                         "authentication required: Bearer token or Basic user:token",
                         challenge,
                     );
-                    return true;
+                    return DispatchOutcome::Handled {};
                 }
                 HttpAuth::Token(rec) => {
                     if let Some(need) = required
@@ -1186,21 +1251,58 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                                 need.as_str()
                             ),
                         );
-                        return true;
+                        return DispatchOutcome::Handled {};
                     }
                 }
                 HttpAuth::Anonymous { .. } => {
                     send_auth_error(stream, 401, "authentication required");
-                    return true;
+                    return DispatchOutcome::Handled {};
                 }
             }
         }
     }
 
-    // -- observability metrics (Role::Read; gate enforced above) ------------
+    // -- observability metrics (Role::Read; filtered by token repo scope) ---
     if m == "GET" && segs == ["api", "v1", "metrics"] {
-        send_json(stream, 200, &cp.daemon_metrics());
-        return true;
+        let mut metrics = cp.daemon_metrics();
+        if matches!(&auth, HttpAuth::Token(rec) if !rec.repos.is_empty()) {
+            metrics.repos.retain(|r| {
+                r.repo
+                    .split_once('/')
+                    .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
+            });
+            metrics.unhealthy_peers.retain(|r| {
+                r.split_once('/')
+                    .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
+            });
+            let mut totals = graft_core::model::RepoMetrics::default();
+            for r in &metrics.repos {
+                let c = &r.counters;
+                totals.git_fetches = totals.git_fetches.saturating_add(c.git_fetches);
+                totals.git_pushes = totals.git_pushes.saturating_add(c.git_pushes);
+                totals.changes_queued = totals.changes_queued.saturating_add(c.changes_queued);
+                totals.lands_ok = totals.lands_ok.saturating_add(c.lands_ok);
+                totals.lands_failed = totals.lands_failed.saturating_add(c.lands_failed);
+                totals.train_executes = totals.train_executes.saturating_add(c.train_executes);
+                totals.peer_reconcile_ok =
+                    totals.peer_reconcile_ok.saturating_add(c.peer_reconcile_ok);
+                totals.peer_reconcile_failed = totals
+                    .peer_reconcile_failed
+                    .saturating_add(c.peer_reconcile_failed);
+                totals.peer_pushes = totals.peer_pushes.saturating_add(c.peer_pushes);
+                totals.peer_fast_forwards = totals
+                    .peer_fast_forwards
+                    .saturating_add(c.peer_fast_forwards);
+                totals.peer_diverged = totals.peer_diverged.saturating_add(c.peer_diverged);
+                totals.shadow_sync_ok = totals.shadow_sync_ok.saturating_add(c.shadow_sync_ok);
+                totals.shadow_sync_failed = totals
+                    .shadow_sync_failed
+                    .saturating_add(c.shadow_sync_failed);
+            }
+            metrics.totals = totals;
+        }
+        send_json(stream, 200, &metrics);
+        return DispatchOutcome::Handled {};
     }
 
     // -- current principal for the web console boot -------------------------
@@ -1239,21 +1341,40 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
                 }),
             ),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
-    // -- top-level repo collection -----------------------------------------
+    // -- top-level repo collection (filtered by token repo scope) ----------
     if segs == ["api", "v1", "repos"] {
         match m {
-            "GET" => send_json(stream, 200, &cp.store.list_repos()),
+            "GET" => {
+                let repos: Vec<_> = cp
+                    .store
+                    .list_repos()
+                    .into_iter()
+                    .filter(|c| token_allows_repo(&auth, &c.owner, &c.name))
+                    .collect();
+                send_json(stream, 200, &repos);
+            }
             "POST" => {
                 let cfg = match repo_config_from_value(body_value(req)) {
                     Ok(c) => c,
                     Err(e) => {
                         send_cp_error(stream, &e);
-                        return true;
+                        return DispatchOutcome::Handled {};
                     }
                 };
+                if !token_allows_repo(&auth, &cfg.owner, &cfg.name) {
+                    send_error(
+                        stream,
+                        403,
+                        &format!(
+                            "token is not authorized for repository {}/{}",
+                            cfg.owner, cfg.name
+                        ),
+                    );
+                    return DispatchOutcome::Handled {};
+                }
                 match cp.create_repo(cfg) {
                     Ok(c) => send_json(stream, 201, &c),
                     Err(CpError::AlreadyExists(_)) => {
@@ -1264,7 +1385,7 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
             }
             _ => send_error(stream, 405, "method not allowed"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // -- multi-DP node registry administration (#17) ------------------------
@@ -1274,36 +1395,68 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
         && segs[2] == "admin"
         && segs[3] == "nodes"
     {
-        return handle_admin_nodes(cp, stream, req, &segs[4..]);
-    }
-
-    // -- auth token administration (#16) ----------------------------------
-    if segs == ["api", "v1", "auth", "tokens"] {
-        return dispatch_auth_tokens(cp, stream, req, m, &auth);
-    }
-
-    // -- /api/v1/repos/{owner}/{repo}/... ----------------------------------
-    if segs.len() >= 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "repos" {
-        let repo_ref = RepoRef {
-            owner: &segs[3],
-            name: &segs[4],
+        return if handle_admin_nodes(cp, stream, req, &segs[4..]) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
         };
+    }
+
+    // -- auth token administration (#16): GET/POST /tokens & DELETE /tokens/{id}
+    if segs.len() >= 4
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "auth"
+        && segs[3] == "tokens"
+    {
+        return if dispatch_auth_tokens(cp, stream, req, m, &segs[4..], &auth) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
+        };
+    }
+
+    // -- /api/v1/repos/{owner}/{repo}/... (repo-scope enforced) ------------
+    if segs.len() >= 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "repos" {
+        let owner = &segs[3];
+        let name = &segs[4];
+        if !token_allows_repo(&auth, owner, name) {
+            send_error(
+                stream,
+                403,
+                &format!("token is not authorized for repository {owner}/{name}"),
+            );
+            return DispatchOutcome::Handled {};
+        }
+        let repo_ref = RepoRef { owner, name };
         return dispatch_repo(cp, stream, req, repo_ref, &segs[5..], &q, &auth);
     }
 
-    // -- persona code-host adapter ------------------------------------------
-    if segs.len() >= 5
+    // -- persona code-host adapter (repo-scope enforced) --------------------
+    if segs.len() >= 6
         && segs[0] == "api"
         && segs[1] == "v1"
         && segs[2] == "persona"
         && segs[3] == "repos"
     {
         let owner = &segs[4];
-        let repo = segs.get(5).map(String::as_str).unwrap_or("");
-        return dispatch_persona(cp, stream, req, owner, repo, &segs[6..], &q);
+        let repo = &segs[5];
+        if !token_allows_repo(&auth, owner, repo) {
+            send_error(
+                stream,
+                403,
+                &format!("token is not authorized for repository {owner}/{repo}"),
+            );
+            return DispatchOutcome::Handled {};
+        }
+        return if dispatch_persona(cp, stream, req, owner, repo, &segs[6..], &q) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
+        };
     }
 
-    // -- federation ---------------------------------------------------------
+    // -- federation (repo-scope enforced) -----------------------------------
     if segs.len() >= 6
         && segs[0] == "api"
         && segs[1] == "v1"
@@ -1312,10 +1465,22 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     {
         let owner = &segs[4];
         let repo = &segs[5];
-        return dispatch_federation(cp, stream, req, owner, repo, &segs[6..]);
+        if !token_allows_repo(&auth, owner, repo) {
+            send_error(
+                stream,
+                403,
+                &format!("token is not authorized for repository {owner}/{repo}"),
+            );
+            return DispatchOutcome::Handled {};
+        }
+        return if dispatch_federation(cp, stream, req, owner, repo, &segs[6..]) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
+        };
     }
 
-    // -- spawn core component ----------------------------------------------
+    // -- spawn core component (repo-scope enforced) ------------------------
     if segs.len() >= 6
         && segs[0] == "api"
         && segs[1] == "v1"
@@ -1324,17 +1489,30 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
     {
         let owner = &segs[4];
         let repo = &segs[5];
-        return dispatch_spawn(cp, stream, req, owner, repo, &segs[6..]);
+        if !token_allows_repo(&auth, owner, repo) {
+            send_error(
+                stream,
+                403,
+                &format!("token is not authorized for repository {owner}/{repo}"),
+            );
+            return DispatchOutcome::Handled {};
+        }
+        return if dispatch_spawn(cp, stream, req, owner, repo, &segs[6..]) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
+        };
     }
 
-    false
+    DispatchOutcome::Unhandled {}
 }
 
 fn internal_authorized(cp: &ControlPlane, req: &RawHttpRequest) -> bool {
     if cp.internal_token.is_empty() {
-        return true;
+        return !cp.auth_mode.is_strict();
     }
-    header(req, INTERNAL_TOKEN_HEADER).is_some_and(|v| v == cp.internal_token)
+    header(req, INTERNAL_TOKEN_HEADER)
+        .is_some_and(|v| constant_time_eq_secret(v, &cp.internal_token))
 }
 
 fn send_auth_error(stream: &mut TransportStream, status: u16, msg: &str) {
@@ -1374,7 +1552,12 @@ fn challenge_for_authorization(authorization: Option<&str>) -> &'static str {
 /// Role required for an external API route. `None` means no RBAC gate (the
 /// route is not part of the authenticated API surface).
 fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
-    if segs == ["api", "v1", "auth", "tokens"] {
+    if segs.len() >= 4
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "auth"
+        && segs[3] == "tokens"
+    {
         return Some(Role::Admin);
     }
     // DELETE /api/v1/repos/{owner}/{repo} -> Admin (safe metadata unregister).
@@ -1385,6 +1568,43 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
         && segs[2] == "repos"
     {
         return Some(Role::Admin);
+    }
+    // PATCH /api/v1/repos/{owner}/{repo} -> Maintainer (mutates security gates,
+    // upstream_url, mode, and node placement).
+    if method == "PATCH"
+        && segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+    {
+        return Some(Role::Maintainer);
+    }
+    // POST .../repos/{o}/{r}/maintenance -> Maintainer.
+    if method == "POST"
+        && segs.len() == 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "maintenance"
+    {
+        return Some(Role::Maintainer);
+    }
+    // POST .../federation/{failover,reconstruct} -> Maintainer.
+    if method == "POST"
+        && ((segs.len() == 7
+            && segs[0] == "api"
+            && segs[1] == "v1"
+            && segs[2] == "federation"
+            && segs[3] == "repos"
+            && matches!(segs[6].as_str(), "failover" | "reconstruct"))
+            || (segs.len() == 7
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "repos"
+                && segs[5] == "federation"
+                && matches!(segs[6].as_str(), "failover" | "reconstruct")))
+    {
+        return Some(Role::Maintainer);
     }
     // GET /api/v1/metrics -> Read (explicit for the observability surface).
     if method == "GET" && segs == ["api", "v1", "metrics"] {
@@ -1542,7 +1762,7 @@ fn dispatch_repo(
     tail: &[String],
     q: &HashMap<String, String>,
     auth: &HttpAuth,
-) -> bool {
+) -> DispatchOutcome {
     let owner = repo_ref.owner;
     let repo = repo_ref.name;
     let m = req.method.as_str();
@@ -1564,7 +1784,7 @@ fn dispatch_repo(
                     Ok(p) => p,
                     Err(e) => {
                         send_error(stream, 400, &format!("invalid repo patch: {e}"));
-                        return true;
+                        return DispatchOutcome::Handled {};
                     }
                 };
                 match cp.update_repo(owner, repo, &patch) {
@@ -1582,68 +1802,70 @@ fn dispatch_repo(
             },
             _ => send_error(stream, 405, "method not allowed"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // Repo-relative federation alias: /api/v1/repos/{o}/{r}/federation/...
-    // (the canonical surface is /api/v1/federation/repos/{o}/{r}/...).
     if tail.first().is_some_and(|t| t == "federation") {
-        return dispatch_federation(cp, stream, req, owner, repo, &tail[1..]);
+        return if dispatch_federation(cp, stream, req, owner, repo, &tail[1..]) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
+        };
     }
     // Repo-relative spawn alias: /api/v1/repos/{o}/{r}/spawn/...
     if tail.first().is_some_and(|t| t == "spawn") {
-        return dispatch_spawn(cp, stream, req, owner, repo, &tail[1..]);
+        return if dispatch_spawn(cp, stream, req, owner, repo, &tail[1..]) {
+            DispatchOutcome::Handled {}
+        } else {
+            DispatchOutcome::Unhandled {}
+        };
     }
 
     // refs / git refs
-    if tail.len() == 1 && (tail[0] == "refs" || tail[0] == "git") {
-        // /git/refs is tail == ["git","refs"] handled below; this arm is /refs.
-        if tail[0] == "refs" && m == "GET" {
-            handle_refs(cp, stream, owner, repo, q);
-            return true;
-        }
+    if tail.len() == 1 && tail[0] == "refs" && m == "GET" {
+        handle_refs(cp, stream, owner, repo, q);
+        return DispatchOutcome::Handled {};
     }
     if tail.len() == 2 && tail[0] == "git" && tail[1] == "refs" && m == "GET" {
         handle_refs(cp, stream, owner, repo, q);
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // git commits / compare
     if tail.len() == 3 && tail[0] == "git" && tail[1] == "commits" && m == "GET" {
         handle_git_commit(cp, stream, owner, repo, &tail[2]);
-        return true;
+        return DispatchOutcome::Handled {};
     }
     if tail.len() == 2 && tail[0] == "compare" && m == "GET" {
         handle_compare(cp, stream, owner, repo, &tail[1]);
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // -- read-only code browser ---------------------------------------------
     if m == "GET" && tail.len() == 1 && tail[0] == "tree" {
         handle_browse_tree(cp, stream, owner, repo, q);
-        return true;
+        return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 1 && tail[0] == "blob" {
         handle_browse_blob(cp, stream, owner, repo, q);
-        return true;
+        return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 1 && tail[0] == "commits" {
         handle_browse_commits(cp, stream, owner, repo, q);
-        return true;
+        return DispatchOutcome::Handled {};
     }
-    // GET .../commits/{sha}/diff
     if m == "GET" && tail.len() == 3 && tail[0] == "commits" && tail[2] == "diff" {
         handle_commit_diff(cp, stream, owner, repo, &tail[1]);
-        return true;
+        return DispatchOutcome::Handled {};
     }
-    // GET .../changes/{n}/diff and the /pulls/{n}/diff alias.
     if m == "GET"
         && tail.len() == 3
         && matches!(tail[0].as_str(), "changes" | "pulls")
         && tail[2] == "diff"
     {
         handle_change_diff(cp, stream, owner, repo, &tail[1]);
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // changes / pulls collection
@@ -1653,7 +1875,7 @@ fn dispatch_repo(
             "POST" => handle_create_change(cp, stream, req, owner, repo, token_principal.as_ref()),
             _ => send_error(stream, 405, "method not allowed"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // changes/{number} and land
@@ -1661,7 +1883,7 @@ fn dispatch_repo(
         let number = &tail[1];
         if tail.len() == 2 && m == "GET" {
             handle_get_change(cp, stream, owner, repo, number);
-            return true;
+            return DispatchOutcome::Handled {};
         }
         if tail.len() == 3 && tail[2] == "land" && m == "POST" {
             let actor = token_principal
@@ -1669,14 +1891,14 @@ fn dispatch_repo(
                 .map(|p| p.login.clone())
                 .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
             handle_land(cp, stream, owner, repo, number, &actor);
-            return true;
+            return DispatchOutcome::Handled {};
         }
     }
 
     // protected-path one-time approvals (#29)
     if tail.len() == 1 && tail[0] == "approvals" && m == "POST" {
         handle_create_approval(cp, stream, req, owner, repo, auth);
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // check-runs under commits/{sha}
@@ -1687,7 +1909,7 @@ fn dispatch_repo(
             "POST" => handle_create_check_run(cp, stream, req, owner, repo, sha),
             _ => send_error(stream, 405, "method not allowed"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // leases
@@ -1700,16 +1922,25 @@ fn dispatch_repo(
                 }
                 _ => send_error(stream, 405, "method not allowed"),
             }
-            return true;
+            return DispatchOutcome::Handled {};
         }
         if tail.len() == 2 && m == "DELETE" {
-            match cp.store.release_lease(owner, repo, &tail[1]) {
+            let release_auth = match auth {
+                HttpAuth::Token(rec) => crate::store::LeaseReleaseAuth::Principal {
+                    caller: &rec.principal,
+                    can_override: rec.role >= Role::Maintainer,
+                },
+                _ => crate::store::LeaseReleaseAuth::Unchecked {},
+            };
+            match cp
+                .store
+                .release_lease_with_auth(owner, repo, &tail[1], release_auth)
+            {
                 Ok(()) => send_json_value(stream, 200, serde_json::json!({"released": true})),
                 Err(e) => send_store_error(stream, &e),
             }
-            return true;
+            return DispatchOutcome::Handled {};
         }
-        // POST .../leases/{id}/renew (#31)
         if tail.len() == 3 && tail[2] == "renew" && m == "POST" {
             handle_renew_lease(
                 cp,
@@ -1720,7 +1951,7 @@ fn dispatch_repo(
                 &tail[1],
                 token_principal.as_ref(),
             );
-            return true;
+            return DispatchOutcome::Handled {};
         }
     }
 
@@ -1731,10 +1962,10 @@ fn dispatch_repo(
             "POST" => handle_create_attestation(cp, stream, req, owner, repo),
             _ => send_error(stream, 405, "method not allowed"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
-    // policy view (#32): exact live base_oid + TrustedPolicy (policy_hash/required_checks)
+    // policy view (#32)
     if tail.len() == 1 && tail[0] == "policy" && m == "GET" {
         match cp.live_policy(owner, repo) {
             Ok((base_oid, policy)) => send_json_value(
@@ -1744,7 +1975,7 @@ fn dispatch_repo(
             ),
             Err(e) => send_store_error(stream, &e),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // radar / train
@@ -1753,14 +1984,14 @@ fn dispatch_repo(
             Ok(r) => send_json(stream, 200, &r),
             Err(e) => send_store_error(stream, &e),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
     if tail.len() == 1 && tail[0] == "train" && m == "GET" {
         match cp.simulate_train(owner, repo) {
             Ok(r) => send_json(stream, 200, &r),
             Err(e) => send_store_error(stream, &e),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
     if tail.len() == 2 && tail[0] == "train" {
         match tail[1].as_str() {
@@ -1780,7 +2011,7 @@ fn dispatch_repo(
             }
             _ => send_error(stream, 404, "not found"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // shadow
@@ -1798,13 +2029,13 @@ fn dispatch_repo(
             },
             _ => send_error(stream, 404, "not found"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // maintenance
     if tail.len() == 1 && tail[0] == "maintenance" && m == "POST" {
         handle_maintenance(cp, stream, req, owner, repo);
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // PeerReconcile: GET .../peer (Read) / POST .../peer/sync (Write).
@@ -1826,17 +2057,17 @@ fn dispatch_repo(
                 },
                 Err(e) => send_store_error(stream, &e),
             }
-            return true;
+            return DispatchOutcome::Handled {};
         }
         if tail.len() == 2 && tail[1] == "sync" && m == "POST" {
             match cp.reconcile_peer(owner, repo) {
                 Ok(status) => send_json(stream, 200, &status),
                 Err(e) => send_cp_error(stream, &e),
             }
-            return true;
+            return DispatchOutcome::Handled {};
         }
         send_error(stream, 404, "not found");
-        return true;
+        return DispatchOutcome::Handled {};
     }
 
     // artifacts
@@ -1850,21 +2081,29 @@ fn dispatch_repo(
                 },
                 _ => send_error(stream, 405, "method not allowed"),
             }
-            return true;
+            return DispatchOutcome::Handled {};
         }
         if tail.len() == 2 && m == "GET" {
             handle_get_artifact(cp, stream, owner, repo, &tail[1]);
-            return true;
+            return DispatchOutcome::Handled {};
         }
     }
 
-    // events SSE
+    // events SSE: verify repo exists then upgrade onto dedicated SSE pool.
     if tail.len() == 1 && tail[0] == "events" && m == "GET" {
-        handle_events_sse(cp, stream, owner, repo, q);
-        return true;
+        if cp.store.get_repo(owner, repo).is_err() {
+            send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+            return DispatchOutcome::Handled {};
+        }
+        let since = q.get("since").map(|v| v.parse::<i64>().unwrap_or(0));
+        return DispatchOutcome::UpgradeSse {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            since,
+        };
     }
 
-    false
+    DispatchOutcome::Unhandled {}
 }
 
 fn dispatch_persona(
@@ -2731,13 +2970,14 @@ fn handle_create_approval(
     );
 }
 
-/// `GET/POST /api/v1/auth/tokens` (#16). Admin-only; GET never returns
-/// plaintext tokens.
+/// `GET/POST /api/v1/auth/tokens` and `DELETE /api/v1/auth/tokens/{id}` (#16).
+/// Admin-only; GET never returns plaintext tokens.
 fn dispatch_auth_tokens(
     cp: &ControlPlane,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
     method: &str,
+    tail: &[String],
     auth: &HttpAuth,
 ) -> bool {
     // The strict role gate already enforced Admin. In dev-open, allow only
@@ -2755,6 +2995,26 @@ fn dispatch_auth_tokens(
             _ => {}
         }
     }
+    if tail.len() == 1 {
+        if method == "DELETE" {
+            match cp.revoke_token(&tail[0]) {
+                Ok(true) => send_json_value(
+                    stream,
+                    200,
+                    serde_json::json!({"revoked": true, "id": tail[0]}),
+                ),
+                Ok(false) => send_error(stream, 404, "token not found"),
+                Err(e) => send_store_error(stream, &e),
+            }
+            return true;
+        }
+        send_error(stream, 405, "method not allowed");
+        return true;
+    }
+    if !tail.is_empty() {
+        send_error(stream, 404, "not found");
+        return true;
+    }
     match method {
         "GET" => {
             let records = cp.tokens.list();
@@ -2767,10 +3027,24 @@ fn dispatch_auth_tokens(
                 send_error(stream, 400, "login is required");
                 return true;
             }
-            let role = body["role"]
-                .as_str()
-                .and_then(Role::parse)
-                .unwrap_or(Role::Write);
+            let role = match body.get("role") {
+                None | Some(serde_json::Value::Null) => Role::Write,
+                Some(serde_json::Value::String(s)) => match Role::parse(s) {
+                    Some(r) => r,
+                    None => {
+                        send_error(
+                            stream,
+                            400,
+                            "invalid role (want read|write|maintainer|admin)",
+                        );
+                        return true;
+                    }
+                },
+                Some(_) => {
+                    send_error(stream, 400, "role must be a string");
+                    return true;
+                }
+            };
             let repos = body["repos"]
                 .as_array()
                 .map(|a| {
@@ -2784,7 +3058,13 @@ fn dispatch_auth_tokens(
             } else {
                 graft_core::model::PrincipalKind::Human
             };
-            let (raw, record) = cp.create_token(&login, role, repos, kind);
+            let (raw, record) = match cp.create_token(&login, role, repos, kind) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_store_error(stream, &e);
+                    return true;
+                }
+            };
             send_json_value(
                 stream,
                 201,
@@ -3085,6 +3365,47 @@ fn handle_put_artifact(
     }
 }
 
+fn safe_artifact_content_type(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return "application/octet-stream";
+    }
+    let mime = trimmed
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        mime.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/xml"
+            | "text/xml"
+            | "application/javascript"
+            | "text/javascript"
+    ) {
+        "application/octet-stream"
+    } else {
+        trimmed
+    }
+}
+
+fn safe_attachment_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("artifact.bin");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(128)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "artifact.bin".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn handle_get_artifact(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -3096,14 +3417,34 @@ fn handle_get_artifact(
         send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
         return;
     }
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        send_error(stream, 404, "artifact not found");
+        return;
+    }
     match cp.dp.get_artifact(owner, repo, digest) {
-        Ok((data, meta)) => send_bytes(
-            stream,
-            200,
-            &meta.content_type,
-            &[("X-Graft-Digest".to_string(), meta.digest.clone())],
-            &data,
-        ),
+        Ok((data, meta)) => {
+            let ct = safe_artifact_content_type(&meta.content_type);
+            let fname = safe_attachment_filename(&meta.filename);
+            send_bytes(
+                stream,
+                200,
+                ct,
+                &[
+                    ("X-Graft-Digest".to_string(), meta.digest.clone()),
+                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                    (
+                        "Content-Security-Policy".to_string(),
+                        "default-src 'none'; sandbox".to_string(),
+                    ),
+                    (
+                        "Content-Disposition".to_string(),
+                        format!("attachment; filename=\"{fname}\""),
+                    ),
+                ],
+                &data,
+            );
+        }
         Err(e) => send_error(stream, 404, &e.to_string()),
     }
 }
@@ -3153,23 +3494,16 @@ fn persona_status(
     }
 }
 
-fn handle_events_sse(
+fn run_events_sse(
     cp: &ControlPlane,
-    stream: &mut TransportStream,
+    mut stream: TransportStream,
     owner: &str,
     repo: &str,
-    q: &HashMap<String, String>,
+    explicit_since: Option<i64>,
 ) {
-    if cp.store.get_repo(owner, repo).is_err() {
-        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
-        return;
-    }
-    // `?since=<id>` replays history with seq > id. When `since` is omitted the
-    // stream is a pure live tail: only events emitted after subscription are
-    // delivered (the CLI `events watch` default).
-    let explicit_since = q.get("since").map(|v| v.parse::<i64>().unwrap_or(0));
-
-    mark_stream_must_close();
+    // Bound blocking writes on stalled SSE subscribers so disconnected clients
+    // reap cleanly instead of pinning a thread indefinitely.
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
@@ -3194,7 +3528,7 @@ fn handle_events_sse(
         let replay = cp.store.events_since(owner, repo, since);
         for ev in &replay {
             last_seq = last_seq.max(ev.seq);
-            if write_sse_event(stream, ev).is_err() {
+            if write_sse_event(&mut stream, ev).is_err() {
                 cp.store.unsubscribe(owner, repo, sub_id);
                 return;
             }
@@ -3208,7 +3542,7 @@ fn handle_events_sse(
                     continue;
                 }
                 last_seq = ev.seq;
-                if write_sse_event(stream, &ev).is_err() {
+                if write_sse_event(&mut stream, &ev).is_err() {
                     break;
                 }
             }

@@ -100,18 +100,25 @@ fn take_state_snapshot(st: &mut RepoState) -> StateSnapshot {
     StateSnapshot(st.clone())
 }
 
-enum PersistPlan {
-    AppendWal {
-        owner: String,
-        name: String,
-        entry: Box<ChangeWalEntry>,
-    },
-    WriteSnapshot(Box<StateSnapshot>),
-}
-
 /// Maximum deduplicated alert strings retained per drift-ledger record or PR
 /// alert bucket. Prevents megabyte-scale amplification on wide hotspot PRs.
 const MAX_DRIFT_ALERTS_PER_RECORD: usize = 16;
+const MAX_ATTESTATIONS_PER_REPO: usize = 2_000;
+const MAX_APPROVALS_PER_REPO: usize = 500;
+const MAX_ARTIFACTS_PER_REPO: usize = 1_000;
+const MAX_ACTIVE_LEASES_PER_REPO: usize = 1_000;
+const MAX_LEASE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Closed authorization context for [`Store::release_lease_with_auth`].
+pub enum LeaseReleaseAuth<'a> {
+    /// Internal / dev-open caller bypassing holder ownership check.
+    Unchecked {},
+    /// Authenticated principal; non-maintainers may release only their own lease.
+    Principal {
+        caller: &'a Principal,
+        can_override: bool,
+    },
+}
 
 /// Compact runtime sidecar persisted to `cp-runtime/<owner>/<name>.json`
 /// (~300–600 B) so frequent metric ticks, ref-epoch bumps, and no-op
@@ -420,24 +427,46 @@ impl Store {
         out
     }
 
+    /// Persist-first repo mutation helper: clones current `RepoState` under a
+    /// brief read lock, applies `mutate` on the candidate, writes and fsyncs
+    /// the new snapshot to disk BEFORE updating in-memory state or publishing
+    /// SSE events, preventing RAM/disk split-brain on I/O failure (`ENOSPC`).
+    fn commit_repo_mutation<R, F>(&self, key: &str, mutate: F) -> CpResult<R>
+    where
+        F: FnOnce(&mut RepoState) -> CpResult<(R, bool, Vec<(&'static str, serde_json::Value)>)>,
+    {
+        let io_lock = self.persist_lock(key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let mut candidate = {
+            let inner = self.inner.read().expect("store lock poisoned");
+            inner
+                .repos
+                .get(key)
+                .ok_or_else(|| CpError::NotFound(key.to_string()))?
+                .clone()
+        };
+        let (result, dirty, events) = mutate(&mut candidate)?;
+        if !dirty {
+            return Ok(result);
+        }
+        let snapshot = take_state_snapshot(&mut candidate);
+        self.write_state_file(&snapshot)?;
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        inner.repos.insert(key.to_string(), snapshot.0);
+        for (kind, payload) in events {
+            self.publish_locked(&mut inner, key, kind, payload);
+        }
+        Ok(result)
+    }
+
     /// Apply a partial [`RepoPatch`] atomically (#21).
     ///
-    /// All validation runs on a cloned candidate *before* the live state is
-    /// touched, so an invalid patch (immutable identity mismatch, blank branch,
-    /// or an illegal mode transition) leaves the stored config byte-for-byte
-    /// unchanged. The validated candidate is persisted via the atomic
-    /// temp-file + rename path and a `repo.updated` event is published.
+    /// All validation and disk persistence run on a cloned candidate *before*
+    /// live in-memory state is swapped, so invalid patches or disk errors
+    /// leave both disk and RAM unchanged.
     pub fn update_repo(&self, owner: &str, name: &str, patch: &RepoPatch) -> CpResult<RepoConfig> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (candidate, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
-
+        self.commit_repo_mutation(&key, |st| {
             // Immutable identity: a supplied owner/name must match the URL.
             if let Some(new_owner) = &patch.owner
                 && new_owner != owner
@@ -469,31 +498,19 @@ impl Store {
                 .normalize()
                 .map_err(|e| CpError::Invalid(e.to_string()))?;
 
-            // Validation succeeded: commit the candidate and announce.
             st.config = candidate.clone();
-            // A cutover to Primary must not leave a stale shadow_read_only snapshot
-            // serving `/shadow/status`. Drop it so the endpoint reports no status
-            // (the HTTP layer maps the absent snapshot to 404).
             if candidate.mode == RepoModeKind::Primary {
                 st.shadow = None;
             }
-            let snapshot = take_state_snapshot(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "repo.updated",
-                serde_json::to_value(&candidate)?,
-            );
-            (candidate, snapshot)
-        };
-        self.write_state_file(&snapshot)?;
-        Ok(candidate)
+            let payload = serde_json::to_value(&candidate)?;
+            Ok((candidate, true, vec![("repo.updated", payload)]))
+        })
     }
 
     // -- metrics -----------------------------------------------------------
 
     /// Apply one or more counter increments to a repo and persist ONLY the tiny
-    /// `.runtime.json` sidecar atomically (outside the global store lock).
+    /// `.runtime.json` sidecar atomically BEFORE mutating in-memory state.
     pub fn bump_metrics(
         &self,
         owner: &str,
@@ -503,16 +520,27 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let sidecar = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
+        let (mut next_metrics, sidecar) = {
+            let inner = self.inner.read().expect("store lock poisoned");
             let st = inner
                 .repos
-                .get_mut(&key)
+                .get(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            apply(&mut st.metrics);
-            RuntimeSidecar::from_state(st)
+            let mut m = st.metrics.clone();
+            apply(&mut m);
+            let sc = RuntimeSidecar {
+                ref_epoch: st.ref_epoch,
+                peer: st.peer.clone(),
+                metrics: m.clone(),
+            };
+            (m, sc)
         };
-        self.write_runtime_file(owner, name, &sidecar)
+        self.write_runtime_file(owner, name, &sidecar)?;
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        if let Some(st) = inner.repos.get_mut(&key) {
+            std::mem::swap(&mut st.metrics, &mut next_metrics);
+        }
+        Ok(())
     }
 
     /// Build lightweight per-repo metrics rows without cloning changes or
@@ -554,18 +582,18 @@ impl Store {
 
     /// Unregister a repository and delete ONLY its CP state documents
     /// (`cp-state/<owner>/<repo>.json` and `.runtime.json`). The Data Plane
-    /// bare ODB directory on disk is intentionally never touched.
+    /// bare ODB directory on disk is intentionally never touched. Unlinks
+    /// durable state BEFORE removing in-memory state so a failed unlink never
+    /// causes a deleted repository to reappear on restart.
     pub fn delete_repo(&self, owner: &str, name: &str) -> CpResult<String> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            if inner.repos.remove(&key).is_none() {
+            let inner = self.inner.read().expect("store lock poisoned");
+            if !inner.repos.contains_key(&key) {
                 return Err(CpError::NotFound(key));
             }
-            inner.events.remove(&key);
-            inner.subs.remove(&key);
         }
         let state_file = self.state_path(owner, name);
         if state_file.is_file() {
@@ -579,6 +607,12 @@ impl Store {
         if runtime_file.is_file() {
             let _ = fs::remove_file(&runtime_file);
         }
+        {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            inner.repos.remove(&key);
+            inner.events.remove(&key);
+            inner.subs.remove(&key);
+        }
         self.journal_counts
             .lock()
             .expect("journal_counts poisoned")
@@ -588,21 +622,15 @@ impl Store {
 
     // -- protected-path approvals (#29) ------------------------------------
 
-    /// Persist a newly issued one-time approval.
+    /// Persist a newly issued one-time approval (pruning expired/consumed ones).
     pub fn add_approval(&self, approval: ProtectedApproval) -> CpResult<()> {
         let key = repo_key(&approval.owner, &approval.name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
+            prune_approvals(&mut st.approvals);
             st.approvals.push(approval);
-            take_state_snapshot(st)
-        };
-        self.write_state_file(&snapshot)
+            bound_tail(&mut st.approvals, MAX_APPROVALS_PER_REPO);
+            Ok(((), true, Vec::new()))
+        })
     }
 
     /// Find a matching unconsumed, unexpired approval without consuming it.
@@ -643,14 +671,7 @@ impl Store {
         now_unix: i64,
     ) -> CpResult<bool> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             let mut consumed = false;
             for a in &mut st.approvals {
                 if !a.consumed
@@ -665,17 +686,10 @@ impl Store {
                 }
             }
             if consumed {
-                Some(take_state_snapshot(st))
-            } else {
-                None
+                prune_approvals(&mut st.approvals);
             }
-        };
-        if let Some(snap) = snapshot {
-            self.write_state_file(&snap)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+            Ok((consumed, consumed, Vec::new()))
+        })
     }
 
     /// List approvals for a repo (metadata only; digests are not secrets).
@@ -692,45 +706,61 @@ impl Store {
 
     // -- ref epochs --------------------------------------------------------
 
-    /// Mint the next monotonic fencing epoch.
+    /// Mint the next monotonic fencing epoch (persisted before RAM update).
     pub fn next_ref_epoch(&self, owner: &str, name: &str) -> CpResult<u64> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         let (epoch, sidecar) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
+            let inner = self.inner.read().expect("store lock poisoned");
             let st = inner
                 .repos
-                .get_mut(&key)
+                .get(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            st.ref_epoch += 1;
-            (st.ref_epoch, RuntimeSidecar::from_state(st))
+            let next = st.ref_epoch + 1;
+            let sc = RuntimeSidecar {
+                ref_epoch: next,
+                peer: st.peer.clone(),
+                metrics: st.metrics.clone(),
+            };
+            (next, sc)
         };
         self.write_runtime_file(owner, name, &sidecar)?;
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        if let Some(st) = inner.repos.get_mut(&key) {
+            st.ref_epoch = epoch;
+        }
         Ok(epoch)
     }
 
-    /// Raise the epoch to at least `term` (Quorum failover).
+    /// Raise the epoch to at least `term` (Quorum failover, persisted first).
     pub fn advance_ref_epoch(&self, owner: &str, name: &str, term: u64) -> CpResult<u64> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         let (epoch, sidecar) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
+            let inner = self.inner.read().expect("store lock poisoned");
             let st = inner
                 .repos
-                .get_mut(&key)
+                .get(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            let sc = if term > st.ref_epoch {
-                st.ref_epoch = term;
-                Some(RuntimeSidecar::from_state(st))
+            if term > st.ref_epoch {
+                let sc = RuntimeSidecar {
+                    ref_epoch: term,
+                    peer: st.peer.clone(),
+                    metrics: st.metrics.clone(),
+                };
+                (term, Some(sc))
             } else {
-                None
-            };
-            (st.ref_epoch, sc)
+                (st.ref_epoch, None)
+            }
         };
         if let Some(sc) = sidecar {
             self.write_runtime_file(owner, name, &sc)?;
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            if let Some(st) = inner.repos.get_mut(&key) {
+                st.ref_epoch = epoch;
+            }
         }
         Ok(epoch)
     }
@@ -753,26 +783,13 @@ impl Store {
     /// failovers and never by DP ref-mutation churn.
     pub fn advance_spawn_quorum_term(&self, owner: &str, name: &str, term: u64) -> CpResult<u64> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (cur, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            let snap = if term > st.spawn_quorum_term {
+        self.commit_repo_mutation(&key, |st| {
+            let dirty = term > st.spawn_quorum_term;
+            if dirty {
                 st.spawn_quorum_term = term;
-                Some(take_state_snapshot(st))
-            } else {
-                None
-            };
-            (st.spawn_quorum_term, snap)
-        };
-        if let Some(snap) = snapshot {
-            self.write_state_file(&snap)?;
-        }
-        Ok(cur)
+            }
+            Ok((st.spawn_quorum_term, dirty, Vec::new()))
+        })
     }
 
     /// The fencing floor for one Spawn task: the controller failover term and
@@ -796,27 +813,14 @@ impl Store {
         epoch: u64,
     ) -> CpResult<u64> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (effective, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
-            let snap = if epoch > prev {
+            let dirty = epoch > prev;
+            if dirty {
                 st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
-                Some(take_state_snapshot(st))
-            } else {
-                None
-            };
-            (prev.max(epoch), snap)
-        };
-        if let Some(snap) = snapshot {
-            self.write_state_file(&snap)?;
-        }
-        Ok(effective)
+            }
+            Ok((prev.max(epoch), dirty, Vec::new()))
+        })
     }
 
     // -- changes -----------------------------------------------------------
@@ -825,9 +829,9 @@ impl Store {
     /// Archived (`Closed` and `Merged`) changes are compacted before storage so
     /// historical path lists do not bloat state files; the returned [`Change`]
     /// keeps its full fields so immediate callers (such as lease auto-release)
-    /// still observe them. Uses O(1) generation-tagged WAL appends between
-    /// periodic full snapshot compactions so write latency stays constant even
-    /// on multi-thousand-change repositories.
+    /// still observe them. Persists to the O(1) generation-tagged WAL (or
+    /// periodic full snapshot) BEFORE committing in-memory state so disk
+    /// failures never cause RAM/disk split-brain.
     pub fn upsert_change(&self, owner: &str, name: &str, c: Change) -> CpResult<Change> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
@@ -840,51 +844,68 @@ impl Store {
             .copied()
             .unwrap_or(0);
         let should_compact = pending_wal + 1 >= JOURNAL_COMPACT_THRESHOLD;
-        let (returned, plan) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let (saved, event_kind, plan) = {
-                let st = inner
+
+        if should_compact {
+            let mut candidate = {
+                let inner = self.inner.read().expect("store lock poisoned");
+                inner
                     .repos
-                    .get_mut(&key)
-                    .ok_or_else(|| CpError::NotFound(key.clone()))?;
-                let (saved, stored, event_kind) = apply_change_upsert_locked(st, c);
-                let plan = if should_compact {
-                    PersistPlan::WriteSnapshot(Box::new(take_state_snapshot(st)))
-                } else {
-                    PersistPlan::AppendWal {
-                        owner: st.config.owner.clone(),
-                        name: st.config.name.clone(),
-                        entry: Box::new(ChangeWalEntry {
-                            r#gen: st.journal_gen,
-                            next_change_number: st.next_change_number,
-                            change: stored,
-                        }),
-                    }
-                };
-                (saved, event_kind, plan)
+                    .get(&key)
+                    .ok_or_else(|| CpError::NotFound(key.clone()))?
+                    .clone()
             };
-            self.publish_locked(&mut inner, &key, event_kind, serde_json::to_value(&saved)?);
-            (saved, plan)
-        };
-        match plan {
-            PersistPlan::WriteSnapshot(snap) => {
-                self.write_state_file(&snap)?;
-            }
-            PersistPlan::AppendWal { owner, name, entry } => {
-                self.append_change_wal(&owner, &name, &entry)?;
-                self.journal_counts
-                    .lock()
-                    .expect("journal_counts poisoned")
-                    .insert(key, pending_wal + 1);
-            }
+            let (saved, _, event_kind) = apply_change_upsert_locked(&mut candidate, c);
+            let payload = serde_json::to_value(&saved)?;
+            let snap = take_state_snapshot(&mut candidate);
+            self.write_state_file(&snap)?;
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            inner.repos.insert(key.clone(), snap.0);
+            self.publish_locked(&mut inner, &key, event_kind, payload);
+            return Ok(saved);
         }
-        Ok(returned)
+
+        // Fast O(1) WAL path: prepare entry under read lock without cloning
+        // RepoState, fsync WAL first, then commit into memory.
+        let (plan_owner, plan_name, prepared, entry, event_kind) = {
+            let inner = self.inner.read().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let (returned, stored, next_num, event_kind) = prepare_change_upsert(st, c);
+            let entry = ChangeWalEntry {
+                r#gen: st.journal_gen,
+                next_change_number: next_num,
+                change: stored,
+            };
+            (
+                st.config.owner.clone(),
+                st.config.name.clone(),
+                returned,
+                entry,
+                event_kind,
+            )
+        };
+        let payload = serde_json::to_value(&prepared)?;
+        self.append_change_wal(&plan_owner, &plan_name, &entry)?;
+        {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            if let Some(st) = inner.repos.get_mut(&key) {
+                let _ = apply_change_upsert_locked(st, prepared.clone());
+                st.next_change_number = st.next_change_number.max(entry.next_change_number);
+            }
+            self.publish_locked(&mut inner, &key, event_kind, payload);
+        }
+        self.journal_counts
+            .lock()
+            .expect("journal_counts poisoned")
+            .insert(key, pending_wal + 1);
+        Ok(prepared)
     }
 
     /// Batch-upsert open shadow PRs and close disappeared `gh-pr-*` changes in
-    /// one lock acquisition and at most one atomic state write (instead of N+1
-    /// full-file writes per shadow tick). Leases belonging to newly closed PRs
-    /// are released atomically before the closed changes are compacted.
+    /// one atomic persist-before-commit state write. Leases belonging to newly
+    /// closed PRs are released atomically before the closed changes are compacted.
     pub fn sync_changes_batch(
         &self,
         owner: &str,
@@ -893,72 +914,50 @@ impl Store {
         open_gh_pr_nums: Option<&HashSet<i64>>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
+        self.commit_repo_mutation(&key, |st| {
             let mut events: Vec<(&'static str, serde_json::Value)> = Vec::new();
             let mut dirty = false;
-            {
-                let st = inner
-                    .repos
-                    .get_mut(&key)
-                    .ok_or_else(|| CpError::NotFound(key.clone()))?;
-                for c in upserts {
-                    let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c);
-                    if changed {
+            for c in upserts {
+                let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c);
+                if changed {
+                    dirty = true;
+                    events.push((event_kind, serde_json::to_value(&saved)?));
+                }
+            }
+            if let Some(open_nums) = open_gh_pr_nums {
+                let now = timex::now();
+                let mut closed_full: Vec<Change> = Vec::new();
+                for existing in &mut st.changes {
+                    if existing.state == ChangeStateKind::Open
+                        && existing.change_id.starts_with("gh-pr-")
+                        && !open_nums.contains(&existing.number)
+                    {
+                        existing.state = ChangeStateKind::Closed;
+                        existing.updated_at = now.clone();
+                        closed_full.push(existing.clone());
+                        compact_archived_change(existing);
                         dirty = true;
-                        events.push((event_kind, serde_json::to_value(&saved)?));
                     }
                 }
-                if let Some(open_nums) = open_gh_pr_nums {
-                    let now = timex::now();
-                    let mut closed_full: Vec<Change> = Vec::new();
-                    for existing in &mut st.changes {
-                        if existing.state == ChangeStateKind::Open
-                            && existing.change_id.starts_with("gh-pr-")
-                            && !open_nums.contains(&existing.number)
-                        {
-                            existing.state = ChangeStateKind::Closed;
-                            existing.updated_at = now.clone();
-                            closed_full.push(existing.clone());
-                            compact_archived_change(existing);
-                            dirty = true;
-                        }
-                    }
-                    for closed in &closed_full {
-                        events.push(("change.updated", serde_json::to_value(closed)?));
-                        let matching: Vec<Lease> = st
-                            .leases
-                            .iter()
-                            .filter(|l| lease_matches_change(l, closed, &now))
-                            .cloned()
-                            .collect();
-                        if !matching.is_empty() {
-                            let ids: HashSet<&str> =
-                                matching.iter().map(|l| l.id.as_str()).collect();
-                            st.leases.retain(|l| !ids.contains(l.id.as_str()));
-                            for lease in &matching {
-                                events.push(("lease.released", serde_json::to_value(lease)?));
-                            }
+                for closed in &closed_full {
+                    events.push(("change.updated", serde_json::to_value(closed)?));
+                    let matching: Vec<Lease> = st
+                        .leases
+                        .iter()
+                        .filter(|l| lease_matches_change(l, closed, &now))
+                        .cloned()
+                        .collect();
+                    if !matching.is_empty() {
+                        let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
+                        st.leases.retain(|l| !ids.contains(l.id.as_str()));
+                        for lease in &matching {
+                            events.push(("lease.released", serde_json::to_value(lease)?));
                         }
                     }
                 }
             }
-            for (kind, payload) in events {
-                self.publish_locked(&mut inner, &key, kind, payload);
-            }
-            if dirty {
-                let st = inner.repos.get_mut(&key).expect("repo verified present");
-                Some(take_state_snapshot(st))
-            } else {
-                None
-            }
-        };
-        if let Some(snap) = snapshot {
-            self.write_state_file(&snap)?;
-        }
-        Ok(())
+            Ok(((), dirty, events))
+        })
     }
 
     /// Get one change by number.
@@ -1007,16 +1006,9 @@ impl Store {
         reason: &str,
     ) -> CpResult<usize> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (closed_count, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             let now = timex::now();
-            let mut closed_nums: Vec<i64> = Vec::new();
+            let mut events = Vec::new();
             for c in &mut st.changes {
                 if !matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued) {
                     continue;
@@ -1032,28 +1024,15 @@ impl Store {
                     c.mergeability.reason = reason.to_string();
                     c.updated_at = now.clone();
                     compact_archived_change(c);
-                    closed_nums.push(c.number);
-                }
-            }
-            if closed_nums.is_empty() {
-                (0, None)
-            } else {
-                let snap = take_state_snapshot(st);
-                for num in &closed_nums {
-                    self.publish_locked(
-                        &mut inner,
-                        &key,
+                    events.push((
                         "change.closed",
-                        serde_json::json!({"number": num, "reason": reason}),
-                    );
+                        serde_json::json!({"number": c.number, "reason": reason}),
+                    ));
                 }
-                (closed_nums.len(), Some(snap))
             }
-        };
-        if let Some(snap) = snapshot {
-            self.write_state_file(&snap)?;
-        }
-        Ok(closed_count)
+            let count = events.len();
+            Ok((count, count > 0, events))
+        })
     }
 
     /// List changes, optionally filtered by state, sorted by number.
@@ -1131,25 +1110,17 @@ impl Store {
         let ttl = if ttl.is_zero() {
             Duration::from_secs(2 * 60 * 60)
         } else {
-            ttl
+            ttl.min(Duration::from_secs(MAX_LEASE_TTL_SECS))
         };
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (lease, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             let now = timex::now();
 
             // Drop expired leases in place.
             st.leases.retain(|l| timex::after(&l.expires_at, &now));
 
             let mut renewed_lease = None;
-            for i in 0..st.leases.len() {
-                let existing = st.leases[i].clone();
+            for existing in &mut st.leases {
                 if !scopes_overlap(
                     existing.scope_kind,
                     &existing.scope_value,
@@ -1159,39 +1130,28 @@ impl Store {
                     continue;
                 }
                 if same_holder(&existing.holder, &req.holder) {
-                    st.leases[i].expires_at = expiry(ttl);
-                    renewed_lease = Some(st.leases[i].clone());
+                    existing.expires_at = expiry(ttl);
+                    renewed_lease = Some(existing.clone());
                     break;
                 }
-                return Err(CpError::LeaseConflict(Box::new(existing)));
+                return Err(CpError::LeaseConflict(Box::new(existing.clone())));
             }
 
             if let Some(renewed) = renewed_lease {
-                let snapshot = take_state_snapshot(st);
-                self.publish_locked(
-                    &mut inner,
-                    &key,
-                    "lease.renewed",
-                    serde_json::to_value(&renewed)?,
-                );
-                (renewed, snapshot)
+                let payload = serde_json::to_value(&renewed)?;
+                Ok((renewed, true, vec![("lease.renewed", payload)]))
             } else {
+                if st.leases.len() >= MAX_ACTIVE_LEASES_PER_REPO {
+                    return Err(CpError::invalid("active lease limit reached"));
+                }
                 req.id = format!("lease-{}", timex::unix_nanos());
                 req.acquired_at = now;
                 req.expires_at = expiry(ttl);
                 st.leases.push(req.clone());
-                let snapshot = take_state_snapshot(st);
-                self.publish_locked(
-                    &mut inner,
-                    &key,
-                    "lease.acquired",
-                    serde_json::to_value(&req)?,
-                );
-                (req, snapshot)
+                let payload = serde_json::to_value(&req)?;
+                Ok((req, true, vec![("lease.acquired", payload)]))
             }
-        };
-        self.write_state_file(&snapshot)?;
-        Ok(lease)
+        })
     }
 
     /// List currently-active leases.
@@ -1228,32 +1188,40 @@ impl Store {
             .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))
     }
 
-    /// Release a lease by id.
+    /// Release a lease by id (internal / unchecked caller).
     pub fn release_lease(&self, owner: &str, name: &str, lease_id: &str) -> CpResult<()> {
+        self.release_lease_with_auth(owner, name, lease_id, LeaseReleaseAuth::Unchecked {})
+    }
+
+    /// Release a lease by id, enforcing holder ownership for non-maintainers.
+    pub fn release_lease_with_auth(
+        &self,
+        owner: &str,
+        name: &str,
+        lease_id: &str,
+        auth: LeaseReleaseAuth<'_>,
+    ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            let pos = st.leases.iter().position(|l| l.id == lease_id);
-            let Some(pos) = pos else {
-                return Err(CpError::NotFound(format!("lease {lease_id}")));
-            };
+        self.commit_repo_mutation(&key, |st| {
+            let pos = st
+                .leases
+                .iter()
+                .position(|l| l.id == lease_id)
+                .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))?;
+            if let LeaseReleaseAuth::Principal {
+                caller,
+                can_override: false,
+            } = auth
+                && !same_holder(&st.leases[pos].holder, caller)
+            {
+                return Err(CpError::Forbidden(format!(
+                    "lease {lease_id} is held by another principal"
+                )));
+            }
             let removed = st.leases.remove(pos);
-            let snapshot = take_state_snapshot(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "lease.released",
-                serde_json::to_value(&removed)?,
-            );
-            snapshot
-        };
-        self.write_state_file(&snapshot)
+            let payload = serde_json::to_value(&removed)?;
+            Ok(((), true, vec![("lease.released", payload)]))
+        })
     }
 
     /// Renew an active lease held by `caller` (#31).
@@ -1272,17 +1240,10 @@ impl Store {
         let ttl_secs = if ttl_seconds <= 0 {
             2 * 60 * 60
         } else {
-            ttl_seconds.max(1) as u64
+            (ttl_seconds.max(1) as u64).min(MAX_LEASE_TTL_SECS)
         };
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (renewed, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             let now = timex::now();
             let pos = st
                 .leases
@@ -1299,17 +1260,9 @@ impl Store {
             }
             st.leases[pos].expires_at = expiry(Duration::from_secs(ttl_secs));
             let renewed = st.leases[pos].clone();
-            let snapshot = take_state_snapshot(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "lease.renewed",
-                serde_json::to_value(&renewed)?,
-            );
-            (renewed, snapshot)
-        };
-        self.write_state_file(&snapshot)?;
-        Ok(renewed)
+            let payload = serde_json::to_value(&renewed)?;
+            Ok((renewed, true, vec![("lease.renewed", payload)]))
+        })
     }
 
     /// Release every active lease owned by `change.author` that is scoped to
@@ -1324,14 +1277,7 @@ impl Store {
         change: &Change,
     ) -> CpResult<Vec<Lease>> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (matching, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             let now = timex::now();
             let matching: Vec<Lease> = st
                 .leases
@@ -1340,23 +1286,16 @@ impl Store {
                 .cloned()
                 .collect();
             if matching.is_empty() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false, Vec::new()));
             }
             let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
             st.leases.retain(|l| !ids.contains(l.id.as_str()));
-            let snapshot = take_state_snapshot(st);
+            let mut events = Vec::with_capacity(matching.len());
             for lease in &matching {
-                self.publish_locked(
-                    &mut inner,
-                    &key,
-                    "lease.released",
-                    serde_json::to_value(lease)?,
-                );
+                events.push(("lease.released", serde_json::to_value(lease)?));
             }
-            (matching, snapshot)
-        };
-        self.write_state_file(&snapshot)?;
-        Ok(matching)
+            Ok((matching, true, events))
+        })
     }
 
     /// Find active leases that contend with an issue claim and touched paths.
@@ -1405,15 +1344,7 @@ impl Store {
             return Err(CpError::invalid("invalid attestation"));
         }
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let (att, snapshot) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
-
+        self.commit_repo_mutation(&key, |st| {
             if att.recorded_at.is_zero() {
                 att.recorded_at = timex::now();
             }
@@ -1427,7 +1358,6 @@ impl Store {
                     att.recorded_at.to_rfc3339_nano_utc()
                 );
                 let digest = Sha256::digest(preimage.as_bytes());
-                // Go uses hex.EncodeToString(sum[:8]) -> 16 hex chars.
                 att.id = format!("att-{}", hex_encode(&digest.as_slice()[..8]));
             }
             if att.verdict == graft_core::model::AttestationVerdictKind::Fail
@@ -1440,17 +1370,10 @@ impl Store {
                 att.base_also_failed = true;
             }
             st.attestations.push(att.clone());
-            let snapshot = take_state_snapshot(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "attestation.recorded",
-                serde_json::to_value(&att)?,
-            );
-            (att, snapshot)
-        };
-        self.write_state_file(&snapshot)?;
-        Ok(att)
+            bound_tail(&mut st.attestations, MAX_ATTESTATIONS_PER_REPO);
+            let payload = serde_json::to_value(&att)?;
+            Ok((att, true, vec![("attestation.recorded", payload)]))
+        })
     }
 
     /// Latest attestation per check for a head (and optional base).
@@ -1536,25 +1459,12 @@ impl Store {
     /// Record artifact metadata (the byte blob lives in the Data Plane CAS).
     pub fn add_artifact(&self, owner: &str, name: &str, meta: ArtifactMeta) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             st.artifacts.push(meta.clone());
-            let snapshot = take_state_snapshot(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "artifact.stored",
-                serde_json::to_value(&meta)?,
-            );
-            snapshot
-        };
-        self.write_state_file(&snapshot)
+            bound_tail(&mut st.artifacts, MAX_ARTIFACTS_PER_REPO);
+            let payload = serde_json::to_value(&meta)?;
+            Ok(((), true, vec![("artifact.stored", payload)]))
+        })
     }
 
     /// List artifact metadata, newest-last (append order).
@@ -1570,25 +1480,11 @@ impl Store {
     /// Replace the current shadow status.
     pub fn update_shadow(&self, owner: &str, name: &str, status: ShadowStatus) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            st.shadow = Some(status.clone());
-            let snapshot = take_state_snapshot(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "shadow.synced",
-                serde_json::to_value(&status)?,
-            );
-            snapshot
-        };
-        self.write_state_file(&snapshot)
+        self.commit_repo_mutation(&key, |st| {
+            let payload = serde_json::to_value(&status)?;
+            st.shadow = Some(status);
+            Ok(((), true, vec![("shadow.synced", payload)]))
+        })
     }
 
     /// Read the persisted shadow status only, returning `None` when no sync
@@ -1661,7 +1557,7 @@ impl Store {
     }
 
     /// Atomically update both PeerReconcile status and durable counters in a
-    /// single `.runtime.json` write (~600B) outside the global store lock.
+    /// single `.runtime.json` write (~600B) BEFORE updating in-memory state.
     pub fn update_peer_status_and_metrics(
         &self,
         owner: &str,
@@ -1672,29 +1568,34 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let sidecar = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
+        let payload = serde_json::to_value(&status)?;
+        let (mut next_metrics, sidecar) = {
+            let inner = self.inner.read().expect("store lock poisoned");
             let st = inner
                 .repos
-                .get_mut(&key)
+                .get(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            st.peer = Some(status.clone());
-            apply_metrics(&mut st.metrics);
-            let sidecar = RuntimeSidecar::from_state(st);
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "peer.status",
-                serde_json::to_value(&status)?,
-            );
-            sidecar
+            let mut m = st.metrics.clone();
+            apply_metrics(&mut m);
+            let sc = RuntimeSidecar {
+                ref_epoch: st.ref_epoch,
+                peer: Some(status.clone()),
+                metrics: m.clone(),
+            };
+            (m, sc)
         };
-        self.write_runtime_file(owner, name, &sidecar)
+        self.write_runtime_file(owner, name, &sidecar)?;
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        if let Some(st) = inner.repos.get_mut(&key) {
+            st.peer = Some(status);
+            std::mem::swap(&mut st.metrics, &mut next_metrics);
+        }
+        self.publish_locked(&mut inner, &key, "peer.status", payload);
+        Ok(())
     }
 
     /// Atomically commit the end-of-tick shadow status, rolling snapshot,
-    /// bounded drift ledger, and `shadow_sync_ok` counter in one state write +
-    /// one tiny runtime sidecar write.
+    /// bounded drift ledger, and `shadow_sync_ok` counter BEFORE updating RAM.
     pub fn finalize_shadow_sync(
         &self,
         owner: &str,
@@ -1706,29 +1607,34 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (snapshot, sidecar) = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let (snapshot, sidecar) = {
-                let st = inner
-                    .repos
-                    .get_mut(&key)
-                    .ok_or_else(|| CpError::NotFound(key.clone()))?;
-                st.shadow = Some(status.clone());
-                apply_shadow_snapshot_locked(st, snap, active_alerts);
-                st.metrics.shadow_sync_ok += 1;
-                let sidecar = RuntimeSidecar::from_state(st);
-                (take_state_snapshot(st), sidecar)
-            };
-            self.publish_locked(
-                &mut inner,
-                &key,
-                "shadow.synced",
-                serde_json::to_value(&status)?,
-            );
-            (snapshot, sidecar)
+        let payload = serde_json::to_value(&status)?;
+        let mut candidate = {
+            let inner = self.inner.read().expect("store lock poisoned");
+            inner
+                .repos
+                .get(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?
+                .clone()
         };
+        candidate.shadow = Some(status);
+        apply_shadow_snapshot_locked(&mut candidate, snap, active_alerts);
+        candidate.metrics.shadow_sync_ok += 1;
+        let sidecar = RuntimeSidecar::from_state(&candidate);
+        let snapshot = take_state_snapshot(&mut candidate);
         self.write_state_file(&snapshot)?;
-        self.write_runtime_file(owner, name, &sidecar)
+        {
+            let mut inner = self.inner.write().expect("store lock poisoned");
+            inner.repos.insert(key.clone(), snapshot.0);
+            self.publish_locked(&mut inner, &key, "shadow.synced", payload);
+        }
+        // The authoritative snapshot (including `shadow` and `metrics`) is
+        // already durable and committed in RAM; mirror into the non-authoritative
+        // runtime sidecar best-effort so a sidecar fault can never leave RAM stale
+        // relative to `cp-state`.
+        if let Err(e) = self.write_runtime_file(owner, name, &sidecar) {
+            timex::log_line(format!("runtime sidecar write {owner}/{name} failed: {e}"));
+        }
+        Ok(())
     }
 
     /// Append a bounded snapshot and reconcile the drift-prediction ledger.
@@ -1740,18 +1646,10 @@ impl Store {
         active_alerts: &BTreeMap<i64, Vec<String>>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        let io_lock = self.persist_lock(&key);
-        let _io = io_lock.lock().expect("persist lock poisoned");
-        let snapshot = {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get_mut(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        self.commit_repo_mutation(&key, |st| {
             apply_shadow_snapshot_locked(st, snap, active_alerts);
-            take_state_snapshot(st)
-        };
-        self.write_state_file(&snapshot)
+            Ok(((), true, Vec::new()))
+        })
     }
 
     /// Build the rolling shadow report.
@@ -1946,6 +1844,22 @@ fn bound_alerts(alerts: &mut Vec<String>) {
     alerts.shrink_to_fit();
 }
 
+fn bound_tail<T>(vec: &mut Vec<T>, max_len: usize) {
+    if vec.len() > max_len {
+        let drain = vec.len() - max_len;
+        vec.drain(0..drain);
+    }
+}
+
+fn prune_approvals(approvals: &mut Vec<ProtectedApproval>) {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    approvals.retain(|a| !a.consumed && !a.expires_at.is_expired_at(now_unix));
+    bound_tail(approvals, MAX_APPROVALS_PER_REPO);
+}
+
 /// Compact legacy bloated state in place during `Store::open`.
 fn compact_repo_state(st: &mut RepoState) {
     for c in &mut st.changes {
@@ -1957,6 +1871,42 @@ fn compact_repo_state(st: &mut RepoState) {
     for notes in st.alerted_pr_notes.values_mut() {
         bound_alerts(notes);
     }
+    prune_approvals(&mut st.approvals);
+    bound_tail(&mut st.attestations, MAX_ATTESTATIONS_PER_REPO);
+    bound_tail(&mut st.artifacts, MAX_ARTIFACTS_PER_REPO);
+}
+
+/// Pure preview of a change upsert without mutating `st` so the O(1) WAL can
+/// be fsynced before modifying in-memory state.
+fn prepare_change_upsert(st: &RepoState, mut c: Change) -> (Change, Change, i64, &'static str) {
+    if c.updated_at.is_zero() {
+        c.updated_at = timex::now();
+    }
+    if c.target_branch.is_empty() {
+        c.target_branch = st.config.default_branch.clone();
+    }
+    if let Some(i) = find_matching_change_idx(&st.changes, &c) {
+        c.number = st.changes[i].number;
+        if c.change_id.is_empty() {
+            c.change_id = st.changes[i].change_id.clone();
+        }
+        let mut stored = c.clone();
+        compact_archived_change(&mut stored);
+        return (c, stored, st.next_change_number, "change.updated");
+    }
+    let mut next_num = st.next_change_number;
+    if c.number <= 0 {
+        c.number = next_num;
+        next_num += 1;
+    } else if c.number >= next_num {
+        next_num = c.number + 1;
+    }
+    if c.change_id.is_empty() {
+        c.change_id = format!("chg-{}", c.number);
+    }
+    let mut stored = c.clone();
+    compact_archived_change(&mut stored);
+    (c, stored, next_num, "change.created")
 }
 
 fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, Change, &'static str) {
@@ -2351,15 +2301,17 @@ fn load_all(
             } else {
                 0
             };
-            // Overlay crash-durable runtime sidecar (metrics + peer status +
-            // monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
+            // Overlay crash-durable runtime sidecar (monotonic counters + peer
+            // status + monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
             let rp = runtime_base.join(&owner_name).join(f.file_name());
             if rp.is_file()
                 && let Ok(rraw) = fs::read(&rp)
                 && let Ok(sidecar) = serde_json::from_slice::<RuntimeSidecar>(&rraw)
             {
-                st.metrics = sidecar.metrics;
-                st.peer = sidecar.peer;
+                merge_monotonic_metrics(&mut st.metrics, &sidecar.metrics);
+                if sidecar.peer.is_some() {
+                    st.peer = sidecar.peer;
+                }
                 st.ref_epoch = st.ref_epoch.max(sidecar.ref_epoch);
             }
             compact_repo_state(&mut st);
@@ -2371,6 +2323,22 @@ fn load_all(
         }
     }
     Ok((repos, journal_counts))
+}
+
+fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
+    dst.git_fetches = dst.git_fetches.max(sidecar.git_fetches);
+    dst.git_pushes = dst.git_pushes.max(sidecar.git_pushes);
+    dst.changes_queued = dst.changes_queued.max(sidecar.changes_queued);
+    dst.lands_ok = dst.lands_ok.max(sidecar.lands_ok);
+    dst.lands_failed = dst.lands_failed.max(sidecar.lands_failed);
+    dst.train_executes = dst.train_executes.max(sidecar.train_executes);
+    dst.peer_reconcile_ok = dst.peer_reconcile_ok.max(sidecar.peer_reconcile_ok);
+    dst.peer_reconcile_failed = dst.peer_reconcile_failed.max(sidecar.peer_reconcile_failed);
+    dst.peer_pushes = dst.peer_pushes.max(sidecar.peer_pushes);
+    dst.peer_fast_forwards = dst.peer_fast_forwards.max(sidecar.peer_fast_forwards);
+    dst.peer_diverged = dst.peer_diverged.max(sidecar.peer_diverged);
+    dst.shadow_sync_ok = dst.shadow_sync_ok.max(sidecar.shadow_sync_ok);
+    dst.shadow_sync_failed = dst.shadow_sync_failed.max(sidecar.shadow_sync_failed);
 }
 
 #[cfg(test)]
@@ -2740,6 +2708,186 @@ mod tests {
             reopened2.list_changes("o", "wal", None).unwrap().len(),
             JOURNAL_COMPACT_THRESHOLD
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_first_rollback_and_bounded_collections() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "bound", None))
+            .unwrap();
+
+        // Bounded artifacts collection caps at MAX_ARTIFACTS_PER_REPO.
+        for i in 0..(MAX_ARTIFACTS_PER_REPO + 5) {
+            store
+                .add_artifact(
+                    "o",
+                    "bound",
+                    ArtifactMeta {
+                        digest: format!("{i:064x}"),
+                        filename: format!("f{i}.bin"),
+                        content_type: "application/octet-stream".into(),
+                        size_bytes: 1,
+                        change_number: 0,
+                        created_at: timex::now(),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.list_artifacts("o", "bound").unwrap().len(),
+            MAX_ARTIFACTS_PER_REPO
+        );
+
+        // Persist-first rollback: when the state directory is unwritable,
+        // failed mutations must leave in-memory state unchanged and emit 0 SSE
+        // events.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let owner_dir = dir.join("cp-state").join("o");
+            let (rx, sub_id) = store.subscribe("o", "bound");
+            let before_epoch = store.current_ref_epoch("o", "bound").unwrap();
+            let before_leases = store.list_leases("o", "bound").unwrap().len();
+
+            fs::set_permissions(&owner_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let err_lease = store.claim_lease(
+                "o",
+                "bound",
+                Lease {
+                    id: String::new(),
+                    scope_kind: LeaseScopeKind::Issue,
+                    scope_value: "99".into(),
+                    holder: Principal {
+                        kind: graft_core::model::PrincipalKind::Agent,
+                        login: "bot".into(),
+                        agent_id: String::new(),
+                        machine_id: String::new(),
+                        session_id: String::new(),
+                        role: None,
+                    },
+                    acquired_at: timex::now(),
+                    expires_at: timex::now(),
+                },
+                Duration::from_secs(60),
+            );
+            let err_epoch = store.next_ref_epoch("o", "bound");
+            fs::set_permissions(&owner_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Skip assertions only if running as root where 0o500 stays writable.
+            if err_lease.is_err() {
+                assert_eq!(
+                    store.list_leases("o", "bound").unwrap().len(),
+                    before_leases,
+                    "failed claim_lease must not mutate RAM"
+                );
+                assert!(
+                    rx.try_recv().is_err(),
+                    "failed mutation must not emit SSE events"
+                );
+            }
+            if err_epoch.is_err() {
+                assert_eq!(
+                    store.current_ref_epoch("o", "bound").unwrap(),
+                    before_epoch,
+                    "failed next_ref_epoch must not mutate RAM"
+                );
+            }
+            store.unsubscribe("o", "bound", sub_id);
+        }
+
+        // D1 regression: runtime sidecar failure during finalize_shadow_sync
+        // must NOT skip the RAM commit or lose updates on the next mutation.
+        {
+            let rt_dir = dir.join("cp-runtime");
+            fs::create_dir_all(&rt_dir).unwrap();
+            let blocker = rt_dir.join("o");
+            if blocker.is_dir() {
+                fs::remove_dir_all(&blocker).unwrap();
+            }
+            fs::write(&blocker, b"not-a-directory").unwrap();
+
+            let mut status = store.get_shadow("o", "bound").unwrap();
+            status.base_oid = "a".repeat(40);
+            let snap = ShadowSnapshot {
+                synced_at: timex::now(),
+                base_oid: "a".repeat(40),
+                open_pr_count: 1,
+                conflict_pr_count: 0,
+                overlap_pair_count: 0,
+                hotspot_contention: 0,
+                train_clean_count: 1,
+                train_blocked_count: 0,
+                repo_disk_bytes: 1024,
+                hidden_ref_count: 0,
+                pruned_pr_refs: 0,
+                etag_hit: false,
+                sync_duration_ms: 10,
+                alerted_prs: Vec::new(),
+            };
+            store
+                .finalize_shadow_sync("o", "bound", status, snap.clone(), &BTreeMap::new())
+                .unwrap();
+            // Subsequent mutation must preserve the finalized shadow + counter.
+            store
+                .record_shadow_snapshot("o", "bound", snap, &BTreeMap::new())
+                .unwrap();
+            assert!(store.stored_shadow("o", "bound").unwrap().is_some());
+            assert_eq!(
+                store.metrics_rows()[0].snapshot.counters.shadow_sync_ok,
+                1,
+                "shadow_sync_ok must not regress after subsequent mutation"
+            );
+            let _ = fs::remove_file(&blocker);
+            let reopened = Store::open(&dir).unwrap();
+            assert!(reopened.stored_shadow("o", "bound").unwrap().is_some());
+            assert_eq!(
+                reopened.metrics_rows()[0].snapshot.counters.shadow_sync_ok,
+                1
+            );
+        }
+
+        // D2 regression: lease TTL is clamped to MAX_LEASE_TTL_SECS.
+        {
+            let holder = Principal {
+                kind: graft_core::model::PrincipalKind::Agent,
+                login: "ttl-bot".into(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: None,
+            };
+            let lease = store
+                .claim_lease(
+                    "o",
+                    "bound",
+                    Lease {
+                        id: String::new(),
+                        scope_kind: LeaseScopeKind::Issue,
+                        scope_value: "ttl-check".into(),
+                        holder: holder.clone(),
+                        acquired_at: timex::now(),
+                        expires_at: timex::now(),
+                    },
+                    Duration::from_secs(365 * 24 * 60 * 60),
+                )
+                .unwrap();
+            let max_expected = expiry(Duration::from_secs(MAX_LEASE_TTL_SECS + 5));
+            assert!(
+                !timex::after(&lease.expires_at, &max_expected),
+                "lease TTL must be clamped to MAX_LEASE_TTL_SECS"
+            );
+            let renewed = store
+                .renew_lease("o", "bound", &lease.id, &holder, i64::MAX)
+                .unwrap();
+            assert!(
+                !timex::after(&renewed.expires_at, &max_expected),
+                "renewed lease TTL must be clamped to MAX_LEASE_TTL_SECS"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

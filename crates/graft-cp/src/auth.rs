@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
@@ -150,10 +151,12 @@ pub fn repo_scope_allows(repos: &[String], owner: &str, name: &str) -> bool {
     false
 }
 
-/// In-memory token registry. Records are never mutated to plaintext.
+/// In-memory token registry with optional atomic persistence to `tokens.json`.
+/// Records are never mutated to plaintext.
 #[derive(Debug, Default)]
 pub struct TokenRegistry {
     tokens: Mutex<Vec<TokenRecord>>,
+    persist_path: Mutex<Option<PathBuf>>,
 }
 
 impl TokenRegistry {
@@ -161,18 +164,83 @@ impl TokenRegistry {
     pub fn new() -> Self {
         Self {
             tokens: Mutex::new(Vec::new()),
+            persist_path: Mutex::new(None),
         }
     }
 
-    /// Insert a token record (already hashed).
+    /// Bind a `tokens.json` file so API-created and revoked tokens survive
+    /// daemon restarts atomically (`0600` + `sync_all` + rename).
+    pub fn set_persist_path(&self, path: impl AsRef<Path>) {
+        *self
+            .persist_path
+            .lock()
+            .expect("token persist_path poisoned") = Some(path.as_ref().to_path_buf());
+    }
+
+    /// Insert a token record (already hashed) without triggering a disk write
+    /// (used while loading initial records from `tokens.json` or env).
     pub fn add(&self, record: TokenRecord) {
         let mut tokens = self.tokens.lock().expect("token lock poisoned");
         tokens.push(record);
     }
 
-    /// Register a raw token, hashing it immediately. Returns the stored
-    /// record (without the raw secret).
-    pub fn register_raw(
+    fn persist_locked(&self, tokens: &[TokenRecord]) -> Result<(), String> {
+        let Some(path) = self
+            .persist_path
+            .lock()
+            .expect("token persist_path poisoned")
+            .clone()
+        else {
+            return Ok(());
+        };
+        let dir = path
+            .parent()
+            .ok_or_else(|| "tokens file has no parent directory".to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir tokens dir: {e}"))?;
+        let persisted: Vec<&TokenRecord> = tokens.iter().filter(|r| r.id != "env-admin").collect();
+        let raw = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| format!("encode tokens.json: {e}"))?;
+        let tmp = dir.join(format!(
+            "tokens-{}-{}.tmp",
+            std::process::id(),
+            crate::timex::unix_nanos()
+        ));
+        let write_res = (|| -> Result<(), String> {
+            use std::io::Write;
+            let mut opts = std::fs::File::options();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| format!("create temp tokens file: {e}"))?;
+            f.write_all(&raw)
+                .map_err(|e| format!("write temp tokens file: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("fsync temp tokens file: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("rename tokens file: {e}"));
+        }
+        if let Ok(df) = std::fs::File::open(dir) {
+            let _ = df.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Register a raw token, hashing it immediately and persisting atomically
+    /// when a `tokens.json` path is bound. Rolls back in-memory state if disk
+    /// persistence fails so RAM and disk never diverge.
+    pub fn try_register_raw(
         &self,
         id: impl Into<String>,
         raw_token: &str,
@@ -180,7 +248,7 @@ impl TokenRegistry {
         kind: PrincipalKind,
         role: Role,
         repos: Vec<String>,
-    ) -> TokenRecord {
+    ) -> Result<TokenRecord, String> {
         let record = TokenRecord {
             id: id.into(),
             token_sha256: hash_token(raw_token),
@@ -197,8 +265,80 @@ impl TokenRegistry {
             status: TokenStatus::Active {},
             created_at: Timestamp::now_utc(),
         };
-        self.add(record.clone());
-        record
+        let mut tokens = self.tokens.lock().expect("token lock poisoned");
+        tokens.push(record.clone());
+        if let Err(e) = self.persist_locked(&tokens) {
+            tokens.pop();
+            return Err(e);
+        }
+        Ok(record)
+    }
+
+    /// Register a raw token, hashing it immediately (best-effort persistence
+    /// for programmatic/test callers).
+    pub fn register_raw(
+        &self,
+        id: impl Into<String>,
+        raw_token: &str,
+        login: impl Into<String>,
+        kind: PrincipalKind,
+        role: Role,
+        repos: Vec<String>,
+    ) -> TokenRecord {
+        let id = id.into();
+        let login = login.into();
+        match self.try_register_raw(
+            id.clone(),
+            raw_token,
+            login.clone(),
+            kind,
+            role,
+            repos.clone(),
+        ) {
+            Ok(rec) => rec,
+            Err(_) => {
+                let record = TokenRecord {
+                    id,
+                    token_sha256: hash_token(raw_token),
+                    principal: Principal {
+                        kind,
+                        login,
+                        agent_id: String::new(),
+                        machine_id: String::new(),
+                        session_id: String::new(),
+                        role: Some(role),
+                    },
+                    role,
+                    repos,
+                    status: TokenStatus::Active {},
+                    created_at: Timestamp::now_utc(),
+                };
+                self.add(record.clone());
+                record
+            }
+        }
+    }
+
+    /// Revoke an active token by id and persist the revocation if bound.
+    /// Returns `Ok(true)` if found and revoked, `Ok(false)` if not found.
+    pub fn revoke(&self, id: &str) -> Result<bool, String> {
+        if id == "env-admin" {
+            return Err(
+                "bootstrap env-admin token cannot be revoked via API; rotate GRAFT_ADMIN_TOKEN"
+                    .to_string(),
+            );
+        }
+        let mut tokens = self.tokens.lock().expect("token lock poisoned");
+        let Some(pos) = tokens.iter().position(|t| t.id == id) else {
+            return Ok(false);
+        };
+        let prev = tokens[pos].status;
+        tokens[pos].status = TokenStatus::Revoked {};
+        if let Err(e) = self.persist_locked(&tokens) {
+            tokens[pos].status = prev;
+            return Err(e);
+        }
+        Ok(true)
     }
 
     /// Bootstrap the `GRAFT_ADMIN_TOKEN` env secret as an admin record. The

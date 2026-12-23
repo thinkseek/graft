@@ -1329,6 +1329,9 @@ impl DataPlaneClient for DataPlane {
         change_num: i64,
         data: &[u8],
     ) -> Result<ArtifactMeta, RpcError> {
+        if !graft_core::model::valid_segment(owner) || !graft_core::model::valid_segment(name) {
+            return Err(RpcError::BadRequest("invalid repository coordinate".into()));
+        }
         let mut hasher = Sha256::new();
         hasher.update(data);
         let digest = hex_encode(&hasher.finalize());
@@ -1364,30 +1367,32 @@ impl DataPlaneClient for DataPlane {
         name: &str,
         digest: &str,
     ) -> Result<(Vec<u8>, ArtifactMeta), RpcError> {
-        if digest.len() != 64 {
+        if !graft_core::model::valid_segment(owner) || !graft_core::model::valid_segment(name) {
             return Err(RpcError::NotFound("artifact not found".into()));
         }
-        let blob_path = self
-            .artifacts_dir(owner, name)
-            .join(&digest[..2])
-            .join(digest);
+        let raw = digest.strip_prefix("sha256:").unwrap_or(digest);
+        if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RpcError::NotFound("artifact not found".into()));
+        }
+        let norm = raw.to_ascii_lowercase();
+        let blob_path = self.artifacts_dir(owner, name).join(&norm[..2]).join(&norm);
         let data =
             fs::read(&blob_path).map_err(|_| RpcError::NotFound("artifact not found".into()))?;
         let mut meta = ArtifactMeta {
-            digest: digest.to_string(),
+            digest: norm.clone(),
             filename: String::new(),
             content_type: "application/octet-stream".to_string(),
             size_bytes: data.len() as i64,
             change_number: 0,
             created_at: Timestamp::now_utc(),
         };
-        if let Ok(raw) = fs::read(blob_path.with_file_name(format!("{digest}.meta.json")))
+        if let Ok(raw) = fs::read(blob_path.with_file_name(format!("{norm}.meta.json")))
             && let Ok(m) = serde_json::from_slice::<ArtifactMeta>(&raw)
         {
             meta = m;
         }
         if meta.digest.is_empty() {
-            meta.digest = digest.to_string();
+            meta.digest = norm;
         }
         Ok((data, meta))
     }

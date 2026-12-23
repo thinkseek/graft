@@ -744,18 +744,32 @@ impl ControlPlane {
         Ok((raw, approval))
     }
 
-    /// Create a new token and return the raw secret exactly once.
+    /// Create a new token, persisting atomically when `tokens.json` is bound,
+    /// and return the raw secret exactly once.
     pub fn create_token(
         &self,
         login: &str,
         role: Role,
         repos: Vec<String>,
         kind: PrincipalKind,
-    ) -> (String, TokenRecord) {
+    ) -> CpResult<(String, TokenRecord)> {
         let raw = generate_raw_token();
         let id = format!("tok-{}", timex::unix_nanos());
-        let record = self.register_token(&id, &raw, login, kind, role, repos);
-        (raw, record)
+        let record = self
+            .tokens
+            .try_register_raw(id, &raw, login, kind, role, repos)
+            .map_err(CpError::storage)?;
+        Ok((raw, record))
+    }
+
+    /// Revoke an active token by id (persists to `tokens.json` when bound).
+    pub fn revoke_token(&self, id: &str) -> CpResult<bool> {
+        if id == "env-admin" {
+            return Err(CpError::invalid(
+                "bootstrap env-admin token cannot be revoked via API; rotate GRAFT_ADMIN_TOKEN",
+            ));
+        }
+        self.tokens.revoke(id).map_err(CpError::storage)
     }
 
     // -- evaluation --------------------------------------------------------
