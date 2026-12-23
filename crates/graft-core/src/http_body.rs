@@ -10,6 +10,14 @@ use std::io::{self, BufRead, Read, Write};
 /// Overridable via `GRAFT_MAX_GIT_BODY` (in bytes) for tight quotas or tests.
 pub const DEFAULT_MAX_GIT_BODY: u64 = 4 << 30;
 
+/// Maximum length of a single chunk-size line (including extensions) or
+/// trailer line in `Transfer-Encoding: chunked` framing.
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+
+/// Maximum cumulative bytes accepted across trailing headers after the `0`
+/// terminating chunk.
+const MAX_TRAILER_BYTES: usize = 32 * 1024;
+
 /// Resolve the active streaming Git Smart HTTP body limit in bytes.
 #[must_use]
 pub fn max_git_body_bytes() -> u64 {
@@ -85,30 +93,54 @@ impl<'a, R: BufRead> FramedBodyReader<'a, R> {
         self.limit_state == (LimitState::Exceeded {})
     }
 
+    fn read_line_bounded(&mut self, max_len: usize) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        let n = self
+            .reader
+            .by_ref()
+            .take((max_len + 1) as u64)
+            .read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > max_len || (!line.ends_with('\n') && n == max_len) {
+            self.limit_state = LimitState::Exceeded {};
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk framing line too large",
+            ));
+        }
+        Ok(Some(line))
+    }
+
     fn read_chunked(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             match self.chunk_state {
                 ChunkState::Done {} => return Ok(0),
                 ChunkState::NeedSize {} => {
-                    let mut line = String::new();
-                    let n = self.reader.read_line(&mut line)?;
-                    if n == 0 {
+                    let Some(line) = self.read_line_bounded(MAX_CHUNK_LINE_BYTES)? else {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "chunked: unexpected eof reading size",
                         ));
-                    }
+                    };
                     let size_str = line.trim().split(';').next().unwrap_or("").trim();
                     let size = u64::from_str_radix(size_str, 16).map_err(|_| {
                         io::Error::new(io::ErrorKind::InvalidData, "bad chunk size")
                     })?;
                     if size == 0 {
-                        let mut trailer = String::new();
-                        loop {
-                            trailer.clear();
-                            let tn = self.reader.read_line(&mut trailer)?;
-                            if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                        let mut trailer_total = 0usize;
+                        while let Some(trailer) = self.read_line_bounded(MAX_CHUNK_LINE_BYTES)? {
+                            if trailer == "\r\n" || trailer == "\n" {
                                 break;
+                            }
+                            trailer_total = trailer_total.saturating_add(trailer.len());
+                            if trailer_total > MAX_TRAILER_BYTES {
+                                self.limit_state = LimitState::Exceeded {};
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "chunked trailers too large",
+                                ));
                             }
                         }
                         self.chunk_state = ChunkState::Done {};
@@ -224,6 +256,42 @@ mod tests {
         let mut out2 = Vec::new();
         assert!(r2.read_to_end(&mut out2).is_err());
         assert!(r2.exceeded_limit());
+    }
+
+    #[test]
+    fn chunked_reader_rejects_oversized_extension_and_trailer_lines() {
+        let giant_ext = format!(
+            "2;ext={}\r\nhi\r\n0\r\n\r\n",
+            "a".repeat(MAX_CHUNK_LINE_BYTES + 64)
+        );
+        let mut cur = Cursor::new(giant_ext.as_bytes());
+        let mut r = FramedBodyReader::new(&mut cur, BodyFraming::Chunked {}, 1024);
+        let mut out = Vec::new();
+        assert!(r.read_to_end(&mut out).is_err());
+        assert!(r.exceeded_limit());
+
+        let giant_trailer = format!(
+            "2\r\nhi\r\n0\r\nX-Big: {}\r\n\r\n",
+            "b".repeat(MAX_CHUNK_LINE_BYTES + 64)
+        );
+        let mut cur2 = Cursor::new(giant_trailer.as_bytes());
+        let mut r2 = FramedBodyReader::new(&mut cur2, BodyFraming::Chunked {}, 1024);
+        let mut out2 = Vec::new();
+        assert!(r2.read_to_end(&mut out2).is_err());
+        assert!(r2.exceeded_limit());
+
+        // Many small trailer lines exceeding total MAX_TRAILER_BYTES.
+        let mut many_trailers = String::from("2\r\nhi\r\n0\r\n");
+        let line = format!("X-T: {}\r\n", "c".repeat(1000));
+        for _ in 0..40 {
+            many_trailers.push_str(&line);
+        }
+        many_trailers.push_str("\r\n");
+        let mut cur3 = Cursor::new(many_trailers.as_bytes());
+        let mut r3 = FramedBodyReader::new(&mut cur3, BodyFraming::Chunked {}, 1024);
+        let mut out3 = Vec::new();
+        assert!(r3.read_to_end(&mut out3).is_err());
+        assert!(r3.exceeded_limit());
     }
 
     #[test]

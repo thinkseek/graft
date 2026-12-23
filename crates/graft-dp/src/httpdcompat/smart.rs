@@ -92,6 +92,8 @@ fn run_git(args: &[String], stdin: Option<&[u8]>) -> GitOut {
     match stdin {
         Some(data) => {
             cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(_) => {
@@ -540,11 +542,14 @@ impl OutSpool {
         let seq = SPOOL_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("graft-rpc-spool-{}-{seq}.tmp", std::process::id()));
-        let mut f = File::options()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let mut opts = File::options();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path)?;
         f.write_all(&self.mem)?;
         self.mem.clear();
         self.mem.shrink_to_fit();
