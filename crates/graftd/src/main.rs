@@ -577,6 +577,15 @@ fn parse_args_with(
     if cfg.role == NodeRole::DataPlane && cfg.cp_url.is_empty() {
         return Err("--cp-url is required in data-plane role".to_string());
     }
+    if cfg.auth_mode.is_strict()
+        && matches!(cfg.role, NodeRole::ControlPlane | NodeRole::DataPlane)
+        && cfg.internal_token.trim().is_empty()
+    {
+        return Err(
+            "--internal-token is required for split control-plane/data-plane roles in strict auth mode"
+                .to_string(),
+        );
+    }
     Ok(cfg)
 }
 
@@ -713,6 +722,7 @@ fn build_token_registry(cfg: &DaemonConfig) -> Result<Arc<TokenRegistry>, String
         for rec in records {
             registry.add(rec);
         }
+        registry.set_persist_path(path);
         log_line(format!(
             "graftd: loaded {} token record(s) from {path}",
             registry.list().len()
@@ -730,12 +740,21 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let self_bin = env::current_exe().ok();
     match cfg.role {
         NodeRole::AllInOne => {
+            // Never leave `/internal/dp/*` or `/internal/cp/*` fail-open in
+            // strict all-in-one mode: synthesize an unguessable per-process
+            // internal secret when none was explicitly configured.
+            let effective_internal_token =
+                if cfg.internal_token.is_empty() && cfg.auth_mode.is_strict() {
+                    graft_cp::generate_raw_token()
+                } else {
+                    cfg.internal_token.clone()
+                };
             let store =
                 Arc::new(Store::open(&cfg.data_dir).map_err(|e| format!("open store: {e}"))?);
             let dp = Arc::new(DataPlane::new(
                 &cfg.data_dir,
                 String::new(),
-                cfg.internal_token.clone(),
+                effective_internal_token.clone(),
                 None,
                 self_bin,
             )?);
@@ -758,7 +777,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 ControlPlane::new(
                     Arc::clone(&store),
                     router,
-                    cfg.internal_token.clone(),
+                    effective_internal_token,
                     "all-in-one",
                 )
                 .with_auth_mode(cfg.auth_mode)

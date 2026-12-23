@@ -5,7 +5,7 @@
 //! health, internal DP RPC, artifact CAS, static bundle-uri files and Git
 //! Smart HTTP v2 (reusing the proven [`crate::httpdcompat::smart`] engine).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +14,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use graft_core::http_body::{BodyFraming, ExpectContinue, FramedBodyReader};
+use graft_core::http_body::{
+    BodyFraming, BoundedLineErr, ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES,
+    MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES, constant_time_eq_secret, read_bounded_line,
+};
 use graft_core::model::ArtifactMeta;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
@@ -482,21 +485,25 @@ pub fn serve_listener_with_tls(
     Ok(())
 }
 
+enum DpHeadErr {
+    HeadersTooLarge {},
+    Io {},
+}
+
 fn read_dp_head<S: Read + Write>(
     reader: &mut BufReader<S>,
     peer: &str,
-) -> std::io::Result<Option<(HttpRequest, BodyFraming, ExpectContinue)>> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
-    }
+) -> Result<Option<(HttpRequest, BodyFraming, ExpectContinue)>, DpHeadErr> {
+    let line = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Ok(None),
+        Err(BoundedLineErr::TooLong {}) => return Err(DpHeadErr::HeadersTooLarge {}),
+        Err(BoundedLineErr::Io(_)) => return Err(DpHeadErr::Io {}),
+    };
+    let mut head_bytes = line.len();
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 3 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "malformed request line",
-        ));
+        return Err(DpHeadErr::Io {});
     }
     let method = parts[0].to_string();
     let target = parts[1].to_string();
@@ -507,12 +514,23 @@ fn read_dp_head<S: Read + Write>(
     let mut chunked = false;
     let mut expect = ExpectContinue::None {};
     loop {
-        line.clear();
-        let hn = reader.read_line(&mut line)?;
-        if hn == 0 || line == "\r\n" || line == "\n" {
+        let hline = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(BoundedLineErr::TooLong {}) => return Err(DpHeadErr::HeadersTooLarge {}),
+            Err(BoundedLineErr::Io(_)) => return Err(DpHeadErr::Io {}),
+        };
+        head_bytes = head_bytes.saturating_add(hline.len());
+        if head_bytes > MAX_HTTP_HEAD_BYTES {
+            return Err(DpHeadErr::HeadersTooLarge {});
+        }
+        if hline == "\r\n" || hline == "\n" {
             break;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if headers.len() >= MAX_HTTP_HEADERS {
+            return Err(DpHeadErr::HeadersTooLarge {});
+        }
+        let trimmed = hline.trim_end_matches(['\r', '\n']);
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
@@ -582,7 +600,14 @@ fn handle_connection(
     let mut reader = BufReader::new(transport);
     let (mut req, framing, expect) = match read_dp_head(&mut reader, &peer) {
         Ok(Some(v)) => v,
-        Ok(None) | Err(_) => return Ok(()),
+        Ok(None) | Err(DpHeadErr::Io {}) => return Ok(()),
+        Err(DpHeadErr::HeadersTooLarge {}) => {
+            write_reply(
+                reader.get_mut(),
+                error_reply(431, "request header fields too large"),
+            );
+            return Ok(());
+        }
     };
     if dp.handle_streaming_git(&mut reader, &req, framing, expect) {
         return Ok(());
@@ -877,7 +902,8 @@ impl DataPlane {
         if self.internal_token().is_empty() {
             return true;
         }
-        req.header(INTERNAL_TOKEN_HEADER) == Some(self.internal_token())
+        req.header(INTERNAL_TOKEN_HEADER)
+            .is_some_and(|v| constant_time_eq_secret(v, self.internal_token()))
     }
 
     fn handle_internal_rpc(&self, req: &HttpRequest) -> Reply {
@@ -1037,7 +1063,10 @@ impl DataPlane {
     }
 
     fn handle_hook_bridge_http(&self, req: &HttpRequest) -> Reply {
-        if req.header("X-Graft-Hook-Token") != Some(self.hook_token()) {
+        if !req
+            .header("X-Graft-Hook-Token")
+            .is_some_and(|v| constant_time_eq_secret(v, self.hook_token()))
+        {
             return error_reply(403, "unauthorized hook bridge");
         }
         let hook_req: HookRequest = match decode_json(req) {

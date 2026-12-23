@@ -1,0 +1,958 @@
+//! Deterministic E2E regression proofs for P0/P1 security, DoS, RBAC, and
+//! persistence hardening:
+//!
+//! * P0-1: Artifact digest path-traversal defense & anti-XSS response headers.
+//! * P0-2: Strict `all-in-one` internal RPC fail-closed + split strict check.
+//! * P0-3: Repo-scope enforcement across all HTTP APIs, tightened RBAC
+//!   (`PATCH /repos`, `maintenance`, `failover`, `/auth/tokens`), and lease
+//!   holder ownership on `DELETE /leases/{id}`.
+//! * P0-4: Pre-auth HTTP header caps (`431`) and dedicated SSE pool so open
+//!   `/events` streams cannot starve regular HTTP workers.
+//! * P1-6: Token creation & revocation persistence across daemon restarts.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+fn graftd_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_graftd"))
+}
+
+fn free_addr() -> SocketAddr {
+    let ln = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    ln.local_addr().expect("local_addr")
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(prefix: &str) -> Self {
+        let base = std::env::temp_dir().join(format!(
+            "graftd-hardening-{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&base).expect("create scratch dir");
+        Self(base)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct DaemonGuard {
+    child: Child,
+}
+
+impl DaemonGuard {
+    fn spawn(args: &[&str], envs: &[(&str, &str)], addr: SocketAddr, log: &Path) -> Self {
+        let log_file = fs::File::create(log).expect("create daemon log");
+        let mut cmd = Command::new(graftd_bin());
+        cmd.args(args)
+            .env_remove("GRAFT_AUTH_MODE")
+            .env_remove("GRAFT_INTERNAL_TOKEN")
+            .env_remove("GRAFT_ADMIN_TOKEN")
+            .stdout(Stdio::from(log_file.try_clone().unwrap()))
+            .stderr(Stdio::from(log_file));
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().expect("spawn graftd");
+        let guard = Self { child };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
+                return guard;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("graftd failed healthz on {addr}; see {}", log.display());
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+type RawResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn http_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    authorization: Option<&str>,
+    body: &[u8],
+) -> Result<RawResponse, String> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(auth) = authorization {
+        head.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| format!("write: {e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read: {e}"))?;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response")?;
+    let hdr = String::from_utf8_lossy(&buf[..split]);
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u16>().ok())
+        .unwrap_or(0);
+    let mut headers = Vec::new();
+    for line in hdr.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    Ok((status, headers, buf[split + 4..].to_vec()))
+}
+
+fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let want = name.to_ascii_lowercase();
+    headers
+        .iter()
+        .find(|(k, _)| k == &want)
+        .map(|(_, v)| v.as_str())
+}
+
+fn api_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    value: Option<&Value>,
+) -> (u16, Value, Vec<(String, String)>) {
+    let body = value
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let auth = token.map(|t| format!("Bearer {t}"));
+    let (code, headers, raw) = http_call(
+        addr,
+        method,
+        path,
+        &[("Content-Type", "application/json")],
+        auth.as_deref(),
+        &body,
+    )
+    .expect("http call");
+    let parsed = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw)}));
+    (code, parsed, headers)
+}
+
+fn sha256_hex(raw: &str) -> String {
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(raw.as_bytes()) {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn token_record(id: &str, raw: &str, login: &str, kind: &str, role: &str, repos: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "token_sha256": sha256_hex(raw),
+        "principal": {"kind": kind, "login": login, "role": role},
+        "role": role,
+        "repos": repos,
+        "status": "active",
+        "created_at": "2026-01-01T00:00:00Z",
+    })
+}
+
+fn write_tokens(path: &Path, records: Value) {
+    fs::write(path, serde_json::to_vec_pretty(&records).unwrap()).unwrap();
+}
+
+fn create_repo(addr: SocketAddr, admin: &str, owner: &str, name: &str) {
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(admin),
+        Some(&json!({"owner": owner, "name": name, "default_branch": "main", "mode": "primary"})),
+    );
+    assert_eq!(code, 201, "create {owner}/{name} failed: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// P0-1: Artifact digest path traversal & anti-XSS response headers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_1_artifact_traversal_blocked_and_xss_headers_enforced() {
+    let scratch = ScratchDir::new("p01");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    // Place secret at a short (<64 byte) path so we can pad leading slashes to
+    // construct an exact 64-byte path-traversal payload matching the pre-fix
+    // `digest.len() == 64` check.
+    let secret_path = std::env::temp_dir().join(format!("gsec-{}.tok", std::process::id()));
+    fs::write(&secret_path, "TOP_SECRET_ADMIN_TOKEN_DO_NOT_LEAK\n").unwrap();
+    struct RemoveFileGuard(PathBuf);
+    impl Drop for RemoveFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _secret_cleanup = RemoveFileGuard(secret_path.clone());
+
+    let admin = "hardening-p01-admin";
+    let reader = "hardening-p01-reader";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([
+            token_record("tok-admin", admin, "admin", "human", "admin", &[]),
+            token_record("tok-reader", reader, "reader", "human", "read", &[]),
+        ]),
+    );
+
+    let addr = free_addr();
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        &[],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+    create_repo(addr, admin, "org", "app");
+
+    // Craft an exact 64-byte absolute path payload by padding leading slashes
+    // (this bypassed the pre-fix `digest.len() != 64` check after `%2F` decode).
+    let raw_target = secret_path.to_str().unwrap();
+    assert!(raw_target.len() < 64, "scratch path unexpectedly long");
+    let padded_path = format!("{}{}", "/".repeat(64 - raw_target.len()), raw_target);
+    assert_eq!(padded_path.len(), 64);
+    let encoded_traversal = padded_path.replace('/', "%2F");
+
+    let (code, _, body) = http_call(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/org/app/artifacts/{encoded_traversal}"),
+        &[],
+        Some(&format!("Bearer {reader}")),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, 404, "path traversal digest must return 404");
+    assert!(
+        !String::from_utf8_lossy(&body).contains("TOP_SECRET_ADMIN_TOKEN"),
+        "secret file leaked via artifact endpoint!"
+    );
+
+    // Non-hex 64-byte string must also return 404.
+    let (code, _, _) = http_call(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/org/app/artifacts/{}", "z".repeat(64)),
+        &[],
+        Some(&format!("Bearer {reader}")),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, 404);
+
+    // Upload active HTML and SVG payloads and confirm download neutralizes XSS.
+    for (ct, fname, payload) in [
+        (
+            "text/html; charset=utf-8",
+            "evil%22%3B%0D%0A.html",
+            b"<html><script>alert(1)</script></html>".as_slice(),
+        ),
+        (
+            "image/svg+xml",
+            "vector.svg",
+            b"<svg onload=alert(1)></svg>".as_slice(),
+        ),
+    ] {
+        let (code, _, raw) = http_call(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/org/app/artifacts?filename={fname}"),
+            &[("Content-Type", ct)],
+            Some(&format!("Bearer {admin}")),
+            payload,
+        )
+        .unwrap();
+        assert_eq!(
+            code,
+            201,
+            "upload {ct} failed: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        let meta: Value = serde_json::from_slice(&raw).unwrap();
+        let digest = meta["digest"].as_str().unwrap();
+
+        let (code, headers, dl) = http_call(
+            addr,
+            "GET",
+            &format!("/api/v1/repos/org/app/artifacts/{digest}"),
+            &[],
+            Some(&format!("Bearer {reader}")),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(dl, payload);
+        assert_eq!(
+            header_val(&headers, "content-type"),
+            Some("application/octet-stream"),
+            "active content type {ct} must downgrade to application/octet-stream"
+        );
+        assert_eq!(
+            header_val(&headers, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_val(&headers, "content-security-policy"),
+            Some("default-src 'none'; sandbox")
+        );
+        let disp = header_val(&headers, "content-disposition").expect("content-disposition");
+        assert!(disp.starts_with("attachment; filename=\""));
+        assert!(!disp.contains('\r') && !disp.contains('\n'));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P0-2: Strict all-in-one internal RPC fail-closed + split strict enforcement
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_2_internal_routes_fail_closed_in_strict_all_in_one() {
+    let scratch = ScratchDir::new("p02");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let admin = "hardening-p02-admin";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([token_record(
+            "tok-admin",
+            admin,
+            "admin",
+            "human",
+            "admin",
+            &[]
+        )]),
+    );
+
+    let addr = free_addr();
+    // Deliberately omit `--internal-token` in strict all-in-one mode.
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        &[],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+    create_repo(addr, admin, "org", "app");
+
+    // Unauthenticated internal DP & CP endpoints MUST reject with 403.
+    for (method, path, body) in [
+        ("POST", "/internal/dp/git/refs", br#"{"owner":"org","name":"app"}"#.as_slice()),
+        ("POST", "/internal/dp/repos/ensure", br#"{"owner":"org","name":"evil"}"#.as_slice()),
+        ("POST", "/internal/cp/authorize", br#"{"owner":"org","name":"app","service":"git-upload-pack","actor":"a","view":"default","authorization":""}"#.as_slice()),
+        ("POST", "/internal/cp/hook", br#"{"owner":"org","name":"app","updates":[]}"#.as_slice()),
+        ("POST", "/internal/cp/hooks", br#"{"owner":"org","name":"app","updates":[]}"#.as_slice()),
+        ("POST", "/internal/dp/hook-bridge", br#"{"owner":"org","name":"app","updates":[]}"#.as_slice()),
+    ] {
+        let (code, _, _) = http_call(
+            addr,
+            method,
+            path,
+            &[("Content-Type", "application/json")],
+            None,
+            body,
+        )
+        .unwrap();
+        assert_eq!(code, 403, "{method} {path} must reject unauth call with 403");
+
+        // Empty or wrong internal token header must also reject with 403.
+        let (code, _, _) = http_call(
+            addr,
+            method,
+            path,
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Graft-Internal-Token", ""),
+            ],
+            None,
+            body,
+        )
+        .unwrap();
+        assert_eq!(code, 403, "{method} {path} must reject empty internal token");
+    }
+
+    // Split strict roles without `--internal-token` must refuse to start.
+    for (role, extra_flag, extra_val) in [
+        ("control-plane", "--dp-url", "http://127.0.0.1:9999"),
+        ("data-plane", "--cp-url", "http://127.0.0.1:9999"),
+    ] {
+        let out = Command::new(graftd_bin())
+            .env_remove("GRAFT_AUTH_MODE")
+            .env_remove("GRAFT_INTERNAL_TOKEN")
+            .args([
+                "--role",
+                role,
+                "--listen",
+                "127.0.0.1:0",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                extra_flag,
+                extra_val,
+            ])
+            .output()
+            .expect("run graftd");
+        assert!(
+            !out.status.success(),
+            "split {role} in strict mode without --internal-token must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--internal-token"),
+            "expected clear --internal-token error, got: {stderr}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P0-3: Repo-scope enforcement, tightened RBAC, lease holder ownership
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_3_repo_scope_rbac_and_lease_ownership_enforced() {
+    let scratch = ScratchDir::new("p03");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let admin = "hardening-p03-admin";
+    let maint = "hardening-p03-maint";
+    let scoped_writer = "hardening-p03-scoped-w1";
+    let other_writer = "hardening-p03-other-w2";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([
+            token_record("tok-admin", admin, "admin", "human", "admin", &[]),
+            token_record("tok-maint", maint, "maint", "human", "maintainer", &[]),
+            token_record(
+                "tok-scoped",
+                scoped_writer,
+                "agent-one",
+                "agent",
+                "write",
+                &["org/allowed"],
+            ),
+            token_record(
+                "tok-other",
+                other_writer,
+                "agent-two",
+                "agent",
+                "write",
+                &[]
+            ),
+        ]),
+    );
+
+    let addr = free_addr();
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        &[],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+
+    create_repo(addr, admin, "org", "allowed");
+    create_repo(addr, admin, "org", "secret");
+
+    // 1) Repo-scoped token sees ONLY org/allowed in /repos and /metrics.
+    let (code, repos, _) = api_json(addr, "GET", "/api/v1/repos", Some(scoped_writer), None);
+    assert_eq!(code, 200);
+    let names: Vec<&str> = repos
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["allowed"]);
+
+    let (code, metrics, _) = api_json(addr, "GET", "/api/v1/metrics", Some(scoped_writer), None);
+    assert_eq!(code, 200);
+    let m_repos: Vec<&str> = metrics["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["repo"].as_str())
+        .collect();
+    assert_eq!(m_repos, vec!["org/allowed"]);
+
+    // 2) Cross-repo endpoints must return 403 for the scoped token.
+    for (method, path, body) in [
+        ("GET", "/api/v1/repos/org/secret", None),
+        ("GET", "/api/v1/repos/org/secret/changes", None),
+        ("GET", "/api/v1/repos/org/secret/leases", None),
+        ("GET", "/api/v1/repos/org/secret/artifacts", None),
+        ("GET", "/api/v1/repos/org/secret/events", None),
+        ("GET", "/api/v1/persona/repos/org/secret/dashboard", None),
+        ("GET", "/api/v1/federation/repos/org/secret/status", None),
+        (
+            "POST",
+            "/api/v1/repos/org/secret/leases",
+            Some(json!({"scope_kind":"issue","scope_value":"42"})),
+        ),
+        (
+            "POST",
+            "/api/v1/repos",
+            Some(json!({"owner":"org","name":"unscoped-new"})),
+        ),
+    ] {
+        let (code, _, _) = api_json(addr, method, path, Some(scoped_writer), body.as_ref());
+        assert_eq!(code, 403, "scoped token must get 403 on {method} {path}");
+    }
+
+    // Allowed repo succeeds.
+    let (code, _, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/org/allowed",
+        Some(scoped_writer),
+        None,
+    );
+    assert_eq!(code, 200);
+
+    // 3) Tightened RBAC: Write rejected on PATCH /repos, maintenance, failover, /auth/tokens.
+    for (method, path, body) in [
+        (
+            "PATCH",
+            "/api/v1/repos/org/allowed",
+            Some(json!({"reject_ai_trailer": true})),
+        ),
+        (
+            "POST",
+            "/api/v1/repos/org/allowed/maintenance",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/federation/repos/org/allowed/failover",
+            Some(json!({})),
+        ),
+        ("GET", "/api/v1/auth/tokens", None),
+        (
+            "POST",
+            "/api/v1/auth/tokens",
+            Some(json!({"login":"x","role":"read"})),
+        ),
+        ("DELETE", "/api/v1/auth/tokens/tok-other", None),
+    ] {
+        let (code, _, _) = api_json(addr, method, path, Some(scoped_writer), body.as_ref());
+        assert_eq!(code, 403, "Write role must get 403 on {method} {path}");
+    }
+
+    // Maintainer succeeds on PATCH /repos & maintenance, still 403 on /auth/tokens.
+    let (code, _, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/org/allowed",
+        Some(maint),
+        Some(&json!({"reject_ai_trailer": true})),
+    );
+    assert_eq!(code, 200);
+    let (code, _, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/org/allowed/maintenance",
+        Some(maint),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 200);
+    let (code, _, _) = api_json(addr, "GET", "/api/v1/auth/tokens", Some(maint), None);
+    assert_eq!(code, 403);
+
+    // 4) Lease ownership on DELETE: another writer gets 403; holder & maintainer get 200.
+    let (code, lease, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/org/allowed/leases",
+        Some(scoped_writer),
+        Some(&json!({"scope_kind":"issue","scope_value":"100"})),
+    );
+    assert_eq!(code, 201);
+    let lease_id = lease["id"].as_str().unwrap();
+
+    let (code, _, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/org/allowed/leases/{lease_id}"),
+        Some(other_writer),
+        None,
+    );
+    assert_eq!(
+        code, 403,
+        "other Write principal must not release someone else's lease"
+    );
+
+    let (code, _, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/org/allowed/leases/{lease_id}"),
+        Some(scoped_writer),
+        None,
+    );
+    assert_eq!(code, 200, "lease holder must be able to release own lease");
+
+    // Re-claim and verify Maintainer can override release.
+    let (code, lease2, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/org/allowed/leases",
+        Some(scoped_writer),
+        Some(&json!({"scope_kind":"issue","scope_value":"101"})),
+    );
+    assert_eq!(code, 201);
+    let lease2_id = lease2["id"].as_str().unwrap();
+    let (code, _, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/org/allowed/leases/{lease2_id}"),
+        Some(maint),
+        None,
+    );
+    assert_eq!(
+        code, 200,
+        "Maintainer must be able to override-release lease"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P0-4: Pre-auth header caps (431) & SSE pool non-starvation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_4_header_caps_return_431_and_sse_does_not_starve_workers() {
+    let scratch = ScratchDir::new("p04");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let admin = "hardening-p04-admin";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([token_record(
+            "tok-admin",
+            admin,
+            "admin",
+            "human",
+            "admin",
+            &[]
+        )]),
+    );
+
+    let addr = free_addr();
+    // Tiny regular worker cap (`GRAFT_MAX_HTTP_CONNS=4`) to prove SSE streams
+    // run on the dedicated SSE pool and NEVER pin regular workers.
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        &[("GRAFT_MAX_HTTP_CONNS", "4"), ("GRAFT_MAX_SSE_CONNS", "32")],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+    create_repo(addr, admin, "org", "stream");
+
+    // 1) Oversized single header line (> 16 KiB) -> HTTP 431 pre-auth.
+    {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let giant = "A".repeat(20 * 1024);
+        let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Giant: {giant}\r\n\r\n");
+        let _ = stream.write_all(req.as_bytes());
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let status_line = String::from_utf8_lossy(&resp);
+        assert!(
+            status_line.starts_with("HTTP/1.1 431 "),
+            "expected 431 for oversized header line, got: {}",
+            status_line.lines().next().unwrap_or("")
+        );
+    }
+
+    // 2) Too many headers (> 128) -> HTTP 431 pre-auth.
+    {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\n");
+        for i in 0..140 {
+            req.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        let _ = stream.write_all(req.as_bytes());
+        let mut resp = Vec::new();
+        let _ = stream.read_to_end(&mut resp);
+        let status_line = String::from_utf8_lossy(&resp);
+        assert!(
+            status_line.starts_with("HTTP/1.1 431 "),
+            "expected 431 for >128 headers, got: {}",
+            status_line.lines().next().unwrap_or("")
+        );
+    }
+
+    // 3) Hold 12 live SSE streams open (3x regular HTTP worker cap = 4).
+    let mut sse_streams = Vec::new();
+    for _ in 0..12 {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "GET /api/v1/repos/org/stream/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {admin}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        assert!(status.starts_with("HTTP/1.1 200 "), "SSE status: {status}");
+        // Read through headers and the initial `: connected to ...` SSE frame.
+        let mut saw_connected = false;
+        for _ in 0..32 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.starts_with(": connected to ") {
+                saw_connected = true;
+                break;
+            }
+        }
+        assert!(saw_connected, "expected initial connected SSE event");
+        sse_streams.push(reader);
+    }
+
+    // Regular requests must still complete fast while all 12 SSE streams stay open.
+    let started = Instant::now();
+    for _ in 0..8 {
+        let (code, _, _) = http_call(addr, "GET", "/healthz", &[], None, &[]).unwrap();
+        assert_eq!(code, 200);
+        let (code, _, _) = api_json(addr, "GET", "/api/v1/repos", Some(admin), None);
+        assert_eq!(code, 200);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "regular requests were delayed by open SSE streams: {:?}",
+        started.elapsed()
+    );
+    drop(sse_streams);
+}
+
+// ---------------------------------------------------------------------------
+// P1-6: Token creation & revocation persistence across daemon restarts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_6_token_create_and_revoke_persist_across_restart() {
+    let scratch = ScratchDir::new("p16");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let admin = "hardening-p16-admin";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([token_record(
+            "tok-admin",
+            admin,
+            "admin",
+            "human",
+            "admin",
+            &[]
+        )]),
+    );
+
+    let spawn_once = |addr: SocketAddr, log_name: &str| {
+        DaemonGuard::spawn(
+            &[
+                "--role",
+                "all-in-one",
+                "--listen",
+                &addr.to_string(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--tokens-file",
+                tokens_path.to_str().unwrap(),
+                "--maintenance-interval",
+                "0",
+            ],
+            &[("GRAFT_ADMIN_TOKEN", "env-bootstrap-secret-for-test")],
+            addr,
+            &scratch.path().join(log_name),
+        )
+    };
+
+    // Boot 1: create token & check invalid role rejection.
+    let addr1 = free_addr();
+    let guard1 = spawn_once(addr1, "graftd-1.log");
+
+    let (code, _, _) = api_json(
+        addr1,
+        "POST",
+        "/api/v1/auth/tokens",
+        Some(admin),
+        Some(&json!({"login":"typo-bot","role":"read-only"})),
+    );
+    assert_eq!(code, 400, "invalid role string must be rejected with 400");
+
+    let (code, created, _) = api_json(
+        addr1,
+        "POST",
+        "/api/v1/auth/tokens",
+        Some(admin),
+        Some(&json!({"login":"ci-reader","role":"read","repos":["org/app"],"kind":"agent"})),
+    );
+    assert_eq!(code, 201, "create token failed: {created}");
+    let new_id = created["id"].as_str().unwrap().to_string();
+    let new_raw = created["token"].as_str().unwrap().to_string();
+
+    // Token works immediately and tokens.json contains only its digest (0600).
+    let (code, who, _) = api_json(addr1, "GET", "/api/v1/auth/whoami", Some(&new_raw), None);
+    assert_eq!(code, 200);
+    assert_eq!(who["login"], "ci-reader");
+
+    let disk_raw = fs::read_to_string(&tokens_path).unwrap();
+    assert!(
+        !disk_raw.contains(&new_raw),
+        "plaintext token written to tokens.json!"
+    );
+    assert!(
+        !disk_raw.contains("env-admin"),
+        "ephemeral env-admin persisted to tokens.json!"
+    );
+    assert!(disk_raw.contains(&new_id));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&tokens_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "tokens.json must have 0600 permissions");
+    }
+
+    // Cannot revoke bootstrap env-admin via API.
+    let (code, _, _) = api_json(
+        addr1,
+        "DELETE",
+        "/api/v1/auth/tokens/env-admin",
+        Some(admin),
+        None,
+    );
+    assert_eq!(code, 400);
+
+    drop(guard1);
+
+    // Boot 2: created token survives restart; revoke it and confirm immediate 401.
+    let addr2 = free_addr();
+    let guard2 = spawn_once(addr2, "graftd-2.log");
+
+    let (code, who2, _) = api_json(addr2, "GET", "/api/v1/auth/whoami", Some(&new_raw), None);
+    assert_eq!(code, 200, "persisted token must survive restart");
+    assert_eq!(who2["login"], "ci-reader");
+
+    let (code, rev, _) = api_json(
+        addr2,
+        "DELETE",
+        &format!("/api/v1/auth/tokens/{new_id}"),
+        Some(admin),
+        None,
+    );
+    assert_eq!(code, 200, "revoke failed: {rev}");
+    assert_eq!(rev["revoked"], true);
+
+    let (code, _, _) = api_json(addr2, "GET", "/api/v1/auth/whoami", Some(&new_raw), None);
+    assert_eq!(code, 401, "revoked token must be rejected immediately");
+
+    drop(guard2);
+
+    // Boot 3: revocation persists across restart.
+    let addr3 = free_addr();
+    let _guard3 = spawn_once(addr3, "graftd-3.log");
+
+    let (code, _, _) = api_json(addr3, "GET", "/api/v1/auth/whoami", Some(&new_raw), None);
+    assert_eq!(
+        code, 401,
+        "revoked token must remain rejected after restart"
+    );
+}

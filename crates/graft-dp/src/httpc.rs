@@ -95,10 +95,15 @@ pub fn request(
     }
     stream.flush().ok();
 
+    const MAX_HTTPC_RESPONSE_BYTES: u64 = 64 << 20;
     let mut raw = Vec::new();
     stream
+        .take(MAX_HTTPC_RESPONSE_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read response: {e}"))?;
+    if raw.len() as u64 > MAX_HTTPC_RESPONSE_BYTES {
+        return Err("internal HTTP response exceeded 64 MiB limit".to_string());
+    }
 
     parse_response(&raw)
 }

@@ -6,6 +6,57 @@
 
 use std::io::{self, BufRead, Read, Write};
 
+use sha2::{Digest, Sha256};
+
+/// Constant-time comparison of two secret tokens regardless of length.
+/// Both inputs are SHA-256 hashed so length differences never leak via timing.
+#[must_use]
+pub fn constant_time_eq_secret(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    let mut diff: u8 = 0;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Maximum byte length of one HTTP/1.1 request line or header line.
+pub const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
+/// Maximum number of HTTP/1.1 headers accepted on a single request.
+pub const MAX_HTTP_HEADERS: usize = 128;
+/// Maximum cumulative bytes accepted across the request line + all headers.
+pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
+
+/// Error returned by [`read_bounded_line`].
+#[derive(Debug)]
+pub enum BoundedLineErr {
+    TooLong {},
+    Io(io::Error),
+}
+
+/// Read one LF-terminated line bounded to at most `max_len` bytes, preventing
+/// pre-auth OOM from malicious clients streaming multi-GB header lines without
+/// a newline.
+pub fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<String>, BoundedLineErr> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_len + 1) as u64)
+        .read_line(&mut line)
+        .map_err(BoundedLineErr::Io)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > max_len || (!line.ends_with('\n') && n == max_len) {
+        return Err(BoundedLineErr::TooLong {});
+    }
+    Ok(Some(line))
+}
+
 /// Default upper cap for a single streamed Git Smart HTTP RPC body (4 GiB).
 /// Overridable via `GRAFT_MAX_GIT_BODY` (in bytes) for tight quotas or tests.
 pub const DEFAULT_MAX_GIT_BODY: u64 = 4 << 30;
@@ -308,5 +359,26 @@ mod tests {
         let mut out2 = Vec::new();
         assert!(r2.read_to_end(&mut out2).is_err());
         assert!(r2.exceeded_limit());
+    }
+
+    #[test]
+    fn bounded_line_and_constant_time_secret_work() {
+        assert!(constant_time_eq_secret("secret-abc", "secret-abc"));
+        assert!(!constant_time_eq_secret("secret-abc", "secret-abd"));
+        assert!(!constant_time_eq_secret("short", "much-longer-secret"));
+
+        let ok_raw = b"GET /healthz HTTP/1.1\r\n";
+        let mut cur = Cursor::new(&ok_raw[..]);
+        assert_eq!(
+            read_bounded_line(&mut cur, 64).unwrap().as_deref(),
+            Some("GET /healthz HTTP/1.1\r\n")
+        );
+
+        let huge = format!("X-Huge: {}\r\n", "a".repeat(200));
+        let mut cur2 = Cursor::new(huge.as_bytes());
+        assert!(matches!(
+            read_bounded_line(&mut cur2, 64),
+            Err(BoundedLineErr::TooLong {})
+        ));
     }
 }

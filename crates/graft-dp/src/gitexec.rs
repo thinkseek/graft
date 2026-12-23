@@ -1099,7 +1099,12 @@ fn scan_diff_stream(
     Ok(None)
 }
 
-/// Read a blob at `rev:path` as text.
+/// Maximum bytes loaded by [`read_blob`] (used for policy overlays and small
+/// metadata files) so committing a giant `.graft/policy.json` cannot OOM the
+/// daemon.
+const MAX_READ_BLOB_BYTES: usize = 4 << 20;
+
+/// Read a blob at `rev:path` as text (capped at 4 MiB).
 pub fn read_blob(
     git_dir: &str,
     extra_env: &[String],
@@ -1107,11 +1112,18 @@ pub fn read_blob(
     path: &str,
 ) -> Result<(String, bool), String> {
     let spec = format!("{rev}:{path}");
-    let out = run(git_dir, extra_env, &["cat-file".into(), "-p".into(), spec])?;
-    if out.code != 0 {
-        return Ok((String::new(), false));
+    match run_capped(
+        git_dir,
+        extra_env,
+        &["cat-file".into(), "-p".into(), spec],
+        MAX_READ_BLOB_BYTES,
+    ) {
+        Ok(capped) if capped.truncated => Err(format!(
+            "blob {path} exceeded {MAX_READ_BLOB_BYTES} byte limit"
+        )),
+        Ok(capped) => Ok((String::from_utf8_lossy(&capped.data).into_owned(), true)),
+        Err(_) => Ok((String::new(), false)),
     }
-    Ok((out.stdout_lossy(), true))
 }
 
 /// Read raw blob bytes by object OID.
