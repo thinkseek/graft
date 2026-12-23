@@ -518,6 +518,9 @@ pub struct CommitTreeResponse {
 pub enum UpstreamPushPolicy {
     FeatureBranchOnly {},
     DefaultBranchFastForward {},
+    /// Delete a Graft-owned staging ref under `refs/heads/graft-sync/`.
+    /// Never touches `default_branch` or any user branch.
+    StagingRefDelete {},
 }
 
 impl Default for UpstreamPushPolicy {

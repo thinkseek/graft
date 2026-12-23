@@ -602,6 +602,13 @@ pub struct PeerStatus {
     pub diverged_change_number: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_diverged_peer_oid: String,
+    /// Commit OID currently staged on `refs/heads/graft-sync/<branch>` awaiting
+    /// external required status checks on a protected peer default branch.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub staged_oid: String,
+    /// Timestamp when `staged_oid` was staged for external peer checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_at: Option<Timestamp>,
 }
 
 // ---------------------------------------------------------------------------
