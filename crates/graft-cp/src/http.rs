@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,6 +19,9 @@ use flate2::write::GzEncoder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use graft_core::http_body::{
+    BodyFraming, ExpectContinue, FramedBodyReader, finish_chunked, max_git_body_bytes, write_chunk,
+};
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, Principal, Role, Timestamp,
 };
@@ -39,10 +42,27 @@ pub struct RawHttpRequest {
     pub body: Vec<u8>,
 }
 
+/// Parsed HTTP/1.1 request head handed to streaming fallback handlers before
+/// the body is read from the socket.
+#[derive(Debug, Clone)]
+pub struct RawHttpHead {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub framing: BodyFraming,
+    pub expect: ExpectContinue,
+}
+
 /// Callback for routes the Control Plane does not own (Data Plane Git HTTP,
 /// bundles, `/internal/dp/*`, ...). Returns `true` when it wrote a response.
 /// The stream is the unified plain/TLS transport so fallback works over HTTPS.
 pub type FallbackHandler = Arc<dyn Fn(&mut TransportStream, &RawHttpRequest) -> bool + Send + Sync>;
+
+/// Streaming callback invoked before body buffering for large Git Smart HTTP
+/// RPC and bundle routes in all-in-one mode. Returns `true` when it handled
+/// the connection (including writing any auth/error reply).
+pub type StreamFallbackHandler =
+    Arc<dyn Fn(&mut BufReader<TransportStream>, &RawHttpHead) -> bool + Send + Sync>;
 
 /// A running server bound to a concrete socket address.
 pub struct BoundServer {
@@ -97,31 +117,94 @@ pub fn serve_with_tls(
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
     fallback: Option<FallbackHandler>,
 ) -> Result<BoundServer, String> {
+    serve_with_tls_and_stream(cp, addr, tls, fallback, None)
+}
+
+struct ServerCtx {
+    cp: Arc<ControlPlane>,
+    fallback: Option<FallbackHandler>,
+    stream_fallback: Option<StreamFallbackHandler>,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+    overflow_active: Arc<AtomicUsize>,
+}
+
+struct OverflowPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for OverflowPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_overflow(active: &Arc<AtomicUsize>, limit: usize) -> Option<OverflowPermit> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(OverflowPermit {
+                    active: Arc::clone(active),
+                });
+            }
+            Err(next) => cur = next,
+        }
+    }
+}
+
+const DEFAULT_MAX_OVERFLOW_WORKERS: usize = 256;
+
+fn max_overflow_workers() -> usize {
+    std::env::var("GRAFT_MAX_HTTP_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OVERFLOW_WORKERS)
+}
+
+/// Bind and serve the Control Plane with optional native TLS and a streaming
+/// fallback handler for zero-buffer Git Smart HTTP and bundle transfers.
+pub fn serve_with_tls_and_stream(
+    cp: Arc<ControlPlane>,
+    addr: &str,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+    fallback: Option<FallbackHandler>,
+    stream_fallback: Option<StreamFallbackHandler>,
+) -> Result<BoundServer, String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let bound = listener
         .local_addr()
         .map_err(|e| format!("local_addr: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_t = stop.clone();
+    let ctx = Arc::new(ServerCtx {
+        cp,
+        fallback,
+        stream_fallback,
+        tls,
+        overflow_active: Arc::new(AtomicUsize::new(0)),
+    });
     let thread = std::thread::spawn(move || {
-        // Reusable bounded worker pool with on-demand overflow for long-lived
-        // SSE/Smart-HTTP streams. Keeps thread count and glibc malloc arenas
-        // small under steady request traffic while never stalling streaming.
-        const BASE_WORKERS: usize = 12;
+        // Reusable worker pool with strictly bounded overflow for concurrent
+        // Keep-Alive/SSE/Smart-HTTP connections. Caps thread count and memory
+        // under traffic spikes while shedding excess load cleanly with 503.
+        const BASE_WORKERS: usize = 16;
+        let max_overflow = max_overflow_workers();
         let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(0);
         let shared_rx = Arc::new(Mutex::new(rx));
         for _ in 0..BASE_WORKERS {
             let rx_w = Arc::clone(&shared_rx);
-            let cp_w = cp.clone();
-            let fb_w = fallback.clone();
-            let tls_w = tls.clone();
+            let ctx_w = Arc::clone(&ctx);
             std::thread::spawn(move || {
                 loop {
                     let stream = match rx_w.lock().expect("http worker rx poisoned").recv() {
                         Ok(s) => s,
                         Err(_) => break,
                     };
-                    let _ = handle_connection(cp_w.clone(), fb_w.clone(), stream, tls_w.clone());
+                    let _ = handle_connection(Arc::clone(&ctx_w), stream);
                 }
             });
         }
@@ -132,13 +215,30 @@ pub fn serve_with_tls(
             let Ok(stream) = stream else { continue };
             match tx.try_send(stream) {
                 Ok(()) => {}
-                Err(std::sync::mpsc::TrySendError::Full(s)) => {
-                    let cp = cp.clone();
-                    let fallback = fallback.clone();
-                    let tls = tls.clone();
-                    std::thread::spawn(move || {
-                        let _ = handle_connection(cp, fallback, s, tls);
-                    });
+                Err(std::sync::mpsc::TrySendError::Full(mut s)) => {
+                    let Some(permit) = try_acquire_overflow(&ctx.overflow_active, max_overflow)
+                    else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\n\
+                              Retry-After: 1\r\n\
+                              Content-Type: application/json\r\n\
+                              Content-Length: 31\r\n\
+                              Connection: close\r\n\r\n\
+                              {\"error\":\"server busy, retry\"}\n",
+                        );
+                        continue;
+                    };
+                    let ctx_o = Arc::clone(&ctx);
+                    if std::thread::Builder::new()
+                        .stack_size(2 * 1024 * 1024)
+                        .spawn(move || {
+                            let _permit = permit;
+                            let _ = handle_connection(ctx_o, s);
+                        })
+                        .is_err()
+                    {
+                        let _ = ctx_o;
+                    }
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             }
@@ -153,6 +253,7 @@ pub fn serve_with_tls(
 
 const KEEP_ALIVE_MAX: usize = 256;
 const KEEP_ALIVE_IDLE_SECS: u64 = 30;
+const KEEP_ALIVE_BUSY_IDLE_SECS: u64 = 5;
 const GZIP_MIN_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,33 +353,66 @@ fn is_full_hex_oid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn handle_connection(
-    cp: Arc<ControlPlane>,
-    fallback: Option<FallbackHandler>,
-    stream: TcpStream,
-    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
-) -> Result<(), ()> {
+fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let transport = match tls {
-        Some(cfg) => graft_core::tls::accept_tls(stream, cfg).map_err(|_| ())?,
+    let transport = match &ctx.tls {
+        Some(cfg) => graft_core::tls::accept_tls(stream, Arc::clone(cfg)).map_err(|_| ())?,
         None => TransportStream::Plain(stream),
     };
     let mut reader = BufReader::new(transport);
     for req_idx in 0..KEEP_ALIVE_MAX {
+        let idle_secs = if ctx.overflow_active.load(Ordering::Relaxed) > 64 {
+            KEEP_ALIVE_BUSY_IDLE_SECS
+        } else {
+            KEEP_ALIVE_IDLE_SECS
+        };
         let timeout = if req_idx == 0 {
             Duration::from_secs(120)
         } else {
-            Duration::from_secs(KEEP_ALIVE_IDLE_SECS)
+            Duration::from_secs(idle_secs)
         };
         let _ = reader.get_ref().set_read_timeout(Some(timeout));
-        let Ok((req, version)) = read_request_from(&mut reader) else {
+        let Ok((head, version)) = read_request_head(&mut reader) else {
             break;
         };
-        let (path, _) = split_target(&req.target);
+        let (path, _) = split_target(&head.target);
+
+        // Stream Git Smart HTTP RPCs and static bundles before buffering the
+        // body so large packfiles/clones never hit MAX_BODY or amplify RAM.
+        if !ctx.cp.dp_http_base.is_empty()
+            && (is_git_smart_http_path(path) || is_git_bundle_path(path))
+        {
+            proxy_git_smart_http_stream(&ctx.cp, &mut reader, &head);
+            break;
+        }
+        if (is_git_smart_http_rpc_path(path) || is_git_bundle_path(path))
+            && let Some(sf) = &ctx.stream_fallback
+            && sf(&mut reader, &head)
+        {
+            break;
+        }
+
+        let body = match read_buffered_body(&mut reader, head.framing, head.expect) {
+            Ok(b) => b,
+            Err(BufferedBodyErr::TooLarge {}) => {
+                set_conn_ctx(ConnCtx::default());
+                send_error(reader.get_mut(), 413, "request body too large");
+                break;
+            }
+            Err(BufferedBodyErr::Io {}) => break,
+        };
+        let req = RawHttpRequest {
+            method: head.method,
+            target: head.target,
+            headers: head.headers,
+            body,
+        };
+        let (req_path, _) = split_target(&req.target);
         let can_keep = req_idx + 1 < KEEP_ALIVE_MAX
             && client_wants_keep_alive(&version, &req)
-            && !is_git_smart_http_path(path);
+            && !is_git_smart_http_path(req_path)
+            && !is_git_bundle_path(req_path);
         let encoding = if client_accepts_gzip(&req) {
             ResponseEncoding::Gzip {}
         } else {
@@ -298,10 +432,10 @@ fn handle_connection(
             },
         });
         let stream = reader.get_mut();
-        let handled = dispatch(&cp, stream, &req);
+        let handled = dispatch(&ctx.cp, stream, &req);
         if !handled {
             mark_stream_must_close();
-            if let Some(fb) = &fallback
+            if let Some(fb) = &ctx.fallback
                 && fb(stream, &req)
             {
                 break;
@@ -343,67 +477,81 @@ pub fn is_git_smart_http_path(path: &str) -> bool {
     false
 }
 
-/// Forward a Git Smart HTTP request to the configured Data Plane base.
-/// Returns `true` when the target was a Git path and a response (or a 502)
-/// was written. Returns `false` when this CP has no DP base (all-in-one uses
-/// its in-process fallback) or the target is not a Git Smart HTTP path.
-fn proxy_git_smart_http(
-    cp: &ControlPlane,
-    stream: &mut TransportStream,
-    req: &RawHttpRequest,
-) -> bool {
-    if cp.dp_http_base.is_empty() {
-        return false;
+fn is_git_smart_http_rpc_path(path: &str) -> bool {
+    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first().is_some_and(|s| *s == "all") {
+        segs.remove(0);
     }
-    let (path, _query) = split_target(&req.target);
-    if !is_git_smart_http_path(path) {
-        return false;
-    }
-    mark_stream_must_close();
-    match forward_http_to_dp(&cp.dp_http_base, req) {
-        Ok(response) => {
-            let _ = stream.write_all(&response);
-            let _ = stream.flush();
-        }
-        Err(err) => {
-            let body = format!("graft control-plane: data-plane upstream unavailable: {err}\n");
-            let response = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-        }
-    }
-    true
+    segs.len() == 3
+        && !segs[0].is_empty()
+        && !segs[1].is_empty()
+        && matches!(
+            segs[2],
+            "git-upload-pack" | "git-receive-pack" | "git-upload-archive"
+        )
 }
 
-/// Minimal HTTP/1.1 reverse proxy over plain TCP (no new crates, no `git`).
-/// The request body is already fully buffered by the CP parser; hop-by-hop and
-/// framing headers are rewritten so the forwarded request has an exact
-/// `Content-Length`. The DP answers `Connection: close`, so reading to EOF
-/// yields the complete response.
-fn forward_http_to_dp(base: &str, req: &RawHttpRequest) -> Result<Vec<u8>, String> {
-    let base = base.trim_end_matches('/');
-    let authority = base
+fn is_git_bundle_path(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segs.len() == 4
+        && !segs[0].is_empty()
+        && !segs[1].is_empty()
+        && segs[2] == "bundles"
+        && matches!(segs[3], "list" | "base.bundle")
+}
+
+/// Stream a Git Smart HTTP or bundle request to the configured Data Plane base
+/// in split control-plane role without buffering packfiles or clone responses.
+fn proxy_git_smart_http_stream(
+    cp: &ControlPlane,
+    reader: &mut BufReader<TransportStream>,
+    head: &RawHttpHead,
+) {
+    mark_stream_must_close();
+    let max_bytes = max_git_body_bytes();
+    if let BodyFraming::ContentLength(n) = head.framing
+        && n > max_bytes
+    {
+        set_conn_ctx(ConnCtx::default());
+        send_error(reader.get_mut(), 413, "request body too large");
+        return;
+    }
+
+    let base = cp.dp_http_base.trim_end_matches('/');
+    let Some(authority) = base
         .strip_prefix("http://")
         .or_else(|| base.strip_prefix("https://"))
-        .ok_or_else(|| "data-plane base must be http://host:port".to_string())?;
-    // Internal CP<->DP links are plain HTTP; HTTPS is terminated upstream.
-    let authority = authority.split('/').next().unwrap_or(authority);
-    let mut upstream =
-        TcpStream::connect(authority).map_err(|e| format!("connect {authority}: {e}"))?;
-    let _ = upstream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = upstream.set_write_timeout(Some(Duration::from_secs(120)));
+        .map(|a| a.split('/').next().unwrap_or(a))
+    else {
+        send_proxy_bad_gateway(reader.get_mut(), "data-plane base must be http://host:port");
+        return;
+    };
+    let mut upstream = match TcpStream::connect(authority) {
+        Ok(s) => s,
+        Err(e) => {
+            send_proxy_bad_gateway(reader.get_mut(), &format!("connect {authority}: {e}"));
+            return;
+        }
+    };
+    let _ = upstream.set_nodelay(true);
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(300)));
 
-    let mut head = format!(
-        "{} {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        req.method,
-        req.target,
-        req.body.len()
+    if head.expect == (ExpectContinue::Requested {}) && head.framing != (BodyFraming::Empty {}) {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+
+    let mut req_head = format!(
+        "{} {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n",
+        head.method, head.target
     );
-    for (key, value) in &req.headers {
+    match head.framing {
+        BodyFraming::Empty {} => req_head.push_str("Content-Length: 0\r\n"),
+        BodyFraming::ContentLength(n) => req_head.push_str(&format!("Content-Length: {n}\r\n")),
+        BodyFraming::Chunked {} => req_head.push_str("Transfer-Encoding: chunked\r\n"),
+    }
+    for (key, value) in &head.headers {
         let lower = key.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -418,18 +566,63 @@ fn forward_http_to_dp(base: &str, req: &RawHttpRequest) -> Result<Vec<u8>, Strin
         ) {
             continue;
         }
-        head.push_str(&format!("{key}: {value}\r\n"));
+        req_head.push_str(&format!("{key}: {value}\r\n"));
     }
-    head.push_str("\r\n");
-    upstream
-        .write_all(head.as_bytes())
-        .and_then(|()| upstream.write_all(&req.body))
-        .map_err(|e| format!("write upstream: {e}"))?;
-    let mut response = Vec::new();
-    upstream
-        .read_to_end(&mut response)
-        .map_err(|e| format!("read upstream: {e}"))?;
-    Ok(response)
+    req_head.push_str("\r\n");
+    if let Err(e) = upstream.write_all(req_head.as_bytes()) {
+        send_proxy_bad_gateway(reader.get_mut(), &format!("write upstream: {e}"));
+        return;
+    }
+
+    if head.framing != (BodyFraming::Empty {}) {
+        let mut body_reader = FramedBodyReader::new(reader, head.framing, max_bytes);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match body_reader.read(&mut buf) {
+                Ok(0) => {
+                    if head.framing == (BodyFraming::Chunked {}) {
+                        let _ = finish_chunked(&mut upstream);
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    let wres = if head.framing == (BodyFraming::Chunked {}) {
+                        write_chunk(&mut upstream, &buf[..n])
+                    } else {
+                        upstream.write_all(&buf[..n])
+                    };
+                    if wres.is_err() {
+                        // Upstream may have replied early (e.g. 401/403) and
+                        // closed its read half; proceed to relay its reply.
+                        break;
+                    }
+                }
+                Err(_) => {
+                    if body_reader.exceeded_limit() {
+                        set_conn_ctx(ConnCtx::default());
+                        send_error(reader.get_mut(), 413, "request body too large");
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    let _ = upstream.flush();
+
+    let out = reader.get_mut();
+    let _ = std::io::copy(&mut upstream, out);
+    let _ = out.flush();
+}
+
+fn send_proxy_bad_gateway(stream: &mut TransportStream, err: &str) {
+    let body = format!("graft control-plane: data-plane upstream unavailable: {err}\n");
+    let response = format!(
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 // ---------------------------------------------------------------------------
@@ -438,9 +631,14 @@ fn forward_http_to_dp(base: &str, req: &RawHttpRequest) -> Result<Vec<u8>, Strin
 
 const MAX_BODY: usize = 64 << 20;
 
-fn read_request_from(
+enum BufferedBodyErr {
+    TooLarge {},
+    Io {},
+}
+
+fn read_request_head(
     reader: &mut BufReader<TransportStream>,
-) -> Result<(RawHttpRequest, String), String> {
+) -> Result<(RawHttpHead, String), String> {
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
@@ -457,18 +655,15 @@ fn read_request_from(
     let version = parts[2].to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_length: Option<usize> = None;
+    let mut content_length: Option<u64> = None;
     let mut chunked = false;
-    let mut expect_continue = false;
+    let mut expect = ExpectContinue::None {};
     loop {
         line.clear();
         let n = reader
             .read_line(&mut line)
             .map_err(|e| format!("read header: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        if line == "\r\n" || line == "\n" {
+        if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -476,12 +671,12 @@ fn read_request_from(
             let key = k.trim().to_string();
             let val = v.trim().to_string();
             match key.to_ascii_lowercase().as_str() {
-                "content-length" => content_length = val.parse().ok(),
+                "content-length" => content_length = val.parse::<u64>().ok(),
                 "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
                     chunked = true;
                 }
                 "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
-                    expect_continue = true;
+                    expect = ExpectContinue::Requested {};
                 }
                 _ => {}
             }
@@ -489,70 +684,57 @@ fn read_request_from(
         }
     }
 
-    if expect_continue {
-        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-    }
-
-    let body = if chunked {
-        read_chunked(reader)?
+    let framing = if chunked {
+        BodyFraming::Chunked {}
     } else if let Some(len) = content_length {
-        if len > MAX_BODY {
-            return Err("request body too large".to_string());
+        if len == 0 {
+            BodyFraming::Empty {}
+        } else {
+            BodyFraming::ContentLength(len)
         }
-        let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| format!("read body: {e}"))?;
-        buf
     } else {
-        Vec::new()
+        BodyFraming::Empty {}
     };
 
     Ok((
-        RawHttpRequest {
+        RawHttpHead {
             method,
             target,
             headers,
-            body,
+            framing,
+            expect,
         },
         version,
     ))
 }
 
-fn read_chunked<R: Read>(reader: &mut BufReader<R>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|e| format!("chunk size: {e}"))?;
-        let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_str, 16).map_err(|e| format!("bad chunk: {e}"))?;
-        if size == 0 {
-            let mut trailer = String::new();
-            loop {
-                trailer.clear();
-                let n = reader.read_line(&mut trailer).map_err(|e| e.to_string())?;
-                if n == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
-                }
-            }
-            break;
-        }
-        if out.len() + size > MAX_BODY {
-            return Err("chunked body too large".to_string());
-        }
-        let mut chunk = vec![0u8; size];
-        reader
-            .read_exact(&mut chunk)
-            .map_err(|e| format!("chunk data: {e}"))?;
-        out.extend_from_slice(&chunk);
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|e| format!("chunk crlf: {e}"))?;
+fn read_buffered_body(
+    reader: &mut BufReader<TransportStream>,
+    framing: BodyFraming,
+    expect: ExpectContinue,
+) -> Result<Vec<u8>, BufferedBodyErr> {
+    if let BodyFraming::ContentLength(len) = framing
+        && len > MAX_BODY as u64
+    {
+        return Err(BufferedBodyErr::TooLarge {});
     }
-    Ok(out)
+    if expect == (ExpectContinue::Requested {}) && framing != (BodyFraming::Empty {}) {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+    if framing == (BodyFraming::Empty {}) {
+        return Ok(Vec::new());
+    }
+    let mut body = Vec::new();
+    let mut body_reader = FramedBodyReader::new(reader, framing, MAX_BODY as u64);
+    if body_reader.read_to_end(&mut body).is_err() {
+        return Err(if body_reader.exceeded_limit() {
+            BufferedBodyErr::TooLarge {}
+        } else {
+            BufferedBodyErr::Io {}
+        });
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -575,6 +757,7 @@ fn reason_phrase(status: u16) -> &'static str {
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Status",
     }
 }
@@ -962,16 +1145,8 @@ fn dispatch(cp: &ControlPlane, stream: &mut TransportStream, req: &RawHttpReques
         return true;
     }
 
-    // -- Git Smart HTTP parity in split control-plane role (#9, ADR-015) ----
-    // The CP never serves Git data itself (no graft-dp link, no git spawn);
-    // when a Data Plane base URL is configured it transparently forwards the
-    // smart-HTTP archive/pack/receive routes (including the `/all/` view) to
-    // the DP, which performs AuthorizeGit (Read for upload-archive). In
-    // all-in-one `dp_http_base` is empty and the in-process fallback handles
-    // the same paths below.
-    if proxy_git_smart_http(cp, stream, req) {
-        return true;
-    }
+    // Git Smart HTTP / bundle routes in split control-plane role are streamed
+    // ahead of body buffering inside `handle_connection`.
 
     // -- external API AuthN/AuthZ (#16) -------------------------------------
     let auth = cp.authenticate_http(header(req, "Authorization"));

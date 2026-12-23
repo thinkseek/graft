@@ -115,15 +115,22 @@ pub fn run_with_stdin(
         .spawn()
         .map_err(|e| format!("failed to spawn git: {e}"))?;
 
-    if let Some(data) = stdin
-        && let Some(mut sin) = child.stdin.take()
-    {
-        let _ = sin.write_all(data);
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("git wait failed: {e}"))?;
+    // Feed stdin concurrently while draining stdout/stderr so large inputs
+    // (e.g. `git cat-file --batch-check` on >=5,000 objects) never deadlock on
+    // the OS 64 KiB pipe buffer.
+    let output = std::thread::scope(|s| {
+        let writer = stdin.zip(child.stdin.take()).map(|(data, mut sin)| {
+            s.spawn(move || {
+                let _ = sin.write_all(data);
+            })
+        });
+        let out = child.wait_with_output();
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        out
+    })
+    .map_err(|e| format!("git wait failed: {e}"))?;
     let code = output.status.code().unwrap_or(-1);
     Ok(GitOutput {
         code,
@@ -2674,6 +2681,38 @@ mod tests {
         assert_eq!(dropped, 1);
         assert_eq!(fs::read_to_string(&shallow).unwrap(), format!("{live}\n"));
         assert_eq!(prune_dangling_shallow_entries(bare.to_str().unwrap()), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_with_stdin_streams_above_pipe_buffer_without_deadlock() {
+        let dir = mk_tmp("pipe-buf");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let blob = run_with_stdin(
+            bare.to_str().unwrap(),
+            &[],
+            &["hash-object".into(), "-w".into(), "--stdin".into()],
+            Some(b"payload\n"),
+        )
+        .unwrap()
+        .stdout_lossy()
+        .trim()
+        .to_string();
+        // 6,000 OID lines (~246 KiB stdin, ~336 KiB stdout) far exceed Linux's
+        // 64 KiB pipe buffer and deadlocked synchronously before concurrent I/O.
+        let count = 6_000usize;
+        let stdin_buf = vec![blob.as_str(); count].join("\n") + "\n";
+        let out = run_with_stdin(
+            bare.to_str().unwrap(),
+            &[],
+            &["cat-file".into(), "--batch-check".into()],
+            Some(stdin_buf.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(out.code, 0, "stderr={}", out.stderr_lossy());
+        let lines = out.stdout_lossy().lines().filter(|l| !l.is_empty()).count();
+        assert_eq!(lines, count);
         let _ = fs::remove_dir_all(&dir);
     }
 

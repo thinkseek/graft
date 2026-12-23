@@ -79,11 +79,21 @@ pub fn run_raw_cgi(
             );
         }
     };
-    if let Some(mut sin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = sin.write_all(&req.body);
-    }
-    let output = match child.wait_with_output() {
+    let output = std::thread::scope(|s| {
+        let writer = child.stdin.take().map(|mut sin| {
+            let body = &req.body;
+            s.spawn(move || {
+                use std::io::Write;
+                let _ = sin.write_all(body);
+            })
+        });
+        let out = child.wait_with_output();
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        out
+    });
+    let output = match output {
         Ok(o) => o,
         Err(e) => {
             return Reply::buf(

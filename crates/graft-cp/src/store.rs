@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock, atomic};
@@ -73,6 +73,40 @@ pub struct RepoState {
     /// start from zero regardless of the DP `ref_epoch` sequence.
     #[serde(default)]
     pub spawn_task_epochs: std::collections::BTreeMap<String, u64>,
+    /// Monotonic generation bumped on every full JSON snapshot rewrite. WAL
+    /// records in `<repo>.changes.jsonl` carry this generation so a crash
+    /// between snapshot rename and WAL deletion can never replay stale entries.
+    #[serde(default)]
+    pub journal_gen: u64,
+}
+
+/// Number of O(1) Change WAL appends before automatically compacting into the
+/// full per-repo JSON snapshot and removing the WAL file.
+const JOURNAL_COMPACT_THRESHOLD: usize = 256;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ChangeWalEntry {
+    r#gen: u64,
+    next_change_number: i64,
+    change: Change,
+}
+
+/// Opaque snapshot wrapper enforcing at compile time that every full-file
+/// snapshot rewrite advances `RepoState::journal_gen` before cloning.
+struct StateSnapshot(RepoState);
+
+fn take_state_snapshot(st: &mut RepoState) -> StateSnapshot {
+    st.journal_gen = st.journal_gen.saturating_add(1);
+    StateSnapshot(st.clone())
+}
+
+enum PersistPlan {
+    AppendWal {
+        owner: String,
+        name: String,
+        entry: Box<ChangeWalEntry>,
+    },
+    WriteSnapshot(Box<StateSnapshot>),
 }
 
 /// Maximum deduplicated alert strings retained per drift-ledger record or PR
@@ -147,6 +181,7 @@ pub struct Store {
     root: PathBuf,
     inner: RwLock<Inner>,
     persist_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    journal_counts: Mutex<HashMap<String, usize>>,
     tmp_counter: atomic::AtomicU64,
 }
 
@@ -157,7 +192,7 @@ impl Store {
         let base = root.join("cp-state");
         let runtime_base = root.join("cp-runtime");
         fs::create_dir_all(&base)?;
-        let repos = load_all(&base, &runtime_base)?;
+        let (repos, journal_counts) = load_all(&base, &runtime_base)?;
         Ok(Self {
             root,
             inner: RwLock::new(Inner {
@@ -168,6 +203,7 @@ impl Store {
                 next_sub: 0,
             }),
             persist_locks: Mutex::new(HashMap::new()),
+            journal_counts: Mutex::new(journal_counts),
             tmp_counter: atomic::AtomicU64::new(0),
         })
     }
@@ -183,6 +219,13 @@ impl Store {
             .join("cp-state")
             .join(owner)
             .join(format!("{name}.json"))
+    }
+
+    fn journal_path(&self, owner: &str, name: &str) -> PathBuf {
+        self.root
+            .join("cp-state")
+            .join(owner)
+            .join(format!("{name}.changes.jsonl"))
     }
 
     fn runtime_path(&self, owner: &str, name: &str) -> PathBuf {
@@ -203,7 +246,12 @@ impl Store {
         )
     }
 
-    fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> CpResult<()> {
+    fn write_json_atomic<T: serde::Serialize>(
+        &self,
+        path: &Path,
+        value: &T,
+        durable: bool,
+    ) -> CpResult<()> {
         let dir = path
             .parent()
             .ok_or_else(|| CpError::storage("state path has no parent"))?;
@@ -225,6 +273,12 @@ impl Store {
             let mut w = BufWriter::with_capacity(64 * 1024, f);
             serde_json::to_writer(&mut w, value)?;
             w.flush()?;
+            if durable {
+                let file = w
+                    .into_inner()
+                    .map_err(|e| CpError::storage(format!("flush buffer: {}", e.into_error())))?;
+                file.sync_all()?;
+            }
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -235,12 +289,51 @@ impl Store {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        if durable {
+            sync_parent_dir(dir);
+        }
         Ok(())
     }
 
-    fn write_state_file(&self, st: &RepoState) -> CpResult<()> {
+    fn append_change_wal(&self, owner: &str, name: &str, entry: &ChangeWalEntry) -> CpResult<()> {
+        let jp = self.journal_path(owner, name);
+        let dir = jp
+            .parent()
+            .ok_or_else(|| CpError::storage("journal path has no parent"))?;
+        fs::create_dir_all(dir)?;
+        let existed = jp.exists();
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(&jp)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        f.write_all(&line)?;
+        f.sync_all()?;
+        if !existed {
+            sync_parent_dir(dir);
+        }
+        Ok(())
+    }
+
+    fn write_state_file(&self, snap: &StateSnapshot) -> CpResult<()> {
+        let st = &snap.0;
         let sp = self.state_path(&st.config.owner, &st.config.name);
-        self.write_json_atomic(&sp, st)
+        self.write_json_atomic(&sp, st, true)?;
+        let jp = self.journal_path(&st.config.owner, &st.config.name);
+        if jp.is_file() {
+            let _ = fs::remove_file(&jp);
+            if let Some(dir) = jp.parent() {
+                sync_parent_dir(dir);
+            }
+        }
+        self.journal_counts
+            .lock()
+            .expect("journal_counts poisoned")
+            .insert(st.config.full_name(), 0);
+        Ok(())
     }
 
     fn write_runtime_file(
@@ -250,7 +343,11 @@ impl Store {
         sidecar: &RuntimeSidecar,
     ) -> CpResult<()> {
         let rp = self.runtime_path(owner, name);
-        self.write_json_atomic(&rp, sidecar)
+        // Runtime sidecar caches telemetry counters and peer heartbeats; the
+        // authoritative fencing epoch is fsynced by the Data Plane in
+        // `epoch.meta`, so atomic rename without per-tick fsync avoids
+        // serializing concurrent push storms on disk barriers.
+        self.write_json_atomic(&rp, sidecar, false)
     }
 
     // -- repos -------------------------------------------------------------
@@ -262,7 +359,7 @@ impl Store {
         let key = cfg.full_name();
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let st = RepoState {
+        let mut st = RepoState {
             config: cfg.clone(),
             ref_epoch: 1,
             next_change_number: 1,
@@ -279,6 +376,7 @@ impl Store {
             metrics: RepoMetrics::default(),
             spawn_quorum_term: 0,
             spawn_task_epochs: std::collections::BTreeMap::new(),
+            journal_gen: 0,
         };
         {
             let inner = self.inner.read().expect("store lock poisoned");
@@ -286,7 +384,8 @@ impl Store {
                 return Err(CpError::AlreadyExists(format!("repository {key}")));
             }
         }
-        self.write_state_file(&st)?;
+        let snap = take_state_snapshot(&mut st);
+        self.write_state_file(&snap)?;
         let mut inner = self.inner.write().expect("store lock poisoned");
         if inner.repos.contains_key(&key) {
             return Err(CpError::AlreadyExists(format!("repository {key}")));
@@ -378,7 +477,7 @@ impl Store {
             if candidate.mode == RepoModeKind::Primary {
                 st.shadow = None;
             }
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -472,10 +571,18 @@ impl Store {
         if state_file.is_file() {
             fs::remove_file(&state_file)?;
         }
+        let journal_file = self.journal_path(owner, name);
+        if journal_file.is_file() {
+            let _ = fs::remove_file(&journal_file);
+        }
         let runtime_file = self.runtime_path(owner, name);
         if runtime_file.is_file() {
             let _ = fs::remove_file(&runtime_file);
         }
+        self.journal_counts
+            .lock()
+            .expect("journal_counts poisoned")
+            .remove(&key);
         Ok(key)
     }
 
@@ -493,7 +600,7 @@ impl Store {
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             st.approvals.push(approval);
-            st.clone()
+            take_state_snapshot(st)
         };
         self.write_state_file(&snapshot)
     }
@@ -557,7 +664,11 @@ impl Store {
                     break;
                 }
             }
-            if consumed { Some(st.clone()) } else { None }
+            if consumed {
+                Some(take_state_snapshot(st))
+            } else {
+                None
+            }
         };
         if let Some(snap) = snapshot {
             self.write_state_file(&snap)?;
@@ -652,7 +763,7 @@ impl Store {
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             let snap = if term > st.spawn_quorum_term {
                 st.spawn_quorum_term = term;
-                Some(st.clone())
+                Some(take_state_snapshot(st))
             } else {
                 None
             };
@@ -696,7 +807,7 @@ impl Store {
             let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
             let snap = if epoch > prev {
                 st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
-                Some(st.clone())
+                Some(take_state_snapshot(st))
             } else {
                 None
             };
@@ -711,31 +822,62 @@ impl Store {
     // -- changes -----------------------------------------------------------
 
     /// Insert or update a change, assigning a number / change id as needed.
-    /// Closed changes are compacted before storage so historical path lists do
-    /// not bloat state files; the returned [`Change`] keeps its full fields so
-    /// immediate callers (such as lease auto-release) still observe them.
+    /// Archived (`Closed` and `Merged`) changes are compacted before storage so
+    /// historical path lists do not bloat state files; the returned [`Change`]
+    /// keeps its full fields so immediate callers (such as lease auto-release)
+    /// still observe them. Uses O(1) generation-tagged WAL appends between
+    /// periodic full snapshot compactions so write latency stays constant even
+    /// on multi-thousand-change repositories.
     pub fn upsert_change(&self, owner: &str, name: &str, c: Change) -> CpResult<Change> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (returned, snapshot) = {
+        let pending_wal = self
+            .journal_counts
+            .lock()
+            .expect("journal_counts poisoned")
+            .get(&key)
+            .copied()
+            .unwrap_or(0);
+        let should_compact = pending_wal + 1 >= JOURNAL_COMPACT_THRESHOLD;
+        let (returned, plan) = {
             let mut inner = self.inner.write().expect("store lock poisoned");
-            let (saved, event_kind) = {
+            let (saved, event_kind, plan) = {
                 let st = inner
                     .repos
                     .get_mut(&key)
                     .ok_or_else(|| CpError::NotFound(key.clone()))?;
-                apply_change_upsert_locked(st, c)
+                let (saved, stored, event_kind) = apply_change_upsert_locked(st, c);
+                let plan = if should_compact {
+                    PersistPlan::WriteSnapshot(Box::new(take_state_snapshot(st)))
+                } else {
+                    PersistPlan::AppendWal {
+                        owner: st.config.owner.clone(),
+                        name: st.config.name.clone(),
+                        entry: Box::new(ChangeWalEntry {
+                            r#gen: st.journal_gen,
+                            next_change_number: st.next_change_number,
+                            change: stored,
+                        }),
+                    }
+                };
+                (saved, event_kind, plan)
             };
-            let snapshot = inner
-                .repos
-                .get(&key)
-                .expect("repo verified present")
-                .clone();
             self.publish_locked(&mut inner, &key, event_kind, serde_json::to_value(&saved)?);
-            (saved, snapshot)
+            (saved, plan)
         };
-        self.write_state_file(&snapshot)?;
+        match plan {
+            PersistPlan::WriteSnapshot(snap) => {
+                self.write_state_file(&snap)?;
+            }
+            PersistPlan::AppendWal { owner, name, entry } => {
+                self.append_change_wal(&owner, &name, &entry)?;
+                self.journal_counts
+                    .lock()
+                    .expect("journal_counts poisoned")
+                    .insert(key, pending_wal + 1);
+            }
+        }
         Ok(returned)
     }
 
@@ -780,7 +922,7 @@ impl Store {
                             existing.state = ChangeStateKind::Closed;
                             existing.updated_at = now.clone();
                             closed_full.push(existing.clone());
-                            compact_closed_change(existing);
+                            compact_archived_change(existing);
                             dirty = true;
                         }
                     }
@@ -807,13 +949,8 @@ impl Store {
                 self.publish_locked(&mut inner, &key, kind, payload);
             }
             if dirty {
-                Some(
-                    inner
-                        .repos
-                        .get(&key)
-                        .expect("repo verified present")
-                        .clone(),
-                )
+                let st = inner.repos.get_mut(&key).expect("repo verified present");
+                Some(take_state_snapshot(st))
             } else {
                 None
             }
@@ -894,14 +1031,14 @@ impl Store {
                     c.state = ChangeStateKind::Closed;
                     c.mergeability.reason = reason.to_string();
                     c.updated_at = now.clone();
-                    compact_closed_change(c);
+                    compact_archived_change(c);
                     closed_nums.push(c.number);
                 }
             }
             if closed_nums.is_empty() {
                 (0, None)
             } else {
-                let snap = st.clone();
+                let snap = take_state_snapshot(st);
                 for num in &closed_nums {
                     self.publish_locked(
                         &mut inner,
@@ -1030,7 +1167,7 @@ impl Store {
             }
 
             if let Some(renewed) = renewed_lease {
-                let snapshot = st.clone();
+                let snapshot = take_state_snapshot(st);
                 self.publish_locked(
                     &mut inner,
                     &key,
@@ -1043,7 +1180,7 @@ impl Store {
                 req.acquired_at = now;
                 req.expires_at = expiry(ttl);
                 st.leases.push(req.clone());
-                let snapshot = st.clone();
+                let snapshot = take_state_snapshot(st);
                 self.publish_locked(
                     &mut inner,
                     &key,
@@ -1107,7 +1244,7 @@ impl Store {
                 return Err(CpError::NotFound(format!("lease {lease_id}")));
             };
             let removed = st.leases.remove(pos);
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -1162,7 +1299,7 @@ impl Store {
             }
             st.leases[pos].expires_at = expiry(Duration::from_secs(ttl_secs));
             let renewed = st.leases[pos].clone();
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -1207,7 +1344,7 @@ impl Store {
             }
             let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
             st.leases.retain(|l| !ids.contains(l.id.as_str()));
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             for lease in &matching {
                 self.publish_locked(
                     &mut inner,
@@ -1303,7 +1440,7 @@ impl Store {
                 att.base_also_failed = true;
             }
             st.attestations.push(att.clone());
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -1408,7 +1545,7 @@ impl Store {
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             st.artifacts.push(meta.clone());
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -1442,7 +1579,7 @@ impl Store {
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             st.shadow = Some(status.clone());
-            let snapshot = st.clone();
+            let snapshot = take_state_snapshot(st);
             self.publish_locked(
                 &mut inner,
                 &key,
@@ -1580,7 +1717,7 @@ impl Store {
                 apply_shadow_snapshot_locked(st, snap, active_alerts);
                 st.metrics.shadow_sync_ok += 1;
                 let sidecar = RuntimeSidecar::from_state(st);
-                (st.clone(), sidecar)
+                (take_state_snapshot(st), sidecar)
             };
             self.publish_locked(
                 &mut inner,
@@ -1612,7 +1749,7 @@ impl Store {
                 .get_mut(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
             apply_shadow_snapshot_locked(st, snap, active_alerts);
-            st.clone()
+            take_state_snapshot(st)
         };
         self.write_state_file(&snapshot)
     }
@@ -1771,11 +1908,19 @@ impl Store {
 
 // -- free helpers ---------------------------------------------------------
 
-/// Strip bulky per-file analysis arrays from archived `Closed` changes so
-/// historical PR records stay compact while preserving counts, OIDs, titles,
-/// authors, and mergeability verdicts.
-fn compact_closed_change(c: &mut Change) {
-    if c.state == ChangeStateKind::Closed {
+/// Best-effort parent directory fsync so newly created or renamed state/WAL
+/// directory entries survive sudden host power loss.
+fn sync_parent_dir(dir: &Path) {
+    if let Ok(df) = fs::File::open(dir) {
+        let _ = df.sync_all();
+    }
+}
+
+/// Strip bulky per-file analysis arrays from archived (`Closed` and `Merged`)
+/// changes so historical PR records stay compact while preserving counts,
+/// OIDs, titles, authors, and mergeability verdicts.
+fn compact_archived_change(c: &mut Change) {
+    if matches!(c.state, ChangeStateKind::Closed | ChangeStateKind::Merged) {
         c.touched_paths.clear();
         c.touched_paths.shrink_to_fit();
         c.deleted_paths.clear();
@@ -1804,7 +1949,7 @@ fn bound_alerts(alerts: &mut Vec<String>) {
 /// Compact legacy bloated state in place during `Store::open`.
 fn compact_repo_state(st: &mut RepoState) {
     for c in &mut st.changes {
-        compact_closed_change(c);
+        compact_archived_change(c);
     }
     for rec in &mut st.drift_ledger {
         bound_alerts(&mut rec.previous_alerts);
@@ -1814,7 +1959,7 @@ fn compact_repo_state(st: &mut RepoState) {
     }
 }
 
-fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, &'static str) {
+fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, Change, &'static str) {
     if c.updated_at.is_zero() {
         c.updated_at = timex::now();
     }
@@ -1830,9 +1975,9 @@ fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, &'s
             c.change_id = existing_id;
         }
         let mut stored = c.clone();
-        compact_closed_change(&mut stored);
-        st.changes[i] = stored;
-        return (c, "change.updated");
+        compact_archived_change(&mut stored);
+        st.changes[i] = stored.clone();
+        return (c, stored, "change.updated");
     }
     if c.number <= 0 {
         c.number = st.next_change_number;
@@ -1844,9 +1989,9 @@ fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, &'s
         c.change_id = format!("chg-{}", c.number);
     }
     let mut stored = c.clone();
-    compact_closed_change(&mut stored);
-    st.changes.push(stored);
-    (c, "change.created")
+    compact_archived_change(&mut stored);
+    st.changes.push(stored.clone());
+    (c, stored, "change.created")
 }
 
 fn apply_change_upsert_if_changed_locked(
@@ -1865,14 +2010,14 @@ fn apply_change_upsert_if_changed_locked(
             c.change_id = st.changes[i].change_id.clone();
         }
         let mut stored = c.clone();
-        compact_closed_change(&mut stored);
+        compact_archived_change(&mut stored);
         if st.changes[i] == stored {
             return (c, "change.updated", false);
         }
         st.changes[i] = stored;
         return (c, "change.updated", true);
     }
-    let (saved, kind) = apply_change_upsert_locked(st, c);
+    let (saved, _, kind) = apply_change_upsert_locked(st, c);
     (saved, kind, true)
 }
 
@@ -2104,11 +2249,52 @@ pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {
     true
 }
 
-fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoState>> {
+fn replay_change_wal(jp: &Path, st: &mut RepoState) -> usize {
+    let Ok(file) = fs::File::open(jp) else {
+        return 0;
+    };
+    let mut reader = BufReader::new(file);
+    let mut replayed = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        // Only apply complete newline-terminated lines so a crash-truncated
+        // trailing record is cleanly discarded without affecting prior writes.
+        if !line.ends_with('\n') {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<ChangeWalEntry>(trimmed) else {
+            continue;
+        };
+        if rec.r#gen != st.journal_gen {
+            continue;
+        }
+        let _ = apply_change_upsert_locked(st, rec.change);
+        st.next_change_number = st.next_change_number.max(rec.next_change_number);
+        replayed += 1;
+    }
+    replayed
+}
+
+fn load_all(
+    base: &Path,
+    runtime_base: &Path,
+) -> CpResult<(HashMap<String, RepoState>, HashMap<String, usize>)> {
     let mut repos = HashMap::new();
+    let mut journal_counts = HashMap::new();
     let owners = match fs::read_dir(base) {
         Ok(it) => it,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(repos),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((repos, journal_counts)),
         Err(e) => return Err(e.into()),
     };
     for owner_entry in owners {
@@ -2138,7 +2324,7 @@ fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoSt
             // Fall back to `Value` + `normalize_go_json` only for legacy Go
             // state files that use null slices or empty enum tags.
             let direct = fs::File::open(&sp).ok().and_then(|file| {
-                let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                let reader = BufReader::with_capacity(64 * 1024, file);
                 serde_json::from_reader::<_, RepoState>(reader).ok()
             });
             let mut st: RepoState = match direct {
@@ -2158,6 +2344,13 @@ fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoSt
             if st.next_change_number <= 0 {
                 st.next_change_number = 1;
             }
+            let stem = name.trim_end_matches(".json");
+            let jp = owner_dir.join(format!("{stem}.changes.jsonl"));
+            let replayed = if jp.is_file() {
+                replay_change_wal(&jp, &mut st)
+            } else {
+                0
+            };
             // Overlay crash-durable runtime sidecar (metrics + peer status +
             // monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
             let rp = runtime_base.join(&owner_name).join(f.file_name());
@@ -2171,10 +2364,13 @@ fn load_all(base: &Path, runtime_base: &Path) -> CpResult<HashMap<String, RepoSt
             }
             compact_repo_state(&mut st);
             let key = st.config.full_name();
+            if replayed > 0 {
+                journal_counts.insert(key.clone(), replayed);
+            }
             repos.insert(key, st);
         }
     }
-    Ok(repos)
+    Ok((repos, journal_counts))
 }
 
 #[cfg(test)]
@@ -2430,6 +2626,120 @@ mod tests {
         assert_eq!(rows2[0].snapshot.counters.peer_reconcile_ok, 3);
         assert_eq!(reopened.current_ref_epoch("o", "r").unwrap(), 2);
         assert_eq!(reopened.list_changes("o", "r", None).unwrap().len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_persists_compacts_merged_and_ignores_stale_or_truncated_tail() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "wal", None))
+            .unwrap();
+
+        let make_c = |state: ChangeStateKind, paths: Vec<String>| Change {
+            number: 0,
+            change_id: String::new(),
+            title: "t".into(),
+            author: Principal {
+                kind: graft_core::model::PrincipalKind::Agent,
+                login: "a".into(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: None,
+            },
+            claim_issue: String::new(),
+            source_ref: String::new(),
+            target_branch: "main".into(),
+            base_oid: "0".repeat(40),
+            head_oid: "1".repeat(40),
+            state,
+            draft: false,
+            mergeability: graft_core::model::Mergeability {
+                kind: graft_core::model::MergeabilityKind::Clean,
+                base_oid: "0".repeat(40),
+                head_oid: "1".repeat(40),
+                result_tree_oid: "2".repeat(40),
+                conflict_paths: Vec::new(),
+                mechanical_only: false,
+                reason: String::new(),
+            },
+            touched_paths: paths,
+            deleted_paths: Vec::new(),
+            blast_modules: vec!["core".into()],
+            core_paths: Vec::new(),
+            hotspot_hits: vec!["hot".into()],
+            protected_hits: Vec::new(),
+            train_position: 0,
+            speculative_tree_oid: String::new(),
+            speculative_commit_oid: String::new(),
+            train_evicted_head_oid: String::new(),
+            merged_commit_oid: String::new(),
+            upstream_url: String::new(),
+            upstream_pr_number: 0,
+            updated_at: timex::now(),
+        };
+
+        // Merged changes compact on disk while keeping paths on immediate return.
+        let merged_ret = store
+            .upsert_change(
+                "o",
+                "wal",
+                make_c(ChangeStateKind::Merged, vec!["src/a.rs".into()]),
+            )
+            .unwrap();
+        assert_eq!(merged_ret.touched_paths.len(), 1);
+        assert!(
+            store
+                .get_change("o", "wal", merged_ret.number)
+                .unwrap()
+                .touched_paths
+                .is_empty()
+        );
+        let jp = dir.join("cp-state").join("o").join("wal.changes.jsonl");
+        assert!(jp.is_file(), "upsert_change should write O(1) WAL file");
+
+        // Append a stale-generation line and an incomplete crash-truncated line.
+        let mut stale = make_c(ChangeStateKind::Open, vec!["stale.rs".into()]);
+        stale.number = 999;
+        stale.change_id = "chg-999".into();
+        let stale_rec = ChangeWalEntry {
+            r#gen: 999_999,
+            next_change_number: 1000,
+            change: stale,
+        };
+        let mut raw = fs::read(&jp).unwrap();
+        raw.extend_from_slice(&serde_json::to_vec(&stale_rec).unwrap());
+        raw.push(b'\n');
+        raw.extend_from_slice(br#"{"gen":1,"next_change_number":50,"change":{"truncated"#);
+        fs::write(&jp, raw).unwrap();
+
+        let reopened = Store::open(&dir).unwrap();
+        let list = reopened.list_changes("o", "wal", None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].touched_paths.is_empty());
+
+        // Reaching JOURNAL_COMPACT_THRESHOLD (1 replayed + 255 new) compacts WAL
+        // back into the full JSON snapshot and deletes the WAL file.
+        for _ in 0..(JOURNAL_COMPACT_THRESHOLD - 1) {
+            reopened
+                .upsert_change(
+                    "o",
+                    "wal",
+                    make_c(ChangeStateKind::Open, vec!["src/x.rs".into()]),
+                )
+                .unwrap();
+        }
+        assert!(
+            !jp.exists(),
+            "WAL must be removed after automatic compaction"
+        );
+        let reopened2 = Store::open(&dir).unwrap();
+        assert_eq!(
+            reopened2.list_changes("o", "wal", None).unwrap().len(),
+            JOURNAL_COMPACT_THRESHOLD
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

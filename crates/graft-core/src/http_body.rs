@@ -1,0 +1,312 @@
+//! Shared HTTP/1.1 streaming body framing and chunked-transfer helpers.
+//!
+//! Used by both `graft-cp` (request head/body framing & DP reverse proxy) and
+//! `graft-dp` (streaming Smart HTTP `git-receive-pack` / `git-upload-pack`) so
+//! large packfiles and clones never buffer whole payloads in memory.
+
+use std::io::{self, BufRead, Read, Write};
+
+/// Default upper cap for a single streamed Git Smart HTTP RPC body (4 GiB).
+/// Overridable via `GRAFT_MAX_GIT_BODY` (in bytes) for tight quotas or tests.
+pub const DEFAULT_MAX_GIT_BODY: u64 = 4 << 30;
+
+/// Maximum length of a single chunk-size line (including extensions) or
+/// trailer line in `Transfer-Encoding: chunked` framing.
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
+
+/// Maximum cumulative bytes accepted across trailing headers after the `0`
+/// terminating chunk.
+const MAX_TRAILER_BYTES: usize = 32 * 1024;
+
+/// Resolve the active streaming Git Smart HTTP body limit in bytes.
+#[must_use]
+pub fn max_git_body_bytes() -> u64 {
+    std::env::var("GRAFT_MAX_GIT_BODY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_GIT_BODY)
+}
+
+/// Closed HTTP/1.1 request body framing parsed from headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyFraming {
+    Empty {},
+    ContentLength(u64),
+    Chunked {},
+}
+
+/// Closed expectation toggle for `Expect: 100-continue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectContinue {
+    None {},
+    Requested {},
+}
+
+/// Closed internal chunked-reader state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    NeedSize {},
+    Reading(u64),
+    Done {},
+}
+
+/// Streaming reader over either a `Content-Length` or `Transfer-Encoding:
+/// chunked` HTTP/1.1 request body with an enforced byte limit.
+pub struct FramedBodyReader<'a, R: BufRead> {
+    reader: &'a mut R,
+    framing: BodyFraming,
+    remaining_cl: u64,
+    chunk_state: ChunkState,
+    bytes_read: u64,
+    max_bytes: u64,
+    limit_state: LimitState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitState {
+    WithinLimit {},
+    Exceeded {},
+}
+
+impl<'a, R: BufRead> FramedBodyReader<'a, R> {
+    /// Construct a streaming body reader enforcing `max_bytes`.
+    pub fn new(reader: &'a mut R, framing: BodyFraming, max_bytes: u64) -> Self {
+        let remaining_cl = match framing {
+            BodyFraming::ContentLength(n) => n,
+            BodyFraming::Empty {} | BodyFraming::Chunked {} => 0,
+        };
+        Self {
+            reader,
+            framing,
+            remaining_cl,
+            chunk_state: ChunkState::NeedSize {},
+            bytes_read: 0,
+            max_bytes,
+            limit_state: LimitState::WithinLimit {},
+        }
+    }
+
+    /// True if reading terminated because the body exceeded `max_bytes`.
+    #[must_use]
+    pub fn exceeded_limit(&self) -> bool {
+        self.limit_state == (LimitState::Exceeded {})
+    }
+
+    fn read_line_bounded(&mut self, max_len: usize) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        let n = self
+            .reader
+            .by_ref()
+            .take((max_len + 1) as u64)
+            .read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > max_len || (!line.ends_with('\n') && n == max_len) {
+            self.limit_state = LimitState::Exceeded {};
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk framing line too large",
+            ));
+        }
+        Ok(Some(line))
+    }
+
+    fn read_chunked(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.chunk_state {
+                ChunkState::Done {} => return Ok(0),
+                ChunkState::NeedSize {} => {
+                    let Some(line) = self.read_line_bounded(MAX_CHUNK_LINE_BYTES)? else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "chunked: unexpected eof reading size",
+                        ));
+                    };
+                    let size_str = line.trim().split(';').next().unwrap_or("").trim();
+                    let size = u64::from_str_radix(size_str, 16).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "bad chunk size")
+                    })?;
+                    if size == 0 {
+                        let mut trailer_total = 0usize;
+                        while let Some(trailer) = self.read_line_bounded(MAX_CHUNK_LINE_BYTES)? {
+                            if trailer == "\r\n" || trailer == "\n" {
+                                break;
+                            }
+                            trailer_total = trailer_total.saturating_add(trailer.len());
+                            if trailer_total > MAX_TRAILER_BYTES {
+                                self.limit_state = LimitState::Exceeded {};
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "chunked trailers too large",
+                                ));
+                            }
+                        }
+                        self.chunk_state = ChunkState::Done {};
+                        return Ok(0);
+                    }
+                    if self.bytes_read.saturating_add(size) > self.max_bytes {
+                        self.limit_state = LimitState::Exceeded {};
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "request body too large",
+                        ));
+                    }
+                    self.chunk_state = ChunkState::Reading(size);
+                }
+                ChunkState::Reading(rem) => {
+                    let to_read = usize::try_from(rem).unwrap_or(usize::MAX).min(buf.len());
+                    if to_read == 0 {
+                        return Ok(0);
+                    }
+                    let n = self.reader.read(&mut buf[..to_read])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "chunked: unexpected eof in data",
+                        ));
+                    }
+                    self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                    let next_rem = rem - n as u64;
+                    if next_rem == 0 {
+                        let mut crlf = [0u8; 2];
+                        self.reader.read_exact(&mut crlf)?;
+                        self.chunk_state = ChunkState::NeedSize {};
+                    } else {
+                        self.chunk_state = ChunkState::Reading(next_rem);
+                    }
+                    return Ok(n);
+                }
+            }
+        }
+    }
+}
+
+impl<R: BufRead> Read for FramedBodyReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.framing {
+            BodyFraming::Empty {} => Ok(0),
+            BodyFraming::ContentLength(total) => {
+                if total > self.max_bytes {
+                    self.limit_state = LimitState::Exceeded {};
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request body too large",
+                    ));
+                }
+                if self.remaining_cl == 0 {
+                    return Ok(0);
+                }
+                let to_read = usize::try_from(self.remaining_cl)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len());
+                let n = self.reader.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short request body",
+                    ));
+                }
+                self.remaining_cl -= n as u64;
+                self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                Ok(n)
+            }
+            BodyFraming::Chunked {} => self.read_chunked(buf),
+        }
+    }
+}
+
+/// Write one non-empty HTTP/1.1 chunk frame.
+pub fn write_chunk<W: Write>(w: &mut W, data: &[u8]) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    write!(w, "{:x}\r\n", data.len())?;
+    w.write_all(data)?;
+    w.write_all(b"\r\n")
+}
+
+/// Terminate an HTTP/1.1 chunked stream and flush.
+pub fn finish_chunked<W: Write>(w: &mut W) -> io::Result<()> {
+    w.write_all(b"0\r\n\r\n")?;
+    w.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn chunked_reader_streams_multiple_chunks_and_enforces_limit() {
+        let raw = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let mut cursor = Cursor::new(&raw[..]);
+        let mut r = FramedBodyReader::new(&mut cursor, BodyFraming::Chunked {}, 64);
+        let mut out = String::new();
+        r.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "hello world");
+        assert!(!r.exceeded_limit());
+
+        let mut cursor2 = Cursor::new(&raw[..]);
+        let mut r2 = FramedBodyReader::new(&mut cursor2, BodyFraming::Chunked {}, 8);
+        let mut out2 = Vec::new();
+        assert!(r2.read_to_end(&mut out2).is_err());
+        assert!(r2.exceeded_limit());
+    }
+
+    #[test]
+    fn chunked_reader_rejects_oversized_extension_and_trailer_lines() {
+        let giant_ext = format!(
+            "2;ext={}\r\nhi\r\n0\r\n\r\n",
+            "a".repeat(MAX_CHUNK_LINE_BYTES + 64)
+        );
+        let mut cur = Cursor::new(giant_ext.as_bytes());
+        let mut r = FramedBodyReader::new(&mut cur, BodyFraming::Chunked {}, 1024);
+        let mut out = Vec::new();
+        assert!(r.read_to_end(&mut out).is_err());
+        assert!(r.exceeded_limit());
+
+        let giant_trailer = format!(
+            "2\r\nhi\r\n0\r\nX-Big: {}\r\n\r\n",
+            "b".repeat(MAX_CHUNK_LINE_BYTES + 64)
+        );
+        let mut cur2 = Cursor::new(giant_trailer.as_bytes());
+        let mut r2 = FramedBodyReader::new(&mut cur2, BodyFraming::Chunked {}, 1024);
+        let mut out2 = Vec::new();
+        assert!(r2.read_to_end(&mut out2).is_err());
+        assert!(r2.exceeded_limit());
+
+        // Many small trailer lines exceeding total MAX_TRAILER_BYTES.
+        let mut many_trailers = String::from("2\r\nhi\r\n0\r\n");
+        let line = format!("X-T: {}\r\n", "c".repeat(1000));
+        for _ in 0..40 {
+            many_trailers.push_str(&line);
+        }
+        many_trailers.push_str("\r\n");
+        let mut cur3 = Cursor::new(many_trailers.as_bytes());
+        let mut r3 = FramedBodyReader::new(&mut cur3, BodyFraming::Chunked {}, 1024);
+        let mut out3 = Vec::new();
+        assert!(r3.read_to_end(&mut out3).is_err());
+        assert!(r3.exceeded_limit());
+    }
+
+    #[test]
+    fn content_length_reader_enforces_exact_bytes_and_limit() {
+        let raw = b"abcdefghij";
+        let mut cursor = Cursor::new(&raw[..]);
+        let mut r = FramedBodyReader::new(&mut cursor, BodyFraming::ContentLength(5), 10);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"abcde");
+
+        let mut cursor2 = Cursor::new(&raw[..]);
+        let mut r2 = FramedBodyReader::new(&mut cursor2, BodyFraming::ContentLength(10), 4);
+        let mut out2 = Vec::new();
+        assert!(r2.read_to_end(&mut out2).is_err());
+        assert!(r2.exceeded_limit());
+    }
+}

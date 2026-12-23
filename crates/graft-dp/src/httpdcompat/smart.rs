@@ -2,12 +2,25 @@
 //! shells out to the real `git` (via PATH, which resolves through the
 //! graft-git overlay) exactly like the Go reference.
 
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::httpmod::{Request, http_date};
+use graft_core::http_body::{
+    BodyFraming, ExpectContinue, FramedBodyReader, finish_chunked, max_git_body_bytes, write_chunk,
+};
+
+use crate::httpmod::{Request, http_date, write_response};
 use crate::reply::{Reply, h};
+
+const MAX_BUFFERED_GZIP_BYTES: u64 = 256 << 20;
+const SPOOL_MEM_LIMIT: usize = 2 << 20;
+const STREAM_BUF_SIZE: usize = 64 * 1024;
+static SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Closed capability bit set for the Smart/Dumb Git engine. Packed into a
 /// `u32` so option combinations never form a Cartesian product of booleans.
@@ -79,6 +92,8 @@ fn run_git(args: &[String], stdin: Option<&[u8]>) -> GitOut {
     match stdin {
         Some(data) => {
             cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(_) => {
@@ -88,11 +103,18 @@ fn run_git(args: &[String], stdin: Option<&[u8]>) -> GitOut {
                     };
                 }
             };
-            if let Some(mut sin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = sin.write_all(data);
-            }
-            let out = child.wait_with_output();
+            let out = std::thread::scope(|s| {
+                let writer = child.stdin.take().map(|mut sin| {
+                    s.spawn(move || {
+                        let _ = sin.write_all(data);
+                    })
+                });
+                let res = child.wait_with_output();
+                if let Some(h) = writer {
+                    let _ = h.join();
+                }
+                res
+            });
             match out {
                 Ok(o) => GitOut {
                     status_ok: o.status.success(),
@@ -422,7 +444,7 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
         return Reply::buf(403, no_cache_headers(), Vec::new());
     }
 
-    // Optional gzip request decompression.
+    // Optional gzip request decompression (bounded to prevent gzip bombs).
     let mut body: Vec<u8> = req.body.clone();
     if req
         .header("Content-Encoding")
@@ -430,16 +452,24 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
         .unwrap_or(false)
     {
         use flate2::read::GzDecoder;
-        use std::io::Read;
-        let mut dec = GzDecoder::new(&req.body[..]);
+        let dec = GzDecoder::new(&req.body[..]);
+        let mut limited = dec.take(MAX_BUFFERED_GZIP_BYTES + 1);
         let mut decoded = Vec::new();
-        if dec.read_to_end(&mut decoded).is_err() {
+        if limited.read_to_end(&mut decoded).is_err() {
             let mut headers = vec![
                 h("Content-Type", "text/plain; charset=utf-8"),
                 h("X-Content-Type-Options", "nosniff"),
             ];
             headers.extend(no_cache_headers());
             return Reply::buf(400, headers, "invalid gzip body\n".as_bytes().to_vec());
+        }
+        if decoded.len() as u64 > MAX_BUFFERED_GZIP_BYTES {
+            let mut headers = vec![
+                h("Content-Type", "text/plain; charset=utf-8"),
+                h("X-Content-Type-Options", "nosniff"),
+            ];
+            headers.extend(no_cache_headers());
+            return Reply::buf(413, headers, "request body too large\n".as_bytes().to_vec());
         }
         body = decoded;
     }
@@ -460,11 +490,20 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
         Ok(c) => c,
         Err(e) => return http_error(&e.to_string()),
     };
-    if let Some(mut sin) = child.stdin.take() {
-        use std::io::Write;
-        let _ = sin.write_all(&body);
-    }
-    let output = match child.wait_with_output() {
+    let output = std::thread::scope(|s| {
+        let writer = child.stdin.take().map(|mut sin| {
+            let payload = &body;
+            s.spawn(move || {
+                let _ = sin.write_all(payload);
+            })
+        });
+        let res = child.wait_with_output();
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        res
+    });
+    let output = match output {
         Ok(o) => o,
         Err(e) => return http_error(&e.to_string()),
     };
@@ -474,6 +513,321 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
 
     let content_type = format!("application/x-{service}-result");
     smart_reply(&content_type, &stdout, opts)
+}
+
+/// Bounded buffer that keeps small pre-EOF git stdout in RAM (<= 2 MiB) and
+/// spills to an auto-cleaned temporary file if a hook or upload-pack emits
+/// heavily before stdin closes, preventing both pipe deadlocks and OOM.
+struct OutSpool {
+    mem: Vec<u8>,
+    file: Option<(File, PathBuf)>,
+}
+
+impl OutSpool {
+    fn new() -> Self {
+        Self {
+            mem: Vec::new(),
+            file: None,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> io::Result<()> {
+        if let Some((ref mut f, _)) = self.file {
+            return f.write_all(data);
+        }
+        if self.mem.len().saturating_add(data.len()) <= SPOOL_MEM_LIMIT {
+            self.mem.extend_from_slice(data);
+            return Ok(());
+        }
+        let seq = SPOOL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("graft-rpc-spool-{}-{seq}.tmp", std::process::id()));
+        let mut opts = File::options();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path)?;
+        f.write_all(&self.mem)?;
+        self.mem.clear();
+        self.mem.shrink_to_fit();
+        f.write_all(data)?;
+        self.file = Some((f, path));
+        Ok(())
+    }
+
+    fn write_chunks<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if !self.mem.is_empty() {
+            write_chunk(out, &self.mem)?;
+        }
+        if let Some((ref mut f, _)) = self.file {
+            f.seek(SeekFrom::Start(0))?;
+            let mut buf = [0u8; STREAM_BUF_SIZE];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                write_chunk(out, &buf[..n])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutSpool {
+    fn drop(&mut self) {
+        if let Some((f, path)) = self.file.take() {
+            drop(f);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+enum PumpOutcome {
+    Ok {},
+    TooLarge {},
+    BadGzip {},
+    ClientIo {},
+}
+
+fn pump_request_body<R: Read, W: Write>(
+    src: &mut R,
+    dst: &mut W,
+    max_bytes: u64,
+    is_gzip: bool,
+) -> PumpOutcome {
+    let mut buf = [0u8; STREAM_BUF_SIZE];
+    let mut total: u64 = 0;
+    loop {
+        match src.read(&mut buf) {
+            Ok(0) => return PumpOutcome::Ok {},
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return PumpOutcome::TooLarge {};
+                }
+                if let Err(e) = dst.write_all(&buf[..n]) {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return PumpOutcome::Ok {};
+                    }
+                    return PumpOutcome::Ok {};
+                }
+            }
+            Err(e) => {
+                if is_gzip && e.kind() == io::ErrorKind::InvalidInput {
+                    return PumpOutcome::BadGzip {};
+                }
+                if e.kind() == io::ErrorKind::InvalidData {
+                    return if is_gzip {
+                        PumpOutcome::BadGzip {}
+                    } else {
+                        PumpOutcome::TooLarge {}
+                    };
+                }
+                return PumpOutcome::ClientIo {};
+            }
+        }
+    }
+}
+
+/// Write a plain error response for streaming Smart HTTP rejections.
+fn write_stream_error<W: Write>(out: &mut W, status: u16, msg: &str) {
+    let mut headers = vec![
+        h("Content-Type", "text/plain; charset=utf-8"),
+        h("X-Content-Type-Options", "nosniff"),
+    ];
+    headers.extend(no_cache_headers());
+    let _ = write_response(out, status, None, &headers, msg.as_bytes());
+    let _ = out.flush();
+}
+
+/// Stream a Git Smart HTTP RPC (`git-receive-pack`, `git-upload-pack`,
+/// `git-upload-archive`) end-to-end without buffering the request packfile or
+/// the upload-pack response in RAM.
+pub fn serve_rpc_stream<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    req: &Request,
+    framing: BodyFraming,
+    expect: ExpectContinue,
+    git_dir: &Path,
+    service: &str,
+    opts: &SmartGitOptions,
+) {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        write_stream_error(reader.get_mut(), 405, "method not allowed\n");
+        return;
+    }
+    if !repo_accessible(git_dir, opts.flags.has(SmartFlags::ENFORCE_EXPORT_OK)) {
+        let _ = write_response(reader.get_mut(), 404, None, &no_cache_headers(), &[]);
+        return;
+    }
+    if !service_enabled(
+        git_dir,
+        service,
+        opts.flags.has(SmartFlags::ENFORCE_REC_PACK),
+    ) {
+        let _ = write_response(reader.get_mut(), 403, None, &no_cache_headers(), &[]);
+        return;
+    }
+
+    let max_bytes = max_git_body_bytes();
+    if let BodyFraming::ContentLength(n) = framing
+        && n > max_bytes
+    {
+        write_stream_error(reader.get_mut(), 413, "request body too large\n");
+        return;
+    }
+
+    if expect == (ExpectContinue::Requested {}) {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+
+    let subcmd = service.trim_start_matches("git-");
+    let mut args = build_service_args(subcmd, opts);
+    if service != "git-upload-archive" {
+        args.push("--stateless-rpc".to_string());
+    }
+    args.push(git_dir.display().to_string());
+
+    let mut cmd = Command::new("git");
+    cmd.args(&args);
+    apply_env(&mut cmd, req, opts);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            write_stream_error(reader.get_mut(), 500, &format!("{e}\n"));
+            return;
+        }
+    };
+
+    let mut child_stdin = child.stdin.take();
+    let Some(mut child_stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        write_stream_error(reader.get_mut(), 500, "git stdout unavailable\n");
+        return;
+    };
+
+    let stdin_done = Arc::new(AtomicBool::new(false));
+    let stdin_done_bg = Arc::clone(&stdin_done);
+    let stdout_bg = std::thread::spawn(move || {
+        let mut spool = OutSpool::new();
+        let mut first_live = Vec::new();
+        let mut buf = [0u8; STREAM_BUF_SIZE];
+        loop {
+            match child_stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stdin_done_bg.load(Ordering::Acquire) {
+                        first_live.extend_from_slice(&buf[..n]);
+                        break;
+                    }
+                    if spool.push(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        (child_stdout, spool, first_live)
+    });
+
+    let is_gzip = req
+        .header("Content-Encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+    let outcome = if let Some(mut sin) = child_stdin.take() {
+        let mut body_reader = FramedBodyReader::new(reader, framing, max_bytes);
+        let res = if is_gzip {
+            let mut dec = flate2::read::GzDecoder::new(&mut body_reader);
+            pump_request_body(&mut dec, &mut sin, max_bytes, true)
+        } else {
+            pump_request_body(&mut body_reader, &mut sin, max_bytes, false)
+        };
+        if body_reader.exceeded_limit() {
+            PumpOutcome::TooLarge {}
+        } else {
+            res
+        }
+    } else {
+        PumpOutcome::Ok {}
+    };
+    stdin_done.store(true, Ordering::Release);
+
+    match outcome {
+        PumpOutcome::TooLarge {} => {
+            let _ = child.kill();
+            let _ = stdout_bg.join();
+            let _ = child.wait();
+            write_stream_error(reader.get_mut(), 413, "request body too large\n");
+            return;
+        }
+        PumpOutcome::BadGzip {} => {
+            let _ = child.kill();
+            let _ = stdout_bg.join();
+            let _ = child.wait();
+            write_stream_error(reader.get_mut(), 400, "invalid gzip body\n");
+            return;
+        }
+        PumpOutcome::ClientIo {} => {
+            let _ = child.kill();
+            let _ = stdout_bg.join();
+            let _ = child.wait();
+            return;
+        }
+        PumpOutcome::Ok {} => {}
+    }
+
+    let Ok((mut child_stdout, mut spool, first_live)) = stdout_bg.join() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        write_stream_error(reader.get_mut(), 500, "git stdout reader panicked\n");
+        return;
+    };
+
+    let content_type = format!("application/x-{service}-result");
+    let out = reader.get_mut();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Expires: Fri, 01 Jan 1980 00:00:00 GMT\r\n\
+         Pragma: no-cache\r\n\
+         Cache-Control: no-cache, max-age=0, must-revalidate\r\n\
+         Content-Type: {content_type}\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let mut write_ok = out.write_all(head.as_bytes()).is_ok();
+    if write_ok {
+        write_ok = spool.write_chunks(out).is_ok();
+    }
+    if write_ok && !first_live.is_empty() {
+        write_ok = write_chunk(out, &first_live).is_ok();
+    }
+    let mut buf = [0u8; STREAM_BUF_SIZE];
+    while write_ok {
+        match child_stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if write_chunk(out, &buf[..n]).is_err() {
+                    write_ok = false;
+                }
+            }
+            Err(_) => {
+                write_ok = false;
+            }
+        }
+    }
+    if write_ok {
+        let _ = finish_chunked(out);
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 fn expand_namespace_prefix(ns: &str) -> String {

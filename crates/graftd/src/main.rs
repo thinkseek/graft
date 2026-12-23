@@ -20,7 +20,10 @@ use graft_cp::auth::TokenRegistry;
 use graft_cp::controlplane::{
     ControlPlane, ShadowSyncOptions, start_maintenance_loop, start_shadow_loop,
 };
-use graft_cp::http::{FallbackHandler, RawHttpRequest, serve, serve_with_tls};
+use graft_cp::http::{
+    FallbackHandler, RawHttpHead, RawHttpRequest, StreamFallbackHandler, serve_with_tls,
+    serve_with_tls_and_stream,
+};
 use graft_cp::nodes::{DataPlaneRouter, NodeRegistry};
 use graft_cp::store::Store;
 use graft_cp::timex::log_line;
@@ -637,6 +640,33 @@ fn parse_go_duration(raw: &str) -> Result<Duration, String> {
     Ok(Duration::new(secs, sub_ns))
 }
 
+fn dp_stream_fallback_handler(dp: Arc<DataPlane>) -> StreamFallbackHandler {
+    Arc::new(
+        move |reader: &mut std::io::BufReader<graft_core::tls::TransportStream>,
+              head: &RawHttpHead| {
+            let (raw_path, raw_query) = split_target(&head.target);
+            let path = percent_decode(&raw_path);
+            let remote = reader
+                .get_ref()
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "127.0.0.1:0".to_string());
+            let dp_req = DpRequest {
+                method: head.method.clone(),
+                target: head.target.clone(),
+                raw_path,
+                path,
+                raw_query,
+                proto: "HTTP/1.1".to_string(),
+                headers: head.headers.clone(),
+                body: Vec::new(),
+                remote,
+            };
+            dp.handle_streaming_git(reader, &dp_req, head.framing, head.expect)
+        },
+    )
+}
+
 fn dp_fallback_handler(dp: Arc<DataPlane>) -> FallbackHandler {
     Arc::new(
         move |stream: &mut graft_core::tls::TransportStream, raw: &RawHttpRequest| {
@@ -742,13 +772,20 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             dp.set_cp(cp.clone());
             let tls_config = build_tls_config(&cfg)?;
             let fallback = dp_fallback_handler(Arc::clone(&dp));
+            let stream_fallback = dp_stream_fallback_handler(Arc::clone(&dp));
 
             // In TLS all-in-one mode, git hook subprocesses call back to
             // dp.base_url over plain HTTP. Bind an internal loopback-only plain
             // hook bridge on the SAME CP + fallback and point dp.base_url at it,
             // so hooks work even with a self-signed external certificate.
             let _hook_bridge = if tls_config.is_some() {
-                let bridge = serve(Arc::clone(&cp), "127.0.0.1:0", Some(fallback.clone()))?;
+                let bridge = serve_with_tls_and_stream(
+                    Arc::clone(&cp),
+                    "127.0.0.1:0",
+                    None,
+                    Some(fallback.clone()),
+                    Some(stream_fallback.clone()),
+                )?;
                 let bridge_url = format!("http://{}", bridge.addr);
                 dp.set_base_url(bridge_url.clone());
                 log_line(format!(
@@ -759,11 +796,12 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 None
             };
 
-            let srv = serve_with_tls(
+            let srv = serve_with_tls_and_stream(
                 Arc::clone(&cp),
                 &cfg.listen,
                 tls_config.clone(),
                 Some(fallback),
+                Some(stream_fallback),
             )?;
             let scheme = if tls_config.is_some() {
                 "https"

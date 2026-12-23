@@ -5,15 +5,16 @@
 //! health, internal DP RPC, artifact CAS, static bundle-uri files and Git
 //! Smart HTTP v2 (reusing the proven [`crate::httpdcompat::smart`] engine).
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use graft_core::http_body::{BodyFraming, ExpectContinue, FramedBodyReader};
 use graft_core::model::ArtifactMeta;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
@@ -33,8 +34,46 @@ use graft_core::wire::{
 use crate::dataplane::DataPlane;
 use crate::httpc;
 use crate::httpdcompat::smart::{self, SmartFlags, SmartGitOptions};
-use crate::httpmod::{ConnReader, Request, read_request, write_response};
+use crate::httpmod::{Request, percent_decode, split_target, write_response};
 use crate::reply::{Kind, Reply, h};
+
+const MAX_DP_BUFFERED_BODY: u64 = 64 << 20;
+const DEFAULT_MAX_DP_CONNS: usize = 256;
+
+fn max_dp_conns() -> usize {
+    std::env::var("GRAFT_MAX_HTTP_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_DP_CONNS)
+}
+
+struct ConnPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(active: &Arc<AtomicUsize>, limit: usize) -> Option<ConnPermit> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(ConnPermit {
+                    active: Arc::clone(active),
+                });
+            }
+            Err(next) => cur = next,
+        }
+    }
+}
 
 /// Alias matching the task's `HttpRequest` naming.
 pub type HttpRequest = Request;
@@ -408,19 +447,117 @@ pub fn serve_listener_with_tls(
     dp: Arc<DataPlane>,
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
 ) -> Result<(), String> {
+    let active = Arc::new(AtomicUsize::new(0));
+    let limit = max_dp_conns();
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
+            Ok(mut stream) => {
+                let Some(permit) = try_acquire_conn(&active, limit) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\n\
+                          Retry-After: 1\r\n\
+                          Content-Type: application/json\r\n\
+                          Content-Length: 31\r\n\
+                          Connection: close\r\n\r\n\
+                          {\"error\":\"server busy, retry\"}\n",
+                    );
+                    continue;
+                };
                 let dp = Arc::clone(&dp);
                 let tls = tls.clone();
-                std::thread::spawn(move || {
-                    let _ = handle_connection(stream, dp, tls);
-                });
+                if std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        let _permit = permit;
+                        let _ = handle_connection(stream, dp, tls);
+                    })
+                    .is_err()
+                {
+                    let _ = active;
+                }
             }
             Err(_) => continue,
         }
     }
     Ok(())
+}
+
+fn read_dp_head<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    peer: &str,
+) -> std::io::Result<Option<(HttpRequest, BodyFraming, ExpectContinue)>> {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 3 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+    let proto = parts[2].to_string();
+
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<u64> = None;
+    let mut chunked = false;
+    let mut expect = ExpectContinue::None {};
+    loop {
+        line.clear();
+        let hn = reader.read_line(&mut line)?;
+        if hn == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            match key.to_ascii_lowercase().as_str() {
+                "content-length" => content_length = val.parse::<u64>().ok(),
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    chunked = true;
+                }
+                "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
+                    expect = ExpectContinue::Requested {};
+                }
+                _ => {}
+            }
+            headers.push((key, val));
+        }
+    }
+
+    let framing = if chunked {
+        BodyFraming::Chunked {}
+    } else if let Some(len) = content_length {
+        if len == 0 {
+            BodyFraming::Empty {}
+        } else {
+            BodyFraming::ContentLength(len)
+        }
+    } else {
+        BodyFraming::Empty {}
+    };
+    let (raw_path, raw_query) = split_target(&target);
+    let path = percent_decode(&raw_path);
+    Ok(Some((
+        HttpRequest {
+            method,
+            target,
+            raw_path,
+            path,
+            raw_query,
+            proto,
+            headers,
+            body: Vec::new(),
+            remote: peer.to_string(),
+        },
+        framing,
+        expect,
+    )))
 }
 
 fn handle_connection(
@@ -442,13 +579,34 @@ fn handle_connection(
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "127.0.0.1:0".to_string());
-    let mut reader = ConnReader::new(transport);
-    let req = match read_request(&mut reader, &peer) {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(()),
-        Err(_) => return Ok(()),
+    let mut reader = BufReader::new(transport);
+    let (mut req, framing, expect) = match read_dp_head(&mut reader, &peer) {
+        Ok(Some(v)) => v,
+        Ok(None) | Err(_) => return Ok(()),
     };
-    let _ = dp.handle_raw_request(reader.stream_mut(), &req);
+    if dp.handle_streaming_git(&mut reader, &req, framing, expect) {
+        return Ok(());
+    }
+    if let BodyFraming::ContentLength(n) = framing
+        && n > MAX_DP_BUFFERED_BODY
+    {
+        write_reply(reader.get_mut(), error_reply(413, "request body too large"));
+        return Ok(());
+    }
+    if expect == (ExpectContinue::Requested {}) && framing != (BodyFraming::Empty {}) {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+    let mut body = Vec::new();
+    let mut body_reader = FramedBodyReader::new(&mut reader, framing, MAX_DP_BUFFERED_BODY);
+    if body_reader.read_to_end(&mut body).is_err() {
+        if body_reader.exceeded_limit() {
+            write_reply(reader.get_mut(), error_reply(413, "request body too large"));
+        }
+        return Ok(());
+    }
+    req.body = body;
+    let _ = dp.handle_raw_request(reader.get_mut(), &req);
     Ok(())
 }
 
@@ -578,6 +736,118 @@ impl DataPlane {
         let reply = self.dispatch_request(req);
         write_reply(stream, reply);
         true
+    }
+
+    /// Stream Git Smart HTTP RPCs (`git-receive-pack` / `git-upload-pack` /
+    /// `git-upload-archive`) and static bundles directly between the client
+    /// transport and `git`/disk without buffering packfiles in RAM.
+    ///
+    /// Returns `true` when the request path was handled (including auth errors),
+    /// or `false` when the caller should proceed with standard buffered handling.
+    pub fn handle_streaming_git<S: Read + Write>(
+        &self,
+        reader: &mut BufReader<S>,
+        req: &HttpRequest,
+        framing: BodyFraming,
+        expect: ExpectContinue,
+    ) -> bool {
+        match classify_git_path(&req.path) {
+            Some(GitPath::Rpc {
+                owner,
+                repo,
+                service,
+                view,
+            }) => {
+                let actor = actor_from_request(req);
+                let authorization = req.header("Authorization").unwrap_or("");
+                let all = matches!(view, ViewMode::All {})
+                    || query_value(&req.raw_query, "view") == Some("all")
+                    || req.header("X-Graft-View") == Some("all");
+                let view_str = if all { "all" } else { "default" };
+                let auth = match self.git_authorization(
+                    &owner,
+                    &repo,
+                    &service,
+                    &actor,
+                    view_str,
+                    authorization,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        write_reply(reader.get_mut(), rpc_error_reply(e));
+                        return true;
+                    }
+                };
+                if !auth.allowed {
+                    write_reply(reader.get_mut(), Self::auth_failure_reply(&auth));
+                    return true;
+                }
+                let opts = self.smart_options(&owner, &repo, all, &auth);
+                let git_dir = self.git_dir(&owner, &repo);
+                smart::serve_rpc_stream(reader, req, framing, expect, &git_dir, &service, &opts);
+                true
+            }
+            Some(GitPath::Bundle { owner, repo, file }) => {
+                self.stream_bundle(reader.get_mut(), req, &owner, &repo, &file);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn stream_bundle<W: Write>(
+        &self,
+        out: &mut W,
+        req: &HttpRequest,
+        owner: &str,
+        repo: &str,
+        file: &str,
+    ) {
+        let actor = actor_from_request(req);
+        let authorization = req.header("Authorization").unwrap_or("");
+        let auth = match self.git_authorization(
+            owner,
+            repo,
+            "git-upload-pack",
+            &actor,
+            "default",
+            authorization,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                write_reply(out, rpc_error_reply(e));
+                return;
+            }
+        };
+        if !auth.allowed {
+            write_reply(out, Self::auth_failure_reply(&auth));
+            return;
+        }
+        let Some(path) = self.static_bundle_path(owner, repo, file) else {
+            write_reply(out, error_reply(404, "bundle not found"));
+            return;
+        };
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            write_reply(out, error_reply(404, "bundle not found"));
+            return;
+        };
+        let Ok(meta) = f.metadata() else {
+            write_reply(out, error_reply(404, "bundle not found"));
+            return;
+        };
+        let ct = if file == "list" {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/x-git-bundle"
+        };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            meta.len()
+        );
+        if out.write_all(head.as_bytes()).is_ok() {
+            let _ = std::io::copy(&mut f, out);
+            let _ = out.flush();
+        }
     }
 
     fn dispatch_request(&self, req: &HttpRequest) -> Reply {
