@@ -1339,7 +1339,7 @@ impl DataPlaneClient for DataPlane {
         fs::create_dir_all(&art_dir).map_err(internal_err)?;
         let blob_path = art_dir.join(&digest);
         if !blob_path.exists() {
-            fs::write(&blob_path, data).map_err(internal_err)?;
+            write_file_atomic_durable(&blob_path, data).map_err(internal_err)?;
         }
         let meta = ArtifactMeta {
             digest: digest.clone(),
@@ -1354,10 +1354,8 @@ impl DataPlaneClient for DataPlane {
             created_at: Timestamp::now_utc(),
         };
         let raw_meta = serde_json::to_vec(&meta).map_err(internal_err)?;
-        let _ = fs::write(
-            blob_path.with_file_name(format!("{digest}.meta.json")),
-            raw_meta,
-        );
+        let meta_path = blob_path.with_file_name(format!("{digest}.meta.json"));
+        write_file_atomic_durable(&meta_path, &raw_meta).map_err(internal_err)?;
         Ok(meta)
     }
 
@@ -1396,6 +1394,45 @@ impl DataPlaneClient for DataPlane {
         }
         Ok((data, meta))
     }
+}
+
+fn write_file_atomic_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let tmp = path.with_file_name(format!(".{fname}.{}.{n}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Some(dir) = path.parent()
+        && let Ok(df) = fs::File::open(dir)
+    {
+        let _ = df.sync_all();
+    }
+    Ok(())
 }
 
 fn sweep_artifacts(root: &Path, cutoff: SystemTime, swept: &mut i64, swept_bytes: &mut i64) {

@@ -510,20 +510,20 @@ fn test_peer_reconcile_primary_land_fast_forward_and_zero_rollback() {
     let graft = graft_bare(&data, owner, repo);
     let url = auth_url(addr, owner, repo, &tokens.writer);
 
-    // Common base seeded to both Graft and the peer.
+    // Common base seeded to peer first, then Graft (avoids racing Graft's instant post-receive peer push).
     let seed = init_work(&scratch.path().join("seed"));
     let base_oid = seed_commit(&seed, "README.md", "base\n", "base");
-    let push_g = git_cmd(&seed, &["push", url.as_str(), "main"]);
-    assert!(
-        push_g.status.success(),
-        "bootstrap graft main: {}",
-        String::from_utf8_lossy(&push_g.stderr)
-    );
     let push_p = git_cmd(&seed, &["push", peer.to_str().unwrap(), "main"]);
     assert!(
         push_p.status.success(),
         "bootstrap peer main: {}",
         String::from_utf8_lossy(&push_p.stderr)
+    );
+    let push_g = git_cmd(&seed, &["push", url.as_str(), "main"]);
+    assert!(
+        push_g.status.success(),
+        "bootstrap graft main: {}",
+        String::from_utf8_lossy(&push_g.stderr)
     );
     assert_eq!(bare_ok(&graft, &["rev-parse", "refs/heads/main"]), base_oid);
     assert_eq!(bare_ok(&peer, &["rev-parse", "refs/heads/main"]), base_oid);
@@ -1253,4 +1253,113 @@ fn test_peer_reconcile_protected_branch_stages_verifies_and_cleans_up() {
     assert_eq!(code4, 200, "converge 2: {st4}");
     assert_eq!(state_kind(&st4), "synced");
     assert_eq!(bare_ok(&peer, &["rev-parse", "refs/heads/main"]), commit_2);
+}
+
+#[test]
+fn test_peer_reconcile_diverged_cleans_staging_ref_and_exports_staged_peers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("t6-div-clean");
+    let tokens = Tokens::new("t6");
+    let (addr, _guard, _data) = spawn_daemon(&scratch, &tokens, "0");
+
+    let owner = "peerorg";
+    let repo = "stageclean";
+    let peer = scratch.path().join("peer.git");
+    init_bare(&peer);
+
+    create_primary(addr, &tokens.admin, owner, repo, Some(&peer));
+    let url = auth_url(addr, owner, repo, &tokens.writer);
+
+    let work = init_work(&scratch.path().join("work"));
+    let _base_oid = seed_commit(&work, "README.md", "base\n", "base");
+    assert!(
+        git_cmd(&work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&work, &["push", peer.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+
+    let allow_file = peer.join("allow-main");
+    let hook_path = peer.join("hooks").join("pre-receive");
+    fs::write(
+        &hook_path,
+        format!(
+            "#!/bin/sh\n\
+             while read old new ref; do\n\
+               if [ \"$ref\" = \"refs/heads/main\" ] && [ ! -f \"{}\" ]; then\n\
+                 echo 'remote: error: GH006: Protected branch update failed for refs/heads/main.' >&2\n\
+                 exit 1\n\
+               fi\n\
+             done\n\
+             exit 0\n",
+            allow_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let commit_local = seed_commit(&work, "local.txt", "local\n", "local commit");
+    assert!(
+        git_cmd(&work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    let (code, st1) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code, 200, "stage sync: {st1}");
+    assert_eq!(st1["staged_oid"].as_str(), Some(commit_local.as_str()));
+
+    let (mc, metrics) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(mc, 200);
+    let staged = metrics["staged_peers"]
+        .as_array()
+        .expect("staged_peers array");
+    assert_eq!(staged.len(), 1, "expected 1 staged peer: {metrics}");
+    assert_eq!(staged[0]["repo"].as_str(), Some("peerorg/stageclean"));
+    assert_eq!(
+        staged[0]["staged_oid"].as_str(),
+        Some(commit_local.as_str())
+    );
+
+    fs::write(&allow_file, b"ok").unwrap();
+    let peer_work = init_work(&scratch.path().join("peerwork"));
+    assert!(
+        git_cmd(&peer_work, &["fetch", peer.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&peer_work, &["checkout", "-B", "main", "FETCH_HEAD"])
+            .status
+            .success()
+    );
+    let _peer_commit = seed_commit(&peer_work, "peer.txt", "peer\n", "peer commit");
+    assert!(
+        git_cmd(&peer_work, &["push", peer.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+
+    let (code2, st2) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(code2, 200, "diverged sync: {st2}");
+    assert_eq!(state_kind(&st2), "diverged", "expected diverged: {st2}");
+    assert!(
+        st2.get("staged_oid")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty(),
+        "diverged must clear staged_oid: {st2}"
+    );
+    let stage_ref = git_cmd(
+        &peer,
+        &["show-ref", "--verify", "refs/heads/graft-sync/main"],
+    );
+    assert!(
+        !stage_ref.status.success(),
+        "diverged must delete refs/heads/graft-sync/main on peer"
+    );
 }

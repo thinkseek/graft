@@ -395,6 +395,24 @@ fn web_ui_shell_and_browse_e2e() {
         html.contains("renderApprovals"),
         "shell must render the approvals list"
     );
+    // Wire-contract parity guards: radar must inspect flattened merge_conflict/mechanical_only,
+    // train execute must read landed_numbers, and peer panel must surface staged_oid.
+    assert!(
+        html.contains("p.merge_conflict") && html.contains("p.mechanical_only"),
+        "web_ui.html radar must read flattened merge_conflict/mechanical_only fields"
+    );
+    assert!(
+        !html.contains("kindOf(p.conflict)"),
+        "web_ui.html must not read non-existent p.conflict"
+    );
+    assert!(
+        html.contains("eresp.landed_numbers") && !html.contains("eresp.landed_count"),
+        "web_ui.html train execute must read landed_numbers, not non-existent landed_count"
+    );
+    assert!(
+        html.contains("p.staged_oid"),
+        "web_ui.html peer panel must surface staged_oid"
+    );
 
     // /index.html is the same shell.
     let (sc2, _, body2) = http_call(addr, "GET", "/index.html", &[], None, &[]).unwrap();

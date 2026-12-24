@@ -194,12 +194,12 @@ pub fn serve_with_tls_and_stream(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_t = stop.clone();
     let ctx = Arc::new(ServerCtx {
+        overflow_active: Arc::clone(&cp.telemetry.overflow_active),
+        sse_active: Arc::clone(&cp.telemetry.sse_active),
         cp,
         fallback,
         stream_fallback,
         tls,
-        overflow_active: Arc::new(AtomicUsize::new(0)),
-        sse_active: Arc::new(AtomicUsize::new(0)),
     });
     let thread = std::thread::spawn(move || {
         // Reusable worker pool with strictly bounded overflow for concurrent
@@ -232,6 +232,7 @@ pub fn serve_with_tls_and_stream(
                 Err(std::sync::mpsc::TrySendError::Full(mut s)) => {
                     let Some(permit) = try_acquire_overflow(&ctx.overflow_active, max_overflow)
                     else {
+                        ctx.cp.record_http_5xx();
                         let _ = s.write_all(
                             b"HTTP/1.1 503 Service Unavailable\r\n\
                               Retry-After: 1\r\n\
@@ -1186,6 +1187,7 @@ fn dispatch(
         && (segs[2] == "authorize" || segs[2] == "hook" || segs[2] == "hooks")
     {
         if !internal_authorized(cp, req) {
+            cp.record_auth_denied(403, m, path);
             send_error(stream, 403, "invalid internal token");
             return DispatchOutcome::Handled {};
         }
@@ -1225,6 +1227,7 @@ fn dispatch(
         if cp.auth_mode.is_strict() {
             match &auth {
                 HttpAuth::Invalid => {
+                    cp.record_auth_denied(401, m, path);
                     let challenge = if segs == ["api", "v1", "auth", "whoami"] {
                         "Bearer realm=\"graft\""
                     } else {
@@ -1242,6 +1245,7 @@ fn dispatch(
                     if let Some(need) = required
                         && rec.role < need
                     {
+                        cp.record_auth_denied(403, m, path);
                         send_error(
                             stream,
                             403,
@@ -1255,6 +1259,7 @@ fn dispatch(
                     }
                 }
                 HttpAuth::Anonymous { .. } => {
+                    cp.record_auth_denied(401, m, path);
                     send_auth_error(stream, 401, "authentication required");
                     return DispatchOutcome::Handled {};
                 }
@@ -1273,6 +1278,11 @@ fn dispatch(
             });
             metrics.unhealthy_peers.retain(|r| {
                 r.split_once('/')
+                    .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
+            });
+            metrics.staged_peers.retain(|s| {
+                s.repo
+                    .split_once('/')
                     .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
             });
             let mut totals = graft_core::model::RepoMetrics::default();
@@ -1298,6 +1308,12 @@ fn dispatch(
                 totals.shadow_sync_failed = totals
                     .shadow_sync_failed
                     .saturating_add(c.shadow_sync_failed);
+                totals.quarantine_rejected = totals
+                    .quarantine_rejected
+                    .saturating_add(c.quarantine_rejected);
+                totals.staging_cleanup_failed = totals
+                    .staging_cleanup_failed
+                    .saturating_add(c.staging_cleanup_failed);
             }
             metrics.totals = totals;
         }
@@ -3103,6 +3119,35 @@ fn handle_list_check_runs(
     }
 }
 
+fn enforce_live_policy_hash(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    reported_hash: &str,
+) -> bool {
+    if !reported_hash.is_empty()
+        && let Ok((_, tp)) = cp.live_policy(owner, repo)
+        && !tp.policy_hash.is_empty()
+        && reported_hash != tp.policy_hash
+    {
+        send_json_value(
+            stream,
+            412,
+            serde_json::json!({
+                "error": format!(
+                    "policy_hash mismatch: attestation binds {} but live policy is {} (re-attest against the current policy)",
+                    reported_hash, tp.policy_hash
+                ),
+                "expected_policy_hash": tp.policy_hash,
+                "reported_policy_hash": reported_hash,
+            }),
+        );
+        return false;
+    }
+    true
+}
+
 fn handle_create_check_run(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -3119,6 +3164,9 @@ fn handle_create_check_run(
         }
     };
     att.head_oid = sha.to_string();
+    if !enforce_live_policy_hash(cp, stream, owner, repo, &att.policy_hash) {
+        return;
+    }
     match cp.store.add_attestation(owner, repo, att) {
         Ok(saved) => send_json(stream, 201, &saved),
         Err(e) => send_store_error(stream, &e),
@@ -3174,23 +3222,7 @@ fn handle_create_attestation(
     // Immediate policy-hash rotation gate (#44): an attestation bound to an
     // older policy hash is rejected at ingestion with 412 rather than waiting
     // for the land/train gate. Empty hash preserves legacy callers.
-    if !att.policy_hash.is_empty()
-        && let Ok((_, tp)) = cp.live_policy(owner, repo)
-        && !tp.policy_hash.is_empty()
-        && att.policy_hash != tp.policy_hash
-    {
-        send_json_value(
-            stream,
-            412,
-            serde_json::json!({
-                "error": format!(
-                    "policy_hash mismatch: attestation binds {} but live policy is {} (re-attest against the current policy)",
-                    att.policy_hash, tp.policy_hash
-                ),
-                "expected_policy_hash": tp.policy_hash,
-                "reported_policy_hash": att.policy_hash,
-            }),
-        );
+    if !enforce_live_policy_hash(cp, stream, owner, repo, &att.policy_hash) {
         return;
     }
     match cp.store.add_attestation(owner, repo, att) {
@@ -3358,10 +3390,21 @@ fn handle_put_artifact(
         .put_artifact(owner, repo, &filename, ct, change_num, &req.body)
     {
         Ok(meta) => {
-            let _ = cp.store.add_artifact(owner, repo, meta.clone());
+            if let Err(e) = cp.store.add_artifact(owner, repo, meta.clone()) {
+                crate::timex::log_line(format!(
+                    "ERROR: store.add_artifact {owner}/{repo} {} failed: {e}",
+                    meta.digest
+                ));
+                cp.record_http_5xx();
+                send_error(stream, 500, &format!("persist artifact metadata: {e}"));
+                return;
+            }
             send_json(stream, 201, &meta);
         }
-        Err(e) => send_error(stream, 502, &e.to_string()),
+        Err(e) => {
+            cp.record_http_5xx();
+            send_error(stream, 502, &e.to_string());
+        }
     }
 }
 

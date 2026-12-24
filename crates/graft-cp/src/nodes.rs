@@ -47,16 +47,30 @@ pub struct NodeRegistry {
 
 impl NodeRegistry {
     /// Load the registry from `<data-dir>/cp-state/nodes.json` (missing file
-    /// starts empty; a corrupt file is treated as empty rather than failing
-    /// daemon startup).
+    /// starts empty; a corrupt file logs loudly before starting empty rather
+    /// than silently wiping routes without a trace).
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("cp-state").join("nodes.json");
         let nodes = match fs::read_to_string(&path) {
-            Ok(raw) => {
-                serde_json::from_str::<BTreeMap<String, DataPlaneNode>>(&raw).unwrap_or_default()
+            Ok(raw) => match serde_json::from_str::<BTreeMap<String, DataPlaneNode>>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    crate::timex::log_line(format!(
+                        "ERROR: corrupt node registry at {}: {err}; falling back to empty registry",
+                        path.display()
+                    ));
+                    BTreeMap::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(err) => {
+                crate::timex::log_line(format!(
+                    "ERROR: unreadable node registry at {}: {err}",
+                    path.display()
+                ));
+                BTreeMap::new()
             }
-            Err(_) => BTreeMap::new(),
         };
         Self {
             path,
@@ -83,8 +97,25 @@ impl NodeRegistry {
         let tmp = self
             .path
             .with_file_name(format!("nodes-{}-{n}.tmp", std::process::id()));
-        fs::write(&tmp, raw)?;
+        {
+            use std::io::Write as _;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            f.write_all(raw.as_bytes())?;
+            f.sync_all()?;
+        }
         fs::rename(&tmp, &self.path)?;
+        if let Some(dir) = self.path.parent()
+            && let Ok(df) = fs::File::open(dir)
+        {
+            let _ = df.sync_all();
+        }
         Ok(())
     }
 

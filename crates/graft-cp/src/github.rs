@@ -531,6 +531,58 @@ pub fn http_request_json(
     })
 }
 
+/// One individual status entry from GitHub Combined Commit Status.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommitStatusEntry {
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Combined status response from `GET /repos/{owner}/{repo}/commits/{sha}/status`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CombinedCommitStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub total_count: i64,
+    #[serde(default)]
+    pub statuses: Vec<CommitStatusEntry>,
+}
+
+/// Fetch GitHub combined commit status for `sha` on `owner/repo`. Returns
+/// `Ok(None)` when the endpoint returns 404 or no statuses have been posted.
+pub fn fetch_combined_commit_status(
+    api_base: &str,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) -> CpResult<Option<CombinedCommitStatus>> {
+    let endpoint = format!("repos/{owner}/{repo}/commits/{sha}/status");
+    let resp = if api_base.trim().is_empty() {
+        fetch_via_gh(&endpoint, "")?
+    } else {
+        let url = format!("{}/{}", api_base.trim_end_matches('/'), endpoint);
+        let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+        fetch_via_http(&url, "", &token)?
+    };
+    if resp.status == 404 {
+        return Ok(None);
+    }
+    if resp.status != 200 {
+        return Err(CpError::Upstream(format!(
+            "github commit status {owner}/{repo}@{sha} HTTP {}",
+            resp.status
+        )));
+    }
+    let parsed: CombinedCommitStatus = serde_json::from_slice(&resp.body)
+        .map_err(|e| CpError::Upstream(format!("parse github commit status: {e}")))?;
+    Ok(Some(parsed))
+}
+
 /// Mutating GitHub call through `gh api` (real HTTPS GitHub). Fields are
 /// passed as `-f key=value` string fields; `gh` builds the JSON body.
 fn mutate_via_gh(

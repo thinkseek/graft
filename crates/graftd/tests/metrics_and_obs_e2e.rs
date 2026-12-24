@@ -803,3 +803,173 @@ fn test_metrics_unhealthy_peer_stale_shadow_clear_and_repo_delete() {
     // The log still obeys the RFC3339 prefix contract.
     assert_log_timestamped(&log);
 }
+
+#[test]
+fn test_observability_accuracy_quarantine_auth_checkrun_412_trailers_and_concurrency() {
+    let scratch = ScratchDir::new("obs-acc");
+    let tokens = Tokens::new("obsacc");
+    let addr = free_addr();
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let tokens_file = tokens.write_file(scratch.path());
+    let log = scratch.path().join("graftd.log");
+    let _daemon = Daemon::spawn(addr, &data, &tokens_file, &log, &[]);
+
+    let owner = "obsorg";
+    let repo = "accuracy";
+    let full = format!("{owner}/{repo}");
+    let (code, body) = create_repo(
+        addr,
+        &tokens.admin,
+        &json!({"owner": owner, "name": repo, "mode": "primary"}),
+    );
+    assert_eq!(code, 201, "create repo: {body}");
+
+    let url = auth_url(addr, owner, repo, &tokens.writer);
+    let work = init_work(&scratch.path().join("work"));
+    let _base = seed_commit(&work, "README.md", "base\n", "base commit");
+    assert!(
+        git_cmd(&work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+
+    // 1. Auth denial (401) must increment runtime.http_auth_denied accurately.
+    let (anon_code, _) = api(addr, "GET", "/api/v1/metrics", None, None);
+    assert_eq!(anon_code, 401);
+    let (mcode, m1) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(mcode, 200);
+    assert!(
+        m1["runtime"]["http_auth_denied"].as_u64().unwrap_or(0) >= 1,
+        "runtime.http_auth_denied must record 401: {m1}"
+    );
+
+    // 2. Quarantine secret rejection must increment totals.quarantine_rejected == 1.
+    let bad_work = init_work(&scratch.path().join("badwork"));
+    assert!(
+        git_cmd(&bad_work, &["fetch", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&bad_work, &["checkout", "-B", "bad", "FETCH_HEAD"])
+            .status
+            .success()
+    );
+    let fake_pat = ["ghp_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+    let _bad = seed_commit(
+        &bad_work,
+        "secret.txt",
+        &format!("token = {fake_pat}\n"),
+        "oops secret",
+    );
+    let bad_push = git_cmd(&bad_work, &["push", url.as_str(), "HEAD:refs/for/main"]);
+    assert!(!bad_push.status.success(), "secret push must be rejected");
+    let (mcode2, m2) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(mcode2, 200);
+    assert_eq!(
+        m2["totals"]["quarantine_rejected"].as_u64(),
+        Some(1),
+        "quarantine_rejected must increment on secret reject: {m2}"
+    );
+    let snap = repo_snapshot(&m2, &full);
+    assert_eq!(snap["counters"]["quarantine_rejected"].as_u64(), Some(1));
+
+    // 3. POST /commits/{sha}/check-runs must enforce live policy_hash (412 on stale hash).
+    let good_oid = seed_commit(
+        &work,
+        "feature.txt",
+        "clean change\n",
+        "feat: preserve trailers\n\nSpawn-Task: 1792\nSpawn-Objective: 4",
+    );
+    let push_ok = git_cmd(
+        &work,
+        &[
+            "push",
+            "-o",
+            "title=feat: preserve trailers",
+            "-o",
+            "change-id=spawn-1792",
+            url.as_str(),
+            "HEAD:refs/for/main",
+        ],
+    );
+    assert!(
+        push_ok.status.success(),
+        "clean push failed: {}",
+        String::from_utf8_lossy(&push_ok.stderr)
+    );
+    let (cr_code, cr_body) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{full}/commits/{good_oid}/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({
+            "check_id": "spawn-gate",
+            "verdict": "pass",
+            "policy_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+        })),
+    );
+    assert_eq!(
+        cr_code, 412,
+        "check-runs with stale policy_hash must return 412: {cr_body}"
+    );
+
+    // 4. Landing preserves Spawn-* trailers on the landed commit.
+    let (lcode, landed) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{full}/changes/1/land"),
+        Some(&tokens.admin),
+        Some(&json!({})),
+    );
+    assert_eq!(lcode, 200, "land change: {landed}");
+    let merged_oid = landed["merged_commit_oid"].as_str().expect("merged oid");
+    let check_work = scratch.path().join("check-land");
+    assert!(
+        Command::new("git")
+            .args(["clone", url.as_str(), check_work.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let msg_out = git_cmd(&check_work, &["log", "-1", "--format=%B", merged_oid]);
+    assert!(msg_out.status.success());
+    let landed_msg = String::from_utf8_lossy(&msg_out.stdout);
+    assert!(
+        landed_msg.contains("Spawn-Task: 1792") && landed_msg.contains("Spawn-Objective: 4"),
+        "landed commit must preserve Spawn-* trailers: {landed_msg}"
+    );
+
+    // 5. Concurrent multi-writer lease acquire + release produces zero 5xx & clean state.
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let tok = tokens.writer.clone();
+        let full_c = full.clone();
+        handles.push(std::thread::spawn(move || {
+            let (c, v) = api(
+                addr,
+                "POST",
+                &format!("/api/v1/repos/{full_c}/leases"),
+                Some(&tok),
+                Some(&json!({
+                    "scope_kind": "path_prefix",
+                    "scope_value": format!("src/worker_{i}/"),
+                    "ttl_seconds": 300,
+                })),
+            );
+            assert!(
+                c == 200 || c == 201,
+                "concurrent lease {i} failed ({c}): {v}"
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let (mcode3, m3) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(mcode3, 200);
+    assert_eq!(m3["runtime"]["http_5xx"].as_u64(), Some(0));
+    assert_log_timestamped(&log);
+}

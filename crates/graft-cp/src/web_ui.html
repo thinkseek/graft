@@ -2068,6 +2068,9 @@ async function loadPeer(o,r,gen){
     var divRow = (p.diverged_change_number>0)
       ? kv("Diverged PR", '<a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+p.diverged_change_number+'">#'+p.diverged_change_number+"</a>"+(p.diverged_archive_ref?' <span class="mono faint">'+esc(p.diverged_archive_ref)+"</span>":""))
       : "";
+    var stagedRow = p.staged_oid
+      ? kv("Staged OID", '<span class="mono">'+esc(p.staged_oid)+"</span>"+(p.staged_at?' <span class="faint">since '+esc(fmtTime(p.staged_at))+"</span>":""))
+      : "";
     host.innerHTML=
       '<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
         '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
@@ -2077,6 +2080,7 @@ async function loadPeer(o,r,gen){
         kv("State", kindOf(p.state)||p.state||"—")+
         kv("Relation", kindOf(p.relation)||p.relation||"—")+
         divRow+
+        stagedRow+
         kv("Local OID", p.local_oid?('<span class="mono">'+esc(p.local_oid)+"</span>"):"—")+
         kv("Peer OID", p.peer_oid?('<span class="mono">'+esc(p.peer_oid)+"</span>"):"—")+
         kv("Last synced", p.last_synced_oid?('<span class="mono">'+esc(p.last_synced_oid)+"</span>"):"—")+
@@ -2126,8 +2130,7 @@ async function loadRadar(o,r,gen){
     if(gen!==undefined && gen!==state.routeGen) return;
     var overlaps=rep.pair_overlaps||[]; var hot=rep.hotspot_contention||[];
     var conflictsCount=overlaps.filter(function(p){
-      var ck=kindOf(p.conflict);
-      return ck==="semantic_conflict"||ck==="mechanical_only";
+      return Boolean(p.merge_conflict);
     }).length;
     var html='<div class="kv">'+
       kv("Active changes",String(rep.active_changes||0))+
@@ -2136,8 +2139,8 @@ async function loadRadar(o,r,gen){
       kv("Hotspot contention",String(hot.length))+"</div>";
     if(overlaps.length){
       html+='<div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">'+overlaps.slice(0,10).map(function(p){
-        var ck=kindOf(p.conflict);
-        var isSem=ck==="semantic_conflict", isMech=ck==="mechanical_only";
+        var isMech=Boolean(p.merge_conflict && p.mechanical_only);
+        var isSem=Boolean(p.merge_conflict && !p.mechanical_only);
         var pillCls=isSem?"bad":isMech?"warn":"info";
         var pillTxt=isSem?"conflict":isMech?"mechanical":"overlap";
         var paths=(p.conflict_paths&&p.conflict_paths.length)?p.conflict_paths:(p.shared_paths||[]);
@@ -2347,7 +2350,9 @@ document.addEventListener("click", async function(e){
     actEl.disabled=true; actEl.textContent="Executing…";
     try{
       var eresp=await api("/api/v1/repos/"+enc(eo)+"/"+enc(er)+"/train/execute",{method:"POST",json:{}});
-      toast("Train executed: "+(eresp.landed_count||0)+" landed");
+      var nLanded=Array.isArray(eresp.landed_numbers)?eresp.landed_numbers.length:0;
+      var nEvicted=Array.isArray(eresp.evicted_numbers)?eresp.evicted_numbers.length:0;
+      toast("Train executed: "+nLanded+" landed"+(nEvicted?(", "+nEvicted+" evicted"):""));
       delete state.refs[eo+"/"+er];
       await loadTrain(eo,er);
     }catch(err){ toast("Execute failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Execute Train"; }

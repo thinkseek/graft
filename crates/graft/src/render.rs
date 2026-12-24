@@ -728,6 +728,18 @@ fn render_peer_status(value: &Value) -> String {
     if !last_sync.is_empty() {
         out.push_str(&format!("  at    : {last_sync}\n"));
     }
+    let staged = as_str(value, "staged_oid");
+    if !staged.is_empty() {
+        let staged_at = as_str(value, "staged_at");
+        if staged_at.is_empty() {
+            out.push_str(&format!("  staged: {}\n", short(staged)));
+        } else {
+            out.push_str(&format!(
+                "  staged: {} (since {staged_at})\n",
+                short(staged)
+            ));
+        }
+    }
     let archive = as_str(value, "diverged_archive_ref");
     if !archive.is_empty() {
         out.push_str(&format!("  archive: {archive}\n"));

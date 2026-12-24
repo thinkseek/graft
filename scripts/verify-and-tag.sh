@@ -392,9 +392,13 @@ if [ "$SKIP_RUN" -eq 0 ]; then
   fi
 
   # The default V0 formula must really have executed the permanent V2 E2E
-  # proofs (test_issue* and v2_*). Sandbox command overrides cannot provide
-  # this evidence and are explicitly marked as such in the annotation.
+  # proofs (test_issue* and v2_*) with zero ignored tests and all critical
+  # safety/observability suites present.
   if [ -z "$CHECK_CMD" ]; then
+    if grep -Eq '[1-9][0-9]* ignored' "$V0_LOG"; then
+      echo "error: V0 transcript reported ignored tests; zero ignored tests allowed" >&2
+      exit 1
+    fi
     if ! grep -Eq '^test test_issue[0-9]+_[A-Za-z0-9_]+ \.\.\. ok' "$V0_LOG"; then
       echo "error: V0 did not report passing permanent test_issue* suites" >&2
       exit 1
@@ -403,11 +407,19 @@ if [ "$SKIP_RUN" -eq 0 ]; then
       echo "error: V0 did not report passing permanent v2_* suites" >&2
       exit 1
     fi
-    if ! grep -q 'ops_ci_link4_e2e' "$V0_LOG"; then
-      echo "error: V0 did not execute ops_ci_link4_e2e" >&2
-      exit 1
-    fi
-    V0_EVIDENCE="permanent test_issue*/v2_* suites observed PASS in V0 transcript"
+    for suite in \
+      ops_ci_link4_e2e \
+      peer_reconcile_e2e \
+      web_ui_and_browse_e2e \
+      metrics_and_obs_e2e \
+      security_hardening_e2e \
+      scale_hardening_e2e; do
+      if ! grep -q "$suite" "$V0_LOG"; then
+        echo "error: V0 did not execute required suite $suite" >&2
+        exit 1
+      fi
+    done
+    V0_EVIDENCE="permanent test_issue*/v2_* + 6 critical E2E suites observed PASS (0 ignored)"
   fi
 else
   echo "==> [V0] skipped (--skip-run sandbox mode)"

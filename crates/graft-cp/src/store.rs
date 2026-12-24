@@ -190,6 +190,7 @@ pub struct Store {
     persist_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     journal_counts: Mutex<HashMap<String, usize>>,
     tmp_counter: atomic::AtomicU64,
+    sse_dropped_events: atomic::AtomicU64,
 }
 
 impl Store {
@@ -212,7 +213,14 @@ impl Store {
             persist_locks: Mutex::new(HashMap::new()),
             journal_counts: Mutex::new(journal_counts),
             tmp_counter: atomic::AtomicU64::new(0),
+            sse_dropped_events: atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Number of SSE events dropped because a subscriber's 32-slot channel was full.
+    #[must_use]
+    pub fn sse_dropped_events(&self) -> u64 {
+        self.sse_dropped_events.load(atomic::Ordering::Relaxed)
     }
 
     /// Root data directory.
@@ -1796,8 +1804,11 @@ impl Store {
         }
         if let Some(subs) = inner.subs.get(repo_key) {
             for tx in subs.values() {
-                // Non-blocking drop on a full buffer, exactly like Go's select/default.
-                let _ = tx.try_send(ev.clone());
+                // Non-blocking drop on a full buffer, counted for observability.
+                if let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(ev.clone()) {
+                    self.sse_dropped_events
+                        .fetch_add(1, atomic::Ordering::Relaxed);
+                }
             }
         }
         ev
@@ -2339,6 +2350,10 @@ fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
     dst.peer_diverged = dst.peer_diverged.max(sidecar.peer_diverged);
     dst.shadow_sync_ok = dst.shadow_sync_ok.max(sidecar.shadow_sync_ok);
     dst.shadow_sync_failed = dst.shadow_sync_failed.max(sidecar.shadow_sync_failed);
+    dst.quarantine_rejected = dst.quarantine_rejected.max(sidecar.quarantine_rejected);
+    dst.staging_cleanup_failed = dst
+        .staging_cleanup_failed
+        .max(sidecar.staging_cleanup_failed);
 }
 
 #[cfg(test)]
