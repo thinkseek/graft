@@ -245,6 +245,132 @@ def probe_local_guardian(hc_bin: str) -> dict[str, Any]:
     return info
 
 
+def parse_metrics_payload(mj: dict[str, Any]) -> dict[str, Any]:
+    unhealthy_peers = [str(x) for x in (mj.get("unhealthy_peers") or [])]
+    repos = mj.get("repos") or []
+    repo_states: dict[str, str] = {}
+    primary_synced_repos: list[dict[str, str]] = []
+    for r in repos:
+        rn = str(r.get("repo") or "")
+        peer = r.get("peer") or {}
+        ps = ((peer.get("state") or {}).get("kind")) or ""
+        rel = ((peer.get("relation") or {}).get("kind")) or ""
+        if rn:
+            repo_states[rn] = str(ps)
+            if r.get("mode") == "primary" and ps == "synced" and rel == "equal":
+                local_oid = str(peer.get("local_oid") or "")
+                branch = str(peer.get("branch") or "main")
+                if local_oid:
+                    primary_synced_repos.append(
+                        {"repo": rn, "branch": branch, "local_oid": local_oid}
+                    )
+    staged_raw = mj.get("staged_peers") or []
+    staged_peers: list[dict[str, Any]] = []
+    staged_max_age_s = 0
+    for s in staged_raw:
+        if not isinstance(s, dict):
+            continue
+        age = int(s.get("staged_age_secs") or 0)
+        staged_max_age_s = max(staged_max_age_s, age)
+        staged_peers.append(
+            {
+                "repo": str(s.get("repo") or ""),
+                "branch": str(s.get("branch") or "main"),
+                "staged_oid": str(s.get("staged_oid") or ""),
+                "staged_age_secs": age,
+            }
+        )
+    totals = mj.get("totals") if isinstance(mj.get("totals"), dict) else {}
+    rt = mj.get("runtime") if isinstance(mj.get("runtime"), dict) else {}
+    return {
+        "repos": len(repos),
+        "unhealthy_peers": unhealthy_peers,
+        "repo_states": repo_states,
+        "primary_synced_repos": primary_synced_repos,
+        "staged_peers": staged_peers,
+        "staged_max_age_s": staged_max_age_s,
+        "quarantine_rejected": int(totals.get("quarantine_rejected") or 0),
+        "staging_cleanup_failed": int(totals.get("staging_cleanup_failed") or 0),
+        "http_auth_denied": int(rt.get("http_auth_denied") or 0),
+        "http_5xx": int(rt.get("http_5xx") or 0),
+        "sse_dropped_events": int(rt.get("sse_dropped_events") or 0),
+        "overflow_active": int(rt.get("overflow_active") or 0),
+        "sse_active": int(rt.get("sse_active") or 0),
+    }
+
+
+def check_ground_truth_disk_oids(
+    home: Path, primary_synced_repos: list[dict[str, str]]
+) -> tuple[int, list[str]]:
+    """Independently cross-check graftd's reported synced local_oid against bare ODB on disk."""
+    checked = 0
+    drifts: list[str] = []
+    for item in primary_synced_repos:
+        rn = item.get("repo", "")
+        branch = item.get("branch") or "main"
+        expected = item.get("local_oid", "")
+        if "/" not in rn or not expected:
+            continue
+        owner, name = rn.split("/", 1)
+        bare = home / "data" / "dp-repos" / owner / name / "repo.git"
+        if not bare.is_dir():
+            continue
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(bare), "rev-parse", f"refs/heads/{branch}"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            rc, out, err = res.returncode, res.stdout, res.stderr
+        except Exception as exc:  # noqa: BLE001
+            rc, out, err = 1, "", str(exc)
+        checked += 1
+        actual = out.strip()
+        if rc != 0:
+            drifts.append(f"{rn}@{branch}:git_rev_parse_err({err.strip()[:60]})")
+        elif actual != expected:
+            drifts.append(f"{rn}@{branch}:metrics={expected[:12]}!=disk={actual[:12]}")
+    return checked, drifts
+
+
+def probe_pr_verify_health(path: Path, now_epoch: int, max_age_s: int) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "age_s": -1,
+        "outbox_pending": 0,
+        "comments_only": [],
+        "err": "",
+    }
+    if not path.is_file():
+        out["err"] = f"missing:{path}"
+        return out
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        out["err"] = str(exc)
+        return out
+    ts_epoch = int(d.get("ts_epoch") or 0)
+    age_s = max(0, now_epoch - ts_epoch) if ts_epoch > 0 else max_age_s + 1
+    outbox = int(d.get("outbox_pending") or 0)
+    comments_only = [str(x) for x in (d.get("comments_only_repos") or [])]
+    reasons: list[str] = []
+    if age_s > max_age_s:
+        reasons.append(f"stale({age_s}s>{max_age_s}s)")
+    if comments_only:
+        reasons.append(f"comments_only={','.join(comments_only)}")
+    out.update(
+        {
+            "ok": not reasons,
+            "age_s": age_s,
+            "outbox_pending": outbox,
+            "comments_only": comments_only,
+            "err": "; ".join(reasons),
+        }
+    )
+    return out
+
+
 def probe_local_graft(url: str, token: str) -> dict[str, Any]:
     h_st, h_ms, _h_hdr, h_raw, h_err = http_req(f"{url}/healthz", timeout=5.0, no_proxy=True)
     health_ok = False
@@ -261,21 +387,12 @@ def probe_local_graft(url: str, token: str) -> dict[str, Any]:
         f"{url}/api/v1/metrics", headers=hdrs, timeout=10.0, no_proxy=True
     )
     metrics_ok = False
-    unhealthy_peers: list[str] = []
-    repo_states: dict[str, str] = {}
-    repos_count = 0
+    parsed = parse_metrics_payload({})
     if m_st == 200:
         try:
             mj = json.loads(m_raw)
             metrics_ok = True
-            unhealthy_peers = [str(x) for x in (mj.get("unhealthy_peers") or [])]
-            repos = mj.get("repos") or []
-            repos_count = len(repos)
-            for r in repos:
-                rn = str(r.get("repo") or "")
-                ps = ((r.get("peer") or {}).get("state") or {}).get("kind") or ""
-                if rn:
-                    repo_states[rn] = str(ps)
+            parsed = parse_metrics_payload(mj)
         except json.JSONDecodeError:
             m_err = "invalid metrics json"
     return {
@@ -286,9 +403,7 @@ def probe_local_graft(url: str, token: str) -> dict[str, Any]:
         "metrics_ok": metrics_ok,
         "metrics_ms": round(m_ms, 2),
         "metrics_err": m_err,
-        "repos": repos_count,
-        "unhealthy_peers": unhealthy_peers,
-        "repo_states": repo_states,
+        **parsed,
     }
 
 
@@ -475,9 +590,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rss-warn-mib", type=float, default=256.0)
     p.add_argument("--rss-heal-mib", type=float, default=512.0)
     p.add_argument("--cp-state-warn-mib", type=float, default=64.0)
+    p.add_argument("--dp-repos-warn-mib", type=float, default=8192.0)
+    p.add_argument("--dp-artifacts-warn-mib", type=float, default=1024.0)
+    p.add_argument("--staged-warn-s", type=int, default=1800)
     p.add_argument("--metrics-ms-warn", type=float, default=150.0)
     p.add_argument("--shadow-max-age-s", type=int, default=900)
     p.add_argument("--shadow-ms-warn", type=int, default=30000)
+    p.add_argument("--pr-verify-health", default="")
+    p.add_argument("--pr-verify-max-age-s", type=int, default=300)
     p.add_argument("--cooldown-s", type=int, default=1800)
     p.add_argument("--webhook-file", default="")
     p.add_argument("--report-url", default="")
@@ -576,10 +696,12 @@ def main() -> int:
     else:
         bump("metrics_err", False)
 
-    # 3. Process RSS, latency, cp-state disk
+    # 3. Process RSS, latency, disk (cp-state + dp-repos + dp-artifacts) & staging/obs self-check
     pid = int(unit_info.get("MainPID") or 0)
     proc = read_proc_mem_cpu(pid)
     cp_state_mib = dir_size_mib(home / "data" / "cp-state")
+    dp_repos_mib = dir_size_mib(home / "data" / "dp-repos")
+    dp_artifacts_mib = dir_size_mib(home / "data" / "dp-artifacts")
 
     if bump("rss_heal", proc["rss_mib"] > args.rss_heal_mib) >= 2:
         if systemctl_restart("graftd.service", dry):
@@ -613,6 +735,18 @@ def main() -> int:
             }
         )
 
+    if dp_repos_mib > args.dp_repos_warn_mib or dp_artifacts_mib > args.dp_artifacts_warn_mib:
+        alerts.append(
+            {
+                "code": "graft_disk_bloat",
+                "severity": "warn",
+                "detail": (
+                    f"dp-repos={dp_repos_mib} MiB (limit {args.dp_repos_warn_mib}), "
+                    f"dp-artifacts={dp_artifacts_mib} MiB (limit {args.dp_artifacts_warn_mib})"
+                ),
+            }
+        )
+
     if bump("metrics_slow", local["metrics_ok"] and local["metrics_ms"] > args.metrics_ms_warn) >= 2:
         alerts.append(
             {
@@ -622,11 +756,36 @@ def main() -> int:
             }
         )
 
-    # 4. Optional shadow sync freshness & duration
+    if local["metrics_ok"] and local["staged_max_age_s"] > args.staged_warn_s:
+        staged_desc = ",".join(
+            f"{s['repo']}({s['staged_age_secs']}s)" for s in local["staged_peers"]
+        )
+        alerts.append(
+            {
+                "code": "graft_staged_slow",
+                "severity": "warn",
+                "detail": f"staged checks awaiting > {args.staged_warn_s}s: {staged_desc}",
+            }
+        )
+
+    obs_checked, obs_drifts = (0, [])
+    if local["metrics_ok"] and local["primary_synced_repos"]:
+        obs_checked, obs_drifts = check_ground_truth_disk_oids(home, local["primary_synced_repos"])
+        if obs_drifts:
+            alerts.append(
+                {
+                    "code": "graft_obs_drift",
+                    "severity": "high",
+                    "detail": "; ".join(obs_drifts[:6]),
+                }
+            )
+
+    # 4. Optional shadow sync freshness, duration & error alerting
     shadow: dict[str, Any] = {}
     if args.shadow_repo and local["health_ok"]:
         shadow = probe_shadow_repo(args.url, token, args.shadow_repo)
         if shadow.get("ok"):
+            bump("shadow_err", False)
             if shadow["age_s"] > args.shadow_max_age_s:
                 alerts.append(
                     {
@@ -643,6 +802,31 @@ def main() -> int:
                         "detail": f"{args.shadow_repo} sync_duration_ms={shadow['sync_duration_ms']} > {args.shadow_ms_warn}",
                     }
                 )
+        elif bump("shadow_err", True) >= 2:
+            alerts.append(
+                {
+                    "code": "graft_shadow_error",
+                    "severity": "high",
+                    "detail": f"{args.shadow_repo} shadow/status failed: {shadow.get('err')}",
+                }
+            )
+
+    # 4b. Optional pr-verify health probe (N252 zero-bypass verifier)
+    pr_verify: dict[str, Any] = {}
+    if args.pr_verify_health:
+        pr_verify = probe_pr_verify_health(
+            Path(args.pr_verify_health), now_epoch, args.pr_verify_max_age_s
+        )
+        outbox_stuck = bump("pr_verify_outbox", pr_verify["outbox_pending"] > 0) >= 2
+        if not pr_verify["ok"] or outbox_stuck:
+            detail = pr_verify["err"] or f"outbox_pending={pr_verify['outbox_pending']} for 2+ ticks"
+            alerts.append(
+                {
+                    "code": "graft_pr_verify_unhealthy",
+                    "severity": "high",
+                    "detail": detail,
+                }
+            )
 
     # 5. Optional public HTTPS + tunnel L1 recovery
     public: dict[str, Any] = {}
@@ -687,17 +871,30 @@ def main() -> int:
         "rss_anon_mib": proc["rss_anon_mib"],
         "cpu_s": proc["cpu_s"],
         "cp_state_mib": cp_state_mib,
+        "dp_repos_mib": dp_repos_mib,
+        "dp_artifacts_mib": dp_artifacts_mib,
         "health_ok": local["health_ok"],
         "health_ms": local["health_ms"],
         "metrics_ms": local["metrics_ms"],
         "repos": local["repos"],
         "unhealthy_peers": local["unhealthy_peers"],
+        "staged_peers_count": len(local["staged_peers"]),
+        "staged_max_age_s": local["staged_max_age_s"],
+        "quarantine_rejected": local["quarantine_rejected"],
+        "http_auth_denied": local["http_auth_denied"],
+        "http_5xx": local["http_5xx"],
+        "obs_checked": obs_checked,
+        "obs_drift_count": len(obs_drifts),
         "l1_actions": l1_actions,
         "alerts": [a["code"] for a in alerts],
     }
     if shadow:
         sample["shadow_age_s"] = shadow.get("age_s")
         sample["shadow_ms"] = shadow.get("sync_duration_ms")
+    if pr_verify:
+        sample["pr_verify_ok"] = pr_verify.get("ok")
+        sample["pr_verify_age_s"] = pr_verify.get("age_s")
+        sample["pr_verify_outbox"] = pr_verify.get("outbox_pending")
     if public:
         sample["public_ok"] = public.get("ok")
         sample["public_ms"] = public.get("ms")

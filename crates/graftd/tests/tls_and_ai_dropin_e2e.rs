@@ -266,6 +266,95 @@ fn make_combined_pem(dir: &Path) -> PathBuf {
     pem
 }
 
+fn make_ca_and_leaf_cert(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let ca_key = dir.join("ca-key.pem");
+    let ca_cert = dir.join("ca-cert.pem");
+    let ca_cfg = dir.join("ca.cnf");
+    let leaf_key = dir.join("cert-key.pem");
+    let leaf_csr = dir.join("cert.csr");
+    let leaf_cert = dir.join("cert.pem");
+    let ext_cfg = dir.join("leaf-ext.cnf");
+    fs::write(
+        &ca_cfg,
+        "[req]\n\
+         distinguished_name = dn\n\
+         x509_extensions = v3_ca\n\
+         prompt = no\n\
+         [dn]\n\
+         CN = Graft Test CA\n\
+         [v3_ca]\n\
+         basicConstraints = critical,CA:TRUE\n\
+         keyUsage = critical,keyCertSign,cRLSign\n\
+         subjectKeyIdentifier = hash\n",
+    )
+    .expect("write ca cnf");
+    fs::write(
+        &ext_cfg,
+        "basicConstraints=critical,CA:FALSE\n\
+         keyUsage=critical,digitalSignature,keyEncipherment\n\
+         extendedKeyUsage=serverAuth\n\
+         subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+    )
+    .expect("write leaf ext cnf");
+    let ca = Command::new(openssl_bin())
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-config",
+            &ca_cfg.display().to_string(),
+            "-keyout",
+            &ca_key.display().to_string(),
+            "-out",
+            &ca_cert.display().to_string(),
+        ])
+        .output()
+        .expect("openssl test ca");
+    assert_ok(&ca, "openssl test ca");
+    let csr = Command::new(openssl_bin())
+        .args([
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-keyout",
+            &leaf_key.display().to_string(),
+            "-out",
+            &leaf_csr.display().to_string(),
+        ])
+        .output()
+        .expect("openssl leaf csr");
+    assert_ok(&csr, "openssl leaf csr");
+    let sign = Command::new(openssl_bin())
+        .args([
+            "x509",
+            "-req",
+            "-in",
+            &leaf_csr.display().to_string(),
+            "-CA",
+            &ca_cert.display().to_string(),
+            "-CAkey",
+            &ca_key.display().to_string(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            &ext_cfg.display().to_string(),
+            "-out",
+            &leaf_cert.display().to_string(),
+        ])
+        .output()
+        .expect("openssl sign leaf");
+    assert_ok(&sign, "openssl sign leaf");
+    (ca_cert, leaf_cert, leaf_key)
+}
+
 fn make_cert_key(dir: &Path) -> (PathBuf, PathBuf) {
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
@@ -416,27 +505,6 @@ fn wait_for_file_contains(path: &Path, needle: &str, timeout: Duration) -> bool 
         std::thread::sleep(Duration::from_millis(100));
     }
     false
-}
-
-/// Extract the ephemeral internal loopback hook-bridge port from a TLS
-/// all-in-one daemon's log (the bridge serves the identical CP over plain
-/// loopback HTTP for local hook/CLI callbacks).
-fn wait_for_bridge_port(log_path: &Path, timeout: Duration) -> Option<u16> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(s) = fs::read_to_string(log_path)
-            && let Some(idx) = s.find("internal loopback hook bridge at http://127.0.0.1:")
-        {
-            let prefix = "internal loopback hook bridge at http://127.0.0.1:";
-            let rest = &s[idx + prefix.len()..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(port) = digits.parse::<u16>() {
-                return Some(port);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
 }
 
 // ===========================================================================
@@ -771,7 +839,7 @@ fn test_ai_agent_seamless_dropin_git_workflow() {
     let scratch = Scratch::new("ai-dropin");
     let root = scratch.path();
     let port = free_port();
-    let (cert, key) = make_cert_key(root);
+    let (ca_cert, cert, key) = make_ca_and_leaf_cert(root);
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
 
@@ -1034,20 +1102,28 @@ fn test_ai_agent_seamless_dropin_git_workflow() {
     assert_eq!(gc, 200);
     assert!(!changes.as_array().unwrap().is_empty(), "change recorded");
 
-    // `git -C <subdir> graft radar` through the overlay -> graft CLI. The
-    // stdlib graft client speaks HTTP/1.1; use the daemon's real internal
-    // loopback plain bridge (same CP + strict auth) for this local management
-    // call, while all Git/REST/SSE traffic above uses external native HTTPS.
+    // `git -C <subdir> graft radar` and `graft metrics` through native HTTPS
+    // (rustls + ring) using the test CA certificate via SSL_CERT_FILE.
     let sub = work.join("sub");
     fs::create_dir_all(&sub).unwrap();
-    let bridge_port = wait_for_bridge_port(&data.join("graftd-e2e.log"), Duration::from_secs(15))
-        .expect("internal loopback hook bridge port logged");
     let mut radar_cmd = agent(&["-C", "sub", "graft", "radar"]);
-    radar_cmd.env("GRAFT_SERVER", format!("http://127.0.0.1:{bridge_port}"));
+    radar_cmd.env("GRAFT_SERVER", format!("https://127.0.0.1:{port}"));
+    radar_cmd.env("SSL_CERT_FILE", &ca_cert);
     let radar = run(&mut radar_cmd);
-    let radar_text = assert_ok(&radar, "git -C sub graft radar");
+    let radar_text = assert_ok(&radar, "git -C sub graft radar over HTTPS");
     assert!(
         !radar_text.trim().is_empty(),
         "radar should print something"
     );
+
+    let mut metrics_cmd = Command::new(graft_bin());
+    metrics_cmd
+        .args(["metrics", "--json"])
+        .env("GRAFT_SERVER", format!("https://127.0.0.1:{port}"))
+        .env("GRAFT_TOKEN", ADMIN_TOKEN)
+        .env("SSL_CERT_FILE", &ca_cert);
+    let metrics_out = run(&mut metrics_cmd);
+    let metrics_text = assert_ok(&metrics_out, "graft metrics --json over HTTPS");
+    let metrics_val: Value = serde_json::from_str(&metrics_text).expect("valid metrics json");
+    assert_eq!(metrics_val["role"].as_str(), Some("all-in-one"));
 }

@@ -647,6 +647,35 @@ pub struct RepoMetrics {
     pub shadow_sync_ok: u64,
     /// Failed shadow sync passes.
     pub shadow_sync_failed: u64,
+    /// Pushes rejected by pre-receive/proc-receive quarantine or policy scan.
+    #[serde(default)]
+    pub quarantine_rejected: u64,
+    /// Failed cleanup attempts for temporary `refs/heads/graft-sync/*` refs.
+    #[serde(default)]
+    pub staging_cleanup_failed: u64,
+}
+
+/// Live in-process runtime counters & gauges exported on `GET /api/v1/metrics`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeMetrics {
+    pub overflow_active: u64,
+    pub sse_active: u64,
+    pub http_auth_denied: u64,
+    pub http_5xx: u64,
+    pub sse_dropped_events: u64,
+}
+
+/// Summary of one Primary repo currently staged on `refs/heads/graft-sync/<branch>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StagedPeerSummary {
+    pub repo: String,
+    pub branch: String,
+    pub staged_oid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_at: Option<Timestamp>,
+    pub staged_age_secs: i64,
 }
 
 /// One repository's metrics view for `GET /api/v1/metrics`.
@@ -685,6 +714,12 @@ pub struct DaemonMetrics {
     /// `owner/name` of Primary repos with an upstream whose peer is unhealthy:
     /// positive consecutive failures, a `diverged` state, or a `failed` state.
     pub unhealthy_peers: Vec<String>,
+    /// Primary repos currently staged on `refs/heads/graft-sync/<branch>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_peers: Vec<StagedPeerSummary>,
+    /// Live runtime gauges and HTTP/SSE counters.
+    #[serde(default)]
+    pub runtime: RuntimeMetrics,
 }
 
 /// Mergeability state — never GitHub's opaque `UNKNOWN`.

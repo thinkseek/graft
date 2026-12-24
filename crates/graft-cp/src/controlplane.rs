@@ -6,7 +6,7 @@
 //! never depends on `graft-dp` and never spawns `git`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -15,8 +15,9 @@ use graft_core::model::{
     Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, DaemonMetrics,
     DataPlaneNode, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair,
     PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval,
-    RadarReport, RepoConfig, RepoMetrics, Role, ShadowSnapshot, ShadowStatus, Timestamp,
-    TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
+    RadarReport, RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot, ShadowStatus,
+    StagedPeerSummary, Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport,
+    TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
@@ -86,14 +87,31 @@ struct CachedGithubPrs {
 }
 
 /// Immutable cache key for [`TrustedPolicy`] pinned to `(repo, base_oid)` and
-/// the policy-relevant fields of [`RepoConfig`].
+/// all policy-relevant fields of [`RepoConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PolicyCacheKey {
     repo: String,
     base_oid: String,
     default_branch: String,
     hotspot_paths: Vec<String>,
+    protected_paths: Vec<String>,
+    privacy_literals: Vec<String>,
+    required_checks: Vec<String>,
+    custom_rules: Vec<(String, String, String)>,
+    max_blob_bytes: u64,
+    max_scan_bytes: u64,
+    scan_exclude_globs: Vec<String>,
     reject_ai_trailer: bool,
+}
+
+/// Shared live runtime counters & gauges updated by the HTTP server and read
+/// by [`ControlPlane::daemon_metrics`].
+#[derive(Debug, Default)]
+pub struct RuntimeTelemetry {
+    pub overflow_active: Arc<AtomicUsize>,
+    pub sse_active: Arc<AtomicUsize>,
+    pub http_auth_denied: AtomicU64,
+    pub http_5xx: AtomicU64,
 }
 
 /// Cache key for [`RadarReport`] pinned to base, policy hash, and active
@@ -218,6 +236,8 @@ pub struct ControlPlane {
     peer_wake: Arc<(Mutex<u64>, Condvar)>,
     /// Process construction instant used for `DaemonMetrics.uptime_secs`.
     started_at: Instant,
+    /// Shared live HTTP/SSE runtime gauges & error counters.
+    pub telemetry: RuntimeTelemetry,
 }
 
 impl ControlPlane {
@@ -251,6 +271,7 @@ impl ControlPlane {
             epoch_locks: Mutex::new(HashMap::new()),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
             started_at: Instant::now(),
+            telemetry: RuntimeTelemetry::default(),
         }
     }
 
@@ -428,6 +449,7 @@ impl ControlPlane {
         let mut totals = RepoMetrics::default();
         let mut repos = Vec::with_capacity(rows.len());
         let mut unhealthy_peers = Vec::new();
+        let mut staged_peers = Vec::new();
 
         for row in rows {
             let m = &row.snapshot.counters;
@@ -450,15 +472,33 @@ impl ControlPlane {
             totals.shadow_sync_failed = totals
                 .shadow_sync_failed
                 .saturating_add(m.shadow_sync_failed);
+            totals.quarantine_rejected = totals
+                .quarantine_rejected
+                .saturating_add(m.quarantine_rejected);
+            totals.staging_cleanup_failed = totals
+                .staging_cleanup_failed
+                .saturating_add(m.staging_cleanup_failed);
 
-            if row.is_primary_upstream {
-                let unhealthy = row.snapshot.peer.as_ref().is_some_and(|p| {
-                    p.consecutive_failures > 0
-                        || matches!(p.state, PeerSyncState::Diverged {})
-                        || matches!(p.state, PeerSyncState::Failed {})
-                });
+            if row.is_primary_upstream
+                && let Some(p) = row.snapshot.peer.as_ref()
+            {
+                let unhealthy = p.consecutive_failures > 0
+                    || matches!(p.state, PeerSyncState::Diverged {})
+                    || matches!(p.state, PeerSyncState::Failed {});
                 if unhealthy {
                     unhealthy_peers.push(row.snapshot.repo.clone());
+                }
+                if !p.staged_oid.is_empty() {
+                    let age = p.staged_at.as_ref().map_or(0, |t| {
+                        timex::now().unix_seconds().saturating_sub(t.unix_seconds())
+                    });
+                    staged_peers.push(StagedPeerSummary {
+                        repo: row.snapshot.repo.clone(),
+                        branch: p.branch.clone(),
+                        staged_oid: p.staged_oid.clone(),
+                        staged_at: p.staged_at.clone(),
+                        staged_age_secs: age,
+                    });
                 }
             }
 
@@ -473,7 +513,28 @@ impl ControlPlane {
             totals,
             repos,
             unhealthy_peers,
+            staged_peers,
+            runtime: RuntimeMetrics {
+                overflow_active: self.telemetry.overflow_active.load(Ordering::Relaxed) as u64,
+                sse_active: self.telemetry.sse_active.load(Ordering::Relaxed) as u64,
+                http_auth_denied: self.telemetry.http_auth_denied.load(Ordering::Relaxed),
+                http_5xx: self.telemetry.http_5xx.load(Ordering::Relaxed),
+                sse_dropped_events: self.store.sse_dropped_events(),
+            },
         }
+    }
+
+    /// Record an HTTP 401/403 denial without ever logging secrets.
+    pub fn record_auth_denied(&self, status: u16, method: &str, path: &str) {
+        self.telemetry
+            .http_auth_denied
+            .fetch_add(1, Ordering::Relaxed);
+        timex::log_line(format!("auth_denied status={status} {method} {path}"));
+    }
+
+    /// Record an HTTP 5xx response.
+    pub fn record_http_5xx(&self) {
+        self.telemetry.http_5xx.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Best-effort durable counter increment; metrics must never break the
@@ -520,6 +581,17 @@ impl ControlPlane {
                 base_oid: base_oid.to_string(),
                 default_branch: cfg.default_branch.clone(),
                 hotspot_paths: cfg.hotspot_paths.clone(),
+                protected_paths: cfg.protected_paths.clone(),
+                privacy_literals: cfg.privacy_literals.clone(),
+                required_checks: cfg.required_checks.clone(),
+                custom_rules: cfg
+                    .custom_rules
+                    .iter()
+                    .map(|r| (r.id.clone(), r.pattern.clone(), r.description.clone()))
+                    .collect(),
+                max_blob_bytes: cfg.max_blob_bytes,
+                max_scan_bytes: cfg.max_scan_bytes,
+                scan_exclude_globs: cfg.scan_exclude_globs.clone(),
                 reject_ai_trailer: cfg.reject_ai_trailer,
             };
             if let Some(hit) = self
@@ -1986,7 +2058,7 @@ impl ControlPlane {
             }
         }
         let epoch = self.store.next_ref_epoch(owner, name)?;
-        let msg = format!("{} (#{})\n\nChange-Id: {}", c.title, c.number, c.change_id);
+        let msg = self.build_land_commit_message(owner, name, &c);
         // A PeerReconcile divergence change carries the peer tip as its head;
         // landing it creates a genuine two-parent merge (local tip + peer tip)
         // so both sides' commits survive with zero loss.
@@ -2352,6 +2424,13 @@ impl ControlPlane {
                 }
             }
             PeerRelation::Diverged { merge_base } => {
+                // Clean up any stale staging ref left over before divergence so
+                // GitHub never leaks orphaned `refs/heads/graft-sync/<branch>`.
+                if prev.as_ref().is_some_and(|p| !p.staged_oid.is_empty()) {
+                    self.cleanup_peer_staging_ref(&cfg, &branch);
+                }
+                st.staged_oid.clear();
+                st.staged_at = None;
                 // Idempotent per peer OID: reuse the live archive + open change
                 // without duplicating it.
                 let already = prev.as_ref().is_some_and(|p| {
@@ -2449,17 +2528,65 @@ impl ControlPlane {
         }
     }
 
+    fn record_quarantine_reject(
+        &self,
+        owner: &str,
+        name: &str,
+        ref_name: &str,
+        code: &str,
+        rule_id: &str,
+        summary: &str,
+    ) {
+        self.count_metric(owner, name, |m| m.quarantine_rejected += 1);
+        timex::log_line(format!(
+            "quarantine REJECT {owner}/{name} ref={ref_name} code={code} rule={rule_id}: {summary}"
+        ));
+    }
+
+    fn build_land_commit_message(&self, owner: &str, name: &str, c: &Change) -> String {
+        let mut msg = format!("{} (#{})\n\nChange-Id: {}", c.title, c.number, c.change_id);
+        if c.head_oid.is_empty() {
+            return msg;
+        }
+        let Ok(meta) = self.dp.commit_info(CommitInfoRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: c.head_oid.clone(),
+            git_env: Vec::new(),
+        }) else {
+            return msg;
+        };
+        for line in meta.body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Spawn-")
+                && trimmed.contains(": ")
+                && !trimmed.contains('\r')
+                && !msg.contains(trimmed)
+            {
+                msg.push('\n');
+                msg.push_str(trimmed);
+            }
+        }
+        msg
+    }
+
     fn cleanup_peer_staging_ref(&self, cfg: &RepoConfig, branch: &str) {
         let dest_ref = format!("refs/heads/graft-sync/{branch}");
-        let _ = self.dp.push_upstream(UpstreamPushRequest {
+        if let Err(err) = self.dp.push_upstream(UpstreamPushRequest {
             owner: cfg.owner.clone(),
             name: cfg.name.clone(),
             upstream_url: cfg.upstream_url.clone(),
             source_ref: String::new(),
-            dest_ref,
+            dest_ref: dest_ref.clone(),
             default_branch: branch.to_string(),
             policy: UpstreamPushPolicy::StagingRefDelete {},
-        });
+        }) {
+            timex::log_line(format!(
+                "WARN: cleanup staging ref {dest_ref} for {} failed: {err}",
+                cfg.full_name()
+            ));
+            self.count_metric(&cfg.owner, &cfg.name, |m| m.staging_cleanup_failed += 1);
+        }
     }
 
     fn stage_peer_ref_for_checks(&self, cfg: &RepoConfig, branch: &str) -> Result<String, String> {
@@ -2504,7 +2631,10 @@ impl ControlPlane {
         error: String,
     ) -> CpResult<PeerStatus> {
         let key = cfg.full_name();
-        st.state = PeerSyncState::PendingPush {};
+        st.state = match phase {
+            "awaiting_checks_failed" | "awaiting_checks_timeout" => PeerSyncState::Failed {},
+            _ => PeerSyncState::PendingPush {},
+        };
         st.last_error = error;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
         self.store
@@ -2521,6 +2651,36 @@ impl ControlPlane {
             }),
         );
         Ok(st)
+    }
+
+    fn inspect_staged_peer_status(&self, cfg: &RepoConfig, local_oid: &str) -> Option<String> {
+        let (gh_owner, gh_repo) = github::parse_github_repo(&cfg.upstream_url)?;
+        let status = github::fetch_combined_commit_status(
+            &self.github_api_base,
+            &gh_owner,
+            &gh_repo,
+            local_oid,
+        )
+        .ok()??;
+        let failing: Vec<String> = status
+            .statuses
+            .iter()
+            .filter(|s| s.state == "failure" || s.state == "error")
+            .map(|s| {
+                if s.description.is_empty() {
+                    format!("{}={}", s.context, s.state)
+                } else {
+                    format!("{}={} ({})", s.context, s.state, s.description)
+                }
+            })
+            .collect();
+        if !failing.is_empty() {
+            return Some(failing.join("; "));
+        }
+        if status.total_count > 0 && (status.state == "failure" || status.state == "error") {
+            return Some(format!("combined commit status={}", status.state));
+        }
+        None
     }
 
     fn handle_peer_push_rejected(
@@ -2561,6 +2721,13 @@ impl ControlPlane {
                 }),
             );
             return Ok(st);
+        }
+
+        // If the external required check already reported failure/error on
+        // GitHub, surface immediately instead of waiting out the 90m grace window.
+        if let Some(fail_detail) = self.inspect_staged_peer_status(cfg, local_oid) {
+            let msg = format!("staged {stage_ref} required check failed: {fail_detail}");
+            return self.record_peer_push_failure(cfg, st, "awaiting_checks_failed", msg);
         }
 
         // Already staged at `local_oid`: stay healthy while external CI runs
@@ -2849,6 +3016,14 @@ impl ControlPlane {
             }
             let path_verdict = evaluate_path_policy(&tp, &diff.all, protected_authorized);
             if path_verdict.kind == graft_core::model::PolicyVerdictKind::Reject {
+                self.record_quarantine_reject(
+                    owner,
+                    name,
+                    &u.ref_name,
+                    &path_verdict.code,
+                    &path_verdict.rule_id,
+                    &path_verdict.summary,
+                );
                 return HookResponse {
                     allowed: false,
                     messages: vec![format!(
@@ -2878,6 +3053,14 @@ impl ControlPlane {
             });
             match scan {
                 Ok(s) if !s.allowed => {
+                    self.record_quarantine_reject(
+                        owner,
+                        name,
+                        &u.ref_name,
+                        &s.code,
+                        &s.rule_id,
+                        &s.summary,
+                    );
                     return HookResponse {
                         allowed: false,
                         messages: vec![format!(
@@ -4187,20 +4370,6 @@ pub fn start_shadow_loop(
     let stop_peer = stop.clone();
     let cp_peer = Arc::clone(&cp);
     let peer_thread = std::thread::spawn(move || {
-        let fast_poll_needed = |cp: &ControlPlane| -> bool {
-            cp.store.list_repos().into_iter().any(|cfg| {
-                cfg.mode == graft_core::model::RepoModeKind::Primary
-                    && !cfg.upstream_url.is_empty()
-                    && matches!(
-                        cp.store
-                            .get_peer_status(&cfg.owner, &cfg.name)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.state),
-                        Some(PeerSyncState::PendingPush {}) | Some(PeerSyncState::Failed {})
-                    )
-            })
-        };
         if run_on_start {
             run_peer_reconcile_pass(&cp_peer, &stop_peer);
         }
@@ -4208,11 +4377,7 @@ pub fn start_shadow_loop(
             if stop_peer.load(Ordering::SeqCst) {
                 break;
             }
-            let timeout = if fast_poll_needed(&cp_peer) {
-                interval.min(Duration::from_secs(5))
-            } else {
-                interval
-            };
+            let timeout = peer_poll_interval(&cp_peer, interval);
             cp_peer.wait_peer_wake(&stop_peer, timeout);
             if stop_peer.load(Ordering::SeqCst) {
                 break;
@@ -4771,4 +4936,337 @@ fn peer_stage_grace_secs() -> i64 {
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&n| n >= 0)
         .unwrap_or(5400)
+}
+
+fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
+    let now_s = timex::now().unix_seconds();
+    let mut best = base_interval;
+    for cfg in cp.store.list_repos() {
+        if cfg.mode != graft_core::model::RepoModeKind::Primary || cfg.upstream_url.is_empty() {
+            continue;
+        }
+        let Ok(Some(st)) = cp.store.get_peer_status(&cfg.owner, &cfg.name) else {
+            continue;
+        };
+        let cand = match st.state {
+            PeerSyncState::PendingPush {} if st.staged_oid.is_empty() => Duration::from_secs(5),
+            PeerSyncState::PendingPush {} => {
+                let age = st
+                    .staged_at
+                    .as_ref()
+                    .map_or(0, |t| now_s.saturating_sub(t.unix_seconds()));
+                if age < 120 {
+                    Duration::from_secs(15)
+                } else if age < 600 {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_secs(60)
+                }
+            }
+            PeerSyncState::Failed {} => Duration::from_secs(60),
+            _ => base_interval,
+        };
+        if cand < best {
+            best = cand;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod wave1_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    struct DummyDp;
+
+    impl DataPlaneClient for DummyDp {
+        fn ensure_repo(&self, _req: EnsureRepoRequest) -> Result<(), RpcError> {
+            Ok(())
+        }
+        fn resolve_ref(
+            &self,
+            _req: ResolveRefRequest,
+        ) -> Result<graft_core::wire::ResolveRefResponse, RpcError> {
+            Ok(graft_core::wire::ResolveRefResponse {
+                found: false,
+                oid: String::new(),
+            })
+        }
+        fn list_refs(&self, _req: RepoKey) -> Result<Vec<Ref>, RpcError> {
+            Ok(Vec::new())
+        }
+        fn read_blob(
+            &self,
+            _req: ReadBlobRequest,
+        ) -> Result<graft_core::wire::ReadBlobResponse, RpcError> {
+            Ok(graft_core::wire::ReadBlobResponse {
+                found: false,
+                content: String::new(),
+            })
+        }
+        fn read_blob_preview(
+            &self,
+            _req: graft_core::wire::ReadBlobPreviewRequest,
+        ) -> Result<graft_core::wire::ReadBlobPreviewResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn list_tree(
+            &self,
+            _req: graft_core::wire::ListTreeRequest,
+        ) -> Result<graft_core::wire::ListTreeResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn list_commits(
+            &self,
+            _req: graft_core::wire::ListCommitsRequest,
+        ) -> Result<graft_core::wire::ListCommitsResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn patch_diff(
+            &self,
+            _req: graft_core::wire::PatchDiffRequest,
+        ) -> Result<graft_core::wire::PatchDiffResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn diff(&self, _req: DiffRequest) -> Result<DiffResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn commit_info(
+            &self,
+            _req: CommitInfoRequest,
+        ) -> Result<graft_core::wire::CommitMeta, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn batch_merge_tree(
+            &self,
+            _req: BatchMergeTreeRequest,
+        ) -> Result<graft_core::wire::BatchMergeTreeResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn scan_quarantine(
+            &self,
+            _req: ScanRequest,
+        ) -> Result<graft_core::wire::ScanResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn update_ref(&self, _req: UpdateRefRequest) -> Result<(), RpcError> {
+            Ok(())
+        }
+        fn land(&self, _req: LandRequest) -> Result<graft_core::wire::LandResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn commit_tree(
+            &self,
+            _req: CommitTreeRequest,
+        ) -> Result<graft_core::wire::CommitTreeResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn shadow_fetch(
+            &self,
+            _req: ShadowFetchRequest,
+        ) -> Result<graft_core::wire::ShadowFetchResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn push_upstream(
+            &self,
+            _req: UpstreamPushRequest,
+        ) -> Result<graft_core::wire::UpstreamPushResponse, RpcError> {
+            Ok(graft_core::wire::UpstreamPushResponse {
+                pushed: true,
+                message: String::new(),
+            })
+        }
+        fn probe_peer_ref(
+            &self,
+            _req: PeerProbeRequest,
+        ) -> Result<graft_core::wire::PeerProbeResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn sync_peer(
+            &self,
+            _req: graft_core::wire::PeerSyncRequest,
+        ) -> Result<graft_core::wire::PeerSyncResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn maintain(
+            &self,
+            _req: MaintainRequest,
+        ) -> Result<graft_core::wire::MaintainResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn put_artifact(
+            &self,
+            _owner: &str,
+            _name: &str,
+            _filename: &str,
+            _content_type: &str,
+            _change_num: i64,
+            _data: &[u8],
+        ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn get_artifact(
+            &self,
+            _owner: &str,
+            _name: &str,
+            _digest: &str,
+        ) -> Result<(Vec<u8>, graft_core::model::ArtifactMeta), RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn write_cob(
+            &self,
+            _req: graft_core::wire::COBWriteRequest,
+        ) -> Result<graft_core::wire::COBWriteResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn list_cobs(
+            &self,
+            _req: graft_core::wire::COBListRequest,
+        ) -> Result<graft_core::wire::COBListResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn ingest_bundle(
+            &self,
+            _req: graft_core::wire::SpawnBundleIngestDPRequest,
+        ) -> Result<graft_core::wire::SpawnBundleIngestDPResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn apply_failover(
+            &self,
+            _req: graft_core::wire::FailoverRequest,
+        ) -> Result<graft_core::wire::FailoverResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+    }
+
+    fn temp_cp(label: &str) -> (std::path::PathBuf, ControlPlane) {
+        let mut dir = std::env::temp_dir();
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        dir.push(format!("graft-cp-w1-{label}-{}-{ns}", std::process::id()));
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let cp = ControlPlane::new(store, Arc::new(DummyDp), "", "all-in-one");
+        (dir, cp)
+    }
+
+    #[test]
+    fn peer_poll_interval_backs_off_staged_and_failed_peers() {
+        let (dir, cp) = temp_cp("backoff");
+        let mut cfg = RepoConfig::new(
+            "thinkseek",
+            "demo",
+            Some("https://github.com/thinkseek/demo.git".into()),
+        );
+        cfg.mode = graft_core::model::RepoModeKind::Primary;
+        cp.store.create_repo(cfg).unwrap();
+        let base = Duration::from_secs(120);
+
+        // Fresh unstaged PendingPush -> 5s fast poll.
+        let mut st = PeerStatus {
+            repo: "thinkseek/demo".into(),
+            branch: "main".into(),
+            state: PeerSyncState::PendingPush {},
+            ..PeerStatus::default()
+        };
+        cp.store
+            .update_peer_status_and_metrics("thinkseek", "demo", st.clone(), |_| {})
+            .unwrap();
+        assert_eq!(peer_poll_interval(&cp, base), Duration::from_secs(5));
+
+        // Freshly staged (<120s) -> 15s backoff.
+        st.staged_oid = "a".repeat(40);
+        st.staged_at = Some(timex::now());
+        cp.store
+            .update_peer_status_and_metrics("thinkseek", "demo", st.clone(), |_| {})
+            .unwrap();
+        assert_eq!(peer_poll_interval(&cp, base), Duration::from_secs(15));
+
+        // Failed state -> 60s gentle retry.
+        st.state = PeerSyncState::Failed {};
+        cp.store
+            .update_peer_status_and_metrics("thinkseek", "demo", st, |_| {})
+            .unwrap();
+        assert_eq!(peer_poll_interval(&cp, base), Duration::from_secs(60));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_github_commit_status_escalates_staged_peer_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let body = r#"{"state":"failure","total_count":1,"statuses":[{"context":"n252/verify","state":"failure","description":"unit test failed"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let (dir, mut cp) = temp_cp("ghfail");
+        cp.github_api_base = format!("http://{mock_addr}");
+        let mut cfg = RepoConfig::new(
+            "thinkseek",
+            "spawn",
+            Some("https://github.com/thinkseek/spawn.git".into()),
+        );
+        cfg.mode = graft_core::model::RepoModeKind::Primary;
+        cp.store.create_repo(cfg.clone()).unwrap();
+        let sha = "b".repeat(40);
+        let st = PeerStatus {
+            repo: "thinkseek/spawn".into(),
+            peer_url: cfg.upstream_url.clone(),
+            branch: "main".into(),
+            state: PeerSyncState::PendingPush {},
+            staged_oid: sha.clone(),
+            staged_at: Some(timex::now()),
+            ..PeerStatus::default()
+        };
+        let out = cp
+            .handle_peer_push_rejected(
+                &cfg,
+                "main",
+                &sha,
+                st,
+                "remote: error: GH006: Protected branch update failed",
+            )
+            .unwrap();
+        srv.join().unwrap();
+
+        assert_eq!(out.state, PeerSyncState::Failed {});
+        assert_eq!(out.consecutive_failures, 1);
+        assert!(
+            out.last_error.contains("n252/verify=failure"),
+            "last_error: {}",
+            out.last_error
+        );
+        let metrics = cp.daemon_metrics();
+        assert_eq!(metrics.unhealthy_peers, vec!["thinkseek/spawn".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_cache_key_invalidates_on_required_checks_and_exclude_globs() {
+        let (dir, cp) = temp_cp("polcache");
+        let base_oid = "c".repeat(40);
+        let mut cfg = RepoConfig::new("thinkseek", "pol", None);
+        let tp1 = cp.load_trusted_policy(&cfg, &base_oid, &[]);
+        cfg.required_checks = vec!["spawn-gate".into()];
+        cfg.scan_exclude_globs = vec!["tests/**".into()];
+        let tp2 = cp.load_trusted_policy(&cfg, &base_oid, &[]);
+        assert_ne!(tp1.policy_hash, tp2.policy_hash);
+        assert_eq!(tp2.required_checks, vec!["spawn-gate".to_string()]);
+        assert_eq!(tp2.scan_exclude_globs, vec!["tests/**".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
