@@ -979,6 +979,13 @@ fn test_issue25_speculative_merge_train_execution_controller() {
     assert_ne!(new_base, base_oid);
     let main_oid = bare_ok(&bare, &["rev-parse", "refs/heads/main"]);
     assert_eq!(main_oid, s2, "main must advance atomically to slot2 commit");
+    let main_msg = bare_ok(&bare, &["log", "-1", "--format=%B", &main_oid]);
+    assert!(
+        !main_msg.contains("graft speculative train slot")
+            && main_msg.contains("(#2)")
+            && main_msg.contains("Change-Id:"),
+        "train-landed commit must use clean land message format: {main_msg}"
+    );
 
     // PR1/PR2 present, PR3 absent from main.
     assert!(
