@@ -1770,10 +1770,7 @@ impl ControlPlane {
             return Ok(c.speculative_commit_oid.clone());
         }
         let author_email = format!("{author}@nwverse.local");
-        let message = format!(
-            "graft speculative train slot for #{} ({})\n\nChange-Id: {}",
-            c.number, c.title, c.change_id
-        );
+        let message = self.build_land_commit_message(owner, name, c);
         let resp = self.dp.commit_tree(CommitTreeRequest {
             owner: owner.to_string(),
             name: name.to_string(),
