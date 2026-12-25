@@ -72,6 +72,16 @@ fn merge_key(
     if ours.is_empty() || theirs.is_empty() {
         return Err(format!("delete/modify ambiguity for key {key}"));
     }
+    // A base line removed by either side while the sides diverge is a
+    // delete/modify conflict. This must precede the subset shortcut: when one
+    // side deletes a same-key line and the other keeps it and adds more, the
+    // subset branch would otherwise return the superset and resurrect the
+    // deletion. Fail closed so the user's edit is never silently dropped.
+    let base_removal =
+        base.difference(ours).next().is_some() || base.difference(theirs).next().is_some();
+    if base_removal {
+        return Err(format!("divergent modification of key {key}"));
+    }
     if ours.is_subset(theirs) || theirs.is_subset(ours) {
         return Ok(if ours.len() >= theirs.len() {
             ours.clone()
@@ -79,15 +89,10 @@ fn merge_key(
             theirs.clone()
         });
     }
-    // Pure additions union; any base removal makes divergent edits ambiguous.
-    let no_base_removal =
-        base.difference(ours).next().is_none() && base.difference(theirs).next().is_none();
-    if no_base_removal {
-        let mut merged = ours.clone();
-        merged.extend(theirs.iter().cloned());
-        return Ok(merged);
-    }
-    Err(format!("divergent modification of key {key}"))
+    // No base removal here: union the pure additions; subset cases returned above.
+    let mut merged = ours.clone();
+    merged.extend(theirs.iter().cloned());
+    Ok(merged)
 }
 
 /// Sorted union of three manifest stages (missing blobs = empty sets).

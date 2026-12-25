@@ -46,6 +46,24 @@ fn delete_vs_modify_is_ambiguous() {
 }
 
 #[test]
+fn same_key_deletion_masked_by_superset_must_fail_closed() {
+    // PR1 deletes k=2 while PR2 keeps it and adds k=3. The superset shortcut
+    // used to resurrect k=2; the deletion is a base removal and must block.
+    let err = union_sorted_lines("k=1\nk=2\n", "k=1\n", "k=1\nk=2\nk=3\n")
+        .expect_err("deletion-vs-addition within one key group is not mechanical");
+    assert!(err.contains("k"), "refusal names the key: {err}");
+}
+
+#[test]
+fn same_key_replacement_vs_addition_must_fail_closed() {
+    // Ours replaces k=1 with k=2 while theirs keeps k=1 and adds k=2; the
+    // resulting set is a subset of theirs but the base line was removed.
+    let err = union_sorted_lines("k=1\n", "k=2\n", "k=1\nk=2\n")
+        .expect_err("replacement-vs-addition within one key group is not mechanical");
+    assert!(err.contains("k"), "refusal names the key: {err}");
+}
+
+#[test]
 fn keyed_concurrent_additions_union() {
     assert_eq!(
         union_sorted_lines("m=1\n", "m=1\nm=2\n", "m=1\nm=3\n").unwrap(),

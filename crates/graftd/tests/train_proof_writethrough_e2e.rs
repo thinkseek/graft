@@ -1621,6 +1621,116 @@ fn test_issue26_mechanical_conflict_auto_resolver() {
     );
 }
 
+#[test]
+fn test_issue26_mechanical_deletion_not_masked_by_superset() {
+    // Verification reproducer: PR1 deletes k=2; PR2 keeps it and adds k=3.
+    // The superset subset shortcut used to auto-resolve PR2 and resurrect
+    // k=2. The train must block PR2 and must not land it.
+    let scratch = ScratchDir::new("i26del");
+    let tokens = TokenSet {
+        reader: "w2-i26del-reader-0001".into(),
+        writer: "w2-i26del-writer-0002".into(),
+        maintainer: "w2-i26del-maint-0003".into(),
+        admin: "w2-i26del-admin-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "mechdel",
+        json!({"required_checks": ["train-ci"]}),
+    );
+    let work = init_work(&scratch.path().join("work"));
+    let maint_url = auth_url(addr, "nwverse", "mechdel", &tokens.maintainer);
+    let writer_url = auth_url(addr, "nwverse", "mechdel", &tokens.writer);
+
+    let manifest = "config/keys.txt";
+    let policy = json!({
+        "union_sorted_manifests": [manifest]
+    })
+    .to_string();
+    seed_trusted_base(
+        &work,
+        &maint_url,
+        &[(".graft/policy.json", &policy), (manifest, "k=1\nk=2\n")],
+    );
+    let (base_oid, policy_hash) = policy_triple(addr, &tokens.reader, "nwverse", "mechdel");
+
+    // PR1 deletes the k=2 entry.
+    push_file_pr(&work, &writer_url, 1, manifest, "k=1\n");
+    // PR2 keeps k=2 and adds k=3 (same key group; subset of the union shape).
+    push_file_pr(&work, &writer_url, 2, manifest, "k=1\nk=2\nk=3\n");
+
+    let (code, mat) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/mechdel/train/materialize",
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(code, 200, "materialize: {mat}");
+    let entries = mat["entries"].as_array().expect("entries");
+    let mut pr1_clean = false;
+    let mut pr2_blocked: Option<&Value> = None;
+    for e in entries {
+        match e["change_number"].as_i64() {
+            Some(1) => {
+                assert_eq!(e["status"], "clean", "PR1 deletion slot: {e}");
+                assert!(
+                    e["auto_resolved_paths"]
+                        .as_array()
+                        .is_none_or(|a| a.is_empty()),
+                    "PR1 needs no resolution: {e}"
+                );
+                pr1_clean = true;
+            }
+            Some(2) => pr2_blocked = Some(e),
+            _ => {}
+        }
+    }
+    assert!(pr1_clean, "PR1 deletion must chain cleanly: {mat}");
+    let blocked = pr2_blocked.expect("PR2 entry present");
+    assert_eq!(
+        blocked["status"], "blocked",
+        "deletion-vs-addition must block, never auto-resolve: {mat}"
+    );
+    let paths: Vec<&str> = blocked["conflict_paths"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(paths.contains(&manifest), "blocked paths: {paths:?}");
+    assert!(
+        blocked["auto_resolved_paths"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "refused slot must not claim auto-resolution: {blocked}"
+    );
+    let reason = blocked["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("divergent modification"),
+        "refusal must explain the same-key ambiguity: {reason}"
+    );
+
+    let exec = attest_and_execute(addr, &tokens, "nwverse", "mechdel", &base_oid, &policy_hash);
+    let landed = exec["landed_numbers"].as_array().expect("landed");
+    assert!(
+        landed.iter().any(|n| n.as_i64() == Some(1)),
+        "PR1 deletion lands: {exec}"
+    );
+    assert!(
+        !landed.iter().any(|n| n.as_i64() == Some(2)),
+        "PR2 must not land while blocked: {exec}"
+    );
+
+    let bare = bare_repo(&data_dir, "nwverse", "mechdel");
+    let final_keys = bare_ok(&bare, &["show", &format!("main:{manifest}")]);
+    assert_eq!(
+        final_keys, "k=1",
+        "deleted k=2 must stay deleted and added k=3 must not land: {final_keys}"
+    );
+}
+
 struct GenScenario<'a> {
     repo: &'a str,
     action: &'a str,

@@ -447,6 +447,14 @@ pub fn go_policy_preimage(tp: &TrustedPolicy) -> String {
         preimage.push_str(",\"RequiredChecks\":");
         preimage.push_str(&json_string_slice_or_null(&tp.required_checks));
     }
+    if !tp.union_sorted_manifests.is_empty() {
+        preimage.push_str(",\"UnionSortedManifests\":");
+        preimage.push_str(&json_string_slice_or_null(&tp.union_sorted_manifests));
+    }
+    if let Some(strategy) = tp.generated_conflict_policy {
+        preimage.push_str(",\"GeneratedConflictPolicy\":");
+        preimage.push_str(&serde_json::to_string(&strategy).expect("strategy serializes"));
+    }
     preimage.push('}');
     preimage
 }
