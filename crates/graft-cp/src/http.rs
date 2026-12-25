@@ -410,15 +410,16 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
         };
         let (path, _) = split_target(&head.target);
 
-        // Stream Git Smart HTTP RPCs and static bundles before buffering the
-        // body so large packfiles/clones never hit MAX_BODY or amplify RAM.
+        // Stream Git Smart HTTP RPCs, Git LFS transfers, and static bundles
+        // before buffering the body so large packfiles/LFS objects never hit
+        // MAX_BODY or amplify RAM.
         if !ctx.cp.dp_http_base.is_empty()
-            && (is_git_smart_http_path(path) || is_git_bundle_path(path))
+            && (is_git_smart_http_path(path) || is_git_bundle_path(path) || is_git_lfs_path(path))
         {
             proxy_git_smart_http_stream(&ctx.cp, &mut reader, &head);
             break;
         }
-        if (is_git_smart_http_rpc_path(path) || is_git_bundle_path(path))
+        if (is_git_smart_http_rpc_path(path) || is_git_bundle_path(path) || is_git_lfs_path(path))
             && let Some(sf) = &ctx.stream_fallback
             && sf(&mut reader, &head)
         {
@@ -553,6 +554,25 @@ fn is_git_bundle_path(path: &str) -> bool {
         && !segs[1].is_empty()
         && segs[2] == "bundles"
         && matches!(segs[3], "list" | "base.bundle")
+}
+
+/// Recognize standard Git LFS Batch API v1 and object transfer paths:
+/// `/{owner}/{repo}[.git]/info/lfs/{objects/batch,objects/{oid},verify}`.
+#[must_use]
+pub fn is_git_lfs_path(path: &str) -> bool {
+    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first().is_some_and(|s| *s == "all") {
+        segs.remove(0);
+    }
+    if segs.len() < 5 || segs[0].is_empty() || segs[1].is_empty() {
+        return false;
+    }
+    segs[2] == "info"
+        && segs[3] == "lfs"
+        && matches!(
+            &segs[4..],
+            ["objects", "batch"] | ["objects", _] | ["verify"]
+        )
 }
 
 /// Stream a Git Smart HTTP or bundle request to the configured Data Plane base

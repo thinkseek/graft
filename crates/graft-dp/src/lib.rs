@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod httpc;
 pub mod httpdcompat;
 pub mod httpmod;
+pub mod lfs;
 pub mod reply;
 pub mod rpc;
 pub mod ssh;
