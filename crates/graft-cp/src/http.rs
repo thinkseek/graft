@@ -410,15 +410,16 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
         };
         let (path, _) = split_target(&head.target);
 
-        // Stream Git Smart HTTP RPCs and static bundles before buffering the
-        // body so large packfiles/clones never hit MAX_BODY or amplify RAM.
+        // Stream Git Smart HTTP RPCs, Git LFS transfers, and static bundles
+        // before buffering the body so large packfiles/LFS objects never hit
+        // MAX_BODY or amplify RAM.
         if !ctx.cp.dp_http_base.is_empty()
-            && (is_git_smart_http_path(path) || is_git_bundle_path(path))
+            && (is_git_smart_http_path(path) || is_git_bundle_path(path) || is_git_lfs_path(path))
         {
-            proxy_git_smart_http_stream(&ctx.cp, &mut reader, &head);
+            proxy_git_smart_http_stream(&ctx.cp, &mut reader, &head, ctx.tls.is_some());
             break;
         }
-        if (is_git_smart_http_rpc_path(path) || is_git_bundle_path(path))
+        if (is_git_smart_http_rpc_path(path) || is_git_bundle_path(path) || is_git_lfs_path(path))
             && let Some(sf) = &ctx.stream_fallback
             && sf(&mut reader, &head)
         {
@@ -555,12 +556,111 @@ fn is_git_bundle_path(path: &str) -> bool {
         && matches!(segs[3], "list" | "base.bundle")
 }
 
-/// Stream a Git Smart HTTP or bundle request to the configured Data Plane base
-/// in split control-plane role without buffering packfiles or clone responses.
+/// Recognize standard Git LFS Batch API v1 and object transfer paths:
+/// `/{owner}/{repo}[.git]/info/lfs/{objects/batch,objects/{oid},verify}`.
+#[must_use]
+pub fn is_git_lfs_path(path: &str) -> bool {
+    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first().is_some_and(|s| *s == "all") {
+        segs.remove(0);
+    }
+    if segs.len() < 5 || segs[0].is_empty() || segs[1].is_empty() {
+        return false;
+    }
+    segs[2] == "info"
+        && segs[3] == "lfs"
+        && matches!(
+            &segs[4..],
+            ["objects", "batch"] | ["objects", _] | ["verify"]
+        )
+}
+
+fn head_header<'a>(head: &'a RawHttpHead, name: &str) -> Option<&'a str> {
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn is_safe_host_authority(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return false;
+        }
+        return match after {
+            "" => true,
+            p => p
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+        };
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn cp_public_origin_for_proxy(
+    cp: &ControlPlane,
+    head: &RawHttpHead,
+    is_tls: bool,
+) -> Option<String> {
+    let default_scheme = if is_tls { "https" } else { "http" };
+    let valid_host = head_header(head, "Host")
+        .map(str::trim)
+        .filter(|h| is_safe_host_authority(h));
+    if !cp.trust_proxy {
+        return valid_host.map(|h| format!("{default_scheme}://{h}"));
+    }
+    let scheme = head_header(head, "X-Forwarded-Proto")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+        .map(|p| {
+            if p.eq_ignore_ascii_case("http") {
+                "http"
+            } else {
+                "https"
+            }
+        })
+        .unwrap_or(default_scheme);
+    let host = head_header(head, "X-Forwarded-Host")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|h| is_safe_host_authority(h))
+        .or(valid_host)?;
+    let prefix = head_header(head, "X-Forwarded-Prefix")
+        .map(|v| v.trim().trim_end_matches('/'))
+        .filter(|p| {
+            !p.is_empty()
+                && p.starts_with('/')
+                && !p.contains("..")
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        })
+        .unwrap_or("");
+    Some(format!("{scheme}://{host}{prefix}"))
+}
+
+/// Stream a Git Smart HTTP, LFS, or bundle request to the configured Data Plane
+/// base in split control-plane role without buffering packfiles or clone responses.
 fn proxy_git_smart_http_stream(
     cp: &ControlPlane,
     reader: &mut BufReader<TransportStream>,
     head: &RawHttpHead,
+    is_tls: bool,
 ) {
     mark_stream_must_close();
     let max_bytes = max_git_body_bytes();
@@ -606,6 +706,15 @@ fn proxy_git_smart_http_stream(
         BodyFraming::ContentLength(n) => req_head.push_str(&format!("Content-Length: {n}\r\n")),
         BodyFraming::Chunked {} => req_head.push_str("Transfer-Encoding: chunked\r\n"),
     }
+    if !cp.internal_token.is_empty()
+        && let Some(public_origin) = cp_public_origin_for_proxy(cp, head, is_tls)
+    {
+        req_head.push_str(&format!(
+            "{}: {}\r\nX-Graft-Public-Origin: {public_origin}\r\n",
+            graft_core::wire::INTERNAL_TOKEN_HEADER,
+            cp.internal_token
+        ));
+    }
     for (key, value) in &head.headers {
         let lower = key.to_ascii_lowercase();
         if matches!(
@@ -618,7 +727,21 @@ fn proxy_git_smart_http_stream(
                 | "proxy-connection"
                 | "upgrade"
                 | "expect"
+                | "x-graft-internal-token"
+                | "x-graft-public-origin"
         ) {
+            continue;
+        }
+        if !cp.trust_proxy
+            && matches!(
+                lower.as_str(),
+                "x-forwarded-proto"
+                    | "x-forwarded-host"
+                    | "x-forwarded-prefix"
+                    | "x-forwarded-for"
+                    | "forwarded"
+            )
+        {
             continue;
         }
         req_head.push_str(&format!("{key}: {value}\r\n"));

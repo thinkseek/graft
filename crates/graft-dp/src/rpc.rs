@@ -635,7 +635,7 @@ fn handle_connection(
     Ok(())
 }
 
-fn write_reply<W: Write>(stream: &mut W, reply: Reply) {
+pub(crate) fn write_reply<W: Write>(stream: &mut W, reply: Reply) {
     match reply.kind {
         Kind::Raw(bytes) => {
             let _ = stream.write_all(&bytes);
@@ -656,7 +656,7 @@ fn error_reply(status: u16, msg: &str) -> Reply {
     json_reply(status, &serde_json::json!({"error": msg}))
 }
 
-fn rpc_error_reply(e: RpcError) -> Reply {
+pub(crate) fn rpc_error_reply(e: RpcError) -> Reply {
     let status = rpc_status(&e);
     error_reply(status, &e.to_string())
 }
@@ -776,6 +776,9 @@ impl DataPlane {
         framing: BodyFraming,
         expect: ExpectContinue,
     ) -> bool {
+        if crate::lfs::handle_streaming_lfs(self, reader, req, framing, expect) {
+            return true;
+        }
         match classify_git_path(&req.path) {
             Some(GitPath::Rpc {
                 owner,
@@ -1094,7 +1097,7 @@ impl DataPlane {
         }
     }
 
-    fn git_authorization(
+    pub(crate) fn git_authorization(
         &self,
         owner: &str,
         repo: &str,
@@ -1178,7 +1181,7 @@ impl DataPlane {
 
     /// Render an auth failure reply from the CP verdict, emitting
     /// `WWW-Authenticate: Basic` for 401.
-    fn auth_failure_reply(auth: &AuthorizeGitResponse) -> Reply {
+    pub(crate) fn auth_failure_reply(auth: &AuthorizeGitResponse) -> Reply {
         let status = match auth.auth_status {
             401 => 401,
             403 => 403,
@@ -1298,7 +1301,7 @@ impl DataPlane {
 /// The `X-Graft-Actor` header is deliberately **not** trusted (anti-spoof
 /// #16); only the Basic-auth username is used as a fallback label. The
 /// authoritative identity always comes from the CP-verified principal.
-fn actor_from_request(req: &HttpRequest) -> String {
+pub(crate) fn actor_from_request(req: &HttpRequest) -> String {
     if let Some((u, p)) = req.basic_auth()
         && !u.is_empty()
     {

@@ -789,6 +789,10 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 .with_node_registry(nodes),
             );
             dp.set_cp(cp.clone());
+            dp.set_trust_proxy(matches!(
+                cfg.proxy_trust,
+                ProxyTrust::TrustedReverseProxy {}
+            ));
             let tls_config = build_tls_config(&cfg)?;
             let fallback = dp_fallback_handler(Arc::clone(&dp));
             let stream_fallback = dp_stream_fallback_handler(Arc::clone(&dp));
@@ -828,6 +832,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 "http"
             };
             let self_url = format!("{scheme}://{}", srv.addr);
+            dp.set_public_origin(self_url.clone());
             if tls_config.is_none() {
                 dp.set_base_url(self_url.clone());
             }
@@ -927,6 +932,10 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 Some(cp_client),
                 self_bin,
             )?);
+            dp.set_trust_proxy(matches!(
+                cfg.proxy_trust,
+                ProxyTrust::TrustedReverseProxy {}
+            ));
             log_line(format!(
                 "graftd (data-plane) listening on {self_url} (data={})",
                 cfg.data_dir.display()

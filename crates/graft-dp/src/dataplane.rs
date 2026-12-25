@@ -54,6 +54,8 @@ pub struct PersistedEpoch {
 
 struct Inner {
     base_url: String,
+    public_origin: String,
+    trust_proxy: bool,
     cp: Option<Arc<dyn ControlPlaneClient>>,
     epochs: BTreeMap<String, PersistedEpoch>,
 }
@@ -99,6 +101,8 @@ impl DataPlane {
             hook_token,
             inner: RwLock::new(Inner {
                 base_url: base_url.trim_end_matches('/').to_string(),
+                public_origin: base_url.trim_end_matches('/').to_string(),
+                trust_proxy: false,
                 cp,
                 epochs: BTreeMap::new(),
             }),
@@ -120,6 +124,39 @@ impl DataPlane {
     pub fn set_base_url(&self, base_url: String) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.base_url = base_url.trim_end_matches('/').to_string();
+    }
+
+    /// Update the externally reachable public origin (e.g. `https://...` in
+    /// TLS mode where `base_url` points to the loopback plain-HTTP hook bridge).
+    pub fn set_public_origin(&self, origin: String) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.public_origin = origin.trim_end_matches('/').to_string();
+    }
+
+    /// Configure whether forwarded proxy headers (`X-Forwarded-*`) are trusted.
+    pub fn set_trust_proxy(&self, trust: bool) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.trust_proxy = trust;
+    }
+
+    /// Current public origin (falls back to `base_url` if unset).
+    #[must_use]
+    pub fn public_origin(&self) -> String {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if inner.public_origin.is_empty() {
+            inner.base_url.clone()
+        } else {
+            inner.public_origin.clone()
+        }
+    }
+
+    /// Whether forwarded proxy headers are trusted.
+    #[must_use]
+    pub fn trust_proxy(&self) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .trust_proxy
     }
 
     /// Current base URL.
