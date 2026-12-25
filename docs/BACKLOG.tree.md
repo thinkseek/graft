@@ -99,7 +99,7 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   ├── #40 🟡 SHA-256 CAS 存取、change 元数据与 TTL sweep 已交付；缺流式传输、Range、按 change 列举过滤、artifacts/* 迁移工具
 │   ├── #41 🟡 JSON `/api/v1/metrics`、`/healthz`、session-id 透传已交付；缺 slog/tracing、Prometheus 文本格式与 `/readyz`
 │   └── #42 ✅ 零依赖只读 Web 看板 `/` 与 `/index.html`（Radar/Train/Shadow/Leases/Attestations）
-│              证据: graft-cp/src/http.rs:1299（路由 `/`、`/index.html`）；graft-cp/src/web_ui.html；web_ui_and_browse_e2e.rs
+│              证据: graft-cp/src/http.rs:1300（路由 `/`、`/index.html`）；graft-cp/src/web_ui.html；web_ui_and_browse_e2e.rs
 └── #8 验证自动化 / 混沌 / 发布
     ├── #43 🟡 本地唯一公式门禁 verify-and-tag.sh + 真实二进制 E2E 已交付（test_issue43_n252_local_verify_and_tag_gate）；
     │        仓库内尚无 `.github/workflows/`（CI 流水线本体未建）
