@@ -873,6 +873,7 @@ impl DataPlaneClient for DataPlane {
             merge_base: String::new(),
             tree_a: req.expected_base.clone(),
             tree_b: req.head_oid.clone(),
+            resolutions: Vec::new(),
         }];
         let results = gitexec::batch_merge_tree(&git_dir, &[], &jobs).map_err(internal_err)?;
         let mr = results

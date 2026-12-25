@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use graft_core::mechanical::{MechanicalStrategy, PathResolution, union_sorted_lines};
 use graft_core::model::CustomScanRule;
 use graft_core::pattern::path_excluded;
 use graft_core::policy::{
@@ -1208,6 +1209,7 @@ pub fn batch_merge_tree(
                         tree_oid: String::new(),
                         conflict_paths: Vec::new(),
                         error: e,
+                        auto_resolved_paths: Vec::new(),
                     }),
                 }
             }
@@ -1218,7 +1220,11 @@ pub fn batch_merge_tree(
             out.stderr_lossy()
         ));
     }
-    parse_merge_tree_batch_output(&out.stdout, jobs.len())
+    let mut results = parse_merge_tree_batch_output(&out.stdout, jobs.len())?;
+    for (job, result) in jobs.iter().zip(results.iter_mut()) {
+        apply_job_resolutions(git_dir, extra_env, job, result);
+    }
+    Ok(results)
 }
 
 /// Single merge-tree job. This is the name used by the `gitexec` surface; it
@@ -1266,6 +1272,7 @@ pub fn merge_tree_single(
         tree_oid: lines[0].trim().to_string(),
         conflict_paths: Vec::new(),
         error: String::new(),
+        auto_resolved_paths: Vec::new(),
     };
     if out.code == 1 {
         for l in &lines[1..] {
@@ -1275,6 +1282,7 @@ pub fn merge_tree_single(
             }
         }
     }
+    apply_job_resolutions(git_dir, extra_env, job, &mut res);
     Ok(res)
 }
 
@@ -1321,6 +1329,7 @@ pub fn parse_merge_tree_batch_output(
             tree_oid,
             conflict_paths,
             error: String::new(),
+            auto_resolved_paths: Vec::new(),
         });
     }
     if out.len() != expected {
@@ -1330,6 +1339,190 @@ pub fn parse_merge_tree_batch_output(
         ));
     }
     Ok(out)
+}
+
+fn stage_blob(git_dir: &str, env: &[String], rev: &str, path: &str) -> Option<Vec<u8>> {
+    if rev.is_empty() {
+        return None;
+    }
+    let out = run(
+        git_dir,
+        env,
+        &["cat-file".into(), "blob".into(), format!("{rev}:{path}")],
+    )
+    .ok()?;
+    (out.code == 0).then_some(out.stdout)
+}
+
+fn resolve_content(
+    git_dir: &str,
+    env: &[String],
+    job: &MergeTreeJob,
+    path: &str,
+    strategy: MechanicalStrategy,
+) -> Result<Vec<u8>, String> {
+    let base = stage_blob(git_dir, env, &job.merge_base, path);
+    let ours = stage_blob(git_dir, env, &job.tree_a, path);
+    let theirs = stage_blob(git_dir, env, &job.tree_b, path);
+    let bytes = match strategy {
+        MechanicalStrategy::SortedLinesUnion => {
+            let b = String::from_utf8_lossy(base.as_deref().unwrap_or(&[]));
+            let o = String::from_utf8_lossy(ours.as_deref().unwrap_or(&[]));
+            let t = String::from_utf8_lossy(theirs.as_deref().unwrap_or(&[]));
+            union_sorted_lines(&b, &o, &t)
+                .map_err(|r| format!("{path}: {r}"))?
+                .into_bytes()
+        }
+        MechanicalStrategy::TakeBase => base.ok_or_else(|| format!("{path}: missing base blob"))?,
+        MechanicalStrategy::Regenerate => theirs
+            .or(base)
+            .ok_or_else(|| format!("{path}: missing incoming/base blob"))?,
+    };
+    Ok(bytes)
+}
+
+fn rebuild_verified_tree(
+    git_dir: &str,
+    env: &[String],
+    job: &MergeTreeJob,
+    conflict_tree: &str,
+    resolutions: &[PathResolution],
+) -> Result<(String, Vec<String>), String> {
+    let mut want: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    for r in resolutions {
+        let mode_out = run(
+            git_dir,
+            env,
+            &["ls-tree".into(), conflict_tree.into(), r.path.clone()],
+        );
+        let mode = match mode_out {
+            Ok(o) if o.code == 0 => o
+                .stdout_lossy()
+                .split_whitespace()
+                .next()
+                .unwrap_or("100644")
+                .to_string(),
+            _ => "100644".to_string(),
+        };
+        if mode != "100644" && mode != "100755" {
+            return Err(format!("{}: mode {mode} not regular", r.path));
+        }
+        let content = resolve_content(git_dir, env, job, &r.path, r.strategy)?;
+        want.insert(r.path.clone(), (mode, hash_object(git_dir, &content)?));
+    }
+
+    let idx_path = Path::new(git_dir).join(format!(
+        ".graft-resolve-{}-{}.idx",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut idx_env = env.to_vec();
+    idx_env.push(format!("GIT_INDEX_FILE={}", idx_path.display()));
+    let built: Result<String, String> = (|| {
+        let read = run(
+            git_dir,
+            &idx_env,
+            &["read-tree".into(), conflict_tree.into()],
+        )?;
+        if read.code != 0 {
+            return Err(format!("read-tree: {}", read.stderr_lossy()));
+        }
+        let mut info = String::new();
+        for (path, (mode, oid)) in &want {
+            info.push_str(&format!("{mode} {oid}\t{path}\n"));
+        }
+        let upd = run_with_stdin(
+            git_dir,
+            &idx_env,
+            &["update-index".into(), "--index-info".into()],
+            Some(info.as_bytes()),
+        )?;
+        if upd.code != 0 {
+            return Err(format!("update-index: {}", upd.stderr_lossy()));
+        }
+        let write = run(git_dir, &idx_env, &["write-tree".into()])?;
+        if write.code != 0 {
+            return Err(format!("write-tree: {}", write.stderr_lossy()));
+        }
+        Ok(write.stdout_lossy().trim().to_string())
+    })();
+    let _ = fs::remove_file(&idx_path);
+    let new_tree = built?;
+    if new_tree.is_empty() {
+        return Err("empty tree OID".into());
+    }
+
+    let diff = must_run(
+        git_dir,
+        env,
+        &[
+            "diff-tree".into(),
+            "-r".into(),
+            "--name-only".into(),
+            conflict_tree.into(),
+            new_tree.clone(),
+        ],
+    )?;
+    let mut changed: std::collections::BTreeSet<String> = diff
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    for path in want.keys() {
+        changed.remove(path);
+    }
+    if !changed.is_empty() {
+        return Err(format!(
+            "unexpected paths changed: {}",
+            changed.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    for (path, (_mode, oid)) in &want {
+        let got = must_run(
+            git_dir,
+            env,
+            &["rev-parse".into(), format!("{new_tree}:{path}")],
+        )?;
+        if got.trim() != *oid {
+            return Err(format!("{path}: verified blob mismatch"));
+        }
+    }
+    let resolved = resolutions.iter().map(|r| r.path.clone()).collect();
+    Ok((new_tree, resolved))
+}
+
+pub fn apply_job_resolutions(
+    git_dir: &str,
+    env: &[String],
+    job: &MergeTreeJob,
+    result: &mut MergeTreeResult,
+) {
+    if result.clean || job.resolutions.is_empty() || result.conflict_paths.is_empty() {
+        return;
+    }
+    let declared: std::collections::BTreeMap<&str, MechanicalStrategy> = job
+        .resolutions
+        .iter()
+        .map(|r| (r.path.as_str(), r.strategy))
+        .collect();
+    if !result
+        .conflict_paths
+        .iter()
+        .all(|p| declared.contains_key(p.as_str()))
+    {
+        return;
+    }
+    match rebuild_verified_tree(git_dir, env, job, &result.tree_oid, &job.resolutions) {
+        Ok((tree, paths)) => {
+            result.clean = true;
+            result.tree_oid = tree;
+            result.conflict_paths.clear();
+            result.auto_resolved_paths = paths;
+            result.error.clear();
+        }
+        Err(reason) => result.error = format!("mechanical resolution refused: {reason}"),
+    }
 }
 
 /// Parameters for [`commit_tree_with_parents`] (bundled to stay within the

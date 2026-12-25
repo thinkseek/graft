@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::federation::{FencingToken, FencingVerdict, QuorumCert, SignedCOB};
+use crate::mechanical::PathResolution;
 use crate::model::{ArtifactMeta, Change, CustomScanRule, Principal, RepoModeKind, Timestamp};
 
 /// Shared internal token header name.
@@ -442,6 +443,10 @@ pub struct MergeTreeJob {
     pub merge_base: String,
     pub tree_a: String,
     pub tree_b: String,
+    /// Trusted-policy-declared mechanical resolutions for this job's
+    /// conflict paths. Empty means plain merge-tree behavior.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolutions: Vec<PathResolution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,6 +458,10 @@ pub struct MergeTreeResult {
     pub conflict_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Paths deterministically resolved by the Data Plane and verified in
+    /// the returned `tree_oid` (#26).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolved_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -177,6 +177,7 @@ impl DataPlaneClient for MockDp {
                     Vec::new()
                 },
                 error: String::new(),
+                auto_resolved_paths: Vec::new(),
             })
             .collect();
         Ok(graft_core::wire::BatchMergeTreeResponse { results })

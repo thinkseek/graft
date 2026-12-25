@@ -20,17 +20,17 @@ use graft_core::model::{
     TrainReport,
 };
 use graft_core::policy::{
-    TrustedPolicy, analyze_blast, build_trusted_policy, compile_custom_rules, evaluate_path_policy,
-    is_mechanical_only,
+    TrustedPolicy, analyze_blast, build_trusted_policy, classify_conflicts, compile_custom_rules,
+    evaluate_path_policy, is_mechanical_only,
 };
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
     CommitTreeRequest, DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult,
-    HookRequest, HookResponse, LandRequest, MaintainRequest, MergeTreeJob, PeerProbeRequest,
-    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest,
-    UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options,
-    strict_lease_enabled,
+    HookRequest, HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult,
+    PeerProbeRequest, ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest,
+    ShadowFetchRequest, UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest,
+    lease_id_from_push_options, strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -935,6 +935,7 @@ impl ControlPlane {
                 merge_base: String::new(),
                 tree_a: base_res.oid.clone(),
                 tree_b: c.head_oid.clone(),
+                resolutions: Vec::new(),
             }],
         });
         let mr = match batch {
@@ -1106,9 +1107,10 @@ impl ControlPlane {
                     mb_by_idx.insert(idx, diff.merge_base.clone());
                     stage1_indices.push(idx);
                     stage1_jobs.push(MergeTreeJob {
-                        merge_base: diff.merge_base,
+                        merge_base: diff.merge_base.clone(),
                         tree_a: format!("{base_oid}^{{tree}}"),
                         tree_b: c.head_oid.clone(),
+                        resolutions: Vec::new(),
                     });
                 }
             }
@@ -1145,6 +1147,7 @@ impl ControlPlane {
                     merge_base: mb_b.clone(),
                     tree_a: tree_a.clone(),
                     tree_b: head_b,
+                    resolutions: Vec::new(),
                 });
             }
             if !stage2_jobs.is_empty()
@@ -1200,6 +1203,47 @@ impl ControlPlane {
     }
 
     // -- train -------------------------------------------------------------
+
+    /// Re-run merge-tree with trusted-policy resolutions; the DP rebuilds and
+    /// verifies the tree. Undeclared/ambiguous/unverifiable conflicts return
+    /// the conflict result with a refusal reason (semantic conflicts block).
+    fn resolve_if_mechanical(
+        &self,
+        owner: &str,
+        name: &str,
+        git_env: &[String],
+        job: &MergeTreeJob,
+        mr: MergeTreeResult,
+        tp: &TrustedPolicy,
+    ) -> CpResult<MergeTreeResult> {
+        if mr.clean || !mr.error.is_empty() {
+            return Ok(mr);
+        }
+        let Some(resolutions) = classify_conflicts(tp, &mr.conflict_paths) else {
+            return Ok(mr);
+        };
+        let resp = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            git_env: git_env.to_vec(),
+            jobs: vec![MergeTreeJob {
+                merge_base: job.merge_base.clone(),
+                tree_a: job.tree_a.clone(),
+                tree_b: job.tree_b.clone(),
+                resolutions,
+            }],
+        })?;
+        let resolved = resp
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| CpError::invalid("empty mechanical resolution result"))?;
+        if resolved.clean && resolved.error.is_empty() && !resolved.auto_resolved_paths.is_empty() {
+            return Ok(resolved);
+        }
+        // Refusal: the DP result carries the reason and original conflict paths.
+        Ok(resolved)
+    }
 
     /// Chain active non-draft changes onto the speculative train tree.
     pub fn simulate_train(&self, owner: &str, name: &str) -> CpResult<TrainReport> {
@@ -1311,6 +1355,7 @@ impl ControlPlane {
                     mechanical_only: false,
                     hotspot_hits: Vec::new(),
                     reason: "draft".to_string(),
+                    auto_resolved_paths: Vec::new(),
                 });
                 continue;
             }
@@ -1341,15 +1386,17 @@ impl ControlPlane {
                     continue;
                 }
             };
+            let job = MergeTreeJob {
+                merge_base: diff.merge_base.clone(),
+                tree_a: cur_tree.clone(),
+                tree_b: c.head_oid.clone(),
+                resolutions: Vec::new(),
+            };
             let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
                 owner: owner.to_string(),
                 name: name.to_string(),
                 git_env: Vec::new(),
-                jobs: vec![MergeTreeJob {
-                    merge_base: diff.merge_base,
-                    tree_a: cur_tree.clone(),
-                    tree_b: c.head_oid.clone(),
-                }],
+                jobs: vec![job.clone()],
             });
             let mr = match batch {
                 Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => {
@@ -1373,24 +1420,11 @@ impl ControlPlane {
                     continue;
                 }
             };
+            let mr = self.resolve_if_mechanical(owner, name, &[], &job, mr, &tp)?;
+            let auto_resolved = !mr.auto_resolved_paths.is_empty();
             if !mr.clean {
                 report.blocked_count += 1;
-                let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
-                report.entries.push(TrainEntry {
-                    position: 0,
-                    change_number: c.number,
-                    change_id: c.change_id.clone(),
-                    title: c.title.clone(),
-                    base_oid: base_res.oid.clone(),
-                    head_oid: c.head_oid.clone(),
-                    status: TrainEntryStatus::Blocked,
-                    cumulative_tree_oid: String::new(),
-                    speculative_commit_oid: String::new(),
-                    conflict_paths: mr.conflict_paths,
-                    mechanical_only: mechanical,
-                    hotspot_hits: c.hotspot_hits.clone(),
-                    reason: "conflicts with speculative train tree".to_string(),
-                });
+                report.entries.push(conflict_entry(c, &base_res.oid, &mr));
                 continue;
             }
             pos += 1;
@@ -1414,9 +1448,17 @@ impl ControlPlane {
                 cumulative_tree_oid: cur_tree.clone(),
                 speculative_commit_oid: String::new(),
                 conflict_paths: Vec::new(),
-                mechanical_only: false,
+                mechanical_only: auto_resolved,
                 hotspot_hits: c.hotspot_hits.clone(),
-                reason: String::new(),
+                reason: if auto_resolved {
+                    format!(
+                        "mechanically resolved: {}",
+                        mr.auto_resolved_paths.join(", ")
+                    )
+                } else {
+                    String::new()
+                },
+                auto_resolved_paths: mr.auto_resolved_paths.clone(),
             });
         }
         report.final_tree_oid = cur_tree;
@@ -1574,6 +1616,7 @@ impl ControlPlane {
                     mechanical_only: false,
                     hotspot_hits: Vec::new(),
                     reason: "draft".to_string(),
+                    auto_resolved_paths: Vec::new(),
                 });
                 continue;
             }
@@ -1593,6 +1636,7 @@ impl ControlPlane {
                     mechanical_only: false,
                     hotspot_hits: c.hotspot_hits.clone(),
                     reason: "evicted from speculative train".to_string(),
+                    auto_resolved_paths: Vec::new(),
                 });
                 continue;
             }
@@ -1624,15 +1668,17 @@ impl ControlPlane {
                     continue;
                 }
             };
+            let job = MergeTreeJob {
+                merge_base: diff.merge_base.clone(),
+                tree_a: cur_tree.clone(),
+                tree_b: c.head_oid.clone(),
+                resolutions: Vec::new(),
+            };
             let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
                 owner: owner.to_string(),
                 name: name.to_string(),
                 git_env: Vec::new(),
-                jobs: vec![MergeTreeJob {
-                    merge_base: diff.merge_base,
-                    tree_a: cur_tree.clone(),
-                    tree_b: c.head_oid.clone(),
-                }],
+                jobs: vec![job.clone()],
             });
             let mr = match batch {
                 Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => {
@@ -1656,29 +1702,18 @@ impl ControlPlane {
                     continue;
                 }
             };
+            let mr = self.resolve_if_mechanical(owner, name, &[], &job, mr, &tp)?;
+            let auto_resolved = !mr.auto_resolved_paths.is_empty();
             if !mr.clean {
                 report.blocked_count += 1;
-                let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
-                report.entries.push(TrainEntry {
-                    position: 0,
-                    change_number: c.number,
-                    change_id: c.change_id.clone(),
-                    title: c.title.clone(),
-                    base_oid: base_oid.clone(),
-                    head_oid: c.head_oid.clone(),
-                    status: TrainEntryStatus::Blocked,
-                    cumulative_tree_oid: String::new(),
-                    speculative_commit_oid: String::new(),
-                    conflict_paths: mr.conflict_paths,
-                    mechanical_only: mechanical,
-                    hotspot_hits: c.hotspot_hits.clone(),
-                    reason: "conflicts with speculative train tree".to_string(),
-                });
+                report.entries.push(conflict_entry(c, &base_oid, &mr));
                 continue;
             }
 
-            pos += 1;
+            let pos_after = pos + 1;
             let new_tree = mr.tree_oid.clone();
+            let resolved_paths = mr.auto_resolved_paths.clone();
+            pos = pos_after;
             let slot_ref = format!("{train_prefix}{pos}");
             let spec_commit =
                 self.reuse_or_mint_commit(owner, name, c, &new_tree, &prev_commit, author)?;
@@ -1723,9 +1758,14 @@ impl ControlPlane {
                 cumulative_tree_oid: cur_tree.clone(),
                 speculative_commit_oid: spec_commit,
                 conflict_paths: Vec::new(),
-                mechanical_only: false,
+                mechanical_only: auto_resolved,
                 hotspot_hits: c.hotspot_hits.clone(),
-                reason: String::new(),
+                reason: if auto_resolved {
+                    format!("mechanically resolved: {}", resolved_paths.join(", "))
+                } else {
+                    String::new()
+                },
+                auto_resolved_paths: resolved_paths,
             });
         }
 
@@ -3766,6 +3806,7 @@ impl ControlPlane {
                             merge_base: String::new(),
                             tree_a: fetched.base_oid.clone(),
                             tree_b: head_oid,
+                            resolutions: Vec::new(),
                         });
                     } else {
                         c.mergeability = Mergeability {
@@ -4645,7 +4686,20 @@ fn blocked_entry(c: &Change, base_oid: &str, reason: String) -> TrainEntry {
         mechanical_only: false,
         hotspot_hits: c.hotspot_hits.clone(),
         reason,
+        auto_resolved_paths: Vec::new(),
     }
+}
+
+/// Blocked train entry carrying conflict paths/refusal reason (#26).
+fn conflict_entry(c: &Change, base_oid: &str, mr: &MergeTreeResult) -> TrainEntry {
+    let reason = if mr.error.is_empty() {
+        "conflicts with speculative train tree".to_string()
+    } else {
+        mr.error.clone()
+    };
+    let mut entry = blocked_entry(c, base_oid, reason);
+    entry.conflict_paths = mr.conflict_paths.clone();
+    entry
 }
 
 /// Persona-facing live gate evaluation (#32).
