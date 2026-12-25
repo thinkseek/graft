@@ -26,10 +26,11 @@ use graft_core::policy::{
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
-    CommitTreeRequest, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest,
-    HookResponse, LandRequest, MaintainRequest, MergeTreeJob, PeerProbeRequest, ReadBlobRequest,
-    Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest, UpdateRefRequest,
-    UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options, strict_lease_enabled,
+    CommitTreeRequest, DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult,
+    HookRequest, HookResponse, LandRequest, MaintainRequest, MergeTreeJob, PeerProbeRequest,
+    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest,
+    UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options,
+    strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -187,6 +188,9 @@ impl ConcurrencyGate {
 }
 
 const MAX_CONCURRENT_ANALYSIS: usize = 8;
+/// Cap per-pair `shared_paths` retained in [`RadarReport`] so even two
+/// legitimate multi-thousand-file PRs cannot inflate `radar_cache` O(N² × M).
+const MAX_RADAR_SHARED_PATHS: usize = 256;
 
 /// The Control Plane. Coordination truth lives in [`Store`]; all Git work is
 /// delegated to the injected [`DataPlaneClient`].
@@ -885,6 +889,7 @@ impl ControlPlane {
                     base: String::new(),
                     head: c.head_oid.clone(),
                     git_env: git_env.to_vec(),
+                    mode: DiffMode::FallbackTwoDot {},
                 })
                 .ok();
             if let Some(diff) = diff {
@@ -911,6 +916,7 @@ impl ControlPlane {
             base: base_res.oid.clone(),
             head: c.head_oid.clone(),
             git_env: git_env.to_vec(),
+            mode: DiffMode::FallbackTwoDot {},
         }) {
             let blast = analyze_blast(&tp, &diff.all);
             c.touched_paths = diff.all;
@@ -1036,10 +1042,10 @@ impl ControlPlane {
         }
         let _permit = self.analysis_gate.acquire();
 
-        let mut path_sets: Vec<StringSet> = Vec::with_capacity(changes.len());
+        let mut path_sets: Vec<HashSet<&str>> = Vec::with_capacity(changes.len());
         let mut hotspots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
         for c in &changes {
-            let set: StringSet = c.touched_paths.iter().cloned().collect();
+            let set: HashSet<&str> = c.touched_paths.iter().map(String::as_str).collect();
             path_sets.push(set);
             for h in &c.hotspot_hits {
                 hotspots.entry(h.clone()).or_default().push(c.number);
@@ -1049,7 +1055,8 @@ impl ControlPlane {
         let mut cands: Vec<Candidate> = Vec::new();
         for i in 0..changes.len() {
             for j in (i + 1)..changes.len() {
-                let shared = intersect_sorted(&path_sets[i], &path_sets[j]);
+                let shared =
+                    intersect_sorted_capped(&path_sets[i], &path_sets[j], MAX_RADAR_SHARED_PATHS);
                 if shared.is_empty() {
                     continue;
                 }
@@ -1090,6 +1097,7 @@ impl ControlPlane {
                     base: base_oid.clone(),
                     head: c.head_oid.clone(),
                     git_env: Vec::new(),
+                    mode: DiffMode::MergeBaseOnly {},
                 });
                 if let Ok(diff) = diff
                     && diff.has_merge_base
@@ -1312,6 +1320,7 @@ impl ControlPlane {
                 base: base_res.oid.clone(),
                 head: c.head_oid.clone(),
                 git_env: Vec::new(),
+                mode: DiffMode::MergeBaseOnly {},
             });
             let diff = match diff {
                 Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
@@ -1594,6 +1603,7 @@ impl ControlPlane {
                 base: base_oid.clone(),
                 head: c.head_oid.clone(),
                 git_env: Vec::new(),
+                mode: DiffMode::MergeBaseOnly {},
             });
             let diff = match diff {
                 Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
@@ -2977,6 +2987,7 @@ impl ControlPlane {
                     base: base_oid.clone(),
                     head: u.new_oid.clone(),
                     git_env: req.git_env.clone(),
+                    mode: DiffMode::FallbackTwoDot {},
                 })
                 .unwrap_or_else(|_| empty_diff());
             let touches_protected = !analyze_blast(&tp, &diff.all).protected_paths.is_empty();
@@ -3205,6 +3216,7 @@ impl ControlPlane {
                     base: base_oid,
                     head: u.new_oid.clone(),
                     git_env: req.git_env.clone(),
+                    mode: DiffMode::FallbackTwoDot {},
                 })
                 .unwrap_or_else(|_| empty_diff());
             if let Some(reason) = self.lease_contention_reject(
@@ -3729,13 +3741,17 @@ impl ControlPlane {
                     && !head_oid.is_empty()
                     && head_oid != ZERO_OID
                 {
+                    let mut has_merge_base = false;
                     if let Ok(diff) = self.dp.diff(DiffRequest {
                         owner: owner.to_string(),
                         name: name.to_string(),
                         base: fetched.base_oid.clone(),
                         head: head_oid.clone(),
                         git_env: Vec::new(),
-                    }) {
+                        mode: DiffMode::RequireMergeBase {},
+                    }) && diff.has_merge_base
+                    {
+                        has_merge_base = true;
                         let blast = analyze_blast(&tp, &diff.all);
                         c.touched_paths = diff.all;
                         c.deleted_paths = diff.deleted;
@@ -3744,12 +3760,23 @@ impl ControlPlane {
                         c.hotspot_hits = blast.hotspot_hits;
                         c.protected_hits = blast.protected_paths;
                     }
-                    eval_indices.push(upserts.len());
-                    merge_jobs.push(MergeTreeJob {
-                        merge_base: String::new(),
-                        tree_a: fetched.base_oid.clone(),
-                        tree_b: head_oid,
-                    });
+                    if has_merge_base {
+                        eval_indices.push(upserts.len());
+                        merge_jobs.push(MergeTreeJob {
+                            merge_base: String::new(),
+                            tree_a: fetched.base_oid.clone(),
+                            tree_b: head_oid,
+                        });
+                    } else {
+                        c.mergeability = Mergeability {
+                            kind: MergeabilityKind::Unchecked,
+                            base_oid: fetched.base_oid.clone(),
+                            head_oid,
+                            reason: "no common merge-base in local history (shallow or unrelated)"
+                                .to_string(),
+                            ..zero_mergeability()
+                        };
+                    }
                     upserts.push(c);
                 } else {
                     let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
@@ -4580,10 +4607,16 @@ fn gh_available() -> bool {
 type StringSet = HashSet<String>;
 type IdxSet = HashSet<usize>;
 
-fn intersect_sorted(a: &StringSet, b: &StringSet) -> Vec<String> {
-    let mut out: Vec<String> = a.iter().filter(|k| b.contains(*k)).cloned().collect();
-    out.sort();
-    out
+fn intersect_sorted_capped(a: &HashSet<&str>, b: &HashSet<&str>, limit: usize) -> Vec<String> {
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let mut hits: Vec<&str> = small
+        .iter()
+        .copied()
+        .filter(|k| large.contains(k))
+        .collect();
+    hits.sort_unstable();
+    hits.truncate(limit);
+    hits.into_iter().map(str::to_string).collect()
 }
 
 fn empty_diff() -> DiffResponse {
@@ -5265,5 +5298,16 @@ mod wave1_tests {
         assert_eq!(tp2.required_checks, vec!["spawn-gate".to_string()]);
         assert_eq!(tp2.scan_exclude_globs, vec!["tests/**".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intersect_sorted_capped_truncates_deterministically() {
+        let paths: Vec<String> = (0..400).map(|i| format!("dir/file_{i:04}.rs")).collect();
+        let a: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let b: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let shared = intersect_sorted_capped(&a, &b, MAX_RADAR_SHARED_PATHS);
+        assert_eq!(shared.len(), MAX_RADAR_SHARED_PATHS);
+        assert_eq!(shared[0], "dir/file_0000.rs");
+        assert_eq!(shared[MAX_RADAR_SHARED_PATHS - 1], "dir/file_0255.rs");
     }
 }

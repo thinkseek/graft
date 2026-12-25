@@ -2670,6 +2670,7 @@ fn handle_compare(
         base: b.oid.clone(),
         head: h.oid.clone(),
         git_env: Vec::new(),
+        mode: graft_core::wire::DiffMode::FallbackTwoDot {},
     }) {
         Ok(d) => d,
         Err(e) => {
