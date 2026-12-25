@@ -15,15 +15,18 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use graft_core::http_body::{BodyFraming, ExpectContinue};
+use graft_core::http_body::{
+    BodyFraming, ExpectContinue, FramedBodyReader, constant_time_eq_secret,
+};
 use graft_core::model::valid_segment;
+use graft_core::wire::INTERNAL_TOKEN_HEADER;
 
 use crate::dataplane::DataPlane;
 use crate::reply::{Reply, h};
@@ -195,26 +198,122 @@ fn lfs_error_reply(status: u16, message: &str) -> Reply {
     lfs_json_reply(status, &serde_json::json!({"message": message}))
 }
 
+const LFS_PUBLIC_ORIGIN_HEADER: &str = "X-Graft-Public-Origin";
+
+fn is_valid_host_authority(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return false;
+        }
+        return match after {
+            "" => true,
+            p => p
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+        };
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_forwarded_prefix(raw: &str) -> bool {
+    let p = raw.trim().trim_end_matches('/');
+    !p.is_empty()
+        && p.starts_with('/')
+        && !p.contains("..")
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
+fn is_valid_origin_url(raw: &str) -> bool {
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let (host, prefix) = match rest.split_once('/') {
+        Some((h, p)) => (h, Some(format!("/{p}"))),
+        None => (rest, None),
+    };
+    is_valid_host_authority(host) && prefix.as_deref().is_none_or(is_valid_forwarded_prefix)
+}
+
 fn derive_origin(dp: &DataPlane, req: &HttpRequest) -> String {
+    // In split CP -> DP mode, trust the CP-validated public origin only when
+    // authenticated by the shared internal token.
+    if !dp.internal_token().is_empty()
+        && let Some(tok) = req.header(INTERNAL_TOKEN_HEADER)
+        && constant_time_eq_secret(tok, dp.internal_token())
+        && let Some(cp_origin) = req.header(LFS_PUBLIC_ORIGIN_HEADER).map(str::trim)
+        && is_valid_origin_url(cp_origin)
+    {
+        return cp_origin.trim_end_matches('/').to_string();
+    }
+
+    let fallback = dp.public_origin();
+    let default_scheme = if fallback.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let valid_host = req
+        .header("Host")
+        .map(str::trim)
+        .filter(|h| is_valid_host_authority(h));
+
+    if !dp.trust_proxy() {
+        return match valid_host {
+            Some(host) => format!("{default_scheme}://{host}"),
+            None => fallback,
+        };
+    }
+
+    let scheme = req
+        .header("X-Forwarded-Proto")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|p| p.eq_ignore_ascii_case("http") || p.eq_ignore_ascii_case("https"))
+        .map(|p| {
+            if p.eq_ignore_ascii_case("http") {
+                "http"
+            } else {
+                "https"
+            }
+        })
+        .unwrap_or(default_scheme);
+    let host = req
+        .header("X-Forwarded-Host")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|h| is_valid_host_authority(h))
+        .or(valid_host);
     let prefix = req
         .header("X-Forwarded-Prefix")
         .map(|v| v.trim().trim_end_matches('/'))
-        .filter(|v| v.starts_with('/'))
+        .filter(|p| is_valid_forwarded_prefix(p))
         .unwrap_or("");
-    if let Some(host) = req
-        .header("Host")
-        .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.contains('/') && !h.contains('\r') && !h.contains('\n'))
-    {
-        let proto = req
-            .header("X-Forwarded-Proto")
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|p| matches!(*p, "http" | "https"))
-            .unwrap_or("http");
-        return format!("{proto}://{host}{prefix}");
+    match host {
+        Some(h) => format!("{scheme}://{h}{prefix}"),
+        None => format!("{fallback}{prefix}"),
     }
-    format!("{}{prefix}", dp.base_url().trim_end_matches('/'))
 }
 
 fn authorize_lfs(
@@ -298,27 +397,20 @@ fn read_small_body<S: Read + Write>(
         let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = reader.get_mut().flush();
     }
-    let mut buf = Vec::new();
-    match framing {
-        BodyFraming::Empty {} => Ok(buf),
-        BodyFraming::ContentLength(n) => {
-            if n > limit as u64 {
-                return Err(lfs_error_reply(413, "LFS request body too large"));
-            }
-            buf.resize(n as usize, 0);
-            reader
-                .read_exact(&mut buf)
-                .map_err(|_| lfs_error_reply(400, "incomplete request body"))?;
-            Ok(buf)
-        }
-        BodyFraming::Chunked {} => {
-            stream_chunked_into(reader, limit as u64, &mut buf).map_err(|e| match e {
-                StreamError::TooLarge {} => lfs_error_reply(413, "LFS request body too large"),
-                _ => lfs_error_reply(400, "invalid chunked request body"),
-            })?;
-            Ok(buf)
-        }
+    if let BodyFraming::ContentLength(n) = framing
+        && n > limit as u64
+    {
+        return Err(lfs_error_reply(413, "LFS request body too large"));
     }
+    let mut buf = Vec::new();
+    if framing == (BodyFraming::Empty {}) {
+        return Ok(buf);
+    }
+    stream_framed_into(reader, framing, limit as u64, &mut buf).map_err(|e| match e {
+        StreamError::TooLarge {} => lfs_error_reply(413, "LFS request body too large"),
+        _ => lfs_error_reply(400, "invalid LFS request body"),
+    })?;
+    Ok(buf)
 }
 
 fn handle_batch(dp: &DataPlane, req: &HttpRequest, owner: &str, repo: &str, body: &[u8]) -> Reply {
@@ -597,14 +689,8 @@ fn write_and_hash_tmp<S: Read + Write>(
     }
     let file = opts.open(tmp).map_err(StreamError::Io)?;
     let mut sink = HashingWriter::new(file);
-    match framing {
-        BodyFraming::Empty {} => {}
-        BodyFraming::ContentLength(len) => {
-            stream_fixed_into(reader, len, max_bytes, &mut sink)?;
-        }
-        BodyFraming::Chunked {} => {
-            stream_chunked_into(reader, max_bytes, &mut sink)?;
-        }
+    if framing != (BodyFraming::Empty {}) {
+        stream_framed_into(reader, framing, max_bytes, &mut sink)?;
     }
     let (file, actual) = sink.finish().map_err(StreamError::Io)?;
     file.sync_all().map_err(StreamError::Io)?;
@@ -657,76 +743,30 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn stream_fixed_into<R: Read, W: Write>(
-    reader: &mut R,
-    len: u64,
+fn stream_framed_into<S: Read, W: Write>(
+    reader: &mut BufReader<S>,
+    framing: BodyFraming,
     max_bytes: u64,
     out: &mut W,
 ) -> Result<(), StreamError> {
-    if len > max_bytes {
-        return Err(StreamError::TooLarge {});
-    }
-    let mut rem = len;
-    let mut buf = [0u8; 64 * 1024];
-    while rem > 0 {
-        let want = usize::try_from(rem.min(buf.len() as u64)).unwrap_or(buf.len());
-        let n = reader.read(&mut buf[..want]).map_err(StreamError::Io)?;
-        if n == 0 {
-            return Err(StreamError::BadFraming(
-                "unexpected EOF in LFS upload".into(),
-            ));
-        }
-        out.write_all(&buf[..n]).map_err(StreamError::Io)?;
-        rem -= n as u64;
-    }
-    Ok(())
-}
-
-fn stream_chunked_into<R: BufRead, W: Write>(
-    reader: &mut R,
-    max_bytes: u64,
-    out: &mut W,
-) -> Result<(), StreamError> {
-    let mut total: u64 = 0;
-    let mut line = String::new();
+    let mut body_reader = FramedBodyReader::new(reader, framing, max_bytes);
     let mut buf = [0u8; 64 * 1024];
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(StreamError::Io)?;
-        if n == 0 {
-            return Err(StreamError::BadFraming("chunked EOF".into()));
-        }
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let chunk_len = u64::from_str_radix(size_hex, 16)
-            .map_err(|_| StreamError::BadFraming("invalid chunk size".into()))?;
-        if chunk_len == 0 {
-            loop {
-                line.clear();
-                let tn = reader.read_line(&mut line).map_err(StreamError::Io)?;
-                if tn == 0 || line == "\r\n" || line == "\n" {
-                    break;
-                }
+        match body_reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => out.write_all(&buf[..n]).map_err(StreamError::Io)?,
+            Err(e) if body_reader.exceeded_limit() => {
+                let _ = e;
+                return Err(StreamError::TooLarge {});
             }
-            return Ok(());
-        }
-        total = total.saturating_add(chunk_len);
-        if total > max_bytes {
-            return Err(StreamError::TooLarge {});
-        }
-        let mut rem = chunk_len;
-        while rem > 0 {
-            let want = usize::try_from(rem.min(buf.len() as u64)).unwrap_or(buf.len());
-            let r = reader.read(&mut buf[..want]).map_err(StreamError::Io)?;
-            if r == 0 {
-                return Err(StreamError::BadFraming("truncated chunk".into()));
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return Err(StreamError::BadFraming(e.to_string()));
             }
-            out.write_all(&buf[..r]).map_err(StreamError::Io)?;
-            rem -= r as u64;
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(StreamError::BadFraming(e.to_string()));
+            }
+            Err(e) => return Err(StreamError::Io(e)),
         }
-        let mut crlf = [0u8; 2];
-        reader
-            .read_exact(&mut crlf)
-            .map_err(|_| StreamError::BadFraming("missing chunk CRLF".into()))?;
     }
 }
 

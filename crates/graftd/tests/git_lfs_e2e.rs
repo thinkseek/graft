@@ -332,10 +332,66 @@ fn run_lfs_lifecycle_assertions(addr: SocketAddr, admin: &str, writer: &str, rea
     let up_href = j["objects"][0]["actions"]["upload"]["href"]
         .as_str()
         .expect("upload href");
-    assert!(up_href.ends_with(&format!("/acme/assets.git/info/lfs/objects/{oid_a}")));
+    assert_eq!(
+        up_href,
+        format!("http://{addr}/acme/assets.git/info/lfs/objects/{oid_a}"),
+        "LFS action href must target the external CP/server origin"
+    );
     assert_eq!(
         j["objects"][0]["actions"]["upload"]["header"]["Authorization"],
         writer_auth
+    );
+
+    // 3b. Security hardening: untrusted X-Forwarded-* and spoofed Host with '@'
+    //     are ignored/rejected when trust_proxy is disabled.
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let spoof_head = format!(
+        "POST /acme/assets.git/info/lfs/objects/batch HTTP/1.1\r\n\
+         Host: good.com@evil.example\r\n\
+         X-Forwarded-Proto: https\r\n\
+         X-Forwarded-Host: evil.example\r\n\
+         X-Forwarded-Prefix: /evil\r\n\
+         Authorization: {writer_auth}\r\n\
+         Content-Type: application/vnd.git-lfs+json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        batch_upload.len()
+    );
+    stream.write_all(spoof_head.as_bytes()).unwrap();
+    stream.write_all(&batch_upload).unwrap();
+    stream.flush().unwrap();
+    let (st, _, raw) = read_http_response(stream, false).unwrap();
+    assert_eq!(st, 200);
+    let jsp: Value = serde_json::from_slice(&raw).unwrap();
+    let sp_href = jsp["objects"][0]["actions"]["upload"]["href"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !sp_href.contains("evil.example")
+            && !sp_href.contains("/evil/")
+            && sp_href.starts_with("http://127.0.0.1:"),
+        "spoofed Host/X-Forwarded-* must not leak into href: {sp_href}"
+    );
+
+    // 3c. Security hardening: pre-auth oversized chunk-size line (>8 KiB) must
+    //     be rejected with 413 before parsing/auth.
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let huge_chunk_hdr = format!(
+        "POST /acme/assets.git/info/lfs/objects/batch HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n\
+         1;{}\r\na\r\n0\r\n\r\n",
+        "x".repeat(20_000)
+    );
+    let _ = stream.write_all(huge_chunk_hdr.as_bytes());
+    let _ = stream.flush();
+    let (st, _, _) = read_http_response(stream, false).unwrap();
+    assert_eq!(
+        st, 413,
+        "oversized chunk framing line must be rejected with 413"
     );
 
     // 4. Corrupt digest upload -> 422.
