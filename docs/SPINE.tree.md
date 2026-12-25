@@ -88,7 +88,7 @@ thinkseek/graft :: SPINE [LIVE · v0.2]
     ├── CAP-05 · Live_Overlap_Radar         ──> `controlplane::build_radar`               <- `megarepo_chaos_sim.rs` (`test_issue44_*`, radar pair 断言)
     ├── CAP-06 · Enforceable_Leases        ──> `store.rs` + CP                           <- `security_hardening_e2e.rs::test_issue31_*`
     ├── CAP-07 · ExactHead_Attestations     ──> `store.rs` + `persona_gate`               <- `train_proof_writethrough_e2e.rs::test_issue32_*`
-    ├── CAP-08 · DP_CAS_Artifact_Offload    ──> `dataplane.rs` artifact + `http_body.rs` <- `artifact_put_get_and_attestation` (ops_ci_link4_e2e.rs)
+    ├── CAP-08 · DP_CAS_Artifact_Offload    ──> `dataplane.rs` artifact + `http_body.rs` <- `artifact_put_get_and_attestation` (crates/graft-cp/tests/http_e2e.rs:265)
     ├── CAP-09 · Persona_Shadow_Sync         ──> `controlplane` + DP fetch + mock GitHub    <- `train_proof_writethrough_e2e.rs::test_issue34_*` (本地 mock 实跑；未直连 nwverse/persona)
     ├── CAP-10 · Persona_CodeHost_Contract  ──> `http.rs` `/api/v1/persona/repos/*/pulls` (只读) <- 契约读取测试；完整写适配见 BACKLOG #36 (PARTIAL)
     └── CAP-11 · Git_Suite_Conformance      ──> `httpdcompat/{smart,dispatch,h2}.rs` + `graft-git` <- `./scripts/run-git-suite.sh --mode httpd` (30/30; 详见 [docs/GIT-CONFORMANCE.tree.md](GIT-CONFORMANCE.tree.md))
