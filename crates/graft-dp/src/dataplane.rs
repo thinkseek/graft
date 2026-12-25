@@ -20,7 +20,7 @@ use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
+    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffMode, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
     LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse,
     MaintainRequest, MaintainResponse, MergeTreeJob, PatchDiffRequest, PatchDiffResponse,
@@ -673,11 +673,11 @@ impl DataPlaneClient for DataPlane {
 
     fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let has_base = !req.base.is_empty() && req.base != ZERO_OID;
         let mut merge_base = String::new();
         let mut has_merge_base = false;
         let mut diff_base = req.base.clone();
-        if !req.base.is_empty()
-            && req.base != ZERO_OID
+        if has_base
             && let Ok((mb, ok)) = gitexec::merge_base(&git_dir, &req.git_env, &req.base, &req.head)
             && ok
             && !mb.is_empty()
@@ -685,6 +685,21 @@ impl DataPlaneClient for DataPlane {
             merge_base = mb.clone();
             has_merge_base = true;
             diff_base = mb;
+        }
+        let skip_diff_stat = match req.mode {
+            DiffMode::MergeBaseOnly {} => true,
+            DiffMode::RequireMergeBase {} => has_base && !has_merge_base,
+            DiffMode::FallbackTwoDot {} => false,
+        };
+        if skip_diff_stat {
+            return Ok(DiffResponse {
+                merge_base,
+                has_merge_base,
+                added: Vec::new(),
+                modified: Vec::new(),
+                deleted: Vec::new(),
+                all: Vec::new(),
+            });
         }
         let ds = gitexec::diff_stat(&git_dir, &req.git_env, &diff_base, &req.head)
             .map_err(internal_err)?;
@@ -1467,5 +1482,152 @@ fn sweep_artifacts(root: &Path, cutoff: SystemTime, swept: &mut i64, swept_bytes
             *swept_bytes += size;
             let _ = fs::remove_file(format!("{}.meta.json", path.display()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn diff_modes_prevent_unrelated_two_dot_bloat_and_skip_diff_tree_for_merge_base_only() {
+        let root = std::env::temp_dir().join(format!("graft-dp-diff-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dp = DataPlane::new(
+            root.join("data"),
+            "http://127.0.0.1:0".into(),
+            "tok".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        dp.ensure_repo(EnsureRepoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            default_branch: "main".into(),
+            bundle_uri: String::new(),
+        })
+        .unwrap();
+        let bare = dp.git_dir("o", "r");
+
+        // Build two commits on main, one related PR branch, and one unrelated orphan commit.
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-b", "main"]);
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        run_git(&work, &["add", "base.txt"]);
+        run_git(&work, &["commit", "-m", "base"]);
+        let base_oid = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(&work, &["checkout", "-b", "pr"]);
+        fs::write(work.join("pr.txt"), "pr\n").unwrap();
+        run_git(&work, &["add", "pr.txt"]);
+        run_git(&work, &["commit", "-m", "pr change"]);
+        let pr_oid = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(&work, &["checkout", "main"]);
+        fs::write(work.join("main_only.txt"), "m\n").unwrap();
+        run_git(&work, &["add", "main_only.txt"]);
+        run_git(&work, &["commit", "-m", "advance main"]);
+        let main_oid = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(&work, &["checkout", "--orphan", "unrelated"]);
+        run_git(&work, &["rm", "-rf", "."]);
+        fs::write(work.join("orphan.txt"), "orphan\n").unwrap();
+        run_git(&work, &["add", "orphan.txt"]);
+        run_git(&work, &["commit", "-m", "orphan"]);
+        let orphan_oid = run_git(&work, &["rev-parse", "HEAD"]);
+
+        run_git(
+            &bare,
+            &[
+                "fetch",
+                work.to_str().unwrap(),
+                "main:refs/heads/main",
+                "pr:refs/heads/pr",
+                "unrelated:refs/heads/unrelated",
+            ],
+        );
+
+        // RequireMergeBase on related PR returns exact merge-base diff (only pr.txt).
+        let rel = dp
+            .diff(DiffRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                base: main_oid.clone(),
+                head: pr_oid.clone(),
+                git_env: Vec::new(),
+                mode: DiffMode::RequireMergeBase {},
+            })
+            .unwrap();
+        assert!(rel.has_merge_base);
+        assert_eq!(rel.merge_base, base_oid);
+        assert_eq!(rel.all, vec!["pr.txt".to_string()]);
+
+        // MergeBaseOnly on related PR returns merge-base with empty paths.
+        let mb_only = dp
+            .diff(DiffRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                base: main_oid.clone(),
+                head: pr_oid,
+                git_env: Vec::new(),
+                mode: DiffMode::MergeBaseOnly {},
+            })
+            .unwrap();
+        assert!(mb_only.has_merge_base);
+        assert_eq!(mb_only.merge_base, base_oid);
+        assert!(mb_only.all.is_empty());
+
+        // RequireMergeBase on unrelated/shallow-clipped history returns empty paths.
+        let req_mb = dp
+            .diff(DiffRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                base: main_oid.clone(),
+                head: orphan_oid.clone(),
+                git_env: Vec::new(),
+                mode: DiffMode::RequireMergeBase {},
+            })
+            .unwrap();
+        assert!(!req_mb.has_merge_base);
+        assert!(req_mb.all.is_empty());
+        assert!(req_mb.deleted.is_empty());
+
+        // FallbackTwoDot preserves legacy behavior for quarantine/compare.
+        let fb = dp
+            .diff(DiffRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                base: main_oid,
+                head: orphan_oid,
+                git_env: Vec::new(),
+                mode: DiffMode::FallbackTwoDot {},
+            })
+            .unwrap();
+        assert!(!fb.has_merge_base);
+        assert!(!fb.all.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -235,6 +235,35 @@ pub struct CommitInfoRequest {
     pub git_env: Vec<String>,
 }
 
+/// Controls how [`crate::traits::DataPlaneClient::diff`] computes path stats
+/// when `base` is non-empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffMode {
+    /// Use `merge-base(base, head)` when available, else fall back to a direct
+    /// two-tree diff against `base` (quarantine scan and explicit compare).
+    FallbackTwoDot {},
+    /// Compute path stats only when `merge-base(base, head)` exists (or `base`
+    /// is empty/zero). Prevents shallow-clipped or unrelated PRs from emitting
+    /// tens of thousands of unrelated trunk paths.
+    RequireMergeBase {},
+    /// Resolve `merge-base(base, head)` only and skip spawning `git diff-tree`.
+    MergeBaseOnly {},
+}
+
+impl Default for DiffMode {
+    fn default() -> Self {
+        Self::FallbackTwoDot {}
+    }
+}
+
+impl DiffMode {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::FallbackTwoDot {})
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffRequest {
     pub owner: String,
@@ -243,6 +272,8 @@ pub struct DiffRequest {
     pub head: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_env: Vec<String>,
+    #[serde(default, skip_serializing_if = "DiffMode::is_default")]
+    pub mode: DiffMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
