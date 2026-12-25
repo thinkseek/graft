@@ -1,6 +1,6 @@
 # Graft Architecture Spine (`主心骨` · SSOT)
 
-> 控制面与数据面物理拆分、上游 Git 源码（`v2.98-rc2`）底层利用及 Persona/Spawn 平台衔接详见 [docs/CONTROL-DATA-PLANE.tree.md](CONTROL-DATA-PLANE.tree.md)。
+> 控制面与数据面物理拆分、上游 Git 源码（锁定 `v2.52.0`，见 `ref/git-testsuite/UPSTREAM.lock`）底层利用及 Persona/Spawn 平台衔接详见 [docs/CONTROL-DATA-PLANE.tree.md](CONTROL-DATA-PLANE.tree.md)。
 
 ```text
 thinkseek/graft :: SPINE [LIVE · v0.2]
@@ -57,30 +57,39 @@ thinkseek/graft :: SPINE [LIVE · v0.2]
 │   ├── Principal    := Human { login } | Agent { login, agent_id, machine_id, session_id }
 │   └── FencingEpoch := 单调递增 `uint64` (由控制面按仓库签发，数据面所有写操作必须检验 epoch 严防脑裂/过期覆写)
 │
-├── 3_Package_Layout (零外部依赖 · 单静态二进制 · 强制平面隔离)
-│   ├── cmd/graftd/             ──> 单二进制入口 (`--role all-in-one|control-plane|data-plane` + `hook` + `httpd-compat` 子命令)
-│   ├── cmd/graft/              ──> CLI (repo / shadow / radar / train / pulls / lease)
-│   ├── cmd/graft-git/          ──> Drop-in Git CLI 封装 (`GIT_TEST_INSTALLED` 兼容、`git graft ...` 分发与租约 Push Option 透传)
-│   ├── ref/git-testsuite/      ──> 上游 `git/git@v2.52.0` 一致性测试套件锁定参考与可复现执行器 (`UPSTREAM.lock` / `run.sh`)
-│   ├── internal/model/         ──> 封闭 ADT 与核心契约结构 (纯数据结构，零 IO)
-│   ├── internal/wire/          ──> CP <-> DP RPC 契约 + Persona `repositorywire` 兼容类型 (纯契约，零 IO)
-│   ├── internal/policy/        ──> 纯可信 Base 策略解析、隐私/密钥扫描器、影响面与机械冲突分类 (零 gitexec 依赖)
-│   ├── internal/store/         ──> 控制面原子状态仓 (Repos / RefEpoch / Changes / Leases / Attestations / Shadow / SSE)
-│   ├── internal/gitexec/       ──> 数据面 OS/Git 原语 (`reftable` 裸仓、`merge-tree --stdin` 批处理、`commit-graph`、负 refspec)
-│   ├── internal/dataplane/     ──> 数据面核心 (Git Smart HTTP v2 + Hooks + ODB/Batch Merge/Scan/Land/ShadowFetch + CAS Artifacts + `/internal/dp/*`)
-│   └── internal/controlplane/  ──> 控制面核心 (REST/SSE/Persona API + Hook 裁决 + Radar/Train/Shadow 编排 + `/internal/cp/*`，零 gitexec!)
+├── 3_Package_Layout (Rust workspace · 零外部 Git 依赖 · 单静态二进制 · 强制平面隔离)
+│   ├── crates/graftd/          ──> 单二进制入口 `src/main.rs` (`--role all-in-one|control-plane|data-plane`；`init` / `hook` / `ssh-serve` / `httpd-compat` 子命令；`home.rs` 解析 GRAFT_HOME)
+│   ├── crates/graft/           ──> CLI `src/{main,args,commands,httpclient,render}.rs`
+│   │                             子命令: repo(create/list/update/delete)、changes/pulls、change、radar、train、land、lease、check、artifact、events、shadow、peer、maintain、doctor
+│   ├── crates/graft-git/       ──> Drop-in Git CLI 封装 `src/main.rs` (`git graft ...` 分发；从环境注入 `lease`/`agent`/`session` Push Option，#13)
+│   ├── crates/graft-core/      ──> 纯契约/逻辑 crate (零 git、零网络):
+│   │                             `model.rs` 封闭 ADT；`wire.rs` CP↔DP JSON 契约；`traits.rs` 平面边界；
+│   │                             `policy.rs` 可信 Base 策略/扫描/机械分类；`mechanical.rs` #26 确定性冲突解算纯函数；
+│   │                             `pattern.rs` glob/globstar；`federation.rs` Ed25519/COB；`tls.rs`、`http_body.rs`
+│   ├── crates/graft-cp/        ──> 控制面 crate (禁止依赖 graft-dp / `Command::new("git")`):
+│   │                             `http.rs` REST/SSE/WebUI(`web_ui.html`) + `/api/v1/persona/*`；`controlplane.rs`
+│   │                             Radar/Train/Materialize/Execute/Shadow/Hook 编排；`store.rs` WAL+分页；
+│   │                             `auth.rs` RBAC/Principal；`nodes.rs` 多 DP 注册表；`github.rs`；`compat.rs` Go JSON 兼容
+│   ├── crates/graft-dp/        ──> 数据面 crate:
+│   │                             `dataplane.rs` DP 服务/epoch/CAS/artifact；`gitexec.rs` ODB/`merge-tree --stdin`/
+│   │                             `hash-object`+临时 index `write-tree`/机械冲突重建/GC；`hooks.rs` pre/post-receive；
+│   │                             `rpc.rs` `/internal/dp/*`；`httpdcompat/` Smart HTTP v2 + 手写 HTTP/2/HPACK；
+│   │                             `lfs.rs` Git LFS Batch API；`ssh.rs` SSH 传输
+│   ├── ref/git-testsuite/      ──> 上游 `git/git@v2.52.0` 一致性套件锁定参考与执行器 (`UPSTREAM.lock` / `run.sh`)
+│   ├── scripts/                ──> `check.sh`(V0)、`run-git-suite.sh`(V1)、`release.sh`、`upgrade-systemd.sh`、`verify-and-tag.sh`
+│   └── deploy/systemd/graftd.service ──> N252 零中断 systemd 单元
 │
-└── 4_Capability_Proof_Tree (P1 · 1-to-1 生产接线证明树 · 全部在真实双进程 CP/DP 分离模式实证)
-    ├── CAP-00 · Plane_Boundary_Guard       ──> `internal/controlplane` 零 `gitexec` 导入 <- `TestArchitectureBoundaryControlPlaneZeroGitExec`
-    ├── CAP-01 · GitSmartHTTP_VirtualRefs   ──> `internal/dataplane/githttp.go`          <- `TestSplitModeGitCloneFetchHiddenRefsAndReftable`
-    ├── CAP-02 · PreReceive_Policy_Sideband ──> `internal/dataplane/hooks.go` + CP       <- `TestSplitModePushPolicyPrivacyAndSideband`
-    ├── CAP-03 · ProcReceive_RefsForMain    ──> `internal/dataplane/hooks.go` + CP       <- `TestSplitModeRefsForMainTrainAndLand`
-    ├── CAP-04 · Batch_MergeTree_Train      ──> `internal/gitexec` + `dataplane` + CP    <- `TestSplitModeRefsForMainTrainAndLand` (`--stdin` + `FencingEpoch`)
-    ├── CAP-05 · Live_Overlap_Radar         ──> `internal/controlplane/controlplane.go`  <- `TestSplitModeOverlapRadarConflictsAndHotspots`
-    ├── CAP-06 · Enforceable_Leases         ──> `internal/store/store.go` + CP           <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
-    ├── CAP-07 · ExactHead_Attestations     ──> `internal/store/store.go` + CP           <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
-    ├── CAP-08 · DP_CAS_Artifact_Offload    ──> `internal/dataplane/dataplane.go`        <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
-    ├── CAP-09 · Persona_Shadow_Sync        ──> `internal/controlplane` + DP fetch       <- `TestSplitModeShadowSyncStripsBloat` + 真实 `nwverse/persona` 实跑
-    ├── CAP-10 · Persona_CodeHost_Contract  ──> `internal/controlplane/http.go`          <- `TestSplitModeLeasesAttestationsArtifactsAndPersonaAPI`
-    └── CAP-11 · Git_Suite_Conformance      ──> `internal/dataplane/{githttp,httpdcompat}.go` + `cmd/graft-git` <- `./scripts/run-git-suite.sh` (详见 [docs/GIT-CONFORMANCE.tree.md](GIT-CONFORMANCE.tree.md))
+└── 4_Capability_Proof_Tree (Rust 1-to-1 生产接线证明 · 真实 `graftd` 二进制 + 真实 git 子进程 E2E；测试名见 `crates/*/tests/`)
+    ├── CAP-00 · Plane_Boundary_Guard       ──> `cargo tree -p graft-cp` 无 graft-dp + `check.sh` G2 grep `Command::new("git")`
+    ├── CAP-01 · GitSmartHTTP_VirtualRefs   ──> `graft-dp/src/httpdcompat/smart.rs`        <- `git_protocol_link1_e2e.rs::test_issue9_*` / `v2_e2e.rs` (hidden refs、reftable)
+    ├── CAP-02 · PreReceive_Policy_Sideband ──> `graft-dp/src/hooks.rs` + CP 裁决          <- `security_gates_e2e.rs::test_issue29_*` / `security_hardening_e2e.rs::test_issue30_*`
+    ├── CAP-03 · ProcReceive_RefsForMain    ──> `hooks.rs` + `controlplane.rs`             <- `train_proof_writethrough_e2e.rs::test_issue25_*`
+    ├── CAP-04 · Batch_MergeTree_Train      ──> `gitexec::batch_merge_tree` + DP RPC      <- `test_issue25_*` (`--stdin` + FencingEpoch)
+    ├── CAP-05 · Live_Overlap_Radar         ──> `controlplane::build_radar`               <- `megarepo_chaos_sim.rs` (`test_issue44_*`, radar pair 断言)
+    ├── CAP-06 · Enforceable_Leases        ──> `store.rs` + CP                           <- `security_hardening_e2e.rs::test_issue31_*`
+    ├── CAP-07 · ExactHead_Attestations     ──> `store.rs` + `persona_gate`               <- `train_proof_writethrough_e2e.rs::test_issue32_*`
+    ├── CAP-08 · DP_CAS_Artifact_Offload    ──> `dataplane.rs` artifact + `http_body.rs` <- `artifact_put_get_and_attestation` (ops_ci_link4_e2e.rs)
+    ├── CAP-09 · Persona_Shadow_Sync         ──> `controlplane` + DP fetch + mock GitHub    <- `train_proof_writethrough_e2e.rs::test_issue34_*` (本地 mock 实跑；未直连 nwverse/persona)
+    ├── CAP-10 · Persona_CodeHost_Contract  ──> `http.rs` `/api/v1/persona/repos/*/pulls` (只读) <- 契约读取测试；完整写适配见 BACKLOG #36 (PARTIAL)
+    └── CAP-11 · Git_Suite_Conformance      ──> `httpdcompat/{smart,dispatch,h2}.rs` + `graft-git` <- `./scripts/run-git-suite.sh --mode httpd` (30/30; 详见 [docs/GIT-CONFORMANCE.tree.md](GIT-CONFORMANCE.tree.md))
 ```

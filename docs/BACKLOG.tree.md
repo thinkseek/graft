@@ -1,76 +1,141 @@
-# Graft Open Issue Graph & Backlog Index (`全量任务与证据链索引` · SSOT)
+# Graft Issue Graph & Backlog Truth Index (`全量任务与代码核验状态` · SSOT)
 
-> 锚定代码基线：`nwverse/graft@897173f`。全仓共 **8 个父级 Epic × 37 个可执行 Sub-Issue = 45 个 Open Issues**，所有父子关系已通过 GitHub Native Sub-Issues 强绑定；所有单据统一遵守 [docs/VERIFICATION.tree.md](VERIFICATION.tree.md) 唯一验证公式 `Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)`。
+> 代码核验基线：[`thinkseek/graft@fee2a76`](https://github.com/thinkseek/graft/commit/fee2a76)（`origin/main`，2026-12-25）。
+> 本文件**不再描述旧 Go 布局**（`cmd/`、`internal/`、`nwverse/graft@897173f`）；当前实现为 Rust workspace（`crates/graft-core|graft-cp|graft-dp|graft|graftd|graft-git`，详见 [SPINE.tree.md](SPINE.tree.md) §3）。
+>
+> GitHub Issue [#1–#45](https://github.com/thinkseek/graft/issues) 均已被关闭，但“关闭”不等于能力入仓。下表的交付状态以**当前 `origin/main` 代码与真实 `cargo test`/E2E 证据**为准，遵守 [VERIFICATION.tree.md](VERIFICATION.tree.md) 的唯一公式 `Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)`。
 
-- **立即可并行认领（`Depends-On: none`）**：**25 / 37** 个 Sub-Issue，任意组织内开发者或 AI Agent 可零阻塞并行推进。
-- **严格有向无环图（DAG）**：所有依赖链已机检无环；未注明 `Depends-On` 的子单之间彼此正交、修改域分离。
+## 0. 状态图例与总览
 
-## 1. Epic 总览（8 大主轴）
+- ✅ **Verified delivered**：Rust 生产代码接线 + 可运行测试/E2E 证据（标注 `file:line` 或测试名）。
+- 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
+- ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-| Epic | 主题 | 阶段 | CAP / Pain 映射 | Sub-Issues |
-| :--- | :--- | :--- | :--- | :--- |
-| [#1](https://github.com/nwverse/graft/issues/1) | Git 协议与传输层全对齐（HTTP/Archive/SSH/Bundle-URI/100% 测试收敛） | `Phase 0 → Phase 1` | `CAP-01, CAP-11 / P02, P03` | #9, #10, #11, #12, #13 |
-| [#2](https://github.com/nwverse/graft/issues/2) | 控制面 / 数据面契约加固、持久化存储与生产级鉴权 | `Phase 0 → Phase 1` | `CAP-00, CAP-04 / P07, P10` | #14, #15, #16, #17, #18 |
-| [#3](https://github.com/nwverse/graft/issues/3) | GitHub 对齐 REST API、Git Data CRUD 与可重放事件流全补齐 | `Phase 1` | `CAP-06, CAP-07, CAP-10 / P06, P10` | #19, #20, #21, #22, #23 |
-| [#4](https://github.com/nwverse/graft/issues/4) | AI-Native 投机合并列车闭环、机械冲突自动解与影响面深度分析 | `Phase 1 → Phase 2` | `CAP-03, CAP-04, CAP-05 / P01, P05, P09` | #24, #25, #26, #27, #28 |
-| [#5](https://github.com/nwverse/graft/issues/5) | 可信基线策略防绕过、隔离区流式安全扫描与强租约执行 | `Phase 0 → Phase 1` | `CAP-02, CAP-06, CAP-07 / P04, P07, P08` | #29, #30, #31, #32, #33 |
-| [#6](https://github.com/nwverse/graft/issues/6) | `nwverse/persona` 深度对接、Phase 1 透写切流与组织多仓扩展 | `Phase 0 → Phase 1 → Phase 2` | `CAP-09, CAP-10 / P03, P06, P10` | #34, #35, #36, #37, #38 |
-| [#7](https://github.com/nwverse/graft/issues/7) | Agent 体验增强、CLI 补全、流式 CAS 制品仓与全链路可观测性 | `Phase 0 → Phase 1` | `CAP-08 / P03, P06` | #39, #40, #41, #42 |
-| [#8](https://github.com/nwverse/graft/issues/8) | 唯一验证共识自动化、GitHub Actions CI、混沌压测与零中断发布 | `Phase 0 → Phase 2` | `CAP-00, CAP-11 / P10` | #43, #44, #45 |
+核验结果：**20 ✅ / 15 🟡 / 2 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
-## 2. 完整父子树与依赖关系（37 个 Sub-Issues）
+| Epic | 主题 | 核验计数 | Rust 主锚点 |
+| :--- | :--- | :--- | :--- |
+| [#1](https://github.com/thinkseek/graft/issues/1) | Git 协议与传输层（Archive/SSH/Bundle-URI/HTTP2） | 4 ✅ · 1 🟡 | `graft-dp/{httpdcompat,ssh,lfs,gitexec}.rs` |
+| [#2](https://github.com/thinkseek/graft/issues/2) | CP/DP 契约、持久化、鉴权、多 DP、ODB 维护 | 3 ✅ · 2 🟡 | `graft-cp/{store,nodes,auth}.rs`、`graft-dp/{dataplane,gitexec}.rs` |
+| [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 1 ✅ · 4 🟡 | `graft-cp/{http,github,compat}.rs` |
+| [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 2 ✅ · 2 🟡 · 1 ⬜ | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical}.rs` |
+| [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 4 ✅ · 1 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
+| [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 2 ✅ · 2 🟡 · 1 ⬜ | `graft-cp/{controlplane,github,http,store}.rs` |
+| [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 2 ✅ · 2 🟡 | `crates/graft`、`graft-cp/http.rs`、`web_ui.html` |
+| [#8](https://github.com/thinkseek/graft/issues/8) | CI、混沌、发布与 systemd 升级 | 2 ✅ · 1 🟡 | `scripts/{check,release,verify-and-tag}.sh`、`deploy/systemd/` |
+
+> 旧文档中的 `Depends-On` DAG 仍作为历史依赖保留在 §2；当前 `origin/main` 已合入其中绝大多数前置。
+
+## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-nwverse/graft :: BACKLOG_DAG [8 Epics · 37 Sub-Issues · 25 Ready-Now]
-├── #1 Git 协议与传输层全对齐（HTTP/Archive/SSH/Bundle-URI/100% 测试收敛）
-│   ├── #9 [P1|phase:0-shadow] git-protocol: 生产数据面与一体模式补齐 git-upload-archive 与 /all 路由一致性  (deps: READY)  [V2: TestIssue9_DataPlaneUploadArchiveAndAllRouteParity]
-│   ├── #10 [P1|phase:1-write-through] git-protocol: 新增 SSH Git 传输入口（graftd ssh-serve / ForceCommand）  (deps: #16)  [V2: TestIssue10_SSHGitTransportServeAndVirtualRefs]
-│   ├── #11 [P1|phase:0-shadow] git-protocol: 数据面自动生成 Git Protocol v2 bundle-uri 静态包与增量轮转  (deps: READY)  [V2: TestIssue11_AutoBundleURIGenerationAndColdClone]
-│   ├── #12 [P1|phase:0-shadow] git-protocol: 动态能力探测 allowRefInWant 与补齐 t5559 HTTP/2 全量 100% 零失败收敛  (deps: READY)  [V2: TestIssue12_AllowRefInWantGatingAndHTTP2Conformance]
-│   └── #13 [P0|phase:0-shadow] git-protocol: 对齐 graft-git 与控制面 Push Option 协议（修复 graft.lease vs claim/lease-id 命名分裂）  (deps: READY)  [V2: TestIssue13_AlignGraftGitAndControlPlanePushOptions]
-├── #2 控制面 / 数据面契约加固、持久化存储与生产级鉴权
-│   ├── #14 [P0|phase:0-shadow] cp-dp: 数据面 FencingEpoch 高水位原子落盘，消除重启后写栅栏失效风险  (deps: READY -> blocks #17, #44)  [V2: TestIssue14_PersistDataPlaneFencingEpochAcrossRestarts]
-│   ├── #15 [P0|phase:1-write-through] cp-dp: 控制面存储升级为增量持久化 + 分页/保留窗口（消除全仓大 JSON 写放大）  (deps: READY)  [V2: TestIssue15_ControlPlaneIncrementalStoreAndPagination]
-│   ├── #16 [P0|phase:1-write-through] cp-dp: 实现组织级 AuthN/AuthZ、Principal 强绑定与防 X-Graft-Actor 头伪造  (deps: READY -> blocks #10, #29)  [V2: TestIssue16_AuthNAuthZPrincipalBindingAndAntiSpoof]
-│   ├── #17 [P1|phase:2-primary] cp-dp: 多数据面节点注册表、按仓路由调度与 RPC 熔断/幂等重试  (deps: #14 -> blocks #44)  [V2: TestIssue17_MultiDataPlaneRegistryRoutingAndRetry]
-│   └── #18 [P1|phase:0-shadow] cp-dp: 数据面后台 ODB 几何维护（geometric repack / MIDX / reftable 压缩 / CAS 制品 GC）  (deps: READY)  [V2: TestIssue18_DataPlaneODBMaintenanceAndCASGC]
-├── #3 GitHub 对齐 REST API、Git Data CRUD 与可重放事件流全补齐
-│   ├── #19 [P1|phase:1-write-through] forge-api: 补齐 GitHub 对齐 Git Data REST API（trees / blobs / refs CRUD / contents）  (deps: READY -> blocks #20)  [V2: TestIssue19_GitHubAlignedGitDataRESTAPI]
-│   ├── #20 [P1|phase:1-write-through] forge-api: 补齐 Pull Request 全生命周期 API（PATCH / PUT merge / files / commits / reviews / comments）  (deps: #19, #27 -> blocks #36)  [V2: TestIssue20_PullRequestFullLifecycleRESTAPI]
-│   ├── #21 [P0|phase:1-write-through] forge-api: 支持 PATCH /repos/{owner}/{repo} 动态配置更新与 RepoMode 状态机安全切换  (deps: READY -> blocks #34)  [V2: TestIssue21_RepoConfigUpdateAndModeTransition]
-│   ├── #22 [P1|phase:1-write-through] forge-api: SSE /events 支持 Last-Event-ID 断点重放、事件过滤与 HMAC-SHA256 Webhook 投递  (deps: READY -> blocks #42)  [V2: TestIssue22_SSEReplayFilteringAndWebhooks]
-│   └── #23 [P1|phase:1-write-through] forge-api: 对齐 GitHub Check-Runs 与 Combined Commit Status API（支持 PATCH 更新与分页）  (deps: READY -> blocks #32)  [V2: TestIssue23_GitHubAlignedCheckRunsAndCommitStatus]
-├── #4 AI-Native 投机合并列车闭环、机械冲突自动解与影响面深度分析
-│   ├── #24 [P0|phase:0-shadow] merge-train: 批量优化 SimulateTrain/BuildRadar RPC 并将 TrainPosition 与 SpeculativeTreeOID 持久化回写  (deps: READY -> blocks #25, #26, #42)  [V2: TestIssue24_BatchTrainRPCAndPersistTrainPosition]
-│   ├── #25 [P0|phase:2-primary] merge-train: 实现投机合并列车执行闭环（物化投机树 → 精确证明门禁 → 原子批量落地 / 遇红自动剔除）  (deps: #24, #27, #32)  [V2: TestIssue25_SpeculativeMergeTrainExecutionController]
-│   ├── #26 [P1|phase:2-primary] merge-train: 机械冲突自动解算引擎（排序清单 union-sorted 合并与可信生成文件策略）  (deps: #24, #33)  [V2: TestIssue26_MechanicalConflictAutoResolver]
-│   ├── #27 [P1|phase:1-write-through] merge-train: 支持 LandChange 合并模式（squash/merge/ff-only）与落地后自动重算在途 PR Mergeability  (deps: READY -> blocks #20, #25)  [V2: TestIssue27_LandStrategyModesAndPostLandReeval]
-│   └── #28 [P2|phase:1-write-through] merge-train: 删除路径悬空引用检查与多 PR 累计预算/热点阈值预警  (deps: READY)  [V2: TestIssue28_DeletedPathRefCheckAndCumulativeBudgetAlert]
-├── #5 可信基线策略防绕过、隔离区流式安全扫描与强租约执行
-│   ├── #29 [P0|phase:1-write-through] policy-security: 修复 -o allow-protected=true 自声明绕过漏洞，改为 RBAC/签名审批门禁  (deps: #16 -> blocks #34)  [V2: TestIssue29_FixAllowProtectedPathBypassVulnerability]
-│   ├── #30 [P0|phase:0-shadow] policy-security: 修复隔离包扫描 100 提交截断漏洞，补齐流式扫描、大二进制拦截与自定义隐私规则集  (deps: READY)  [V2: TestIssue30_QuarantineFullCommitScanAndBinarySizeGuard]
-│   ├── #31 [P1|phase:1-write-through] policy-security: 修复路径租约前缀误碰撞并支持仓级强制执行与合入自动释放  (deps: READY)  [V2: TestIssue31_LeaseBoundaryOverlapEnforcementAndAutoRelease]
-│   ├── #32 [P0|phase:1-write-through] policy-security: 在 LandChange 与 Persona 状态面强制校验精确 (base_oid, head_oid, policy_hash) 证明门禁  (deps: #23 -> blocks #25, #36)  [V2: TestIssue32_EnforceExactHeadPolicyHashAttestationGate]
-│   └── #33 [P1|phase:0-shadow] policy-security: 支持 ** 递归 Globstar 匹配与 .graft/policy.json 严格模式校验  (deps: READY -> blocks #26)  [V2: TestIssue33_GlobstarMatcherAndStrictPolicySchema]
-├── #6 `nwverse/persona` 深度对接、Phase 1 透写切流与组织多仓扩展
-│   ├── #34 [P0|phase:1-write-through] persona-shadow: 实现 Phase 1 ModeShadowWriteThrough（本地隔离预检 → 自动回写 GitHub 分支与 PR）  (deps: #21, #29, #35)  [V2: TestIssue34_ShadowWriteThroughUpstreamPushAndPRSync]
-│   ├── #35 [P0|phase:0-shadow] persona-shadow: 修复 Shadow Sync 分页截断（>100 PR）、引入 ETag 条件轮询、回收已闭 PR 引用并上报拉取错误  (deps: READY -> blocks #34, #38)  [V2: TestIssue35_ShadowSyncPaginationETagPruneAndErrorHandling]
-│   ├── #36 [P0|phase:1-write-through] persona-shadow: 完整对齐 nwverse/persona repositorywire 与 code_host.go 适配器契约  (deps: #20, #32)  [V2: TestIssue36_PersonaCodeHostAdapterFullContract]
-│   ├── #37 [P1|phase:0-shadow] persona-shadow: 影子观察时间序列指标与主干回归预测命中率账本（Phase 0 退出证据自动化）  (deps: READY -> blocks #38, #42)  [V2: TestIssue37_ShadowTelemetryAndDriftPredictionLedger]
-│   └── #38 [P2|phase:2-primary] persona-shadow: 声明式多仓配置与 @nwverse 全组织仓库接入（含 graft 自举镜像）  (deps: #35, #37)  [V2: TestIssue38_DeclarativeOrgMultiRepoOnboarding]
-├── #7 Agent 体验增强、CLI 补全、流式 CAS 制品仓与全链路可观测性
-│   ├── #39 [P1|phase:0-shadow] dx-ops: 补全 graft CLI 子命令（land / check / artifact / events / repo update / doctor）与紧凑终端输出  (deps: READY)  [V2: TestIssue39_CompleteGraftCLISubcommandsAndOutput]
-│   ├── #40 [P1|phase:1-write-through] dx-ops: CAS 制品仓升级为流式传输、支持 Range/按变更列举与 artifacts/* 分支离线迁移工具  (deps: READY)  [V2: TestIssue40_StreamingCASArtifactsRangeAndMigrator]
-│   ├── #41 [P1|phase:0-shadow] dx-ops: 接入结构化 slog 日志、Prometheus /metrics、/readyz 就绪探针与 Git session-id 链路追踪  (deps: READY)  [V2: TestIssue41_StructuredLogsMetricsReadyzAndSessionID]
-│   └── #42 [P2|phase:1-write-through] dx-ops: 内置零依赖只读 Web 看板（/ui/ 实时展示 Radar / Train / Shadow / Leases / Attestations）  (deps: #22, #24, #37)  [V2: TestIssue42_EmbeddedReadOnlyLiveWebDashboard]
-└── #8 唯一验证共识自动化、GitHub Actions CI、混沌压测与零中断发布
-    ├── #43 [P0|phase:0-shadow] verification-ci: 建立 GitHub Actions CI 流水线强制执行 V0∧V1∧V2 唯一验证公式  (deps: READY)  [V2: TestIssue43_GitHubActionsCIEnforcingUniqueVerification]
-    ├── #44 [P1|phase:1-write-through] verification-ci: 构建 CP/DP 分离模式混沌故障注入与并发压测套件  (deps: #14, #17)  [V2: TestIssue44_SplitPlaneChaosAndConcurrencyEnduranceSuite]
-    └── #45 [P2|phase:0-shadow] verification-ci: 可复现发布打包脚本与 N252 systemd 零中断原子升级/回滚流程  (deps: READY)  [V2: TestIssue45_ReproducibleReleaseAndAtomicSystemdUpgrade]
+thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
+├── #1 Git 协议与传输层
+│   ├── #9  ✅ upload-archive 与 /all 路由一致性
+│   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
+│   ├── #10 ✅ SSH 入口 graftd ssh-serve / ForceCommand + 虚拟 refs
+│   │        证据: graft-dp/src/ssh.rs、graftd/src/sshserve.rs；test_issue10_ssh_git_transport_serve_and_virtual_refs
+│   ├── #11 🟡 Bundle-URI 静态包生成与服务（base.bundle + list）已交付；缺增量包轮转/保留
+│   │        证据: graft-dp/src/dataplane.rs refresh_static_bundle；gitexec::create_bundle；dp_e2e.rs bundle 用例
+│   ├── #12 ✅ allowRefInWant 能力探测 + HTTP/2 一致性（含手写 HPACK）
+│   │        证据: graft-dp/src/httpdcompat/{h2,hpack}.rs；test_issue12_allow_ref_in_want_gating_and_http2_conformance
+│   └── #13 ✅ graft-git 与 CP Push Option 对齐（lease/agent/session）
+│              证据: graft-git/src/main.rs；test_issue13_align_graft_git_and_cp_push_options
+├── #2 控制面/数据面契约、持久化与鉴权
+│   ├── #14 ✅ FencingEpoch 高水位原子落盘并跨重启恢复
+│   │        证据: graft-dp/src/dataplane.rs load_persisted_epochs/check_epoch（epoch.meta temp+fsync+rename）；
+│   │        dp_e2e.rs epoch_meta_persists_across_restart
+│   ├── #15 🟡 存储 WAL 增量追加 + 分页/压缩（list_changes_paged、HTTP offset/limit/compact）已交付；
+│   │        “按时间保留窗口”未实现（当前为数量上限 + 已闭单压缩）
+│   ├── #16 ✅ 组织级 AuthN/AuthZ、Principal 强绑定、防 X-Graft-Actor 伪造
+│   │        证据: graft-cp/src/auth.rs；test_issue16_authn_authz_principal_binding_and_anti_spoof
+│   ├── #17 ✅ 多 DP 节点注册表、按仓路由、RPC 熔断/幂等重试
+│   │        证据: graft-cp/src/nodes.rs；test_issue17_multi_dp_registry_routing_and_retry
+│   └── #18 🟡 ODB 维护已交付 geometric repack + --write-midx + commit-graph + CAS 制品 GC；
+│              缺显式 reftable 压缩/git gc（reftable 仅在初始化时使用）
+│              证据: gitexec::maintain_odb；dataplane sweep_artifacts
+├── #3 GitHub 对齐 REST / Git Data / PR / 事件 / 状态
+│   ├── #19 🟡 只读 graft 原生 tree/blob/refs/commits 路由；无 GitHub 形态 /git/blobs|trees|refs CRUD 与 /contents 写入
+│   │        证据: graft-cp/src/http.rs（GET refs/tree/blob/commits）
+│   ├── #20 🟡 PR create/get/list/diff/land 已有；缺 PATCH PR、PUT /merge、/files、/commits、/reviews、/comments
+│   ├── #21 ✅ PATCH /repos/{owner}/{repo} 动态配置 + RepoMode 状态机
+│   │        证据: test_issue21_repo_config_update_and_mode_transition
+│   ├── #22 🟡 SSE 顺序回放（?since=）已交付；缺 Last-Event-ID 头、事件类型过滤、HMAC-SHA256 Webhook 投递
+│   ├── #23 🟡 Check-Runs 创建/列表与 attestation 已交付；缺 PATCH 更新、分页参数与独立 Combined Status 端点
+├── #4 AI-Native 投机列车与冲突/预算
+│   ├── #24 ✅ 批量 merge-tree RPC 支撑 Simulate/Radar，TrainPosition/SpeculativeTreeOID 持久化
+│   │        证据: wire::BatchMergeTreeRequest；controlplane::simulate_train/build_radar；model::Change 字段；store WAL
+│   ├── #25 ✅ 物化投机树 → 精确证明门禁 → 原子批量落地/遇红剔除 → 再物化
+│   │        证据: controlplane::{materialize_train,execute_train}；
+│   │        train_proof_writethrough_e2e.rs::test_issue25_speculative_merge_train_execution_controller
+│   ├── #26 🟡 main 仅交付可信策略分类 `is_mechanical_only`/`mechanical_only`；
+│   │        “sorted-lines-union 自动解算 + hash-object/temp-index 重建并校验精确树”在
+│   │        `feat/mechanical-conflict-resolver` 分支/伴生 PR（合入后本项转 ✅）。
+│   ├── #27 ⬜ 无 squash/merge/ff-only LandChange 模式，也无落地后重算在途 PR Mergeability
+│   │        （仅有单一 merge-tree 落地；wire::LandRequest 无 mode 字段）
+│   └── #28 🟡 已采集 deleted_paths 并做热点聚合/雷达提示；缺删除路径悬空引用扫描与累计预算阈值告警
+├── #5 可信策略 / 扫描 / 租约 / 证明
+│   ├── #29 ✅ 修复 allow-protected 自声明绕过，改为 RBAC + 一次性审批 token
+│   │        证据: controlplane 受保护路径裁决；test_issue29_fix_allow_protected_path_bypass_vulnerability
+│   ├── #30 ✅ 全提交隔离区扫描、大二进制拦截、自定义隐私规则
+│   │        证据: gitexec::streaming_quarantine_scan；test_issue30_quarantine_full_commit_scan_and_binary_size_guard
+│   ├── #31 ✅ 租约边界匹配、仓级强制与合入自动释放
+│   │        证据: store 租约；test_issue31_lease_boundary_overlap_enforcement_and_auto_release
+│   ├── #32 ✅ LandChange/Persona 面强制精确 (base_oid, head_oid, policy_hash) 证明门禁
+│   │        证据: test_issue32_enforce_exact_head_policy_hash_attestation_gate
+│   └── #33 🟡 `**` 递归 Globstar 已交付（pattern.rs 含测试）；`.graft/policy.json` 严格未知字段校验未实现
+│              （PolicyFile 显式忽略未知字段，兼容 Go 行为）
+├── #6 persona 对接与组织多仓
+│   ├── #34 ✅ ModeShadowWriteThrough 本地预检 → 上游分支 + PR 同步（本地 mock GitHub 实证）
+│   │        证据: test_issue34_shadow_write_through_upstream_push_and_pr_sync
+│   ├── #35 ✅ 影子同步 >100 PR Link 分页、ETag 条件请求、闭 PR ref 回收、错误上报
+│   │        证据: controlplane 分页/ETag；github_http.rs::paginates_beyond_100_and_honors_etag_304
+│   ├── #36 🟡 仅有只读 `/api/v1/persona/repos/.../pulls` 与 gate；缺完整 repositorywire/code_host.go 写适配器
+│   ├── #37 🟡 影子时间序列快照与 drift 账本/报告已交付；缺主干回归预测命中率指标（现有 ETag 命中率 + 原始 outcome）
+│   └── #38 ⬜ 无启动期声明式多仓配置加载、无组织枚举/批量接入（graftd home 生成的 repos 映射未被消费）
+├── #7 Agent 体验 / CAS / 可观测 / Web
+│   ├── #39 ✅ graft CLI 子命令与紧凑输出（repo/changes/radar/train/land/lease/check/artifact/events/shadow/peer/doctor）
+│   │        证据: crates/graft/src/{args,commands}.rs；test_issue39_complete_graft_cli_subcommands_and_output
+│   ├── #40 🟡 SHA-256 CAS 存取、change 元数据与 TTL sweep 已交付；缺流式传输、Range、按 change 列举过滤、artifacts/* 迁移工具
+│   ├── #41 🟡 JSON `/api/v1/metrics`、`/healthz`、session-id 透传已交付；缺 slog/tracing、Prometheus 文本格式与 `/readyz`
+│   └── #42 ✅ 零依赖只读 Web 看板 `/ui/`（Radar/Train/Shadow/Leases/Attestations）
+│              证据: graft-cp/src/web_ui.html；web_ui_and_browse_e2e.rs
+└── #8 验证自动化 / 混沌 / 发布
+    ├── #43 🟡 本地唯一公式门禁 verify-and-tag.sh + 真实二进制 E2E 已交付（test_issue43_n252_local_verify_and_tag_gate）；
+    │        仓库内尚无 `.github/workflows/`（CI 流水线本体未建）
+    ├── #44 ✅ CP/DP 多节点混沌与并发压测套件（megarepo）
+    │        证据: graftd/tests/megarepo_chaos_sim.rs::test_issue44_megarepo_multinode_decentralized_chaos_simulation
+    └── #45 ✅ 可复现打包（确定性 tar/sha256）+ systemd 原子切换/回滚
+               证据: scripts/release.sh、scripts/upgrade-systemd.sh、deploy/systemd/graftd.service；test_issue45_*
 ```
 
-## 3. 协作者快速认领指南
+## 2. 与旧 Go 设计的对应关系（重构而非平移）
 
-1. 优先从标记 `(deps: READY)` 的 `P0` / `P1` 子单中挑选一个未认领 Issue（可直接筛选 `type:sub` + `P0`）。
-2. 严格对照该 Issue 的 `现状实证（证据链）` 与 `唯一验证公式`：先按 `TestIssue<N>_<Slug>` 写红测，再做最小接线实现。
-3. 提交 PR 前本地跑通 `V2(I)` → `./scripts/check.sh`（`V0`）→ 若触及协议/ODB 再跑 `./scripts/run-git-suite.sh --mode httpd`（`V1`），PR 正文附 `Closes #<N>` 与实跑结果即可闭环。
+| 旧 Go 位置（已不存在） | 当前 Rust 位置 |
+| :--- | :--- |
+| `cmd/graftd` | `crates/graftd`（`main.rs` + `home.rs` + `sshserve.rs`） |
+| `cmd/graft` | `crates/graft`（CLI，`args.rs`/`commands.rs`/`render.rs`） |
+| `cmd/graft-git` | `crates/graft-git` |
+| `internal/model` | `crates/graft-core/src/model.rs` |
+| `internal/wire` | `crates/graft-core/src/wire.rs` |
+| `internal/policy` | `crates/graft-core/src/{policy,pattern,mechanical}.rs` |
+| `internal/store` | `crates/graft-cp/src/store.rs` |
+| `internal/controlplane` | `crates/graft-cp/src/{controlplane,http,auth,nodes,github,compat}.rs` |
+| `internal/gitexec` | `crates/graft-dp/src/gitexec.rs` |
+| `internal/dataplane` | `crates/graft-dp/src/{dataplane,rpc,hooks,httpdcompat,lfs,ssh}.rs` |
+
+平面边界由编译期依赖图强制：`graft-cp` 只依赖 `graft-core`，`check.sh` 额外禁止 `graft-cp` 出现 `Command::new("git")`。
+
+## 3. 认领与验证指南（Rust）
+
+1. 从本文件选择 🟡/⬜ 条目，先在 GitHub Issue 评论认领；依赖（原 `Depends-On`）见 Issue 本身与上文树结构。
+2. 按 [VERIFICATION.tree.md](VERIFICATION.tree.md) 先写红测：命名 `test_issue<N>_<slug>`（或 `issue_<N>_*`），必须经真实 `graftd` 二进制 + 真实 `git` 子进程/HTTP 入口。
+3. 实现只改对应 crate，遵守 `AGENTS.md`：零 `unsafe`、封闭 ADT、CP 不依赖 DP、无 AI 署名 trailer。
+4. 提交前在隔离 `CARGO_TARGET_DIR`（如 `/data01/autoprogram/target/graft`）与 `TMPDIR` 下运行：
+   ```bash
+   ./scripts/check.sh                                   # V0: fmt + clippy + ADT + 边界 + cargo test + release
+   ./scripts/run-git-suite.sh --mode httpd             # V1（触及 graft-dp 时必跑，30/30）
+   cargo test --workspace -- test_issue<N>_             # V2 唯一确定性证明
+   ```
+5. PR 指向 `thinkseek/graft` 的 `main`；**不要**运行 `scripts/verify-and-tag.sh`（由合并后的父流程打 tag）；不要推送/写入 `nwverse/persona`。
+6. 合并后回填本文件状态（🟡→✅）与证据行；任何“已交付”声明必须能在 `origin/main` 复跑对应测试。
