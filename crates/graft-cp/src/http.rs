@@ -2819,6 +2819,7 @@ fn handle_compare(
                 merge_base: String::new(),
                 tree_a: b.oid.clone(),
                 tree_b: h.oid.clone(),
+                resolutions: Vec::new(),
             }],
         })
         && let Some(mr) = batch.results.first()

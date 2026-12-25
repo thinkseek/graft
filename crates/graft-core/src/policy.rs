@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::federation::hex_encode;
+use crate::mechanical::{MechanicalStrategy, PathResolution};
 use crate::model::{
     CustomScanRule, DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_SCAN_BYTES, PolicyVerdict,
     PolicyVerdictKind, RepoConfig,
@@ -175,6 +176,10 @@ pub struct TrustedPolicy {
     /// Merged, dedup-sorted mandatory check names (#32). Empty preserves the
     /// legacy hash preimage byte-for-byte.
     pub required_checks: Vec<String>,
+    /// Trusted-base declared union-sorted manifest paths/globs (#26).
+    pub union_sorted_manifests: Vec<String>,
+    /// Default action for conflicts on `linguist-generated` paths (#26).
+    pub generated_conflict_policy: Option<MechanicalStrategy>,
 }
 
 impl TrustedPolicy {
@@ -244,6 +249,12 @@ pub struct PolicyFile {
     /// Mandatory exact-head checks (#32). Merged with `RepoConfig.required_checks`.
     #[serde(default)]
     pub required_checks: Vec<String>,
+    /// Paths/globs whose conflicts are resolved as sorted line-set unions.
+    #[serde(default, alias = "sorted_union_manifests", alias = "union_manifests")]
+    pub union_sorted_manifests: Vec<String>,
+    /// Default generated-file conflict action: `take-base` or `regenerate`.
+    #[serde(default, alias = "generated_conflicts")]
+    pub generated_conflict_policy: Option<MechanicalStrategy>,
 }
 
 /// Parse `.graft/policy.json`. Unknown fields are ignored (Go's overlay
@@ -285,6 +296,8 @@ pub fn build_trusted_policy(
         custom_rules: cfg.custom_rules.clone(),
         scan_exclude_globs: cfg.scan_exclude_globs.clone(),
         required_checks: cfg.required_checks.clone(),
+        union_sorted_manifests: Vec::new(),
+        generated_conflict_policy: None,
     };
 
     if !core_paths_raw.is_empty() {
@@ -311,6 +324,10 @@ pub fn build_trusted_policy(
         tp.custom_rules.extend(ov.custom_rules);
         tp.scan_exclude_globs.extend(ov.scan_exclude_globs);
         tp.required_checks.extend(ov.required_checks);
+        tp.union_sorted_manifests.extend(ov.union_sorted_manifests);
+        if ov.generated_conflict_policy.is_some() {
+            tp.generated_conflict_policy = ov.generated_conflict_policy;
+        }
     }
 
     tp.core_paths = dedup_sort(tp.core_paths);
@@ -319,6 +336,7 @@ pub fn build_trusted_policy(
     tp.generated_globs = dedup_sort(tp.generated_globs);
     tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
     tp.required_checks = dedup_sort(tp.required_checks);
+    tp.union_sorted_manifests = dedup_sort(tp.union_sorted_manifests);
     tp.policy_hash = hash_policy(&tp);
     tp.normalize_budgets();
     tp
@@ -383,6 +401,8 @@ pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedP
             v.extend(file.required_checks.iter().cloned());
             v
         },
+        union_sorted_manifests: file.union_sorted_manifests.clone(),
+        generated_conflict_policy: file.generated_conflict_policy,
     };
     tp.core_paths = dedup_sort(tp.core_paths);
     tp.protected_paths = dedup_sort(tp.protected_paths);
@@ -391,6 +411,7 @@ pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedP
     tp.privacy_literals = dedup_sort(tp.privacy_literals);
     tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
     tp.required_checks = dedup_sort(tp.required_checks);
+    tp.union_sorted_manifests = dedup_sort(tp.union_sorted_manifests);
     tp.policy_hash = hash_policy(&tp);
     tp.normalize_budgets();
     tp
@@ -502,15 +523,44 @@ pub fn analyze_blast(tp: &TrustedPolicy, paths: &[String]) -> BlastSummary {
     bs
 }
 
-/// True only when every path is a generated glob.
+/// Every conflict path has a declared deterministic strategy; anything else
+/// is never auto-resolved (generated files default to `take-base`).
 #[must_use]
 pub fn is_mechanical_only(tp: &TrustedPolicy, paths: &[String]) -> bool {
-    if paths.is_empty() {
-        return false;
+    classify_conflicts(tp, paths).is_some()
+}
+
+/// Strategy for a single conflict path: explicit map, manifest list, then
+/// generated globs (per-glob override -> repo action -> safe base default).
+#[must_use]
+pub fn conflict_strategy(tp: &TrustedPolicy, path: &str) -> Option<MechanicalStrategy> {
+    if matches_any_prefix_or_glob(path, &tp.union_sorted_manifests) {
+        return Some(MechanicalStrategy::SortedLinesUnion);
     }
-    paths
-        .iter()
-        .all(|p| matches_any_prefix_or_glob(p, &tp.generated_globs))
+    if matches_any_prefix_or_glob(path, &tp.generated_globs) {
+        return Some(
+            tp.generated_conflict_policy
+                .unwrap_or(MechanicalStrategy::TakeBase),
+        );
+    }
+    None
+}
+
+/// Classify every conflict path; `None` (fail closed) when empty or uncovered.
+#[must_use]
+pub fn classify_conflicts(tp: &TrustedPolicy, paths: &[String]) -> Option<Vec<PathResolution>> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let strategy = conflict_strategy(tp, path)?;
+        out.push(PathResolution {
+            path: path.clone(),
+            strategy,
+        });
+    }
+    Some(out)
 }
 
 /// CP path-policy evaluation.

@@ -1346,3 +1346,409 @@ fn test_issue34_shadow_write_through_upstream_push_and_pr_sync() {
     assert_eq!(mock.pr_count(), 1, "must not create a duplicate PR");
     assert!(mock.patch_count() >= 1, "existing PR must be PATCHed");
 }
+
+// ---------------------------------------------------------------------------
+// #26 Mechanical conflict auto-resolver (real git subprocesses)
+// ---------------------------------------------------------------------------
+
+/// Write `files` (creating parent dirs) into `work`, commit on main and push
+/// via the maintainer identity (`.graft/` is a protected path by default).
+fn seed_trusted_base(work: &Path, url: &str, files: &[(&str, &str)]) {
+    for (rel, content) in files {
+        let path = work.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+    git_ok(work, &["add", "."]);
+    git_ok(
+        work,
+        &["commit", "-m", "trusted base with policy and manifests"],
+    );
+    git_ok(work, &["push", url, "main"]);
+}
+
+/// Branch from main, replace one file, commit and push to refs/for/main.
+fn push_file_pr(work: &Path, url: &str, n: u32, rel: &str, content: &str) {
+    git_ok(work, &["checkout", "main"]);
+    git_ok(work, &["checkout", "-b", &format!("pr{n}")]);
+    let path = work.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+    git_ok(work, &["add", "."]);
+    git_ok(work, &["commit", "-m", &format!("pr{n}")]);
+    git_ok(work, &["push", url, "HEAD:refs/for/main"]);
+}
+
+/// Materialize, attest every clean slot, execute, return the exec report.
+fn attest_and_execute(
+    addr: SocketAddr,
+    tokens: &TokenSet,
+    owner: &str,
+    repo: &str,
+    base_oid: &str,
+    policy_hash: &str,
+) -> Value {
+    let (code, mat) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{owner}/{repo}/train/materialize"),
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(code, 200, "materialize: {mat}");
+    for e in mat["entries"].as_array().expect("entries") {
+        if e["status"].as_str() == Some("clean")
+            && let Some(head) = e["speculative_commit_oid"].as_str()
+            && !head.is_empty()
+        {
+            let (c, v) = post_attestation(
+                addr,
+                &tokens.writer,
+                owner,
+                repo,
+                &AttArgs {
+                    check: "train-ci",
+                    verdict: "pass",
+                    base_oid,
+                    head_oid: head,
+                    policy_hash,
+                    base_also_failed: None,
+                },
+            );
+            assert_eq!(c, 201, "attest pass: {v}");
+        }
+    }
+    let (code, exec) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{owner}/{repo}/train/execute"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(code, 200, "execute: {exec}");
+    exec
+}
+
+#[test]
+fn test_issue26_mechanical_conflict_auto_resolver() {
+    let scratch = ScratchDir::new("i26");
+    let tokens = TokenSet {
+        reader: "w2-i26-reader-0001".into(),
+        writer: "w2-i26-writer-0002".into(),
+        maintainer: "w2-i26-maint-0003".into(),
+        admin: "w2-i26-admin-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "mech",
+        json!({"required_checks": ["train-ci"]}),
+    );
+    let work = init_work(&scratch.path().join("work"));
+    let maint_url = auth_url(addr, "nwverse", "mech", &tokens.maintainer);
+    let writer_url = auth_url(addr, "nwverse", "mech", &tokens.writer);
+
+    let manifest = "server/internal/archguard/testdata/internal_packages.txt";
+    let policy = json!({
+        "union_sorted_manifests": [manifest]
+    })
+    .to_string();
+    seed_trusted_base(
+        &work,
+        &maint_url,
+        &[
+            (".graft/policy.json", &policy),
+            (manifest, "alpha/pkg\n"),
+            ("service.go", "package main\n// anchor\n"),
+        ],
+    );
+    let (base_oid, policy_hash) = policy_triple(addr, &tokens.reader, "nwverse", "mech");
+
+    // Six concurrent PRs each add a distinct sorted-list entry.
+    for i in 1..=6u32 {
+        let content = format!("alpha/pkg\nbeta/pkg{i}\n");
+        push_file_pr(&work, &writer_url, i, manifest, &content);
+    }
+    // Two semantic PRs edit the same source line differently.
+    push_file_pr(
+        &work,
+        &writer_url,
+        7,
+        "service.go",
+        "package main\n// pr7 edit\n",
+    );
+    push_file_pr(
+        &work,
+        &writer_url,
+        8,
+        "service.go",
+        "package main\n// pr8 edit\n",
+    );
+
+    // Radar classifies declared-manifest overlaps mechanical and the real
+    // source conflict semantic via the same trusted-base policy.
+    let (rc, radar) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/nwverse/mech/radar",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(rc, 200, "radar: {radar}");
+    let mut manifest_mech_pairs = 0usize;
+    let mut service_semantic = false;
+    for p in radar["pair_overlaps"].as_array().expect("pairs") {
+        let (a, b) = (
+            p["change_a"].as_i64().unwrap_or(0),
+            p["change_b"].as_i64().unwrap_or(0),
+        );
+        let paths: Vec<&str> = p["conflict_paths"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if paths.contains(&manifest) {
+            assert_eq!(p["mechanical_only"], true, "manifest pair {a},{b}");
+            manifest_mech_pairs += 1;
+        }
+        if paths.contains(&"service.go") && (a == 7 || b == 7) {
+            service_semantic = p["merge_conflict"].as_bool() == Some(true)
+                && p["mechanical_only"].as_bool() != Some(true);
+        }
+    }
+    assert!(
+        manifest_mech_pairs >= 1,
+        "radar must flag manifest overlaps: {radar}"
+    );
+    assert!(
+        service_semantic,
+        "service.go pair must be semantic/non-mechanical: {radar}"
+    );
+
+    let (code, mat) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/nwverse/mech/train/materialize",
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(code, 200, "materialize: {mat}");
+    let entries = mat["entries"].as_array().expect("entries");
+    let mut resolved_manifest = 0usize;
+    let mut blocked_semantic: Option<&Value> = None;
+    for e in entries {
+        match e["status"].as_str() {
+            Some("clean")
+                if e["auto_resolved_paths"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|x| x.as_str() == Some(manifest))) =>
+            {
+                resolved_manifest += 1;
+                assert_eq!(
+                    e["mechanical_only"], true,
+                    "resolved slot flagged mechanical"
+                );
+            }
+            Some("blocked") if e["change_number"].as_i64() == Some(8) => {
+                blocked_semantic = Some(e);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        resolved_manifest >= 5,
+        "PRs 2..6 must be auto-resolved after chaining: {mat}"
+    );
+    let blocked = blocked_semantic.expect("semantic PR #8 must be blocked");
+    let paths: Vec<&str> = blocked["conflict_paths"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert!(paths.contains(&"service.go"), "blocked paths: {paths:?}");
+    assert_ne!(
+        blocked["mechanical_only"],
+        json!(true),
+        "semantic conflict not mechanical"
+    );
+
+    let exec = attest_and_execute(addr, &tokens, "nwverse", "mech", &base_oid, &policy_hash);
+    let landed = exec["landed_numbers"].as_array().expect("landed");
+    assert!(
+        landed.iter().any(|n| n.as_i64() == Some(7)),
+        "first semantic PR lands: {exec}"
+    );
+    assert!(
+        !landed.iter().any(|n| n.as_i64() == Some(8)),
+        "conflicting semantic PR must not land: {exec}"
+    );
+
+    let bare = bare_repo(&data_dir, "nwverse", "mech");
+    let final_list = bare_ok(
+        &bare,
+        &[
+            "show",
+            "main:server/internal/archguard/testdata/internal_packages.txt",
+        ],
+    );
+    let mut lines: Vec<&str> = final_list.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        vec![
+            "alpha/pkg",
+            "beta/pkg1",
+            "beta/pkg2",
+            "beta/pkg3",
+            "beta/pkg4",
+            "beta/pkg5",
+            "beta/pkg6"
+        ],
+        "union-sorted manifest must land: {final_list}"
+    );
+    let service = bare_ok(&bare, &["show", "main:service.go"]);
+    assert!(
+        service.contains("pr7 edit"),
+        "first service change lands: {service}"
+    );
+    assert!(
+        !service.contains("pr8 edit"),
+        "semantic loser stays out: {service}"
+    );
+}
+
+struct GenScenario<'a> {
+    repo: &'a str,
+    action: &'a str,
+    file: &'a str,
+    base: &'a str,
+    pr1: &'a str,
+    pr2: &'a str,
+    expected: &'a str,
+}
+
+fn generated_conflict_scenario(
+    addr: SocketAddr,
+    tokens: &TokenSet,
+    data_dir: &Path,
+    scratch: &ScratchDir,
+    spec: GenScenario<'_>,
+) {
+    let GenScenario {
+        repo,
+        action,
+        file,
+        base,
+        pr1,
+        pr2,
+        expected,
+    } = spec;
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        repo,
+        json!({"required_checks": ["train-ci"]}),
+    );
+    let work = init_work(&scratch.path().join(format!("work-{repo}")));
+    let maint_url = auth_url(addr, "nwverse", repo, &tokens.maintainer);
+    let writer_url = auth_url(addr, "nwverse", repo, &tokens.writer);
+    let attrs = "*.pb.go linguist-generated=true\n*.gen.go linguist-generated=true\n";
+    let policy = json!({"generated_conflict_policy": action}).to_string();
+    seed_trusted_base(
+        &work,
+        &maint_url,
+        &[
+            (".gitattributes", attrs),
+            (".graft/policy.json", &policy),
+            (file, base),
+        ],
+    );
+    let (base_oid, policy_hash) = policy_triple(addr, &tokens.reader, "nwverse", repo);
+
+    push_file_pr(&work, &writer_url, 1, file, pr1);
+    push_file_pr(&work, &writer_url, 2, file, pr2);
+
+    let (code, mat) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/train/materialize"),
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(code, 200, "materialize {repo}: {mat}");
+    let mut resolved = false;
+    for e in mat["entries"].as_array().expect("entries") {
+        assert_eq!(
+            e["status"], "clean",
+            "{repo} generated slot must resolve: {mat}"
+        );
+        if e["auto_resolved_paths"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(file)))
+        {
+            resolved = true;
+            assert_eq!(e["mechanical_only"], true);
+        }
+    }
+    assert!(resolved, "{repo}: generated conflict auto-resolved: {mat}");
+
+    let exec = attest_and_execute(addr, tokens, "nwverse", repo, &base_oid, &policy_hash);
+    assert_eq!(
+        exec["landed_numbers"].as_array().map(|v| v.len()),
+        Some(2),
+        "{repo}: {exec}"
+    );
+    let bare = bare_repo(data_dir, "nwverse", repo);
+    let got = bare_ok(&bare, &["show", &format!("main:{file}")]);
+    assert_eq!(got, expected, "{repo} action={action}: {got}");
+}
+
+#[test]
+fn test_issue26_generated_conflict_policy_resolution() {
+    let scratch = ScratchDir::new("i26g");
+    let tokens = TokenSet {
+        reader: "w2-i26g-reader-0001".into(),
+        writer: "w2-i26g-writer-0002".into(),
+        maintainer: "w2-i26g-maint-0003".into(),
+        admin: "w2-i26g-admin-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+
+    // take-base: the merge-ancestor blob wins for a linguist-generated file.
+    generated_conflict_scenario(
+        addr,
+        &tokens,
+        &data_dir,
+        &scratch,
+        GenScenario {
+            repo: "genbase",
+            action: "take-base",
+            file: "widget.pb.go",
+            base: "// base pb\n",
+            pr1: "// pb pr1\n",
+            pr2: "// pb pr2\n",
+            expected: "// base pb",
+        },
+    );
+    // regenerate: the incoming (stage-3) regenerated blob is accepted.
+    generated_conflict_scenario(
+        addr,
+        &tokens,
+        &data_dir,
+        &scratch,
+        GenScenario {
+            repo: "genreg",
+            action: "regenerate",
+            file: "widget.gen.go",
+            base: "// base gen\n",
+            pr1: "// gen pr1\n",
+            pr2: "// gen pr2\n",
+            expected: "// gen pr2",
+        },
+    );
+}

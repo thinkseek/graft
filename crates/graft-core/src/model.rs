@@ -1838,6 +1838,10 @@ pub struct TrainEntry {
     pub conflict_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::model::is_default")]
     pub mechanical_only: bool,
+    /// Paths deterministically auto-resolved by the Data Plane in this slot
+    /// (#26). Empty for ordinary clean/blocked/draft entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_resolved_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hotspot_hits: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

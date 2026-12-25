@@ -181,6 +181,7 @@ fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
             merge_base: String::new(),
             tree_a: m1.clone(),
             tree_b: f1.clone(),
+            resolutions: Vec::new(),
         }],
     )
     .unwrap();
@@ -212,6 +213,7 @@ fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
             merge_base: c1,
             tree_a: m2.clone(),
             tree_b: f2,
+            resolutions: Vec::new(),
         },
     )
     .unwrap();
