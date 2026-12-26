@@ -208,6 +208,68 @@ fn change_radar_train_land_flow() {
 }
 
 #[test]
+fn patch_state_allows_closed_reopen_but_merged_is_absorbing() {
+    let h = Harness::start("", None);
+    let created = h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r","mode":"primary"}"#,
+    );
+    assert_eq!(created.status, 201);
+
+    let created = h.request(
+        "POST",
+        "/api/v1/repos/o/r/changes",
+        &[("Content-Type", "application/json")],
+        br#"{"title":"reopen","source_ref":"refs/heads/a","head_oid":"h1"}"#,
+    );
+    assert_eq!(created.status, 201);
+    assert_eq!(json_body(&created)["number"], 1);
+
+    let closed = h.request(
+        "PATCH",
+        "/api/v1/repos/o/r/changes/1",
+        &[("Content-Type", "application/json")],
+        br#"{"state":"closed"}"#,
+    );
+    assert_eq!(closed.status, 200);
+    assert_eq!(json_body(&closed)["state"], "closed");
+
+    let reopened = h.request(
+        "PATCH",
+        "/api/v1/repos/o/r/changes/1",
+        &[("Content-Type", "application/json")],
+        br#"{"state":"open"}"#,
+    );
+    assert_eq!(
+        reopened.status, 200,
+        "Closed -> Open reopen must be allowed"
+    );
+    assert_eq!(json_body(&reopened)["state"], "open");
+
+    let landed = h.request("POST", "/api/v1/repos/o/r/changes/1/land", &[], &[]);
+    assert_eq!(landed.status, 200);
+    assert_eq!(json_body(&landed)["state"], "merged");
+
+    for patch in [
+        br#"{"state":"open"}"#.as_slice(),
+        br#"{"state":"closed"}"#.as_slice(),
+    ] {
+        let resp = h.request(
+            "PATCH",
+            "/api/v1/repos/o/r/changes/1",
+            &[("Content-Type", "application/json")],
+            patch,
+        );
+        assert_eq!(resp.status, 409, "Merged is absorbing: {:?}", resp.body);
+    }
+    let after = h.request("GET", "/api/v1/repos/o/r/changes/1", &[], &[]);
+    assert_eq!(after.status, 200);
+    assert_eq!(json_body(&after)["change"]["state"], "merged");
+}
+
+#[test]
 fn lease_conflict_and_release() {
     let h = Harness::start("", None);
     h.request(

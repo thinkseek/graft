@@ -2421,16 +2421,21 @@ fn compact_repo_state(st: &mut RepoState) {
     bound_tail(&mut st.artifacts, MAX_ARTIFACTS_PER_REPO);
 }
 
-/// Terminal changes (`Merged` / `Closed`) are immutable: re-queueing or
-/// re-merging one would resurrect it and allow a double land.
+/// Lifecycle transition guard: `Merged` is absorbing (only same-state updates
+/// pass); `Closed` may only be explicitly reopened to `Open`, never jump
+/// directly to `Merged`/`Queued` (which would allow implicit resurrection or a
+/// double land).
 fn validate_change_transition(existing: &Change, incoming: &Change) -> CpResult<()> {
-    if matches!(
-        existing.state,
-        ChangeStateKind::Merged | ChangeStateKind::Closed
-    ) && existing.state != incoming.state
-    {
+    let allowed = match (existing.state, incoming.state) {
+        (ChangeStateKind::Merged, ChangeStateKind::Merged) => true,
+        (ChangeStateKind::Merged, _) => false,
+        (ChangeStateKind::Closed, ChangeStateKind::Closed | ChangeStateKind::Open) => true,
+        (ChangeStateKind::Closed, _) => false,
+        _ => true,
+    };
+    if !allowed {
         return Err(CpError::invalid(format!(
-            "change #{} is terminal ({}) and cannot transition to {}",
+            "change #{} in state {} cannot transition to {}",
             existing.number,
             existing.state.as_str(),
             incoming.state.as_str()

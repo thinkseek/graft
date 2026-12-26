@@ -188,37 +188,28 @@ fn terminal_changes_reject_state_transitions() {
     let merged = store.upsert_change("o", "r", merged).unwrap();
     assert_eq!(merged.state, ChangeStateKind::Merged);
 
-    // Merged -> Queued (terminal resurrection) must fail.
-    let mut requeued = merged.clone();
-    requeued.state = ChangeStateKind::Queued;
-    let err = store
-        .upsert_change("o", "r", requeued)
-        .expect_err("Merged -> Queued must be rejected");
-    assert!(
-        matches!(err, CpError::Invalid(_)),
-        "unexpected error: {err}"
-    );
-    assert_eq!(
-        store.get_change("o", "r", merged.number).unwrap().state,
-        ChangeStateKind::Merged
-    );
+    // Merged is absorbing: every outbound transition (Queued/Open/Closed) fails.
+    for target in [
+        ChangeStateKind::Queued,
+        ChangeStateKind::Open,
+        ChangeStateKind::Closed,
+    ] {
+        let mut attempt = merged.clone();
+        attempt.state = target;
+        let err = store
+            .upsert_change("o", "r", attempt)
+            .expect_err("Merged must absorb every state transition");
+        assert!(
+            matches!(err, CpError::Invalid(_)),
+            "Merged -> {target:?}: unexpected error: {err}"
+        );
+        assert_eq!(
+            store.get_change("o", "r", merged.number).unwrap().state,
+            ChangeStateKind::Merged
+        );
+    }
 
-    // Merged -> Closed must fail.
-    let mut reclosed = merged.clone();
-    reclosed.state = ChangeStateKind::Closed;
-    let err = store
-        .upsert_change("o", "r", reclosed)
-        .expect_err("Merged -> Closed must be rejected");
-    assert!(
-        matches!(err, CpError::Invalid(_)),
-        "unexpected error: {err}"
-    );
-    assert_eq!(
-        store.get_change("o", "r", merged.number).unwrap().state,
-        ChangeStateKind::Merged
-    );
-
-    // Closed -> Merged must fail.
+    // Closed rejects direct jumps to Merged / Queued.
     let mut open2 = zero_change();
     open2.change_id = "terminal-b".into();
     open2.title = "b".into();
@@ -229,36 +220,23 @@ fn terminal_changes_reject_state_transitions() {
     let mut closed = saved2.clone();
     closed.state = ChangeStateKind::Closed;
     let closed = store.upsert_change("o", "r", closed).unwrap();
-    let mut resurrect = closed.clone();
-    resurrect.state = ChangeStateKind::Merged;
-    let err = store
-        .upsert_change("o", "r", resurrect)
-        .expect_err("Closed -> Merged must be rejected");
-    assert!(
-        matches!(err, CpError::Invalid(_)),
-        "unexpected error: {err}"
-    );
-    assert_eq!(
-        store.get_change("o", "r", closed.number).unwrap().state,
-        ChangeStateKind::Closed
-    );
+    for target in [ChangeStateKind::Merged, ChangeStateKind::Queued] {
+        let mut attempt = closed.clone();
+        attempt.state = target;
+        let err = store
+            .upsert_change("o", "r", attempt)
+            .expect_err("Closed may not jump directly to Merged/Queued");
+        assert!(
+            matches!(err, CpError::Invalid(_)),
+            "Closed -> {target:?}: unexpected error: {err}"
+        );
+        assert_eq!(
+            store.get_change("o", "r", closed.number).unwrap().state,
+            ChangeStateKind::Closed
+        );
+    }
 
-    // Closed -> Open (reopen) must also fail: Closed is absorbing.
-    let mut reopened = closed.clone();
-    reopened.state = ChangeStateKind::Open;
-    let err = store
-        .upsert_change("o", "r", reopened)
-        .expect_err("Closed -> Open must be rejected");
-    assert!(
-        matches!(err, CpError::Invalid(_)),
-        "unexpected error: {err}"
-    );
-    assert_eq!(
-        store.get_change("o", "r", closed.number).unwrap().state,
-        ChangeStateKind::Closed
-    );
-
-    // The batched shadow-sync upsert path enforces the same terminal invariant.
+    // The batched shadow-sync upsert path enforces the same guard.
     let mut batch_resurrect = closed.clone();
     batch_resurrect.state = ChangeStateKind::Merged;
     let batch_err = store
@@ -289,6 +267,20 @@ fn terminal_changes_reject_state_transitions() {
         !h.dp.calls.lock().unwrap().iter().any(|c| c == "land"),
         "Closed change must not reach DP land"
     );
+
+    // Closed -> Open is the one legal reopen, and the reopened change can land.
+    let mut reopened = closed.clone();
+    reopened.state = ChangeStateKind::Open;
+    let reopened = store
+        .upsert_change("o", "r", reopened)
+        .expect("Closed -> Open explicit reopen must be allowed");
+    assert_eq!(reopened.state, ChangeStateKind::Open);
+    assert_eq!(
+        store.get_change("o", "r", closed.number).unwrap().state,
+        ChangeStateKind::Open
+    );
+    let landed = h.cp.land_change("o", "r", closed.number, "actor").unwrap();
+    assert_eq!(landed.state, ChangeStateKind::Merged);
 }
 
 #[test]
@@ -366,4 +358,44 @@ fn proc_receive_rollback_restores_existing_change_state() {
     );
     assert_eq!(after.source_ref, "refs/heads/previous");
     assert_eq!(after.head_oid, "3".repeat(40));
+}
+
+#[test]
+fn proc_receive_cannot_implicitly_resurrect_closed_change() {
+    let h = Harness::new("proc-receive-closed");
+    h.create_repo("r", false);
+    let mut existing = zero_change();
+    existing.change_id = "closed-cid".into();
+    existing.title = "already closed".into();
+    existing.source_ref = "refs/heads/old".into();
+    existing.target_branch = "main".into();
+    existing.head_oid = "5".repeat(40);
+    existing.state = ChangeStateKind::Closed;
+    let saved = h.cp.store.upsert_change("o", "r", existing).unwrap();
+
+    let req = HookRequest {
+        kind: "proc-receive".into(),
+        repo: "o/r".into(),
+        actor: "alice".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: ZERO_OID.into(),
+            new_oid: "6".repeat(40),
+            ref_name: "refs/for/main".into(),
+        }],
+        push_options: vec!["change-id=closed-cid".into()],
+        git_env: Vec::new(),
+        principal: None,
+    };
+    let resp = h.cp.handle_hook(req).unwrap();
+    assert!(
+        !resp.results[0].ok,
+        "proc-receive must not re-queue a Closed change: {resp:?}"
+    );
+    assert!(
+        h.dp.update_ref_requests.lock().unwrap().is_empty(),
+        "rejected Closed resurrection must not apply a virtual ref"
+    );
+    let after = h.cp.store.get_change("o", "r", saved.number).unwrap();
+    assert_eq!(after.state, ChangeStateKind::Closed);
+    assert_eq!(after.head_oid, "5".repeat(40));
 }
