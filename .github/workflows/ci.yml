@@ -23,8 +23,6 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      TMPDIR: ${{ runner.temp }}
-      GIT_CACHE_DIR: ${{ runner.temp }}/git-2.52
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,13 +41,14 @@ jobs:
         id: cache-git
         uses: actions/cache@v4
         with:
-          path: ${{ env.GIT_CACHE_DIR }}
+          path: ${{ runner.temp }}/git-2.52
           key: graft-git-v252-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
 
       - name: Build pinned upstream Git binary & helpers on cache miss
         if: steps.cache-git.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
           source ref/git-testsuite/UPSTREAM.lock
           sudo apt-get update -qq
           sudo apt-get install -y -qq libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev gettext perl
@@ -66,11 +65,11 @@ jobs:
 
       - name: Expose pinned Git on PATH
         run: |
-          echo "$GIT_CACHE_DIR/install/bin" >> "$GITHUB_PATH"
-          "$GIT_CACHE_DIR/install/bin/git" --version
+          echo "$RUNNER_TEMP/git-2.52/install/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/git-2.52/install/bin/git" --version
 
       - name: Run V0 verification gate (scripts/check.sh)
-        run: bash scripts/check.sh
+        run: TMPDIR="$RUNNER_TEMP" bash scripts/check.sh
 
   v1-git-httpd-suite:
     name: "V1: Upstream Git v2.52.0 HTTPD 30/30 Conformance"
@@ -78,8 +77,6 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      TMPDIR: ${{ runner.temp }}
-      GIT_CACHE_DIR: ${{ runner.temp }}/git-2.52
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -96,13 +93,14 @@ jobs:
         id: cache-git
         uses: actions/cache@v4
         with:
-          path: ${{ env.GIT_CACHE_DIR }}
+          path: ${{ runner.temp }}/git-2.52
           key: graft-git-v252-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
 
       - name: Build pinned upstream Git binary & helpers on cache miss
         if: steps.cache-git.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
           source ref/git-testsuite/UPSTREAM.lock
           sudo apt-get update -qq
           sudo apt-get install -y -qq libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev gettext perl
@@ -119,9 +117,10 @@ jobs:
 
       - name: Run V1 Git HTTPD 30/30 conformance suite
         run: |
-          bash scripts/run-git-suite.sh \
+          GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
+          TMPDIR="$RUNNER_TEMP" bash scripts/run-git-suite.sh \
             --mode httpd \
             --git-src-dir "$GIT_CACHE_DIR/src" \
-            --work-dir "${{ runner.temp }}/graft-suite-work" \
+            --work-dir "$RUNNER_TEMP/graft-suite-work" \
             --real-git "$GIT_CACHE_DIR/install/bin/git" \
             --jobs 4

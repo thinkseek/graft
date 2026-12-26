@@ -1634,6 +1634,12 @@ fn test_issue43_github_actions_ci_enforcing_unique_verification() {
         "ci.yml must cache pinned upstream Git helpers keyed on UPSTREAM.lock"
     );
 
+    // Job-level env must never reference `runner.*` (GitHub Actions rejects it before scheduling).
+    assert!(
+        !body.contains("TMPDIR: ${{ runner."),
+        "ci.yml must not reference runner.* context in job-level env"
+    );
+
     // Zero private hostnames, host-local /data00|/data01 paths, or hardcoded secrets.
     for forbidden in [
         "/data00",
