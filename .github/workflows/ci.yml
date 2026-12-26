@@ -117,10 +117,38 @@ jobs:
 
       - name: Run V1 Git HTTPD 30/30 conformance suite
         run: |
+          set -euo pipefail
           GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
+          REPORT="$RUNNER_TEMP/v1-suite.log"
+          set +e
           TMPDIR="$RUNNER_TEMP" bash scripts/run-git-suite.sh \
             --mode httpd \
             --git-src-dir "$GIT_CACHE_DIR/src" \
             --work-dir "$RUNNER_TEMP/graft-suite-work" \
             --real-git "$GIT_CACHE_DIR/install/bin/git" \
+            --report "$REPORT" \
             --jobs 4
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "=== Re-running failing V1 suites verbosely for diagnostics ==="
+            failed=$(grep -E '^t[0-9]+-.*\.sh[[:space:]]+\(Wstat:' "$REPORT" | awk '{print $1}' | tr '\n' ' ')
+            echo "Failed suites: $failed"
+            "$GIT_CACHE_DIR/install/bin/git" --version
+            curl --version | head -n 2
+            for t in $failed; do
+              echo "=== VERBOSE $t ==="
+              env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+                PATH="$RUNNER_TEMP/graft-suite-work/git-overlay:$GIT_CACHE_DIR/install/bin:/usr/local/bin:/usr/bin:/bin" \
+                GIT_TEST_INSTALLED="$RUNNER_TEMP/graft-suite-work/git-overlay" \
+                GRAFT_REAL_GIT="$GIT_CACHE_DIR/install/bin/git" \
+                GRAFT_BIN="$RUNNER_TEMP/graft-suite-work/bin/graft" \
+                GRAFTD_BIN="$RUNNER_TEMP/graft-suite-work/bin/graftd" \
+                LIB_HTTPD_PATH="$GITHUB_WORKSPACE/ref/git-testsuite/graft-httpd" \
+                LIB_HTTPD_MODULE_PATH="$RUNNER_TEMP/graft-suite-work/empty-mods" \
+                TEST_OUTPUT_DIRECTORY="$RUNNER_TEMP/graft-suite-work/test-out" \
+                GIT_TEST_HTTPD=yes GIT_TEST_EXT_CHAIN_LINT=0 \
+                bash -c "cd '$GIT_CACHE_DIR/src/t' && ./$t -v -i" || true
+            done
+            exit "$rc"
+          fi
