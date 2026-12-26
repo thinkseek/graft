@@ -340,6 +340,36 @@ pub struct ArtifactPutArgs {
     pub name: String,
     /// Content type.
     pub content_type: String,
+    /// Optional change number to attach the artifact to (`0` = unattached).
+    pub change: i64,
+}
+
+/// `artifact list` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactListArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+    /// Optional change number filter (`?change=<n>`).
+    pub change: Option<i64>,
+}
+
+/// `artifact migrate-refs` arguments (#40 offline ref-to-CAS migrator).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactMigrateRefsArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Target repository coordinate (optional when `--dry-run` is set).
+    pub repo: Option<RepoRef>,
+    /// Local git repository or bare ODB path to inspect read-only.
+    pub git_dir: String,
+    /// Ref prefix to scan (default `refs/heads/artifacts/`).
+    pub prefix: String,
+    /// Optional manifest output path written atomically.
+    pub out: String,
+    /// When true, compute SHA-256 digests locally without uploading to graftd.
+    pub dry_run: bool,
 }
 
 /// `artifact get` arguments.
@@ -410,9 +440,11 @@ pub enum Command {
     /// `graft artifact put ...`
     ArtifactPut(ArtifactPutArgs),
     /// `graft artifact list ...`
-    ArtifactList(CommonArgs),
+    ArtifactList(ArtifactListArgs),
     /// `graft artifact get <digest> ...`
     ArtifactGet(ArtifactGetArgs),
+    /// `graft artifact migrate-refs ...` (#40)
+    ArtifactMigrateRefs(ArtifactMigrateRefsArgs),
     /// `graft events watch ...`
     EventsWatch(EventsWatchArgs),
     /// `graft shadow sync ...`
@@ -456,6 +488,7 @@ impl Command {
             Command::ArtifactPut(a) => Some(&a.global),
             Command::ArtifactList(a) => Some(&a.global),
             Command::ArtifactGet(a) => Some(&a.global),
+            Command::ArtifactMigrateRefs(a) => Some(&a.global),
             Command::EventsWatch(a) => Some(&a.global),
             Command::ShadowSync(a) => Some(&a.global),
             Command::ShadowStatus(a) => Some(&a.global),
@@ -654,6 +687,22 @@ const FLAG_SPECS: &[FlagSpec] = &[
     FlagSpec {
         name: "out",
         kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "change",
+        kind: ValueKind::Integer,
+    },
+    FlagSpec {
+        name: "prefix",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "git-dir",
+        kind: ValueKind::String,
+    },
+    FlagSpec {
+        name: "dry-run",
+        kind: ValueKind::Boolean,
     },
     FlagSpec {
         name: "since",
@@ -1112,10 +1161,9 @@ fn parse_artifact(
     positionals: &[String],
     env: &Env,
 ) -> Result<Command, ParseError> {
-    let sub = positionals
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| ParseError::new("usage: graft artifact put|list|get [flags]"))?;
+    let sub = positionals.first().map(String::as_str).ok_or_else(|| {
+        ParseError::new("usage: graft artifact put|list|get|migrate-refs [flags]")
+    })?;
     let rest = &positionals[1..];
     match sub {
         "put" => {
@@ -1132,6 +1180,12 @@ fn parse_artifact(
                     "artifact put accepts only one of --file and --data".to_owned(),
                 ));
             }
+            let change = bag.integer("change", 0)?;
+            if change < 0 {
+                return Err(ParseError::new(
+                    "artifact put --change must be a non-negative integer".to_owned(),
+                ));
+            }
             Ok(Command::ArtifactPut(ArtifactPutArgs {
                 global: global.clone(),
                 repo,
@@ -1141,9 +1195,28 @@ fn parse_artifact(
                 content_type: bag
                     .string("content-type")
                     .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                change,
             }))
         }
-        "list" => Ok(Command::ArtifactList(common_args(global, bag, rest, env)?)),
+        "list" => {
+            let change = match bag.string("change") {
+                Some(_) => {
+                    let n = bag.integer("change", 0)?;
+                    if n <= 0 {
+                        return Err(ParseError::new(
+                            "artifact list --change must be a positive integer".to_owned(),
+                        ));
+                    }
+                    Some(n)
+                }
+                None => None,
+            };
+            Ok(Command::ArtifactList(ArtifactListArgs {
+                global: global.clone(),
+                repo: resolve_repo(bag, rest, env)?,
+                change,
+            }))
+        }
         "get" => {
             let repo = resolve_repo(bag, rest, env)?;
             let digest = positional_id(rest, "artifact digest")?;
@@ -1154,8 +1227,32 @@ fn parse_artifact(
                 out: bag.string("out").unwrap_or_default(),
             }))
         }
+        "migrate-refs" => {
+            let dry_run = bag.boolean("dry-run", false)?;
+            let repo = if dry_run {
+                resolve_repo(bag, rest, env).ok()
+            } else {
+                Some(resolve_repo(bag, rest, env)?)
+            };
+            let prefix = bag
+                .string("prefix")
+                .unwrap_or_else(|| "refs/heads/artifacts/".to_owned());
+            if prefix.is_empty() || prefix.starts_with('-') {
+                return Err(ParseError::new(format!(
+                    "invalid --prefix {prefix:?} (must be a non-empty ref prefix)"
+                )));
+            }
+            Ok(Command::ArtifactMigrateRefs(ArtifactMigrateRefsArgs {
+                global: global.clone(),
+                repo,
+                git_dir: bag.string("git-dir").unwrap_or_else(|| ".".to_owned()),
+                prefix,
+                out: bag.string("out").unwrap_or_default(),
+                dry_run,
+            }))
+        }
         other => Err(ParseError::new(format!(
-            "unknown artifact subcommand {other:?} (expected put|list|get)"
+            "unknown artifact subcommand {other:?} (expected put|list|get|migrate-refs)"
         ))),
     }
 }
@@ -1281,9 +1378,10 @@ Commands:
   graft lease release [owner/name] <lease-id>
   graft check record  [owner/name] --head OID --check ID --status pass|fail|pending [--policy-hash H] [--summary T]
   graft check list    [owner/name] [--head OID]
-  graft artifact put  [owner/name] (--file PATH | --data TEXT) [--name N] [--content-type CT]
-  graft artifact list [owner/name]
-  graft artifact get  [owner/name] <digest> [--out PATH]
+  graft artifact put          [owner/name] (--file PATH | --data TEXT) [--name N] [--content-type CT] [--change N]
+  graft artifact list         [owner/name] [--change N]
+  graft artifact get          [owner/name] <digest> [--out PATH]
+  graft artifact migrate-refs [owner/name] [--git-dir PATH] [--prefix refs/heads/artifacts/] [--out FILE] [--dry-run]
   graft events watch  [owner/name] [--since ID] [--limit N] [--timeout SECS]
   graft shadow sync   --server URL --repo owner/name [--upstream URL] [--depth 50] [--max-prs 25] [--fetch-all-kept]
   graft shadow status --server URL --repo owner/name

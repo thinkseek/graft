@@ -426,6 +426,9 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
         {
             break;
         }
+        if try_handle_streaming_artifact(&ctx.cp, &mut reader, &head) {
+            break;
+        }
 
         let body = match read_buffered_body(&mut reader, head.framing, head.expect) {
             Ok(b) => b,
@@ -2730,15 +2733,32 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
 
-    // artifacts
+    // artifacts (#40: supports optional ?change=<n> filter)
     if tail[0] == "artifacts" {
         if tail.len() == 1 {
             match m {
                 "POST" => handle_put_artifact(cp, stream, req, owner, repo, q),
-                "GET" => match cp.store.list_artifacts(owner, repo) {
-                    Ok(a) => send_json(stream, 200, &a),
-                    Err(e) => send_store_error(stream, &e),
-                },
+                "GET" => {
+                    let change_filter = match q.get("change").map(String::as_str) {
+                        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
+                            Ok(n) if n > 0 => Some(n),
+                            _ => {
+                                send_error(stream, 400, "invalid change query parameter");
+                                return DispatchOutcome::Handled {};
+                            }
+                        },
+                        _ => None,
+                    };
+                    match cp.store.list_artifacts(owner, repo) {
+                        Ok(mut list) => {
+                            if let Some(n) = change_filter {
+                                list.retain(|a| a.change_number == n);
+                            }
+                            send_json(stream, 200, &list);
+                        }
+                        Err(e) => send_store_error(stream, &e),
+                    }
+                }
                 _ => send_error(stream, 405, "method not allowed"),
             }
             return DispatchOutcome::Handled {};
@@ -5358,6 +5378,250 @@ fn handle_maintenance(
     match cp.maintain_repo_with_retention(owner, repo, max_age, refresh, retention) {
         Ok(r) => send_json(stream, 200, &r),
         Err(e) => send_store_error(stream, &e),
+    }
+}
+
+const MAX_ARTIFACT_STREAM_BYTES: u64 = 512 * 1024 * 1024;
+
+fn etag_matches(if_none_match: Option<&str>, digest: &str) -> bool {
+    let Some(raw) = if_none_match else {
+        return false;
+    };
+    let want = format!("\"{digest}\"");
+    for part in raw.split(',') {
+        let t = part.trim();
+        let cleaned = t.strip_prefix("W/").unwrap_or(t).trim();
+        if cleaned == "*" || cleaned.eq_ignore_ascii_case(&want) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stream CAS artifact uploads (`POST /api/v1/repos/{o}/{r}/artifacts`) and
+/// downloads (`GET /api/v1/repos/{o}/{r}/artifacts/{digest}`) directly between
+/// the client socket and DP without buffering payloads in CP RAM or touching CP disk (#40).
+fn try_handle_streaming_artifact(
+    cp: &ControlPlane,
+    reader: &mut BufReader<TransportStream>,
+    head: &RawHttpHead,
+) -> bool {
+    let (path, query) = split_target(&head.target);
+    let segs = path_segments(path);
+    let is_put = head.method == "POST"
+        && segs.len() == 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "artifacts";
+    let is_get = head.method == "GET"
+        && segs.len() == 7
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "artifacts";
+    if !is_put && !is_get {
+        return false;
+    }
+    set_conn_ctx(ConnCtx::default());
+    let owner = segs[3].as_str();
+    let repo = segs[4].as_str();
+    if !graft_core::valid_segment(owner) || !graft_core::valid_segment(repo) {
+        send_error(reader.get_mut(), 400, "invalid repository coordinate");
+        return true;
+    }
+    let auth = cp.authenticate_http(head_header(head, "Authorization"));
+    let needed = if is_put { Role::Write } else { Role::Read };
+    if cp.auth_mode.is_strict() {
+        match &auth {
+            HttpAuth::Invalid => {
+                cp.record_auth_denied(401, &head.method, path);
+                let ch = challenge_for_authorization(head_header(head, "Authorization"));
+                send_auth_challenge(
+                    reader.get_mut(),
+                    401,
+                    "authentication required: Bearer token or Basic user:token",
+                    ch,
+                );
+                return true;
+            }
+            HttpAuth::Anonymous { .. } => {
+                cp.record_auth_denied(401, &head.method, path);
+                send_auth_error(reader.get_mut(), 401, "authentication required");
+                return true;
+            }
+            HttpAuth::Token(rec) if rec.role < needed => {
+                cp.record_auth_denied(403, &head.method, path);
+                send_error(
+                    reader.get_mut(),
+                    403,
+                    &format!(
+                        "role {} insufficient for this operation (requires {})",
+                        rec.role.as_str(),
+                        needed.as_str()
+                    ),
+                );
+                return true;
+            }
+            HttpAuth::Token(_) => {}
+        }
+    }
+    if !token_allows_repo(&auth, owner, repo) {
+        cp.record_auth_denied(403, &head.method, path);
+        send_error(
+            reader.get_mut(),
+            403,
+            &format!("token not authorized for repository {owner}/{repo}"),
+        );
+        return true;
+    }
+    if cp.store.get_repo(owner, repo).is_err() {
+        send_store_error(
+            reader.get_mut(),
+            &CpError::NotFound(format!("{owner}/{repo}")),
+        );
+        return true;
+    }
+
+    if is_put {
+        stream_put_artifact(cp, reader, head, owner, repo, &query_map(query));
+    } else {
+        stream_get_artifact(cp, reader.get_mut(), head, owner, repo, &segs[6]);
+    }
+    true
+}
+
+fn stream_put_artifact(
+    cp: &ControlPlane,
+    reader: &mut BufReader<TransportStream>,
+    head: &RawHttpHead,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let filename = q
+        .get("name")
+        .or_else(|| q.get("filename"))
+        .cloned()
+        .unwrap_or_else(|| "artifact.bin".to_string());
+    let change_num = match q.get("change").map(String::as_str) {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
+            Ok(n) if n >= 0 => n,
+            _ => {
+                send_error(reader.get_mut(), 400, "invalid change query parameter");
+                return;
+            }
+        },
+        _ => 0,
+    };
+    let ct = head_header(head, "Content-Type").unwrap_or("application/octet-stream");
+    if matches!(head.expect, ExpectContinue::Requested {}) {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+    let (res, exceeded) = {
+        let mut body_reader =
+            FramedBodyReader::new(reader, head.framing, MAX_ARTIFACT_STREAM_BYTES);
+        let res =
+            cp.dp
+                .put_artifact_stream(owner, repo, &filename, ct, change_num, &mut body_reader);
+        (res, body_reader.exceeded_limit())
+    };
+    let out = reader.get_mut();
+    if exceeded {
+        send_error(out, 413, "artifact body exceeds maximum size limit");
+        return;
+    }
+    match res {
+        Ok(meta) => {
+            if let Err(e) = cp.store.add_artifact(owner, repo, meta.clone()) {
+                crate::timex::log_line(format!(
+                    "ERROR: store.add_artifact {owner}/{repo} {} failed: {e}",
+                    meta.digest
+                ));
+                cp.record_http_5xx();
+                send_error(out, 500, &format!("persist artifact metadata: {e}"));
+                return;
+            }
+            send_json(out, 201, &meta);
+        }
+        Err(e) => {
+            cp.record_http_5xx();
+            send_error(out, 502, &e.to_string());
+        }
+    }
+}
+
+fn stream_get_artifact(
+    cp: &ControlPlane,
+    out: &mut TransportStream,
+    head: &RawHttpHead,
+    owner: &str,
+    repo: &str,
+    digest: &str,
+) {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        send_error(out, 404, "artifact not found");
+        return;
+    }
+    match cp
+        .dp
+        .open_artifact_stream(owner, repo, digest, head_header(head, "Range"))
+    {
+        Ok(graft_core::traits::ArtifactOpenOutcome::Unsatisfiable { total_size }) => {
+            let hdr = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\n\
+                 Content-Range: bytes */{total_size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = out.write_all(hdr.as_bytes());
+            let _ = out.flush();
+        }
+        Ok(graft_core::traits::ArtifactOpenOutcome::Stream(mut s)) => {
+            if etag_matches(head_header(head, "If-None-Match"), &s.meta.digest) {
+                let hdr = format!(
+                    "HTTP/1.1 304 Not Modified\r\nAccept-Ranges: bytes\r\nETag: \"{}\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n",
+                    s.meta.digest
+                );
+                let _ = out.write_all(hdr.as_bytes());
+                let _ = out.flush();
+                return;
+            }
+            let ct = safe_artifact_content_type(&s.meta.content_type);
+            let fname = safe_attachment_filename(&s.meta.filename);
+            let len = if s.is_partial {
+                s.range_end_inclusive - s.range_start + 1
+            } else {
+                s.total_size
+            };
+            let status_line = if s.is_partial {
+                "HTTP/1.1 206 Partial Content"
+            } else {
+                "HTTP/1.1 200 OK"
+            };
+            let mut hdr = format!(
+                "{status_line}\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\n\
+                 ETag: \"{}\"\r\nX-Graft-Digest: {}\r\nX-Content-Type-Options: nosniff\r\n\
+                 Content-Security-Policy: default-src 'none'; sandbox\r\n\
+                 Content-Disposition: attachment; filename=\"{fname}\"\r\n",
+                s.meta.digest, s.meta.digest
+            );
+            if s.is_partial {
+                hdr.push_str(&format!(
+                    "Content-Range: bytes {}-{}/{}\r\n",
+                    s.range_start, s.range_end_inclusive, s.total_size
+                ));
+            }
+            hdr.push_str(&format!(
+                "Content-Length: {len}\r\nConnection: close\r\n\r\n"
+            ));
+            if out.write_all(hdr.as_bytes()).is_ok() {
+                let _ = std::io::copy(&mut s.body, out);
+                let _ = out.flush();
+            }
+        }
+        Err(e) => send_error(out, 404, &e.to_string()),
     }
 }
 

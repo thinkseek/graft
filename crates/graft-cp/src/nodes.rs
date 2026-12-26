@@ -426,4 +426,28 @@ impl DataPlaneClient for DataPlaneRouter {
         let client = self.client_for(owner, name)?;
         client.get_artifact(owner, name, digest)
     }
+
+    fn put_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
+        let client = self.client_for(owner, name)?;
+        client.put_artifact_stream(owner, name, filename, content_type, change_num, reader)
+    }
+
+    fn open_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+        range: Option<&str>,
+    ) -> Result<graft_core::traits::ArtifactOpenOutcome, RpcError> {
+        let client = self.client_for(owner, name)?;
+        client.open_artifact_stream(owner, name, digest, range)
+    }
 }

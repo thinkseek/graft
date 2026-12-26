@@ -1579,18 +1579,86 @@ impl DataPlaneClient for DataPlane {
         change_num: i64,
         data: &[u8],
     ) -> Result<ArtifactMeta, RpcError> {
+        let mut cur = std::io::Cursor::new(data);
+        self.put_artifact_stream(owner, name, filename, content_type, change_num, &mut cur)
+    }
+
+    fn put_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<ArtifactMeta, RpcError> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if !graft_core::model::valid_segment(owner) || !graft_core::model::valid_segment(name) {
             return Err(RpcError::BadRequest("invalid repository coordinate".into()));
         }
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        let digest = hex_encode(&hasher.finalize());
-        let art_dir = self.artifacts_dir(owner, name).join(&digest[..2]);
-        fs::create_dir_all(&art_dir).map_err(internal_err)?;
-        let blob_path = art_dir.join(&digest);
-        if !blob_path.exists() {
-            write_file_atomic_durable(&blob_path, data).map_err(internal_err)?;
+        let art_root = self.artifacts_dir(owner, name);
+        fs::create_dir_all(&art_root).map_err(internal_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&art_root, fs::Permissions::from_mode(0o700));
         }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = art_root.join(format!(".upload-{}-{seq}.tmp", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path).map_err(internal_err)?;
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        let stream_res = (|| -> std::io::Result<()> {
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                tmp_file.write_all(&buf[..n])?;
+                total = total.saturating_add(n as u64);
+            }
+            tmp_file.sync_all()
+        })();
+        drop(tmp_file);
+        if let Err(e) = stream_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RpcError::BadRequest(format!("stream artifact write: {e}")));
+        }
+
+        let digest = hex_encode(&hasher.finalize());
+        let art_dir = art_root.join(&digest[..2]);
+        if let Err(e) = fs::create_dir_all(&art_dir) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(internal_err(e));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&art_dir, fs::Permissions::from_mode(0o700));
+        }
+        let blob_path = art_dir.join(&digest);
+        if blob_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        } else if let Err(e) = fs::rename(&tmp_path, &blob_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(internal_err(e));
+        } else if let Ok(df) = fs::File::open(&art_dir) {
+            let _ = df.sync_all();
+        }
+
         let meta = ArtifactMeta {
             digest: digest.clone(),
             filename: filename.to_string(),
@@ -1599,7 +1667,7 @@ impl DataPlaneClient for DataPlane {
             } else {
                 content_type.to_string()
             },
-            size_bytes: data.len() as i64,
+            size_bytes: total as i64,
             change_number: change_num,
             created_at: Timestamp::now_utc(),
         };
@@ -1615,6 +1683,26 @@ impl DataPlaneClient for DataPlane {
         name: &str,
         digest: &str,
     ) -> Result<(Vec<u8>, ArtifactMeta), RpcError> {
+        match self.open_artifact_stream(owner, name, digest, None)? {
+            graft_core::traits::ArtifactOpenOutcome::Stream(mut s) => {
+                let mut data = Vec::with_capacity(s.total_size.min(64 * 1024) as usize);
+                std::io::Read::read_to_end(&mut s.body, &mut data).map_err(internal_err)?;
+                Ok((data, s.meta))
+            }
+            graft_core::traits::ArtifactOpenOutcome::Unsatisfiable { .. } => {
+                Err(RpcError::NotFound("artifact not found".into()))
+            }
+        }
+    }
+
+    fn open_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+        range: Option<&str>,
+    ) -> Result<graft_core::traits::ArtifactOpenOutcome, RpcError> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
         if !graft_core::model::valid_segment(owner) || !graft_core::model::valid_segment(name) {
             return Err(RpcError::NotFound("artifact not found".into()));
         }
@@ -1624,25 +1712,58 @@ impl DataPlaneClient for DataPlane {
         }
         let norm = raw.to_ascii_lowercase();
         let blob_path = self.artifacts_dir(owner, name).join(&norm[..2]).join(&norm);
-        let data =
-            fs::read(&blob_path).map_err(|_| RpcError::NotFound("artifact not found".into()))?;
+        let mut file = fs::File::open(&blob_path)
+            .map_err(|_| RpcError::NotFound("artifact not found".into()))?;
+        let total_size = file.metadata().map_err(internal_err)?.len();
         let mut meta = ArtifactMeta {
             digest: norm.clone(),
             filename: String::new(),
             content_type: "application/octet-stream".to_string(),
-            size_bytes: data.len() as i64,
+            size_bytes: total_size as i64,
             change_number: 0,
             created_at: Timestamp::now_utc(),
         };
-        if let Ok(raw) = fs::read(blob_path.with_file_name(format!("{norm}.meta.json")))
-            && let Ok(m) = serde_json::from_slice::<ArtifactMeta>(&raw)
+        if let Ok(raw_meta) = fs::read(blob_path.with_file_name(format!("{norm}.meta.json")))
+            && let Ok(m) = serde_json::from_slice::<ArtifactMeta>(&raw_meta)
         {
             meta = m;
         }
         if meta.digest.is_empty() {
             meta.digest = norm;
         }
-        Ok((data, meta))
+        meta.size_bytes = total_size as i64;
+
+        match graft_core::http_body::parse_http_range(range, total_size) {
+            graft_core::http_body::RangeParseResult::Unsatisfiable {} => {
+                Ok(graft_core::traits::ArtifactOpenOutcome::Unsatisfiable { total_size })
+            }
+            graft_core::http_body::RangeParseResult::Satisfiable { start, end } => {
+                file.seek(SeekFrom::Start(start)).map_err(internal_err)?;
+                let len = end - start + 1;
+                Ok(graft_core::traits::ArtifactOpenOutcome::Stream(
+                    graft_core::traits::ArtifactStream {
+                        meta,
+                        total_size,
+                        range_start: start,
+                        range_end_inclusive: end,
+                        is_partial: true,
+                        body: Box::new(file.take(len)),
+                    },
+                ))
+            }
+            graft_core::http_body::RangeParseResult::None {} => {
+                Ok(graft_core::traits::ArtifactOpenOutcome::Stream(
+                    graft_core::traits::ArtifactStream {
+                        meta,
+                        total_size,
+                        range_start: 0,
+                        range_end_inclusive: total_size.saturating_sub(1),
+                        is_partial: false,
+                        body: Box::new(file),
+                    },
+                ))
+            }
+        }
     }
 }
 

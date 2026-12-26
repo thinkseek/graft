@@ -1,6 +1,7 @@
 //! Command execution: maps parsed [`Command`]s to graftd HTTP calls and turns
 //! responses into rendered stdout.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::process::Command as ProcessCommand;
 
@@ -8,10 +9,10 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    ArtifactGetArgs, ArtifactPutArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
-    EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseReleaseArgs, LeaseRenewArgs, MaintainArgs,
-    MetricsArgs, PeerAction, PeerArgs, RepoCreateArgs, RepoDeleteArgs, RepoUpdateArgs,
-    ShadowSyncArgs,
+    ArtifactGetArgs, ArtifactListArgs, ArtifactMigrateRefsArgs, ArtifactPutArgs, CheckListArgs,
+    CheckRecordArgs, Command, DoctorArgs, EventsWatchArgs, GlobalOpts, LeaseClaimArgs,
+    LeaseReleaseArgs, LeaseRenewArgs, MaintainArgs, MetricsArgs, PeerAction, PeerArgs,
+    RepoCreateArgs, RepoDeleteArgs, RepoUpdateArgs, ShadowSyncArgs,
 };
 use crate::httpclient::{HttpClient, HttpError};
 use crate::render;
@@ -159,11 +160,9 @@ impl Api {
             Command::CheckRecord(args) => self.check_record(args, global, command),
             Command::CheckList(args) => self.check_list(args, global, command),
             Command::ArtifactPut(args) => self.artifact_put(args, global, command),
-            Command::ArtifactList(args) => {
-                let path = repo_suffix(&args.repo, "/artifacts");
-                self.simple_get(global, &path, command)
-            }
+            Command::ArtifactList(args) => self.artifact_list(args, global, command),
             Command::ArtifactGet(args) => self.artifact_get(args, global, command),
+            Command::ArtifactMigrateRefs(args) => self.artifact_migrate_refs(args, global),
             Command::EventsWatch(args) => self.events_watch(args, global),
             Command::ShadowSync(args) => self.shadow_sync(args, global, command),
             Command::ShadowStatus(args) => {
@@ -597,11 +596,14 @@ impl Api {
         } else {
             name
         };
-        let path = format!(
+        let mut path = format!(
             "{}/artifacts?name={}",
             repo_suffix(&args.repo, ""),
             encode_query(&name)
         );
+        if args.change > 0 {
+            let _ = write!(path, "&change={}", args.change);
+        }
         let response = self
             .http
             .request_bytes("POST", &path, &payload, &args.content_type)?;
@@ -615,6 +617,145 @@ impl Api {
             command,
             &response.body,
             global.json,
+        )))
+    }
+
+    fn artifact_list(
+        &self,
+        args: &ArtifactListArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let mut path = repo_suffix(&args.repo, "/artifacts");
+        if let Some(change) = args.change {
+            let _ = write!(path, "?change={change}");
+        }
+        self.simple_get(global, &path, command)
+    }
+
+    fn artifact_migrate_refs(
+        &self,
+        args: &ArtifactMigrateRefsArgs,
+        global: &GlobalOpts,
+    ) -> Result<Outcome, CliError> {
+        let refs_out = git_ro(
+            &args.git_dir,
+            &[
+                "for-each-ref",
+                "--format=%(refname)\t%(objectname)",
+                "--",
+                &args.prefix,
+            ],
+        )?;
+        let mut refs: Vec<(String, String)> = refs_out
+            .lines()
+            .filter_map(|line| {
+                let (r, oid) = line.split_once('\t')?;
+                if r.is_empty() || oid.is_empty() {
+                    return None;
+                }
+                Some((r.to_owned(), oid.to_owned()))
+            })
+            .collect();
+        refs.sort();
+
+        let mut uploaded: HashMap<String, (String, u64)> = HashMap::new();
+        let mut entries: Vec<MigratedRefEntry> = Vec::new();
+        let mut blobs_deduped: usize = 0;
+        let mut total_bytes: u64 = 0;
+
+        for (ref_name, commit_oid) in &refs {
+            for (blob_oid, rel_path) in list_tree_blobs(&args.git_dir, commit_oid)? {
+                let (cas_digest, size_bytes) = if let Some(cached) = uploaded.get(&blob_oid) {
+                    blobs_deduped += 1;
+                    cached.clone()
+                } else {
+                    let bytes = git_ro_bytes(&args.git_dir, &["cat-file", "blob", &blob_oid])?;
+                    let size = bytes.len() as u64;
+                    let digest = if args.dry_run {
+                        graft_core::wire::sha256_hex_bytes(&bytes)
+                    } else {
+                        let repo = args.repo.as_ref().ok_or_else(|| {
+                            CliError::Transport(HttpError::Io(
+                                "missing target --repo for live migrate-refs".to_owned(),
+                            ))
+                        })?;
+                        let fname = std::path::Path::new(&rel_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("artifact.bin");
+                        let up_path = format!(
+                            "{}/artifacts?name={}",
+                            repo_suffix(repo, ""),
+                            encode_query(fname)
+                        );
+                        let resp = self.http.request_bytes(
+                            "POST",
+                            &up_path,
+                            &bytes,
+                            "application/octet-stream",
+                        )?;
+                        if resp.status >= 400 {
+                            return Err(CliError::Status {
+                                code: resp.status,
+                                body: String::from_utf8_lossy(&resp.body).trim().to_owned(),
+                            });
+                        }
+                        let meta: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                            CliError::Transport(HttpError::BadResponse(format!(
+                                "invalid artifact response JSON: {e}"
+                            )))
+                        })?;
+                        meta.get("digest")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                CliError::Transport(HttpError::BadResponse(
+                                    "artifact upload response missing digest".to_owned(),
+                                ))
+                            })?
+                            .to_owned()
+                    };
+                    total_bytes = total_bytes.saturating_add(size);
+                    uploaded.insert(blob_oid.clone(), (digest.clone(), size));
+                    (digest, size)
+                };
+                entries.push(MigratedRefEntry {
+                    ref_name: ref_name.clone(),
+                    commit_oid: commit_oid.clone(),
+                    path: rel_path,
+                    git_blob_oid: blob_oid,
+                    cas_digest,
+                    size_bytes,
+                });
+            }
+        }
+
+        let report = MigrateRefsReport {
+            dry_run: args.dry_run,
+            git_dir: args.git_dir.clone(),
+            prefix: args.prefix.clone(),
+            refs_scanned: refs.len(),
+            blobs_migrated: uploaded.len(),
+            blobs_deduped,
+            total_bytes,
+            entries,
+        };
+        let encoded = serde_json::to_vec_pretty(&report)
+            .map_err(|e| CliError::Transport(HttpError::Io(e.to_string())))?;
+        if !args.out.is_empty() {
+            write_file_atomic(&args.out, &encoded)?;
+        }
+        if global.json {
+            return Ok(Outcome::text(render::pretty_json(&encoded)));
+        }
+        let mode = if report.dry_run {
+            "dry-run"
+        } else {
+            "migrated"
+        };
+        Ok(Outcome::text(format!(
+            "Artifact ref migration ({mode}): refs={} blobs={} deduped={} bytes={}\n",
+            report.refs_scanned, report.blobs_migrated, report.blobs_deduped, report.total_bytes
         )))
     }
 
@@ -830,6 +971,90 @@ struct AttestationBody<'a> {
     policy_hash: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     summary: &'a str,
+}
+
+#[derive(Serialize)]
+struct MigratedRefEntry {
+    ref_name: String,
+    commit_oid: String,
+    path: String,
+    git_blob_oid: String,
+    cas_digest: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct MigrateRefsReport {
+    dry_run: bool,
+    git_dir: String,
+    prefix: String,
+    refs_scanned: usize,
+    blobs_migrated: usize,
+    blobs_deduped: usize,
+    total_bytes: u64,
+    entries: Vec<MigratedRefEntry>,
+}
+
+/// Strictly read-only local `git -C <git_dir>` helper returning UTF-8 stdout.
+fn git_ro(git_dir: &str, args: &[&str]) -> Result<String, CliError> {
+    let bytes = git_ro_bytes(git_dir, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Strictly read-only local `git -C <git_dir>` helper returning raw stdout bytes.
+fn git_ro_bytes(git_dir: &str, args: &[&str]) -> Result<Vec<u8>, CliError> {
+    let output = ProcessCommand::new("git")
+        .arg("-C")
+        .arg(git_dir)
+        .args(args)
+        .output()
+        .map_err(|e| CliError::Transport(HttpError::Io(format!("git failed to spawn: {e}"))))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CliError::Transport(HttpError::Io(format!(
+            "git {} failed: {stderr}",
+            args.join(" ")
+        ))));
+    }
+    Ok(output.stdout)
+}
+
+/// Enumerate `(blob_oid, rel_path)` pairs for every blob in a commit tree.
+fn list_tree_blobs(git_dir: &str, commit_oid: &str) -> Result<Vec<(String, String)>, CliError> {
+    let raw = git_ro_bytes(git_dir, &["ls-tree", "-r", "-z", commit_oid])?;
+    let mut blobs = Vec::new();
+    for rec in raw.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&rec[..tab]);
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        let kind = parts.next().unwrap_or("");
+        let oid = parts.next().unwrap_or("");
+        if kind != "blob" || oid.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&rec[tab + 1..]).into_owned();
+        blobs.push((oid.to_owned(), path));
+    }
+    blobs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(blobs)
+}
+
+/// Write `bytes` to `dest` via a sibling temp file + atomic rename.
+fn write_file_atomic(dest: &str, bytes: &[u8]) -> Result<(), CliError> {
+    let target = std::path::Path::new(dest);
+    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| CliError::Transport(HttpError::Io(e.to_string())))?;
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CliError::Transport(HttpError::Io(err.to_string())));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

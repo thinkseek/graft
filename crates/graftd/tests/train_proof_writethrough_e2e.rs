@@ -4602,3 +4602,304 @@ fn test_issue11_auto_bundle_uri_incremental_rotation_and_cold_clone() {
         }
     }
 }
+
+#[test]
+fn test_issue40_streaming_cas_artifacts_range_and_migrator() {
+    let scratch = ScratchDir::new("i40");
+    let tokens = TokenSet {
+        reader: "i40-reader".into(),
+        writer: "i40-writer".into(),
+        maintainer: "i40-maint".into(),
+        admin: "i40-admin".into(),
+    };
+    let (addr, _daemon, data_dir) = spawn_strict(&scratch, &tokens);
+
+    let (rc, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({"owner": "acme", "name": "i40", "default_branch": "main", "mode": "primary"})),
+    );
+    assert_eq!(rc, 201);
+
+    // 1) Stream an 8 MiB payload via chunked Transfer-Encoding (proves streaming SHA-256 + no CP disk bytes).
+    let payload: Vec<u8> = (0..(8 * 1024 * 1024))
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let expected_digest = graft_core::wire::sha256_hex_bytes(&payload);
+
+    let mut sock = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
+    let req_head = format!(
+        "POST /api/v1/repos/acme/i40/artifacts?name=recording.bin&change=7 HTTP/1.1\r\n\
+         Host: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/octet-stream\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        tokens.writer
+    );
+    sock.write_all(req_head.as_bytes()).unwrap();
+    for chunk in payload.chunks(256 * 1024) {
+        graft_core::http_body::write_chunk(&mut sock, chunk).unwrap();
+    }
+    graft_core::http_body::finish_chunked(&mut sock).unwrap();
+    let mut raw_resp = Vec::new();
+    sock.read_to_end(&mut raw_resp).unwrap();
+    let split = raw_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let resp_head = String::from_utf8_lossy(&raw_resp[..split]);
+    assert!(
+        resp_head.starts_with("HTTP/1.1 201 "),
+        "chunked upload failed: {resp_head}"
+    );
+    let put_meta: Value = serde_json::from_slice(&raw_resp[split + 4..]).unwrap();
+    assert_eq!(put_meta["digest"], expected_digest);
+    assert_eq!(put_meta["size_bytes"], payload.len() as i64);
+    assert_eq!(put_meta["change_number"], 7);
+
+    // CP state must hold only small metadata JSON, never the 8 MiB binary payload.
+    let cp_repo_json = data_dir.join("cp-state").join("acme").join("i40.json");
+    assert!(
+        fs::metadata(&cp_repo_json).unwrap().len() < 64 * 1024,
+        "artifact binary leaked into cp-state"
+    );
+    // Stored CAS blob and artifact directories must preserve owner-only permissions (0600 / 0700).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let art_root = data_dir.join("dp-artifacts").join("acme").join("i40");
+        let art_shard = art_root.join(&expected_digest[..2]);
+        let blob_path = art_shard.join(&expected_digest);
+        assert_eq!(
+            fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "CAS blob must be mode 0600"
+        );
+        assert_eq!(
+            fs::metadata(&art_root).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "artifact root dir must be mode 0700"
+        );
+        assert_eq!(
+            fs::metadata(&art_shard).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "artifact shard dir must be mode 0700"
+        );
+    }
+
+    // 2) HTTP Range (206 / suffix / 416) & ETag (If-None-Match -> 304) streaming download.
+    let art_path = format!("/api/v1/repos/acme/i40/artifacts/{expected_digest}");
+    let (r206, h206, b206) = http_call(
+        addr,
+        "GET",
+        &art_path,
+        &[("Range", "bytes=1024-2047")],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r206, 206);
+    assert_eq!(b206, &payload[1024..2048]);
+    assert!(
+        h206.iter()
+            .any(|(k, v)| k == "accept-ranges" && v == "bytes")
+    );
+    assert!(
+        h206.iter()
+            .any(|(k, v)| k == "content-range" && v == "bytes 1024-2047/8388608")
+    );
+    assert!(
+        h206.iter()
+            .any(|(k, v)| k == "etag" && v == &format!("\"{expected_digest}\""))
+    );
+
+    let (suf_code, _, suf_body) = http_call(
+        addr,
+        "GET",
+        &art_path,
+        &[("Range", "bytes=-64")],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(suf_code, 206);
+    assert_eq!(suf_body, &payload[payload.len() - 64..]);
+
+    let (r416, h416, _) = http_call(
+        addr,
+        "GET",
+        &art_path,
+        &[("Range", "bytes=99999999-")],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r416, 416);
+    assert!(
+        h416.iter()
+            .any(|(k, v)| k == "content-range" && v == "bytes */8388608")
+    );
+
+    let (r304, _, b304) = http_call(
+        addr,
+        "GET",
+        &art_path,
+        &[("If-None-Match", &format!("\"{expected_digest}\""))],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r304, 304);
+    assert!(b304.is_empty());
+
+    // 3) GET /artifacts?change=<n> filter (+ invalid -> 400).
+    let (p2_code, _, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i40/artifacts?name=trace.log&change=8",
+        &[],
+        Some(&bearer(&tokens.writer)),
+        b"change-8-log\n",
+    )
+    .unwrap();
+    assert_eq!(p2_code, 201);
+
+    let (all_code, all_list) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i40/artifacts",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(all_code, 200);
+    assert_eq!(all_list.as_array().unwrap().len(), 2);
+
+    let (c7_code, c7_list) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i40/artifacts?change=7",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(c7_code, 200);
+    assert_eq!(c7_list.as_array().unwrap().len(), 1);
+    assert_eq!(c7_list[0]["digest"], expected_digest);
+
+    let (c8_code, c8_list) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i40/artifacts?change=8",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(c8_code, 200);
+    assert_eq!(c8_list.as_array().unwrap().len(), 1);
+    assert_eq!(c8_list[0]["filename"], "trace.log");
+
+    let (bad_q_code, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i40/artifacts?change=notanumber",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(bad_q_code, 400);
+
+    // 4) `graft artifact migrate-refs` offline migration against a local repo with `artifacts/*` refs.
+    let graft_cli = graftd_bin().with_file_name("graft");
+    assert!(
+        graft_cli.is_file(),
+        "expected sibling graft CLI binary at {}",
+        graft_cli.display()
+    );
+    let local_repo = scratch.path().join("legacy-repo");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", local_repo.to_str().unwrap()],
+    );
+    git_ok(&local_repo, &["config", "user.name", "i40"]);
+    git_ok(&local_repo, &["config", "user.email", "i40@acme.local"]);
+    fs::write(local_repo.join("README.md"), "main stays untouched\n").unwrap();
+    git_ok(&local_repo, &["add", "."]);
+    git_ok(&local_repo, &["commit", "-m", "main"]);
+
+    git_ok(&local_repo, &["checkout", "--orphan", "artifacts/run-1"]);
+    git_ok(&local_repo, &["rm", "-rf", "."]);
+    fs::write(local_repo.join("report.txt"), "run-1 report payload\n").unwrap();
+    git_ok(&local_repo, &["add", "."]);
+    git_ok(&local_repo, &["commit", "-m", "art run 1"]);
+
+    git_ok(&local_repo, &["checkout", "--orphan", "artifacts/run-2"]);
+    git_ok(&local_repo, &["rm", "-rf", "."]);
+    fs::write(local_repo.join("trace.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+    git_ok(&local_repo, &["add", "."]);
+    git_ok(&local_repo, &["commit", "-m", "art run 2"]);
+
+    // 4a) --dry-run produces deterministic local manifest without uploading.
+    let dry_out = Command::new(&graft_cli)
+        .args([
+            "artifact",
+            "migrate-refs",
+            "--git-dir",
+            local_repo.to_str().unwrap(),
+            "--prefix",
+            "refs/heads/artifacts/",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run graft dry-run");
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["refs_scanned"], 2);
+    assert_eq!(dry_json["blobs_migrated"], 2);
+
+    // 4b) Live migration uploads blobs to CAS and writes deterministic --out manifest.
+    let manifest_file = scratch.path().join("migration-manifest.json");
+    let live_out = Command::new(&graft_cli)
+        .args([
+            "artifact",
+            "migrate-refs",
+            "acme/i40",
+            "--server",
+            &format!("http://{addr}"),
+            "--token",
+            &tokens.writer,
+            "--git-dir",
+            local_repo.to_str().unwrap(),
+            "--prefix",
+            "refs/heads/artifacts/",
+            "--out",
+            manifest_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run graft live migrate-refs");
+    assert!(
+        live_out.status.success(),
+        "live migrate-refs failed: {}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_json: Value = serde_json::from_slice(&fs::read(&manifest_file).unwrap()).unwrap();
+    assert_eq!(live_json["dry_run"], false);
+    assert_eq!(live_json["refs_scanned"], 2);
+    assert_eq!(live_json["blobs_migrated"], 2);
+    for entry in live_json["entries"].as_array().unwrap() {
+        let dig = entry["cas_digest"].as_str().unwrap();
+        let (dl_code, _, dl_bytes) = http_call(
+            addr,
+            "GET",
+            &format!("/api/v1/repos/acme/i40/artifacts/{dig}"),
+            &[],
+            Some(&bearer(&tokens.reader)),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(dl_code, 200);
+        assert_eq!(dl_bytes.len() as u64, entry["size_bytes"].as_u64().unwrap());
+    }
+}

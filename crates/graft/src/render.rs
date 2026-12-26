@@ -89,7 +89,7 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
         Command::CheckList(_) => render_check_list(&value),
         Command::ArtifactPut(_) => render_artifact_put(&value),
         Command::ArtifactList(_) => render_artifact_list(&value),
-        Command::ArtifactGet(_) => json_fallback(&value),
+        Command::ArtifactGet(_) | Command::ArtifactMigrateRefs(_) => json_fallback(&value),
         Command::EventsWatch(_) => String::new(),
         Command::ShadowSync(_) | Command::ShadowStatus(_) => render_shadow_status(&value),
         Command::ShadowReport(_) => render_shadow_report(&value),
@@ -1013,12 +1013,13 @@ mod tests {
 
     #[test]
     fn artifact_list_and_put_render() {
-        let list_cmd = Command::ArtifactList(crate::args::CommonArgs {
+        let list_cmd = Command::ArtifactList(crate::args::ArtifactListArgs {
             global: global(false),
             repo: crate::args::RepoRef {
                 owner: "o".to_owned(),
                 name: "r".to_owned(),
             },
+            change: None,
         });
         let body = br#"[{"digest":"sha256:abcd1234","filename":"a.bin","content_type":"application/octet-stream","size_bytes":7}]"#;
         let out = render(&list_cmd, body, false);
@@ -1035,6 +1036,7 @@ mod tests {
             data: String::new(),
             name: "a.bin".to_owned(),
             content_type: "text/plain".to_owned(),
+            change: 0,
         });
         let out = render(&put_cmd, br#"{"digest":"sha256:z","filename":"a.bin","size_bytes":3,"content_type":"text/plain"}"#, false);
         assert!(out.contains("Stored artifact"));
