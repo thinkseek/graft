@@ -304,7 +304,7 @@ impl DataPlane {
     /// Resolve a static bundle file path (`list` or `base.bundle`).
     #[must_use]
     pub fn static_bundle_path(&self, owner: &str, name: &str, file: &str) -> Option<PathBuf> {
-        if file != "list" && file != "base.bundle" {
+        if !graft_core::wire::is_valid_bundle_filename(file) {
             return None;
         }
         let p = self.bundles_dir(owner, name).join(file);
@@ -458,47 +458,175 @@ impl DataPlane {
         let bdir = self.bundles_dir(owner, name);
         fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
         let git_dir = self.git_dir(owner, name).display().to_string();
-        let bundle_path = bdir.join("base.bundle");
+        let base_path = bdir.join("base.bundle");
         let list_path = bdir.join("list");
-        let oid_path = bdir.join("base.oid");
+        let manifest_path = bdir.join("manifest.json");
         let head_oid = gitexec::resolve_ref(&git_dir, &[], &format!("refs/heads/{branch}"))
             .ok()
-            .and_then(|(oid, found)| found.then_some(oid));
+            .and_then(|(oid, found)| found.then_some(oid))
+            .ok_or_else(|| format!("branch refs/heads/{branch} not found"))?;
 
-        // Skip expensive multi-hundred-MiB bundle regeneration and preserve
-        // client `creationToken` caches when the branch tip has not moved.
-        if let Some(ref oid) = head_oid
-            && bundle_path.is_file()
+        let max_inc = bundle_max_incrementals();
+        let prev = load_bundle_manifest(&manifest_path);
+
+        // Fast no-op when tip has not moved and all active bundle files are intact.
+        if let Some(ref m) = prev
+            && m.last_oid == head_oid
+            && base_path.is_file()
             && list_path.is_file()
-            && let Ok(prev_oid) = fs::read_to_string(&oid_path)
-            && prev_oid.trim() == oid
-            && let Ok(meta) = fs::metadata(&bundle_path)
+            && m.incrementals
+                .iter()
+                .all(|inc| bdir.join(&inc.file).is_file())
         {
-            return Ok((meta.len() as i64, self.default_bundle_uri(owner, name)));
+            return Ok((m.total_bytes(), self.default_bundle_uri(owner, name)));
         }
 
-        let size = gitexec::create_bundle(&git_dir, branch, &bundle_path.display().to_string())?;
-        let base = self.base_url();
-        let bundle_url = format!("{base}/{owner}/{name}/bundles/base.bundle");
-        let token = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let list_content = format!(
-            "[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n\
-             [bundle \"base\"]\n\turi = {bundle_url}\n\tcreationToken = {token}\n"
-        );
-        let list_tmp = bdir.join("list.tmp");
-        fs::write(&list_tmp, list_content).map_err(|e| e.to_string())?;
-        fs::rename(&list_tmp, &list_path).map_err(|e| e.to_string())?;
-        if let Some(oid) = head_oid {
-            let oid_tmp = bdir.join("base.oid.tmp");
-            if fs::write(&oid_tmp, format!("{oid}\n")).is_ok() {
-                let _ = fs::rename(&oid_tmp, &oid_path);
+        // Try incremental bundle when base is intact, chain is below count and
+        // size rotation thresholds, and previous tip is an ancestor of head.
+        let mut next_manifest = prev.and_then(|mut m| {
+            let inc_bytes: i64 = m.incrementals.iter().map(|i| i.size).sum();
+            let can_extend = base_path.is_file()
+                && m.incrementals.len() < max_inc
+                && inc_bytes < m.base_size
+                && !m.last_oid.is_empty()
+                && m.last_oid != head_oid
+                && m.incrementals.iter().all(|i| bdir.join(&i.file).is_file())
+                && gitexec::is_ancestor(&git_dir, &m.last_oid, &head_oid).unwrap_or(false);
+            if !can_extend {
+                return None;
             }
+            let tok = m.next_token.max(m.base_token.saturating_add(1));
+            let file = format!("inc-{tok}.bundle");
+            let inc_path = bdir.join(&file);
+            let size = gitexec::create_incremental_bundle(
+                &git_dir,
+                &m.last_oid,
+                branch,
+                &inc_path.display().to_string(),
+            )
+            .ok()?;
+            m.incrementals.push(IncrementalBundleEntry {
+                file,
+                token: tok,
+                oid: head_oid.clone(),
+                size,
+            });
+            m.last_oid = head_oid.clone();
+            m.next_token = tok.saturating_add(1);
+            Some(m)
+        });
+
+        // Otherwise perform full base rotation while keeping creationToken strictly monotonic.
+        if next_manifest.is_none() {
+            let prev_next = load_bundle_manifest(&manifest_path)
+                .map(|m| m.next_token)
+                .unwrap_or(1);
+            let base_tok = prev_next.max(1);
+            let base_size =
+                gitexec::create_bundle(&git_dir, branch, &base_path.display().to_string())?;
+            next_manifest = Some(BundleManifest {
+                base_oid: head_oid.clone(),
+                base_token: base_tok,
+                base_size,
+                last_oid: head_oid,
+                next_token: base_tok.saturating_add(1),
+                incrementals: Vec::new(),
+            });
         }
-        let uri = self.default_bundle_uri(owner, name);
-        Ok((size, uri))
+
+        let manifest = next_manifest.expect("manifest constructed");
+        write_bundle_list_and_manifest(&bdir, &manifest)?;
+        prune_unreferenced_bundles(&bdir, &manifest);
+        Ok((manifest.total_bytes(), self.default_bundle_uri(owner, name)))
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct IncrementalBundleEntry {
+    file: String,
+    token: u64,
+    oid: String,
+    size: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BundleManifest {
+    base_oid: String,
+    base_token: u64,
+    base_size: i64,
+    last_oid: String,
+    next_token: u64,
+    #[serde(default)]
+    incrementals: Vec<IncrementalBundleEntry>,
+}
+
+impl BundleManifest {
+    fn total_bytes(&self) -> i64 {
+        let inc: i64 = self.incrementals.iter().map(|i| i.size).sum();
+        self.base_size.saturating_add(inc)
+    }
+}
+
+fn bundle_max_incrementals() -> usize {
+    std::env::var("GRAFT_BUNDLE_MAX_INCREMENTALS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
+        .unwrap_or(5)
+}
+
+fn load_bundle_manifest(path: &Path) -> Option<BundleManifest> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_bundle_list_and_manifest(bdir: &Path, m: &BundleManifest) -> Result<(), String> {
+    use std::fmt::Write as _;
+    // Relative URIs inherit scheme, host, proxy prefix, and HTTP credentials
+    // from the client's `.../bundles/list` request per Git's bundle-uri spec.
+    let mut list_content = format!(
+        "[bundle]\n\tversion = 1\n\tmode = all\n\theuristic = creationToken\n\
+         [bundle \"base\"]\n\turi = base.bundle\n\tcreationToken = {}\n",
+        m.base_token
+    );
+    for inc in &m.incrementals {
+        let _ = writeln!(
+            list_content,
+            "[bundle \"inc-{}\"]\n\turi = {}\n\tcreationToken = {}",
+            inc.token, inc.file, inc.token
+        );
+    }
+    let list_tmp = bdir.join("list.tmp");
+    fs::write(&list_tmp, list_content).map_err(|e| e.to_string())?;
+    fs::rename(&list_tmp, bdir.join("list")).map_err(|e| e.to_string())?;
+
+    let man_tmp = bdir.join("manifest.json.tmp");
+    let raw = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
+    fs::write(&man_tmp, raw).map_err(|e| e.to_string())?;
+    fs::rename(&man_tmp, bdir.join("manifest.json")).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn prune_unreferenced_bundles(bdir: &Path, m: &BundleManifest) {
+    let Ok(rd) = fs::read_dir(bdir) else {
+        return;
+    };
+    let keep: std::collections::HashSet<&str> = m
+        .incrementals
+        .iter()
+        .map(|i| i.file.as_str())
+        .chain(std::iter::once("base.bundle"))
+        .collect();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let is_old_bundle = name.ends_with(".bundle") && !keep.contains(name);
+        let is_stale_tmp = name.ends_with(".tmp") || name == "base.oid";
+        if is_old_bundle || is_stale_tmp {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 

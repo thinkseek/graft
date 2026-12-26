@@ -741,20 +741,14 @@ fn classify_git_path(path: &str) -> Option<GitPath> {
             });
         }
     }
-    if let Some(rest) = p.strip_suffix("/bundles/list") {
+    if let Some((rest, file)) = p.rsplit_once("/bundles/")
+        && graft_core::wire::is_valid_bundle_filename(file)
+    {
         let (o, r) = parse_owner_repo(rest)?;
         return Some(GitPath::Bundle {
             owner: o,
             repo: r,
-            file: "list".into(),
-        });
-    }
-    if let Some(rest) = p.strip_suffix("/bundles/base.bundle") {
-        let (o, r) = parse_owner_repo(rest)?;
-        return Some(GitPath::Bundle {
-            owner: o,
-            repo: r,
-            file: "base.bundle".into(),
+            file: file.to_string(),
         });
     }
     None
@@ -874,13 +868,40 @@ impl DataPlane {
         } else {
             "application/x-git-bundle"
         };
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            meta.len()
-        );
-        if out.write_all(head.as_bytes()).is_ok() {
-            let _ = std::io::copy(&mut f, out);
-            let _ = out.flush();
+        let total = meta.len();
+        match graft_core::http_body::parse_http_range(req.header("Range"), total) {
+            graft_core::http_body::RangeParseResult::Unsatisfiable {} => {
+                let head = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = out.write_all(head.as_bytes());
+                let _ = out.flush();
+            }
+            graft_core::http_body::RangeParseResult::Satisfiable { start, end } => {
+                use std::io::{Seek, SeekFrom};
+                if f.seek(SeekFrom::Start(start)).is_err() {
+                    write_reply(out, error_reply(500, "seek failed"));
+                    return;
+                }
+                let len = end - start + 1;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                if out.write_all(head.as_bytes()).is_ok() {
+                    let mut limited = f.take(len);
+                    let _ = std::io::copy(&mut limited, out);
+                    let _ = out.flush();
+                }
+            }
+            graft_core::http_body::RangeParseResult::None {} => {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                if out.write_all(head.as_bytes()).is_ok() {
+                    let _ = std::io::copy(&mut f, out);
+                    let _ = out.flush();
+                }
+            }
         }
     }
 

@@ -287,6 +287,81 @@ pub fn finish_chunked<W: Write>(w: &mut W) -> io::Result<()> {
     w.flush()
 }
 
+/// Outcome of parsing an HTTP `Range: bytes=...` request header (#11, #40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeParseResult {
+    /// No `Range` header (or unsupported non-bytes / multi-range syntax: serve 200 full body).
+    None {},
+    /// Valid inclusive byte range `[start, end]` within `[0, total_len - 1]`.
+    Satisfiable { start: u64, end: u64 },
+    /// Syntactically valid single byte range that cannot be satisfied (serve 416).
+    Unsatisfiable {},
+}
+
+/// Parse an RFC 9110 single-range `Range: bytes=...` header against `total_len`.
+#[must_use]
+pub fn parse_http_range(header: Option<&str>, total_len: u64) -> RangeParseResult {
+    let Some(raw) = header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RangeParseResult::None {};
+    };
+    let Some((unit, spec)) = raw.split_once('=') else {
+        return RangeParseResult::None {};
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return RangeParseResult::None {};
+    }
+    let spec = spec.trim();
+    if spec.contains(',') {
+        return RangeParseResult::None {};
+    }
+    let Some((a, b)) = spec.split_once('-') else {
+        return RangeParseResult::None {};
+    };
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() && b.is_empty() {
+        return RangeParseResult::None {};
+    }
+    if total_len == 0 {
+        return RangeParseResult::Unsatisfiable {};
+    }
+    if a.is_empty() {
+        let Ok(suffix) = b.parse::<u64>() else {
+            return RangeParseResult::None {};
+        };
+        if suffix == 0 {
+            return RangeParseResult::Unsatisfiable {};
+        }
+        let start = total_len.saturating_sub(suffix);
+        return RangeParseResult::Satisfiable {
+            start,
+            end: total_len - 1,
+        };
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return RangeParseResult::None {};
+    };
+    if start >= total_len {
+        return RangeParseResult::Unsatisfiable {};
+    }
+    if b.is_empty() {
+        return RangeParseResult::Satisfiable {
+            start,
+            end: total_len - 1,
+        };
+    }
+    let Ok(end) = b.parse::<u64>() else {
+        return RangeParseResult::None {};
+    };
+    if end < start {
+        return RangeParseResult::Unsatisfiable {};
+    }
+    RangeParseResult::Satisfiable {
+        start,
+        end: end.min(total_len - 1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +455,50 @@ mod tests {
             read_bounded_line(&mut cur2, 64),
             Err(BoundedLineErr::TooLong {})
         ));
+    }
+
+    #[test]
+    fn parse_http_range_handles_standard_and_unsatisfiable_ranges() {
+        assert_eq!(parse_http_range(None, 100), RangeParseResult::None {});
+        assert_eq!(
+            parse_http_range(Some("bytes=0-9"), 100),
+            RangeParseResult::Satisfiable { start: 0, end: 9 }
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=90-500"), 100),
+            RangeParseResult::Satisfiable { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=95-"), 100),
+            RangeParseResult::Satisfiable { start: 95, end: 99 }
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=-10"), 100),
+            RangeParseResult::Satisfiable { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=-500"), 100),
+            RangeParseResult::Satisfiable { start: 0, end: 99 }
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=100-110"), 100),
+            RangeParseResult::Unsatisfiable {}
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=20-10"), 100),
+            RangeParseResult::Unsatisfiable {}
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=-0"), 100),
+            RangeParseResult::Unsatisfiable {}
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=0-0"), 0),
+            RangeParseResult::Unsatisfiable {}
+        );
+        assert_eq!(
+            parse_http_range(Some("bytes=0-1, 5-6"), 100),
+            RangeParseResult::None {}
+        );
     }
 }

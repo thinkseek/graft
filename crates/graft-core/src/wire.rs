@@ -149,6 +149,23 @@ pub fn strict_lease_enabled(raw_options: &[String]) -> bool {
 // base64 adapter for Go `[]byte` JSON semantics
 // ---------------------------------------------------------------------------
 
+/// Strict allowlist for publicly servable Bundle-URI filenames under
+/// `/{owner}/{repo}/bundles/{file}` (#11): `list`, `base.bundle`, or
+/// `inc-<digits>.bundle`. Never allows traversal, `.tmp`, or `manifest.json`.
+#[must_use]
+pub fn is_valid_bundle_filename(file: &str) -> bool {
+    if file == "list" || file == "base.bundle" {
+        return true;
+    }
+    let Some(mid) = file
+        .strip_prefix("inc-")
+        .and_then(|s| s.strip_suffix(".bundle"))
+    else {
+        return false;
+    };
+    !mid.is_empty() && mid.len() <= 20 && mid.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Encode raw bytes using standard RFC 4648 base64 (zero extra crate dep for
 /// callers outside `graft-core`, #19).
 #[must_use]
@@ -1218,5 +1235,23 @@ mod tests {
         );
         assert_eq!(lease_id_from_push_options(&[]), None);
         assert_eq!(lease_id_from_push_options(&["lease=".to_string()]), None);
+    }
+
+    #[test]
+    fn valid_bundle_filename_accepts_list_base_and_incrementals_only() {
+        for ok in ["list", "base.bundle", "inc-1.bundle", "inc-00042.bundle"] {
+            assert!(is_valid_bundle_filename(ok), "must accept {ok}");
+        }
+        for bad in [
+            "manifest.json",
+            "base.oid",
+            "base.bundle.tmp",
+            "inc-.bundle",
+            "inc-abc.bundle",
+            "../base.bundle",
+            "inc-1/base.bundle",
+        ] {
+            assert!(!is_valid_bundle_filename(bad), "must reject {bad}");
+        }
     }
 }
