@@ -559,7 +559,7 @@ fn is_git_bundle_path(path: &str) -> bool {
         && !segs[0].is_empty()
         && !segs[1].is_empty()
         && segs[2] == "bundles"
-        && matches!(segs[3], "list" | "base.bundle")
+        && graft_core::wire::is_valid_bundle_filename(segs[3])
 }
 
 /// Recognize standard Git LFS Batch API v1 and object transfer paths:

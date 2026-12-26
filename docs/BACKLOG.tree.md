@@ -11,11 +11,11 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**32 ✅ / 5 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**33 ✅ / 4 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
-| [#1](https://github.com/thinkseek/graft/issues/1) | Git 协议与传输层（Archive/SSH/Bundle-URI/HTTP2） | 4 ✅ · 1 🟡 | `graft-dp/{httpdcompat,ssh,lfs,gitexec}.rs` |
+| [#1](https://github.com/thinkseek/graft/issues/1) | Git 协议与传输层（Archive/SSH/Bundle-URI/HTTP2） | 5 ✅ · 0 🟡 | `graft-dp/{httpdcompat,ssh,lfs,gitexec}.rs` |
 | [#2](https://github.com/thinkseek/graft/issues/2) | CP/DP 契约、持久化、鉴权、多 DP、ODB 维护 | 5 ✅ · 0 🟡 | `graft-cp/{store,nodes,auth}.rs`、`graft-dp/{dataplane,gitexec}.rs` |
 | [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 5 ✅ · 0 🟡 | `graft-cp/{http,github,webhook,compat}.rs` |
 | [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 5 ✅ · 0 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
@@ -29,14 +29,14 @@
 ## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-thinkseek/graft :: BACKLOG_VERIFIED [32✅ · 5🟡 · 0⬜]
+thinkseek/graft :: BACKLOG_VERIFIED [33✅ · 4🟡 · 0⬜]
 ├── #1 Git 协议与传输层
 │   ├── #9  ✅ upload-archive 与 /all 路由一致性
 │   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
 │   ├── #10 ✅ SSH 入口 graftd ssh-serve / ForceCommand + 虚拟 refs
 │   │        证据: graft-dp/src/ssh.rs、graftd/src/sshserve.rs；test_issue10_ssh_git_transport_serve_and_virtual_refs
-│   ├── #11 🟡 Bundle-URI 静态包生成与服务（base.bundle + list）已交付；缺增量包轮转/保留
-│   │        证据: graft-dp/src/dataplane.rs refresh_static_bundle；gitexec::create_bundle；dp_e2e.rs bundle 用例
+│   ├── #11 ✅ Bundle-URI 静态基线包 + `creationToken` 递增增量链（`inc-<tok>.bundle`）+ 数量/体积阈值自动基线轮转与旧包清理 + HTTP Range 静态直出（严守仅落 DP 磁盘）已交付
+│   │        证据: graft-dp/src/{dataplane,gitexec,rpc}.rs、graft-core/src/{http_body,wire}.rs；test_issue11_auto_bundle_uri_incremental_rotation_and_cold_clone + V1 `t5558-clone-bundle-uri.sh`
 │   ├── #12 ✅ allowRefInWant 能力探测 + HTTP/2 一致性（含手写 HPACK）
 │   │        证据: graft-dp/src/httpdcompat/{h2,hpack}.rs；test_issue12_allow_ref_in_want_gating_and_http2_conformance
 │   └── #13 ✅ graft-git 与 CP Push Option 对齐（lease/agent/session）

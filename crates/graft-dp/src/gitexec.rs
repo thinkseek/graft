@@ -1921,9 +1921,34 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     })
 }
 
-/// Atomically create a bundle for `refs/heads/<branch>` at `out_path`.
+/// Atomically create a full bundle for `refs/heads/<branch>` at `out_path`.
 pub fn create_bundle(git_dir: &str, branch: &str, out_path: &str) -> Result<i64, String> {
     let branch = if branch.is_empty() { "main" } else { branch };
+    create_bundle_revspec(git_dir, &format!("refs/heads/{branch}"), out_path)
+}
+
+/// Atomically create an incremental bundle `<base_oid>..refs/heads/<branch>`
+/// at `out_path` (#11).
+pub fn create_incremental_bundle(
+    git_dir: &str,
+    base_oid: &str,
+    branch: &str,
+    out_path: &str,
+) -> Result<i64, String> {
+    let branch = if branch.is_empty() { "main" } else { branch };
+    if base_oid.len() != 40 || !base_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid base_oid for incremental bundle: {base_oid:?}"
+        ));
+    }
+    create_bundle_revspec(
+        git_dir,
+        &format!("{base_oid}..refs/heads/{branch}"),
+        out_path,
+    )
+}
+
+fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result<i64, String> {
     let out = Path::new(out_path);
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("bundle mkdir: {e}"))?;
@@ -1937,7 +1962,7 @@ pub fn create_bundle(git_dir: &str, branch: &str, out_path: &str) -> Result<i64,
             "bundle".into(),
             "create".into(),
             tmp.clone(),
-            format!("refs/heads/{branch}"),
+            revspec.into(),
         ],
     ) {
         let _ = fs::remove_file(&tmp);

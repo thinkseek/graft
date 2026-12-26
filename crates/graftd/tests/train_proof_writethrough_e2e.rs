@@ -4288,3 +4288,317 @@ fn test_issue19_github_aligned_git_data_rest_api() {
     assert_eq!(all_code, 200);
     assert_eq!(all_ref["object"]["sha"], c1_sha);
 }
+
+#[test]
+fn test_issue11_auto_bundle_uri_incremental_rotation_and_cold_clone() {
+    let scratch = ScratchDir::new("i11");
+    let tokens = TokenSet {
+        reader: "i11-reader".into(),
+        writer: "i11-writer".into(),
+        maintainer: "i11-maint".into(),
+        admin: "i11-admin".into(),
+    };
+    let addr = free_addr();
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let tokens_file = tokens.write_tokens_file(scratch.path());
+    let log = scratch.path().join("graftd.log");
+
+    // Spawn graftd with GRAFT_BUNDLE_MAX_INCREMENTALS=2 so the 3rd advance rotates base.
+    let bin = graftd_bin();
+    let log_file = fs::File::create(&log).unwrap();
+    let child = Command::new(&bin)
+        .args([
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_file.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ])
+        .env("GRAFT_BUNDLE_MAX_INCREMENTALS", "2")
+        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .expect("spawn graftd");
+    let mut guard = DaemonGuard { child };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(Some(st)) = guard.child.try_wait() {
+            panic!(
+                "graftd exited early ({st}): {}",
+                fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, b"") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "graftd healthz timeout");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _daemon = guard;
+
+    let (rc, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({"owner": "acme", "name": "i11", "default_branch": "main", "mode": "primary"})),
+    );
+    assert_eq!(rc, 201);
+
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i11"]);
+    git_ok(&seed, &["config", "user.email", "i11@acme.local"]);
+    let write_remote = auth_url(addr, "acme", "i11", &tokens.writer);
+    let read_remote = auth_url(addr, "acme", "i11", &tokens.reader);
+
+    let push_commit = |name: &str, body: &str| -> String {
+        fs::write(seed.join(name), body).unwrap();
+        git_ok(&seed, &["add", "."]);
+        git_ok(&seed, &["commit", "-m", name]);
+        git_ok(&seed, &["push", &write_remote, "main"]);
+        git_ok(&seed, &["rev-parse", "HEAD"]).trim().to_string()
+    };
+    let refresh = || -> Value {
+        let (c, b) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/i11/maintenance",
+            Some(&tokens.maintainer),
+            Some(&json!({"refresh_bundle": true})),
+        );
+        assert_eq!(c, 200, "refresh_bundle: {b}");
+        b
+    };
+
+    // 1) Base bundle (large enough so small incrementals stay below size rotation threshold).
+    let base_payload: String = (0..1200)
+        .map(|i| format!("base-line-{i:04}-{:08x}\n", i * 2654435761u64))
+        .collect();
+    let c1 = push_commit("base.txt", &base_payload);
+    let m1 = refresh();
+    assert!(m1["bundle_bytes"].as_i64().unwrap_or(0) > 0);
+    let (l1_code, _, l1_bytes) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/list",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(l1_code, 200);
+    let l1 = String::from_utf8(l1_bytes).unwrap();
+    assert!(l1.contains("heuristic = creationToken"), "{l1}");
+    assert!(l1.contains("base.bundle"), "{l1}");
+    assert!(l1.contains("creationToken = 1"), "{l1}");
+
+    // Cold clone with real git --bundle-uri.
+    let list_url = format!("http://x:{}@{addr}/acme/i11/bundles/list", tokens.reader);
+    let clone1 = scratch.path().join("clone1");
+    git_ok(
+        scratch.path(),
+        &[
+            "-c",
+            "transfer.bundleURI=true",
+            "clone",
+            "--bundle-uri",
+            &list_url,
+            &read_remote,
+            clone1.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git_ok(&clone1, &["rev-parse", "HEAD"]).trim(), c1);
+    assert_eq!(
+        git_ok(&clone1, &["config", "--get", "fetch.bundleCreationToken"]).trim(),
+        "1"
+    );
+
+    // 2) Commit 2 -> incremental bundle inc-2.bundle (token=2) + HTTP Range 206/416 proof.
+    let c2 = push_commit("inc2.txt", "second commit\n");
+    let _ = refresh();
+    let (l2_code, _, l2_bytes) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/list",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(l2_code, 200);
+    let l2 = String::from_utf8(l2_bytes).unwrap();
+    assert!(l2.contains("inc-2.bundle"), "expected inc-2.bundle: {l2}");
+    assert!(l2.contains("creationToken = 2"), "{l2}");
+
+    // Range request on incremental bundle -> 206 Partial Content; out-of-range -> 416.
+    let (r206, r206_hdrs, r206_body) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/inc-2.bundle",
+        &[("Range", "bytes=0-15")],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r206, 206);
+    assert_eq!(r206_body.len(), 16);
+    assert!(r206_body.starts_with(b"# v2 git bundle"));
+    assert!(
+        r206_hdrs
+            .iter()
+            .any(|(k, v)| k == "content-range" && v.starts_with("bytes 0-15/"))
+    );
+    let (r416, _, _) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/inc-2.bundle",
+        &[("Range", "bytes=9999999-")],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(r416, 416);
+
+    // Non-bundle metadata files under bundles/ must never be exposed via HTTP.
+    let (man_code, _, _) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/manifest.json",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(man_code, 404);
+
+    // Incremental fetch in clone1 advances fetch.bundleCreationToken to 2.
+    git_ok(
+        &clone1,
+        &["-c", "transfer.bundleURI=true", "fetch", "origin"],
+    );
+    assert_eq!(git_ok(&clone1, &["rev-parse", "origin/main"]).trim(), c2);
+    assert_eq!(
+        git_ok(&clone1, &["config", "--get", "fetch.bundleCreationToken"]).trim(),
+        "2"
+    );
+
+    // 3) Commit 3 -> inc-3.bundle (token=3, reaching max_incrementals=2); cold clone unbundles full chain.
+    let c3 = push_commit("inc3.txt", "third commit\n");
+    let _ = refresh();
+    let clone2 = scratch.path().join("clone2");
+    git_ok(
+        scratch.path(),
+        &[
+            "-c",
+            "transfer.bundleURI=true",
+            "clone",
+            "--bundle-uri",
+            &list_url,
+            &read_remote,
+            clone2.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git_ok(&clone2, &["rev-parse", "HEAD"]).trim(), c3);
+    assert_eq!(
+        git_ok(&clone2, &["config", "--get", "fetch.bundleCreationToken"]).trim(),
+        "3"
+    );
+
+    // 4) Commit 4 -> exceeds max_incrementals=2 -> rotates base.bundle with monotonic token=4
+    //    and prunes superseded inc-2.bundle & inc-3.bundle from DP disk + HTTP.
+    let c4 = push_commit("rot4.txt", "fourth commit triggers base rotation\n");
+    let _ = refresh();
+    let (l4_code, _, l4_bytes) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/list",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(l4_code, 200);
+    let l4 = String::from_utf8(l4_bytes).unwrap();
+    assert!(
+        l4.contains("creationToken = 4"),
+        "monotonic rotated token: {l4}"
+    );
+    assert!(
+        !l4.contains("inc-2.bundle"),
+        "stale inc-2 still listed: {l4}"
+    );
+    assert!(
+        !l4.contains("inc-3.bundle"),
+        "stale inc-3 still listed: {l4}"
+    );
+
+    let bundles_dir = data_dir
+        .join("dp-repos")
+        .join("acme")
+        .join("i11")
+        .join("bundles");
+    assert!(bundles_dir.join("base.bundle").is_file());
+    assert!(!bundles_dir.join("inc-2.bundle").exists());
+    assert!(!bundles_dir.join("inc-3.bundle").exists());
+
+    let (old_inc_http, _, _) = http_call(
+        addr,
+        "GET",
+        "/acme/i11/bundles/inc-2.bundle",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(old_inc_http, 404);
+
+    // Fresh cold clone against rotated base succeeds cleanly.
+    let clone3 = scratch.path().join("clone3");
+    git_ok(
+        scratch.path(),
+        &[
+            "-c",
+            "transfer.bundleURI=true",
+            "clone",
+            "--bundle-uri",
+            &list_url,
+            &read_remote,
+            clone3.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git_ok(&clone3, &["rev-parse", "HEAD"]).trim(), c4);
+    assert_eq!(
+        git_ok(&clone3, &["config", "--get", "fetch.bundleCreationToken"]).trim(),
+        "4"
+    );
+
+    // Strict CP/DP disk boundary: zero .bundle files under cp-state.
+    let cp_state = data_dir.join("cp-state");
+    let mut stack = vec![cp_state];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = fs::read_dir(&d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    assert!(
+                        p.extension().is_none_or(|e| e != "bundle"),
+                        "bundle leaked into cp-state: {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+}
