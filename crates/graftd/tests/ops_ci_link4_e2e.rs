@@ -84,7 +84,15 @@ fn real_git() -> String {
     if pinned.is_file() {
         return pinned.display().to_string();
     }
-    "git".to_owned()
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("git");
+            if cand.is_file() {
+                return cand.display().to_string();
+            }
+        }
+    }
+    "/usr/bin/git".to_owned()
 }
 
 fn free_addr() -> SocketAddr {
@@ -1588,4 +1596,101 @@ fn test_issue43_n252_local_verify_and_tag_gate() {
     );
     let still_old = sandbox_git(&happy_repo, &["rev-parse", "verified/test-e2e^{commit}"]);
     assert_eq!(still_old.stdout.trim(), head, "existing tag must not move");
+}
+
+#[test]
+fn test_issue43_github_actions_ci_enforcing_unique_verification() {
+    let root = repo_root();
+    let ci_path = root.join(".github/workflows/ci.yml");
+    assert!(
+        ci_path.is_file(),
+        "GitHub Actions CI workflow must exist at {}",
+        ci_path.display()
+    );
+    let body = fs::read_to_string(&ci_path).expect("read .github/workflows/ci.yml");
+    assert!(!body.trim().is_empty(), "ci.yml must not be empty");
+
+    // Least-privilege permissions, triggers, standard ubuntu-latest runners.
+    assert!(
+        body.contains("permissions:") && body.contains("contents: read"),
+        "ci.yml must declare read-only contents permissions"
+    );
+    assert!(
+        body.contains("push:") && body.contains("pull_request:"),
+        "ci.yml must trigger on push and pull_request"
+    );
+    assert!(
+        body.contains("runs-on: ubuntu-latest"),
+        "ci.yml must run on standard ubuntu-latest runners"
+    );
+
+    // Enforces V0 (scripts/check.sh with explicit CARGO_TARGET_DIR) and
+    // V1 (scripts/run-git-suite.sh --mode httpd with UPSTREAM.lock cache).
+    assert!(
+        body.contains("CARGO_TARGET_DIR:") && body.contains("scripts/check.sh"),
+        "ci.yml must run V0 via scripts/check.sh with explicit CARGO_TARGET_DIR"
+    );
+    assert!(
+        body.contains("scripts/run-git-suite.sh")
+            && body.contains("--mode httpd")
+            && body.contains("--git-src-dir")
+            && body.contains("--work-dir"),
+        "ci.yml must run V1 via scripts/run-git-suite.sh --mode httpd"
+    );
+    assert!(
+        body.contains("actions/cache@") && body.contains("ref/git-testsuite/UPSTREAM.lock"),
+        "ci.yml must cache pinned upstream Git helpers keyed on UPSTREAM.lock"
+    );
+
+    // Job-level env must never reference `runner.*` (GitHub Actions rejects it before scheduling).
+    assert!(
+        !body.contains("TMPDIR: ${{ runner."),
+        "ci.yml must not reference runner.* context in job-level env"
+    );
+
+    // Zero private hostnames, host-local /data00|/data01 paths, or hardcoded secrets.
+    for forbidden in [
+        "/data00",
+        "/data01",
+        "n252",
+        "gcp-edge",
+        "mac24",
+        "chenllm.com",
+        "ghp_",
+        "github_pat_",
+        "self-hosted",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "ci.yml must never hardcode private host/path/secret {forbidden:?}"
+        );
+    }
+
+    // ADR-018 local verify-and-tag gate remains intact and executable alongside CI.
+    assert!(verify_and_tag_script().is_file());
+
+    // Validate YAML parse when PyYAML is available in the host python3 environment.
+    let py = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            r#"
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.exit(0)
+doc = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+assert isinstance(doc, dict), "workflow must parse as YAML mapping"
+assert "jobs" in doc and "v0-check" in doc["jobs"] and "v1-git-httpd-suite" in doc["jobs"]
+"#,
+            ci_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run python3 yaml check");
+    assert!(
+        py.status.success(),
+        "YAML validation failed: {}",
+        String::from_utf8_lossy(&py.stderr)
+    );
 }

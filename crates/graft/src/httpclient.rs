@@ -483,7 +483,7 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpError> {
         reader
             .read_exact(&mut crlf)
             .map_err(|e| HttpError::Io(e.to_string()))?;
-        if crlf != [b'\r', b'\n'] {
+        if &crlf != b"\r\n" {
             return Err(HttpError::BadResponse(
                 "missing CRLF after chunk data".to_owned(),
             ));

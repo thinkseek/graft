@@ -35,7 +35,8 @@ fn graftd_bin() -> PathBuf {
 
 /// Locate a sibling workspace binary (`graft-git`, `graft`) next to the
 /// compiled `graftd` used by this test. `cargo test --workspace` builds all
-/// workspace bins into the same target directory.
+/// workspace bins into the same target directory, including under Cargo
+/// layouts where `CARGO_BIN_EXE_graftd` lives inside `debug/build/<pkg>/<hash>/out/`.
 fn workspace_bin(name: &str) -> PathBuf {
     if let Ok(p) = std::env::var(format!(
         "GRAFT_{}_BIN",
@@ -47,17 +48,23 @@ fn workspace_bin(name: &str) -> PathBuf {
             return candidate;
         }
     }
-    let graftd = graftd_bin();
-    if let Some(parent) = graftd.parent() {
-        let sibling = parent.join(name);
-        if sibling.is_file() {
-            return sibling;
-        }
-        if let Some(debug) = parent.parent() {
-            let alt = debug.join(name);
-            if alt.is_file() {
-                return alt;
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR")
+        && !target_dir.is_empty()
+    {
+        for cand in [
+            PathBuf::from(&target_dir).join("debug").join(name),
+            PathBuf::from(&target_dir).join(name),
+        ] {
+            if cand.is_file() {
+                return cand;
             }
+        }
+    }
+    let graftd = graftd_bin();
+    for ancestor in graftd.ancestors().skip(1).take(6) {
+        let cand = ancestor.join(name);
+        if cand.is_file() {
+            return cand;
         }
     }
     panic!(
@@ -74,7 +81,9 @@ fn graft_cli_bin() -> PathBuf {
     workspace_bin("graft")
 }
 
-/// Resolve the real upstream git binary, preferring the pinned toolchain.
+/// Resolve the real upstream git binary to an absolute path, preferring the
+/// pinned toolchain and never returning a bare `"git"` that could self-loop
+/// inside a `graft-git` PATH overlay.
 fn real_git_bin() -> PathBuf {
     if let Ok(p) = std::env::var("GRAFT_REAL_GIT")
         && Path::new(&p).is_file()
@@ -85,7 +94,15 @@ fn real_git_bin() -> PathBuf {
     if pinned.is_file() {
         return pinned.to_path_buf();
     }
-    PathBuf::from("git")
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("git");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("/usr/bin/git")
 }
 
 fn free_addr() -> SocketAddr {

@@ -163,10 +163,7 @@ pub fn config_bool(git_dir: &Path, key: &str) -> Option<bool> {
 }
 
 pub fn get_any_file_enabled(git_dir: &Path) -> bool {
-    if config_bool(git_dir, "http.getanyfile") == Some(false) {
-        return false;
-    }
-    true
+    config_bool(git_dir, "http.getanyfile") != Some(false)
 }
 
 pub fn service_enabled(git_dir: &Path, service: &str, enforce_rec_pack: bool) -> bool {
