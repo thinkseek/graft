@@ -1706,6 +1706,72 @@ pub struct Attestation {
     pub recorded_at: Timestamp,
 }
 
+/// Review decision state for a pull request / change (#20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReviewStateKind {
+    #[serde(rename = "approved")]
+    Approved,
+    #[serde(rename = "changes_requested")]
+    ChangesRequested,
+    #[serde(rename = "commented")]
+    Commented,
+    #[serde(rename = "dismissed")]
+    Dismissed,
+}
+
+impl ReviewStateKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::ChangesRequested => "changes_requested",
+            Self::Commented => "commented",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "approve" | "approved" => Some(Self::Approved),
+            "request_changes" | "changes_requested" => Some(Self::ChangesRequested),
+            "comment" | "commented" => Some(Self::Commented),
+            "dismiss" | "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted pull request review record (#20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullReview {
+    pub id: String,
+    pub change_number: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit_id: String,
+    pub state: ReviewStateKind,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    pub author: Principal,
+    pub submitted_at: Timestamp,
+}
+
+/// Persisted pull request conversation or inline diff comment (#20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullComment {
+    pub id: String,
+    pub change_number: i64,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit_id: String,
+    pub author: Principal,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
 /// Policy evaluation verdict (CP-facing).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyVerdict {

@@ -2049,6 +2049,45 @@ fn dispatch_repo(
             handle_change_commits(cp, stream, owner, repo, number, q);
             return DispatchOutcome::Handled {};
         }
+        if tail.len() == 3 && tail[2] == "reviews" {
+            match m {
+                "GET" => handle_list_reviews(cp, stream, owner, repo, number),
+                "POST" => handle_create_review(
+                    cp,
+                    stream,
+                    req,
+                    owner,
+                    repo,
+                    number,
+                    token_principal.as_ref(),
+                ),
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 3 && tail[2] == "comments" {
+            match m {
+                "GET" => handle_list_comments(cp, stream, owner, repo, number, q),
+                "POST" => handle_create_comment(
+                    cp,
+                    stream,
+                    req,
+                    owner,
+                    repo,
+                    number,
+                    token_principal.as_ref(),
+                ),
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 4 && tail[2] == "comments" {
+            match m {
+                "DELETE" => handle_delete_comment(cp, stream, owner, repo, number, &tail[3], auth),
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return DispatchOutcome::Handled {};
+        }
         if tail.len() == 3
             && ((tail[2] == "land" && m == "POST") || (tail[2] == "merge" && m == "PUT"))
         {
@@ -3225,6 +3264,281 @@ fn handle_patch_change(
             }
             send_json(stream, 200, &saved)
         }
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_list_reviews(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    match cp.store.list_reviews(owner, repo, num) {
+        Ok(reviews) => send_json(stream, 200, &reviews),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateReviewBody {
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    commit_id: Option<String>,
+}
+
+const MAX_REVIEW_COMMENT_BODY_BYTES: usize = 64 * 1024;
+
+fn handle_create_review(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    token_principal: Option<&Principal>,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let parsed: CreateReviewBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid review body: {e}"));
+            return;
+        }
+    };
+    let Some(raw_state) = parsed.event.or(parsed.state) else {
+        send_error(stream, 400, "review event or state is required");
+        return;
+    };
+    let Some(state) = graft_core::model::ReviewStateKind::from_wire(&raw_state) else {
+        send_error(
+            stream,
+            400,
+            &format!("invalid review event/state {raw_state:?}"),
+        );
+        return;
+    };
+    let body = parsed.body.unwrap_or_default();
+    if body.len() > MAX_REVIEW_COMMENT_BODY_BYTES {
+        send_error(stream, 400, "review body exceeds 64 KiB limit");
+        return;
+    }
+    if matches!(
+        state,
+        graft_core::model::ReviewStateKind::ChangesRequested
+            | graft_core::model::ReviewStateKind::Commented
+    ) && body.trim().is_empty()
+    {
+        send_error(
+            stream,
+            400,
+            "body is required for changes_requested or commented reviews",
+        );
+        return;
+    }
+    let commit_id = match parsed.commit_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if !is_full_hex_oid(trimmed) {
+                send_error(stream, 400, "commit_id must be a 40-char hex SHA");
+                return;
+            }
+            trimmed.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    };
+    let author = token_principal.cloned().unwrap_or_else(|| Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: header(req, "X-Graft-Actor")
+            .unwrap_or("anonymous")
+            .to_string(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: None,
+    });
+    let review = graft_core::model::PullReview {
+        id: String::new(),
+        change_number: num,
+        commit_id,
+        state,
+        body,
+        author,
+        submitted_at: graft_core::model::Timestamp::default(),
+    };
+    match cp.store.add_review(owner, repo, num, review) {
+        Ok(saved) => send_json(stream, 201, &saved),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_list_comments(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    q: &HashMap<String, String>,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let path_filter = q.get("path").map(|s| s.trim()).filter(|s| !s.is_empty());
+    match cp.store.list_comments(owner, repo, num, path_filter) {
+        Ok(comments) => send_json(stream, 200, &comments),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateCommentBody {
+    body: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    line: Option<u32>,
+    #[serde(default)]
+    commit_id: Option<String>,
+}
+
+fn is_valid_repo_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn handle_create_comment(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    token_principal: Option<&Principal>,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let parsed: CreateCommentBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid comment body: {e}"));
+            return;
+        }
+    };
+    if parsed.body.trim().is_empty() {
+        send_error(stream, 400, "comment body cannot be empty");
+        return;
+    }
+    if parsed.body.len() > MAX_REVIEW_COMMENT_BODY_BYTES {
+        send_error(stream, 400, "comment body exceeds 64 KiB limit");
+        return;
+    }
+    let path = parsed
+        .path
+        .map(|p| p.trim().to_string())
+        .unwrap_or_default();
+    if !path.is_empty() && !is_valid_repo_rel_path(&path) {
+        send_error(stream, 400, "invalid comment path");
+        return;
+    }
+    if let Some(line) = parsed.line {
+        if line == 0 {
+            send_error(stream, 400, "line must be >= 1");
+            return;
+        }
+        if path.is_empty() {
+            send_error(stream, 400, "path is required when line is specified");
+            return;
+        }
+    }
+    let commit_id = match parsed.commit_id {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if !is_full_hex_oid(trimmed) {
+                send_error(stream, 400, "commit_id must be a 40-char hex SHA");
+                return;
+            }
+            trimmed.to_ascii_lowercase()
+        }
+        _ => String::new(),
+    };
+    let author = token_principal.cloned().unwrap_or_else(|| Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: header(req, "X-Graft-Actor")
+            .unwrap_or("anonymous")
+            .to_string(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: None,
+    });
+    let comment = graft_core::model::PullComment {
+        id: String::new(),
+        change_number: num,
+        body: parsed.body,
+        path,
+        line: parsed.line,
+        commit_id,
+        author,
+        created_at: graft_core::model::Timestamp::default(),
+        updated_at: graft_core::model::Timestamp::default(),
+    };
+    match cp.store.add_comment(owner, repo, num, comment) {
+        Ok(saved) => send_json(stream, 201, &saved),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_delete_comment(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    id: &str,
+    auth: &HttpAuth,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let del_auth = match auth {
+        HttpAuth::Token(rec) => crate::store::LeaseReleaseAuth::Principal {
+            caller: &rec.principal,
+            can_override: rec.role >= Role::Maintainer,
+        },
+        _ => crate::store::LeaseReleaseAuth::Unchecked {},
+    };
+    match cp
+        .store
+        .delete_comment_with_auth(owner, repo, num, id, del_auth)
+    {
+        Ok(()) => send_json_value(stream, 200, serde_json::json!({"deleted": id})),
         Err(e) => send_store_error(stream, &e),
     }
 }

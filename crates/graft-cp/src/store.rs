@@ -81,6 +81,12 @@ pub struct RepoState {
     /// Repository webhooks delivered asynchronously with HMAC-SHA256 signatures (#22).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub webhooks: Vec<crate::webhook::WebhookConfig>,
+    /// Pull request reviews (#20).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<graft_core::model::PullReview>,
+    /// Pull request conversation and inline comments (#20).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<graft_core::model::PullComment>,
 }
 
 /// Number of O(1) Change WAL appends before automatically compacting into the
@@ -107,6 +113,8 @@ fn take_state_snapshot(st: &mut RepoState) -> StateSnapshot {
 /// alert bucket. Prevents megabyte-scale amplification on wide hotspot PRs.
 const MAX_DRIFT_ALERTS_PER_RECORD: usize = 16;
 const MAX_ATTESTATIONS_PER_REPO: usize = 2_000;
+const MAX_REVIEWS_PER_REPO: usize = 2_000;
+const MAX_COMMENTS_PER_REPO: usize = 5_000;
 const MAX_APPROVALS_PER_REPO: usize = 500;
 const MAX_ARTIFACTS_PER_REPO: usize = 1_000;
 const MAX_ACTIVE_LEASES_PER_REPO: usize = 1_000;
@@ -408,6 +416,8 @@ impl Store {
             spawn_task_epochs: std::collections::BTreeMap::new(),
             journal_gen: 0,
             webhooks: Vec::new(),
+            reviews: Vec::new(),
+            comments: Vec::new(),
         };
         {
             let inner = self.inner.read().expect("store lock poisoned");
@@ -1979,6 +1989,187 @@ impl Store {
                 return Err(CpError::NotFound(format!("webhook {trimmed}")));
             }
             Ok(((), true, Vec::new()))
+        })
+    }
+
+    /// List reviews submitted on change `number` (#20).
+    pub fn list_reviews(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+    ) -> CpResult<Vec<graft_core::model::PullReview>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        if !st.changes.iter().any(|c| c.number == number) {
+            return Err(CpError::NotFound(format!("change #{number}")));
+        }
+        Ok(st
+            .reviews
+            .iter()
+            .filter(|r| r.change_number == number)
+            .cloned()
+            .collect())
+    }
+
+    /// Persist a pull request review and emit `review.submitted` (#20).
+    pub fn add_review(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        mut review: graft_core::model::PullReview,
+    ) -> CpResult<graft_core::model::PullReview> {
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            let ch = st
+                .changes
+                .iter()
+                .find(|c| c.number == number)
+                .ok_or_else(|| CpError::NotFound(format!("change #{number}")))?;
+            if review.commit_id.is_empty() {
+                review.commit_id = ch.head_oid.clone();
+            }
+            review.change_number = number;
+            if review.submitted_at.is_zero() {
+                review.submitted_at = timex::now();
+            }
+            if review.id.is_empty() {
+                let preimage = format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    key,
+                    number,
+                    review.author.login,
+                    review.state.as_str(),
+                    review.submitted_at.to_rfc3339_nano_utc(),
+                    st.reviews.len()
+                );
+                let digest = Sha256::digest(preimage.as_bytes());
+                review.id = format!("rev-{}", hex_encode(&digest.as_slice()[..8]));
+            }
+            st.reviews.push(review.clone());
+            bound_tail(&mut st.reviews, MAX_REVIEWS_PER_REPO);
+            let payload = serde_json::to_value(&review)?;
+            Ok((review, true, vec![("review.submitted", payload)]))
+        })
+    }
+
+    /// List conversation and inline comments on change `number` (#20).
+    pub fn list_comments(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        path_filter: Option<&str>,
+    ) -> CpResult<Vec<graft_core::model::PullComment>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        if !st.changes.iter().any(|c| c.number == number) {
+            return Err(CpError::NotFound(format!("change #{number}")));
+        }
+        Ok(st
+            .comments
+            .iter()
+            .filter(|c| c.change_number == number && path_filter.is_none_or(|p| c.path == p))
+            .cloned()
+            .collect())
+    }
+
+    /// Persist a pull request comment and emit `comment.created` (#20).
+    pub fn add_comment(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        mut comment: graft_core::model::PullComment,
+    ) -> CpResult<graft_core::model::PullComment> {
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            let ch = st
+                .changes
+                .iter()
+                .find(|c| c.number == number)
+                .ok_or_else(|| CpError::NotFound(format!("change #{number}")))?;
+            if comment.commit_id.is_empty() && !comment.path.is_empty() {
+                comment.commit_id = ch.head_oid.clone();
+            }
+            comment.change_number = number;
+            let now = timex::now();
+            if comment.created_at.is_zero() {
+                comment.created_at = now.clone();
+            }
+            comment.updated_at = now;
+            if comment.id.is_empty() {
+                let preimage = format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    key,
+                    number,
+                    comment.author.login,
+                    comment.path,
+                    comment.created_at.to_rfc3339_nano_utc(),
+                    st.comments.len()
+                );
+                let digest = Sha256::digest(preimage.as_bytes());
+                comment.id = format!("cmt-{}", hex_encode(&digest.as_slice()[..8]));
+            }
+            st.comments.push(comment.clone());
+            bound_tail(&mut st.comments, MAX_COMMENTS_PER_REPO);
+            let payload = serde_json::to_value(&comment)?;
+            Ok((comment, true, vec![("comment.created", payload)]))
+        })
+    }
+
+    /// Delete a pull request comment by ID with author-or-maintainer authorization (#20).
+    pub fn delete_comment_with_auth(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        id: &str,
+        auth: LeaseReleaseAuth<'_>,
+    ) -> CpResult<()> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(CpError::invalid("comment id is required"));
+        }
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            if !st.changes.iter().any(|c| c.number == number) {
+                return Err(CpError::NotFound(format!("change #{number}")));
+            }
+            let pos = st
+                .comments
+                .iter()
+                .position(|c| c.change_number == number && c.id == trimmed)
+                .ok_or_else(|| CpError::NotFound(format!("comment {trimmed}")))?;
+            if let LeaseReleaseAuth::Principal {
+                caller,
+                can_override,
+            } = auth
+            {
+                let is_owner =
+                    !caller.login.is_empty() && st.comments[pos].author.login == caller.login;
+                if !is_owner && !can_override {
+                    return Err(CpError::Forbidden(
+                        "only the comment author or a maintainer may delete this comment"
+                            .to_string(),
+                    ));
+                }
+            }
+            let removed = st.comments.remove(pos);
+            let payload = serde_json::json!({
+                "id": removed.id,
+                "change_number": number,
+            });
+            Ok(((), true, vec![("comment.deleted", payload)]))
         })
     }
 }
