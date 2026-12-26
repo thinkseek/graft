@@ -2799,3 +2799,227 @@ fn test_issue22_sse_last_event_id_filter_and_hmac_webhook_delivery() {
     );
     assert_eq!(d2, 404);
 }
+
+#[test]
+fn test_issue20_pr_reviews_and_comments() {
+    let scratch = ScratchDir::new("i20rc");
+    let tokens = TokenSet {
+        reader: "w2-i20rc-reader-0001".into(),
+        writer: "w2-i20rc-writer-0002".into(),
+        maintainer: "w2-i20rc-maint-0003".into(),
+        admin: "w2-i20rc-admin-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+    let repo = "prrc";
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        repo,
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+
+    let remote = auth_url(addr, "nwverse", repo, &tokens.writer);
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i20rc"]);
+    git_ok(&seed, &["config", "user.email", "i20rc@nwverse.local"]);
+    fs::write(seed.join("app.rs"), "fn main() {}\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "base"]);
+    git_ok(&seed, &["remote", "add", "origin", &remote]);
+    git_ok(&seed, &["push", "-u", "origin", "main"]);
+
+    let w = scratch.path().join("w-pr");
+    git_ok(scratch.path(), &["clone", &remote, w.to_str().unwrap()]);
+    git_ok(&w, &["config", "user.name", "i20rc"]);
+    git_ok(&w, &["config", "user.email", "i20rc@nwverse.local"]);
+    git_ok(&w, &["checkout", "-b", "feat/review-test"]);
+    fs::write(w.join("app.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
+    git_ok(&w, &["add", "app.rs"]);
+    git_ok(&w, &["commit", "-m", "add greeting"]);
+    let pr_head = git_ok(&w, &["rev-parse", "HEAD"]);
+    git_ok(&w, &["push", "-u", "origin", "feat/review-test"]);
+
+    // 1) Nonexistent PR -> 404 on reviews & comments.
+    let (nf_r, _) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/999/reviews"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(nf_r, 404);
+    let (nf_c, _) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/999/comments"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(nf_c, 404);
+
+    // 2) Reviews RBAC & validation: Reader -> 403, bad event -> 400, REQUEST_CHANGES empty body -> 400.
+    let (r_forb, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/reviews"),
+        Some(&tokens.reader),
+        Some(&json!({"event": "APPROVE"})),
+    );
+    assert_eq!(r_forb, 403);
+    let (bad_ev, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/reviews"),
+        Some(&tokens.writer),
+        Some(&json!({"event": "SHIP_IT"})),
+    );
+    assert_eq!(bad_ev, 400);
+    let (empty_rc, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/reviews"),
+        Some(&tokens.writer),
+        Some(&json!({"event": "REQUEST_CHANGES", "body": "   "})),
+    );
+    assert_eq!(empty_rc, 400);
+
+    // 3) Submit REQUEST_CHANGES and APPROVE; verify author bound to token principal & default commit_id.
+    let (rc1, rev1) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/reviews"),
+        Some(&tokens.writer),
+        Some(&json!({"event": "REQUEST_CHANGES", "body": "please add a test"})),
+    );
+    assert_eq!(rc1, 201, "create review 1: {rev1}");
+    assert_eq!(rev1["state"], "changes_requested");
+    assert_eq!(rev1["commit_id"], pr_head);
+    assert_eq!(rev1["author"]["login"], "writer-agent");
+
+    let (rc2, rev2) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/1/reviews"),
+        Some(&tokens.maintainer),
+        Some(&json!({"event": "APPROVE"})),
+    );
+    assert_eq!(rc2, 201, "create review 2: {rev2}");
+    assert_eq!(rev2["state"], "approved");
+    assert_eq!(rev2["author"]["login"], "maint-bot");
+
+    let (lr_code, reviews) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/reviews"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lr_code, 200);
+    assert_eq!(reviews.as_array().unwrap().len(), 2);
+
+    // 4) Comments validation: Reader -> 403, empty body -> 400, line=0 -> 400, line without path -> 400, path traversal -> 400.
+    let (c_forb, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments"),
+        Some(&tokens.reader),
+        Some(&json!({"body": "hi"})),
+    );
+    assert_eq!(c_forb, 403);
+    for bad in [
+        json!({"body": "   "}),
+        json!({"body": "x", "path": "app.rs", "line": 0}),
+        json!({"body": "x", "line": 1}),
+        json!({"body": "x", "path": "../etc/passwd", "line": 1}),
+    ] {
+        let (code, _) = api_json(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments"),
+            Some(&tokens.writer),
+            Some(&bad),
+        );
+        assert_eq!(code, 400, "expected 400 for {bad}");
+    }
+
+    // 5) Create conversation comment (Maintainer) + inline comment (Writer); filter by ?path=.
+    let (cc1, cmt1) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments"),
+        Some(&tokens.maintainer),
+        Some(&json!({"body": "overall looks clean"})),
+    );
+    assert_eq!(cc1, 201, "create comment 1: {cmt1}");
+    let cmt1_id = cmt1["id"].as_str().unwrap().to_string();
+
+    let (cc2, cmt2) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/1/comments"),
+        Some(&tokens.writer),
+        Some(&json!({"body": "nit: avoid println", "path": "app.rs", "line": 1})),
+    );
+    assert_eq!(cc2, 201, "create comment 2: {cmt2}");
+    assert_eq!(cmt2["path"], "app.rs");
+    assert_eq!(cmt2["line"], 1);
+    assert_eq!(cmt2["commit_id"], pr_head);
+    let cmt2_id = cmt2["id"].as_str().unwrap().to_string();
+
+    let (lc_all, all_cmts) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lc_all, 200);
+    assert_eq!(all_cmts.as_array().unwrap().len(), 2);
+
+    let (lc_path, path_cmts) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments?path=app.rs"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lc_path, 200);
+    assert_eq!(path_cmts.as_array().unwrap().len(), 1);
+    assert_eq!(path_cmts[0]["id"], cmt2_id);
+
+    // 6) Delete comment authorization: Writer cannot delete Maintainer's comment (403); Maintainer can delete Writer's (200); repeat -> 404.
+    let (del_forb, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments/{cmt1_id}"),
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(
+        del_forb, 403,
+        "non-owner Writer cannot delete another user's comment"
+    );
+
+    let (del_ok, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments/{cmt2_id}"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(del_ok, 200);
+
+    let (del_again, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/comments/{cmt2_id}"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(del_again, 404);
+}

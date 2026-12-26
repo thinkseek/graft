@@ -57,7 +57,8 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 ├── #3 GitHub 对齐 REST / Git Data / PR / 事件 / 状态
 │   ├── #19 🟡 只读 graft 原生 tree/blob/refs/commits 路由；无 GitHub 形态 /git/blobs|trees|refs CRUD 与 /contents 写入
 │   │        证据: graft-cp/src/http.rs（GET refs/tree/blob/commits）
-│   ├── #20 🟡 PR create/get/list/diff/land + PATCH PR + PUT /merge + GET /files + GET /commits 已交付（test_issue20_pr_patch_merge_files_commits）；缺 /reviews、/comments
+│   ├── #20 ✅ PR 完整 REST 生命周期（create/get/list/diff/land + PATCH + PUT /merge + GET /files + GET /commits + /reviews + /comments）已交付
+│   │        证据: graft-cp/src/{store,http}.rs；test_issue20_pr_patch_merge_files_commits、test_issue20_pr_reviews_and_comments
 │   ├── #21 ✅ PATCH /repos/{owner}/{repo} 动态配置 + RepoMode 状态机
 │   │        证据: test_issue21_repo_config_update_and_mode_transition
 │   ├── #22 ✅ SSE 顺序回放（?since= / Last-Event-ID 头）+ 事件类型过滤（?types=）+ HMAC-SHA256 Webhook 异步投递已交付
