@@ -291,13 +291,20 @@ fn artifact_put_get_and_attestation() {
 
     // Attestation via check-runs: stale policy_hash must be rejected with 412,
     // and live policy_hash accepted with 201.
-    let stale_att =
-        br#"{"check_id":"ci","head_oid":"h1","base_oid":"b","verdict":"pass","policy_hash":"p"}"#;
+    let head = "1111111111111111111111111111111111111111";
+    let stale_att = serde_json::to_vec(&serde_json::json!({
+        "check_id": "ci",
+        "head_oid": head,
+        "base_oid": "b",
+        "verdict": "pass",
+        "policy_hash": "p",
+    }))
+    .unwrap();
     let r = h.request(
         "POST",
-        "/api/v1/repos/o/r/commits/h1/check-runs",
+        &format!("/api/v1/repos/o/r/commits/{head}/check-runs"),
         &[("Content-Type", "application/json")],
-        stale_att,
+        &stale_att,
     );
     assert_eq!(r.status, 412, "{}", String::from_utf8_lossy(&r.body));
 
@@ -309,7 +316,7 @@ fn artifact_put_get_and_attestation() {
         .to_string();
     let att = serde_json::to_vec(&serde_json::json!({
         "check_id": "ci",
-        "head_oid": "h1",
+        "head_oid": head,
         "base_oid": "b",
         "verdict": "pass",
         "policy_hash": live_hash,
@@ -317,12 +324,17 @@ fn artifact_put_get_and_attestation() {
     .unwrap();
     let r = h.request(
         "POST",
-        "/api/v1/repos/o/r/commits/h1/check-runs",
+        &format!("/api/v1/repos/o/r/commits/{head}/check-runs"),
         &[("Content-Type", "application/json")],
         &att,
     );
     assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
-    let r = h.request("GET", "/api/v1/repos/o/r/commits/h1/check-runs", &[], &[]);
+    let r = h.request(
+        "GET",
+        &format!("/api/v1/repos/o/r/commits/{head}/check-runs"),
+        &[],
+        &[],
+    );
     assert_eq!(r.status, 200);
     assert_eq!(json_body(&r)["check_runs"].as_array().unwrap().len(), 1);
 
