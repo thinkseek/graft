@@ -38,7 +38,7 @@ html[data-theme="light"]{
    the hidden attribute's default display:none. */
 [hidden]{display:none !important}
 html,body{margin:0;padding:0}
-html{-webkit-text-size-adjust:100%;font-optical-sizing:auto;font-kerning:normal;font-synthesis:style;text-autospace:ideograph-alpha ideograph-numeric;line-break:strict}
+html{-webkit-text-size-adjust:100%;font-optical-sizing:auto;font-kerning:normal;font-synthesis:style;text-autospace:normal;line-break:strict}
 body{
   background:var(--bg); color:var(--ink); font-family:var(--sans);
   font-size:15px; line-height:1.62; min-height:100vh;
@@ -50,7 +50,7 @@ p,.page-sub{text-wrap:pretty}
 a{color:var(--accent); text-decoration:none}
 a:hover{text-decoration:underline}
 button{font-family:inherit}
-code,pre,.mono{font-family:var(--mono);font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
+code,pre,.mono{font-family:var(--mono);font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0;text-autospace:no-autospace}
 ::selection{background:var(--accent-soft)}
 :focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:6px}
 .wrap{max-width:1240px; margin:0 auto; padding:0 28px}
