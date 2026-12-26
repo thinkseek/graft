@@ -1,6 +1,6 @@
 # Graft Issue Graph & Backlog Truth Index (`全量任务与代码核验状态` · SSOT)
 
-> 代码核验基线：[`thinkseek/graft@715ac84`](https://github.com/thinkseek/graft/commit/715ac84) + Wave 3（`#28`/`#33`/`#41`，`origin/main`，2026-12-26）。
+> 代码核验基线：[`thinkseek/graft@main`](https://github.com/thinkseek/graft)（Wave 6 全量收官，2026-12-26）。
 > 本文件**不再描述旧 Go 布局**（`cmd/`、`internal/`、`nwverse/graft@897173f`）；当前实现为 Rust workspace（`crates/graft-core|graft-cp|graft-dp|graft|graftd|graft-git`，详见 [SPINE.tree.md](SPINE.tree.md) §3）。
 >
 > GitHub Issue [#1–#45](https://github.com/thinkseek/graft/issues) 均已被关闭，但“关闭”不等于能力入仓。下表的交付状态以**当前 `origin/main` 代码与真实 `cargo test`/E2E 证据**为准，遵守 [VERIFICATION.tree.md](VERIFICATION.tree.md) 的唯一公式 `Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)`。
@@ -11,7 +11,7 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**36 ✅ / 1 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**37 ✅ / 0 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
@@ -22,14 +22,14 @@
 | [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
 | [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,github,http,store}.rs`、`graftd/{home,main}.rs` |
 | [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 4 ✅ · 0 🟡 | `crates/graft`、`graft-cp/{http,timex}.rs`、`web_ui.html` |
-| [#8](https://github.com/thinkseek/graft/issues/8) | CI、混沌、发布与 systemd 升级 | 2 ✅ · 1 🟡 | `scripts/{check,release,verify-and-tag}.sh`、`deploy/systemd/` |
+| [#8](https://github.com/thinkseek/graft/issues/8) | CI、混沌、发布与 systemd 升级 | 3 ✅ · 0 🟡 | `.github/workflows/ci.yml`、`scripts/{check,release,verify-and-tag}.sh`、`deploy/systemd/` |
 
 > 旧文档中的 `Depends-On` DAG 仍作为历史依赖保留在 §2；当前 `origin/main` 已合入其中绝大多数前置。
 
 ## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-thinkseek/graft :: BACKLOG_VERIFIED [36✅ · 1🟡 · 0⬜]
+thinkseek/graft :: BACKLOG_VERIFIED [37✅ · 0🟡 · 0⬜]
 ├── #1 Git 协议与传输层
 │   ├── #9  ✅ upload-archive 与 /all 路由一致性
 │   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
@@ -108,8 +108,8 @@ thinkseek/graft :: BACKLOG_VERIFIED [36✅ · 1🟡 · 0⬜]
 │   └── #42 ✅ 零依赖只读 Web 看板 `/` 与 `/index.html`（Radar/Train/Shadow/Leases/Attestations）
 │              证据: graft-cp/src/http.rs:1300（路由 `/`、`/index.html`）；graft-cp/src/web_ui.html；web_ui_and_browse_e2e.rs
 └── #8 验证自动化 / 混沌 / 发布
-    ├── #43 🟡 本地唯一公式门禁 verify-and-tag.sh + 真实二进制 E2E 已交付（test_issue43_n252_local_verify_and_tag_gate）；
-    │        仓库内尚无 `.github/workflows/`（CI 流水线本体未建）
+    ├── #43 ✅ GitHub Actions CI 流水线（`.github/workflows/ci.yml` 标准 `ubuntu-latest` 强制执行 `V0` `scripts/check.sh` 与 `V1` `scripts/run-git-suite.sh --mode httpd` + `UPSTREAM.lock` 缓存）与本地 `ADR-018` `verify-and-tag.sh` 不可变打标门禁双轨完备
+    │        证据: .github/workflows/ci.yml、scripts/verify-and-tag.sh；test_issue43_github_actions_ci_enforcing_unique_verification、test_issue43_n252_local_verify_and_tag_gate
     ├── #44 ✅ CP/DP 多节点混沌与并发压测套件（megarepo）
     │        证据: graftd/tests/megarepo_chaos_sim.rs::test_issue44_megarepo_multinode_decentralized_chaos_simulation
     └── #45 ✅ 可复现打包（确定性 tar/sha256）+ systemd 原子切换/回滚

@@ -126,7 +126,8 @@ fi
 if [ ! -x "$GIT_SRC_DIR/t/helper/test-tool" ] || [ ! -x "$GIT_SRC_DIR/t/helper/test-fake-ssh" ] || [ ! -d "$GIT_SRC_DIR/templates/blt" ] || [ ! -x "$GIT_SRC_DIR/t/unit-tests/bin/unit-tests" ]; then
   echo "    building upstream test-tool, test-fake-ssh, templates/blt, and unit-tests..."
   make -C "$GIT_SRC_DIR" -j"$(nproc)" NO_CURL=YesPlease NO_EXPAT=YesPlease NO_TCLTK=YesPlease \
-    t/helper/test-tool t/helper/test-fake-ssh templates/blt t/unit-tests/bin/unit-tests GIT-BUILD-OPTIONS
+    t/helper/test-tool t/helper/test-fake-ssh t/unit-tests/bin/unit-tests GIT-BUILD-OPTIONS
+  make -C "$GIT_SRC_DIR/templates" -j"$(nproc)" NO_TCLTK=YesPlease
 fi
 
 # Enable LIBCURL/EXPAT prereqs in GIT-BUILD-OPTIONS when the underlying installed git supports HTTP/WebDAV.

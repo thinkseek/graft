@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  v0-check:
+    name: "V0: Rust gates, ADT, E2E & release"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      TMPDIR: ${{ runner.temp }}
+      GIT_CACHE_DIR: ${{ runner.temp }}/git-2.52
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache pinned upstream Git (UPSTREAM.lock)
+        id: cache-git
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GIT_CACHE_DIR }}
+          key: graft-git-v252-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+
+      - name: Build pinned upstream Git binary & helpers on cache miss
+        if: steps.cache-git.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          source ref/git-testsuite/UPSTREAM.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev gettext perl
+          mkdir -p "$GIT_CACHE_DIR"
+          git clone --depth=1 --branch "$UPSTREAM_TAG" "$UPSTREAM_REPO" "$GIT_CACHE_DIR/src"
+          actual_commit="$(git -C "$GIT_CACHE_DIR/src" rev-parse HEAD)"
+          if [ "$actual_commit" != "$UPSTREAM_COMMIT" ]; then
+            echo "UPSTREAM.lock mismatch: got $actual_commit expected $UPSTREAM_COMMIT" >&2
+            exit 1
+          fi
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" \
+            all t/helper/test-tool t/helper/test-fake-ssh t/unit-tests/bin/unit-tests GIT-BUILD-OPTIONS
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" install
+
+      - name: Expose pinned Git on PATH
+        run: |
+          echo "$GIT_CACHE_DIR/install/bin" >> "$GITHUB_PATH"
+          "$GIT_CACHE_DIR/install/bin/git" --version
+
+      - name: Run V0 verification gate (scripts/check.sh)
+        run: bash scripts/check.sh
+
+  v1-git-httpd-suite:
+    name: "V1: Upstream Git v2.52.0 HTTPD 30/30 Conformance"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      TMPDIR: ${{ runner.temp }}
+      GIT_CACHE_DIR: ${{ runner.temp }}/git-2.52
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache pinned upstream Git (UPSTREAM.lock)
+        id: cache-git
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GIT_CACHE_DIR }}
+          key: graft-git-v252-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+
+      - name: Build pinned upstream Git binary & helpers on cache miss
+        if: steps.cache-git.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          source ref/git-testsuite/UPSTREAM.lock
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev gettext perl
+          mkdir -p "$GIT_CACHE_DIR"
+          git clone --depth=1 --branch "$UPSTREAM_TAG" "$UPSTREAM_REPO" "$GIT_CACHE_DIR/src"
+          actual_commit="$(git -C "$GIT_CACHE_DIR/src" rev-parse HEAD)"
+          if [ "$actual_commit" != "$UPSTREAM_COMMIT" ]; then
+            echo "UPSTREAM.lock mismatch: got $actual_commit expected $UPSTREAM_COMMIT" >&2
+            exit 1
+          fi
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" \
+            all t/helper/test-tool t/helper/test-fake-ssh t/unit-tests/bin/unit-tests GIT-BUILD-OPTIONS
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" install
+
+      - name: Run V1 Git HTTPD 30/30 conformance suite
+        run: |
+          bash scripts/run-git-suite.sh \
+            --mode httpd \
+            --git-src-dir "$GIT_CACHE_DIR/src" \
+            --work-dir "${{ runner.temp }}/graft-suite-work" \
+            --real-git "$GIT_CACHE_DIR/install/bin/git" \
+            --jobs 4
