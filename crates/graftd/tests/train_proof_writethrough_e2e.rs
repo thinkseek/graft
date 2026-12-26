@@ -12,13 +12,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -29,8 +29,19 @@ fn graftd_bin() -> PathBuf {
 }
 
 fn free_addr() -> SocketAddr {
-    let ln = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    ln.local_addr().expect("local_addr")
+    static CLAIMED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let claimed = CLAIMED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = claimed.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = Vec::new();
+    loop {
+        let ln = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = ln.local_addr().expect("local_addr");
+        if guard.insert(addr.port()) {
+            drop(held);
+            return addr;
+        }
+        held.push(ln);
+    }
 }
 
 struct ScratchDir(PathBuf);
@@ -73,9 +84,13 @@ impl DaemonGuard {
             .stderr(Stdio::from(log_file))
             .spawn()
             .expect("spawn graftd");
-        let guard = Self { child };
+        let mut guard = Self { child };
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
+            if let Ok(Some(status)) = guard.child.try_wait() {
+                let body = fs::read_to_string(log).unwrap_or_default();
+                panic!("graftd exited early ({status}) before healthz on {addr}:\n{body}");
+            }
             if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
                 return guard;
             }
