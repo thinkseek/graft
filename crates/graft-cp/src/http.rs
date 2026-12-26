@@ -2056,12 +2056,37 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
 
-    // check-runs under commits/{sha}
+    // check-runs under commits/{ref} and combined commit status (#23)
     if tail.len() == 3 && tail[0] == "commits" && tail[2] == "check-runs" {
-        let sha = &tail[1];
+        let rev = &tail[1];
         match m {
-            "GET" => handle_list_check_runs(cp, stream, owner, repo, sha, q),
-            "POST" => handle_create_check_run(cp, stream, req, owner, repo, sha),
+            "GET" => handle_list_check_runs(cp, stream, owner, repo, rev, q),
+            "POST" => handle_create_check_run(cp, stream, req, owner, repo, rev),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+    if tail.len() == 3 && tail[0] == "commits" && tail[2] == "status" {
+        let rev = &tail[1];
+        match m {
+            "GET" => handle_combined_commit_status(cp, stream, owner, repo, rev, q),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+    if tail.len() == 4 && tail[0] == "commits" && tail[2] == "check-runs" {
+        let sha = &tail[1];
+        let id = &tail[3];
+        match m {
+            "PATCH" => handle_patch_check_run(cp, stream, req, owner, repo, Some(sha), id),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+    if tail.len() == 2 && tail[0] == "check-runs" {
+        let id = &tail[1];
+        match m {
+            "PATCH" => handle_patch_check_run(cp, stream, req, owner, repo, None, id),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return DispatchOutcome::Handled {};
@@ -3596,23 +3621,291 @@ fn dispatch_auth_tokens(
     true
 }
 
+/// Resolve a commit SHA or ref name (branch/tag/rev) via DP when not already a full 40-hex OID.
+fn resolve_commit_ref_for_status(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    rev: &str,
+) -> Option<String> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        send_error(stream, 400, "commit ref is required");
+        return None;
+    }
+    if is_full_hex_oid(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    match cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev: trimmed.to_string(),
+        git_env: Vec::new(),
+    }) {
+        Ok(res) if res.found && !res.oid.is_empty() => Some(res.oid),
+        Ok(_) => {
+            send_error(stream, 404, &format!("ref {trimmed:?} not found"));
+            None
+        }
+        Err(e) => {
+            send_rpc_error(stream, e);
+            None
+        }
+    }
+}
+
+fn parse_verdict_alias(raw: &str) -> Option<graft_core::model::AttestationVerdictKind> {
+    use graft_core::model::AttestationVerdictKind as V;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "pass" | "success" | "neutral" | "skipped" => Some(V::Pass),
+        "fail" | "failure" | "timed_out" | "action_required" | "cancelled" => Some(V::Fail),
+        "pending" | "queued" | "in_progress" => Some(V::Pending),
+        "infra_error" | "error" => Some(V::InfraError),
+        _ => None,
+    }
+}
+
 fn handle_list_check_runs(
     cp: &ControlPlane,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
-    sha: &str,
+    rev: &str,
     q: &HashMap<String, String>,
 ) {
+    let Some(sha) = resolve_commit_ref_for_status(cp, stream, owner, repo, rev) else {
+        return;
+    };
     let base = q.get("base_oid").cloned().unwrap_or_default();
-    match cp.store.list_attestations(owner, repo, sha, &base) {
-        Ok(atts) => send_json_value(
-            stream,
-            200,
-            serde_json::json!({"head_oid": sha, "check_runs": atts}),
-        ),
+    let filter_check = q
+        .get("check_name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            q.get("check_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        });
+    match cp.store.list_attestations(owner, repo, &sha, &base) {
+        Ok(mut atts) => {
+            if let Some(name) = filter_check {
+                atts.retain(|a| a.check_id == name);
+            }
+            let total_count = atts.len();
+            let page_slice = if q.contains_key("per_page")
+                || q.contains_key("limit")
+                || q.contains_key("page")
+                || q.contains_key("offset")
+            {
+                let per_page = q
+                    .get("per_page")
+                    .or_else(|| q.get("limit"))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(30)
+                    .clamp(1, 100);
+                let offset =
+                    if let Some(off) = q.get("offset").and_then(|v| v.parse::<usize>().ok()) {
+                        off
+                    } else {
+                        let page = q
+                            .get("page")
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        (page - 1).saturating_mul(per_page)
+                    };
+                if offset >= atts.len() {
+                    Vec::new()
+                } else {
+                    atts.into_iter().skip(offset).take(per_page).collect()
+                }
+            } else {
+                atts
+            };
+            send_json_value(
+                stream,
+                200,
+                serde_json::json!({
+                    "head_oid": sha,
+                    "total_count": total_count,
+                    "check_runs": page_slice,
+                }),
+            )
+        }
         Err(e) => send_store_error(stream, &e),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchCheckRunBody {
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<i64>,
+    #[serde(default)]
+    artifact_digest: Option<String>,
+    #[serde(default)]
+    policy_hash: Option<String>,
+}
+
+fn handle_patch_check_run(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    expected_head_oid: Option<&str>,
+    id: &str,
+) {
+    let body: PatchCheckRunBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid check-run patch body: {e}"));
+            return;
+        }
+    };
+    if let Some(d) = body.duration_ms
+        && d < 0
+    {
+        send_error(stream, 400, "duration_ms cannot be negative");
+        return;
+    }
+    if let Some(ref st) = body.status {
+        let norm = st.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "queued" | "in_progress" | "pending" | "completed"
+        ) {
+            send_error(stream, 400, &format!("invalid check-run status {st:?}"));
+            return;
+        }
+        if norm == "completed" && body.verdict.is_none() && body.conclusion.is_none() {
+            send_error(
+                stream,
+                400,
+                "status \"completed\" requires conclusion or verdict",
+            );
+            return;
+        }
+    }
+    let verdict_raw = body.verdict.or(body.conclusion).or(body.status);
+    let verdict = match verdict_raw {
+        Some(raw) => match parse_verdict_alias(&raw) {
+            Some(v) => Some(v),
+            None => {
+                send_error(
+                    stream,
+                    400,
+                    &format!("invalid check-run verdict/conclusion {raw:?}"),
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    let resolved_head = match expected_head_oid {
+        Some(rev) => Some(
+            match resolve_commit_ref_for_status(cp, stream, owner, repo, rev) {
+                Some(sha) => sha,
+                None => return,
+            },
+        ),
+        None => None,
+    };
+    if let Some(ref ph) = body.policy_hash {
+        if ph.trim().is_empty() {
+            send_error(stream, 400, "policy_hash cannot be empty");
+            return;
+        }
+        if !enforce_live_policy_hash(cp, stream, owner, repo, ph) {
+            return;
+        }
+    }
+    let patch = crate::store::AttestationPatch {
+        verdict,
+        summary: body.summary,
+        duration_ms: body.duration_ms,
+        artifact_digest: body.artifact_digest,
+        policy_hash: body.policy_hash,
+    };
+    match cp
+        .store
+        .update_attestation(owner, repo, id, resolved_head.as_deref(), patch)
+    {
+        Ok(updated) => send_json(stream, 200, &updated),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_combined_commit_status(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    rev: &str,
+    q: &HashMap<String, String>,
+) {
+    use graft_core::model::AttestationVerdictKind as V;
+    let Some(sha) = resolve_commit_ref_for_status(cp, stream, owner, repo, rev) else {
+        return;
+    };
+    let base = q.get("base_oid").cloned().unwrap_or_default();
+    let atts = match cp.store.list_attestations(owner, repo, &sha, &base) {
+        Ok(a) => a,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let combined_state = if atts
+        .iter()
+        .any(|a| matches!(a.verdict, V::Fail | V::InfraError))
+    {
+        "failure"
+    } else if atts.is_empty() || atts.iter().any(|a| a.verdict == V::Pending) {
+        "pending"
+    } else {
+        "success"
+    };
+    let statuses: Vec<serde_json::Value> = atts
+        .iter()
+        .map(|a| {
+            let gh_state = match a.verdict {
+                V::Pass => "success",
+                V::Fail => "failure",
+                V::Pending => "pending",
+                V::InfraError => "error",
+            };
+            serde_json::json!({
+                "id": a.id,
+                "context": a.check_id,
+                "state": gh_state,
+                "verdict": a.verdict.as_str(),
+                "description": a.summary,
+                "base_oid": a.base_oid,
+                "policy_hash": a.policy_hash,
+                "updated_at": a.recorded_at,
+            })
+        })
+        .collect();
+    send_json_value(
+        stream,
+        200,
+        serde_json::json!({
+            "state": combined_state,
+            "sha": sha,
+            "total_count": statuses.len(),
+            "statuses": statuses,
+        }),
+    );
 }
 
 fn enforce_live_policy_hash(
@@ -3650,8 +3943,11 @@ fn handle_create_check_run(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
-    sha: &str,
+    rev: &str,
 ) {
+    let Some(sha) = resolve_commit_ref_for_status(cp, stream, owner, repo, rev) else {
+        return;
+    };
     let mut att = match attestation_from_value(body_value(req)) {
         Ok(a) => a,
         Err(e) => {
@@ -3659,7 +3955,7 @@ fn handle_create_check_run(
             return;
         }
     };
-    att.head_oid = sha.to_string();
+    att.head_oid = sha;
     if !enforce_live_policy_hash(cp, stream, owner, repo, &att.policy_hash) {
         return;
     }

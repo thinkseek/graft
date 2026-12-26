@@ -2307,3 +2307,270 @@ fn test_issue20_pr_patch_merge_files_commits() {
     );
     assert_eq!(cm_code, 409, "cannot close already merged PR");
 }
+
+#[test]
+fn test_issue23_check_runs_patch_pagination_and_combined_status() {
+    let scratch = ScratchDir::new("i23");
+    let tokens = TokenSet {
+        reader: "w2-i23-reader-0001".into(),
+        writer: "w2-i23-writer-0002".into(),
+        maintainer: "w2-i23-maint-0003".into(),
+        admin: "w2-i23-admin-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+    let repo = "chk23";
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        repo,
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+
+    let remote = auth_url(addr, "nwverse", repo, &tokens.writer);
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i23"]);
+    git_ok(&seed, &["config", "user.email", "i23@nwverse.local"]);
+    fs::write(seed.join("README.md"), "chk23\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "initial commit"]);
+    let main_sha = git_ok(&seed, &["rev-parse", "HEAD"]);
+    git_ok(&seed, &["remote", "add", "origin", &remote]);
+    git_ok(&seed, &["push", "-u", "origin", "main"]);
+
+    // 1) Empty commit combined status resolves ref name `main` -> pending (0 statuses).
+    let (s0_code, s0) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(s0_code, 200, "empty status: {s0}");
+    assert_eq!(s0["state"], "pending");
+    assert_eq!(s0["sha"], main_sha);
+    assert_eq!(s0["total_count"], 0);
+
+    // Nonexistent ref -> 404.
+    let (nf_code, _) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/nonexistent-ref/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(nf_code, 404);
+
+    // 2) Create 3 check-runs: build=pass, lint=pass, test=pending.
+    let mut ids = HashMap::new();
+    for (name, verdict) in [("build", "pass"), ("lint", "pass"), ("test", "pending")] {
+        let body = json!({
+            "check_id": name,
+            "verdict": verdict,
+            "summary": format!("{name} initial {verdict}"),
+        });
+        let (c, resp) = api_json(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/nwverse/{repo}/commits/{main_sha}/check-runs"),
+            Some(&tokens.writer),
+            Some(&body),
+        );
+        assert_eq!(c, 201, "create {name}: {resp}");
+        ids.insert(name, resp["id"].as_str().unwrap().to_string());
+    }
+
+    // Combined status with pending check -> pending, total_count=3.
+    let (s1_code, s1) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(s1_code, 200);
+    assert_eq!(s1["state"], "pending");
+    assert_eq!(s1["total_count"], 3);
+
+    // 3) Pagination & check_name filter on GET /commits/{ref}/check-runs.
+    let (p1_code, p1) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs?per_page=2&page=1"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(p1_code, 200, "page1: {p1}");
+    assert_eq!(p1["total_count"], 3);
+    assert_eq!(p1["check_runs"].as_array().unwrap().len(), 2);
+
+    let (p2_code, p2) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs?per_page=2&page=2"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(p2_code, 200, "page2: {p2}");
+    assert_eq!(p2["total_count"], 3);
+    assert_eq!(p2["check_runs"].as_array().unwrap().len(), 1);
+
+    let (f_code, fbody) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/{main_sha}/check-runs?check_name=lint"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(f_code, 200);
+    assert_eq!(fbody["total_count"], 1);
+    assert_eq!(fbody["check_runs"][0]["check_id"], "lint");
+
+    // 4) PATCH /check-runs/{id}: Reader -> 403, invalid verdict -> 400, unknown id -> 404.
+    let test_id = &ids["test"];
+    let fail_patch =
+        json!({"conclusion": "failure", "summary": "2 assertions failed", "duration_ms": 420});
+    let (r_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/check-runs/{test_id}"),
+        Some(&tokens.reader),
+        Some(&fail_patch),
+    );
+    assert_eq!(r_code, 403, "Reader cannot PATCH check-run");
+
+    let bad_patch = json!({"verdict": "definitely_invalid"});
+    let (b_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/check-runs/{test_id}"),
+        Some(&tokens.writer),
+        Some(&bad_patch),
+    );
+    assert_eq!(b_code, 400);
+
+    let (m_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/check-runs/att-doesnotexist"),
+        Some(&tokens.writer),
+        Some(&fail_patch),
+    );
+    assert_eq!(m_code, 404);
+
+    // Writer PATCH pending -> fail => combined status becomes "failure".
+    let (u1_code, u1) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/check-runs/{test_id}"),
+        Some(&tokens.writer),
+        Some(&fail_patch),
+    );
+    assert_eq!(u1_code, 200, "PATCH fail: {u1}");
+    assert_eq!(u1["verdict"], "fail");
+    assert_eq!(u1["summary"], "2 assertions failed");
+    assert_eq!(u1["duration_ms"], 420);
+
+    let (s2_code, s2) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/{main_sha}/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(s2_code, 200);
+    assert_eq!(s2["state"], "failure");
+
+    // 5) Writer PATCH via /commits/{ref}/check-runs/{id} fail -> success => combined status "success".
+    let pass_patch = json!({"conclusion": "success", "summary": "all tests green"});
+    let (u2_code, u2) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs/{test_id}"),
+        Some(&tokens.writer),
+        Some(&pass_patch),
+    );
+    assert_eq!(u2_code, 200, "PATCH pass: {u2}");
+    assert_eq!(u2["verdict"], "pass");
+    assert_eq!(u2["summary"], "all tests green");
+
+    let (s3_code, s3) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(s3_code, 200);
+    assert_eq!(s3["state"], "success");
+    assert_eq!(s3["total_count"], 3);
+
+    // 6) POST /commits/{ref}/check-runs resolves branch ref & lowercases uppercase hex; missing ref -> 404.
+    let (bad_post_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/no-such-ref/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "ghost", "verdict": "pass"})),
+    );
+    assert_eq!(bad_post_code, 404);
+
+    let upper_sha = main_sha.to_ascii_uppercase();
+    let (up_code, up_resp) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/{upper_sha}/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "sec", "verdict": "pass"})),
+    );
+    assert_eq!(up_code, 201, "POST uppercase sha: {up_resp}");
+    assert_eq!(up_resp["head_oid"], main_sha);
+
+    // Older passing run vs newer failing run for check `unit`: patching older run must NOT resurrect it.
+    let (u_old_code, u_old) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "unit", "verdict": "pass", "summary": "v1 pass"})),
+    );
+    assert_eq!(u_old_code, 201, "POST branch ref: {u_old}");
+    assert_eq!(u_old["head_oid"], main_sha);
+    let old_unit_id = u_old["id"].as_str().unwrap().to_string();
+
+    std::thread::sleep(Duration::from_millis(5));
+    let (u_new_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "unit", "verdict": "fail", "summary": "v2 fail"})),
+    );
+    assert_eq!(u_new_code, 201);
+
+    // Patching historical passing run must keep newer failing run authoritative.
+    let (hist_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/check-runs/{old_unit_id}"),
+        Some(&tokens.writer),
+        Some(&json!({"summary": "edited historical note"})),
+    );
+    assert_eq!(hist_code, 200);
+    let (s4_code, s4) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(s4_code, 200);
+    assert_eq!(
+        s4["state"], "failure",
+        "patching older passing run must not override newer fail: {s4}"
+    );
+}
