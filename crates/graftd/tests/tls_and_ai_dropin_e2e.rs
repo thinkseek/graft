@@ -79,7 +79,15 @@ fn real_git_bin() -> PathBuf {
     if pinned.is_file() {
         return pinned.to_path_buf();
     }
-    PathBuf::from("git")
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("git");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("/usr/bin/git")
 }
 
 fn curl_bin() -> String {

@@ -84,7 +84,15 @@ fn real_git() -> String {
     if pinned.is_file() {
         return pinned.display().to_string();
     }
-    "git".to_owned()
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("git");
+            if cand.is_file() {
+                return cand.display().to_string();
+            }
+        }
+    }
+    "/usr/bin/git".to_owned()
 }
 
 fn free_addr() -> SocketAddr {

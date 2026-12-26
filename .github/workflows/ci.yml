@@ -37,45 +37,83 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache pinned upstream Git (UPSTREAM.lock)
+      - name: Cache pinned curl 8.16.0 + upstream Git (UPSTREAM.lock)
         id: cache-git
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/git-2.52
-          key: graft-git-v252-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+          key: graft-git-v252-curl8160-latest-v1-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
 
-      - name: Build pinned upstream Git binary & helpers on cache miss
+      - name: Build pinned curl 8.16.0 & upstream Git binary/helpers on cache miss
         if: steps.cache-git.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
+          CURL_VERSION="8.16.0"
+          CURL_TAG="curl-8_16_0"
+          CURL_SHA256="40c8cddbcb6cc6251c03dea423a472a6cea4037be654ba5cf5dec6eb2d22ff1d"
+          CURL_PREFIX="$GIT_CACHE_DIR/curl-$CURL_VERSION"
+          CURL_BUILD="$RUNNER_TEMP/curl-build"
           source ref/git-testsuite/UPSTREAM.lock
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev gettext perl
-          mkdir -p "$GIT_CACHE_DIR"
+          sudo apt-get install -y -qq libexpat1-dev zlib1g-dev libssl-dev gettext perl xz-utils
+          mkdir -p "$GIT_CACHE_DIR" "$CURL_BUILD"
+          curl -sSfL -o "$CURL_BUILD/curl-$CURL_VERSION.tar.xz" \
+            "https://github.com/curl/curl/releases/download/$CURL_TAG/curl-$CURL_VERSION.tar.xz"
+          echo "$CURL_SHA256  $CURL_BUILD/curl-$CURL_VERSION.tar.xz" | sha256sum -c -
+          tar -xJf "$CURL_BUILD/curl-$CURL_VERSION.tar.xz" -C "$CURL_BUILD"
+          (
+            cd "$CURL_BUILD/curl-$CURL_VERSION"
+            ./configure \
+              --prefix="$CURL_PREFIX" \
+              --with-openssl \
+              --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt \
+              --disable-ldap --disable-ldaps \
+              --without-libpsl --without-brotli --without-zstd \
+              --without-libidn2 --without-libssh2 \
+              --disable-docs --disable-manual \
+              LDFLAGS="-Wl,-rpath,$CURL_PREFIX/lib"
+            make -j"$(nproc)"
+            make install
+          )
           git clone --depth=1 --branch "$UPSTREAM_TAG" "$UPSTREAM_REPO" "$GIT_CACHE_DIR/src"
           actual_commit="$(git -C "$GIT_CACHE_DIR/src" rev-parse HEAD)"
           if [ "$actual_commit" != "$UPSTREAM_COMMIT" ]; then
             echo "UPSTREAM.lock mismatch: got $actual_commit expected $UPSTREAM_COMMIT" >&2
             exit 1
           fi
-          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" \
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease \
+            CURLDIR="$CURL_PREFIX" \
+            CURL_CONFIG="$CURL_PREFIX/bin/curl-config" \
+            CURL_LDFLAGS="-L$CURL_PREFIX/lib -Wl,-rpath,$CURL_PREFIX/lib -lcurl" \
+            prefix="$GIT_CACHE_DIR/install" \
             all t/helper/test-tool t/helper/test-fake-ssh t/unit-tests/bin/unit-tests GIT-BUILD-OPTIONS
-          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" install
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease \
+            CURLDIR="$CURL_PREFIX" \
+            CURL_CONFIG="$CURL_PREFIX/bin/curl-config" \
+            CURL_LDFLAGS="-L$CURL_PREFIX/lib -Wl,-rpath,$CURL_PREFIX/lib -lcurl" \
+            prefix="$GIT_CACHE_DIR/install" install
+          ldd "$GIT_CACHE_DIR/install/libexec/git-core/git-remote-http" | grep -F "$CURL_PREFIX/lib/libcurl.so"
 
       - name: Expose pinned Git on PATH
         run: |
           echo "$RUNNER_TEMP/git-2.52/install/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/git-2.52/curl-8.16.0/bin" >> "$GITHUB_PATH"
+          echo "GRAFT_REAL_GIT=$RUNNER_TEMP/git-2.52/install/bin/git" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/git-2.52/install/bin/git" --version
+          "$RUNNER_TEMP/git-2.52/curl-8.16.0/bin/curl" --version | head -n 2
 
       - name: Run V0 verification gate (scripts/check.sh)
         run: TMPDIR="$RUNNER_TEMP" bash scripts/check.sh
 
   v1-git-httpd-suite:
     name: "V1: Upstream Git v2.52.0 HTTPD 30/30 Conformance"
-    # Pin standard GitHub-hosted ubuntu-24.04 LTS so libcurl (8.5.x) matches the
-    # pinned git@v2.52.0 HTTPD test expectations (libcurl >= 8.14 on newer Ubuntu
-    # alters cookie-jar trailing slashes and rejects bare-LF test fixtures).
+    # Pin ubuntu-24.04 LTS + pinned libcurl 8.16.0 (verified SHA-256) so upstream
+    # git@v2.52.0 HTTPD tests are immune to distro libcurl regressions:
+    # - Ubuntu 24.04 libcurl 8.5.0 strips URL userinfo from CURLINFO_EFFECTIVE_URL
+    #   (breaking t5540 #18 & t5550 #12/13/17).
+    # - Ubuntu 26.04 libcurl 8.18.0 changes Netscape cookie-jar trailing slashes
+    #   and rejects bare-LF test headers (breaking t5551 #27 & t5563 #13).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -92,37 +130,73 @@ jobs:
       - name: Cache Cargo dependencies and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache pinned upstream Git (UPSTREAM.lock)
+      - name: Cache pinned curl 8.16.0 + upstream Git (UPSTREAM.lock)
         id: cache-git
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/git-2.52
-          key: graft-git-v252-u2404-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+          key: graft-git-v252-curl8160-u2404-v1-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
 
-      - name: Build pinned upstream Git binary & helpers on cache miss
+      - name: Build pinned curl 8.16.0 & upstream Git binary/helpers on cache miss
         if: steps.cache-git.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
+          CURL_VERSION="8.16.0"
+          CURL_TAG="curl-8_16_0"
+          CURL_SHA256="40c8cddbcb6cc6251c03dea423a472a6cea4037be654ba5cf5dec6eb2d22ff1d"
+          CURL_PREFIX="$GIT_CACHE_DIR/curl-$CURL_VERSION"
+          CURL_BUILD="$RUNNER_TEMP/curl-build"
           source ref/git-testsuite/UPSTREAM.lock
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libcurl4-openssl-dev libexpat1-dev zlib1g-dev libssl-dev gettext perl
-          mkdir -p "$GIT_CACHE_DIR"
+          sudo apt-get install -y -qq libexpat1-dev zlib1g-dev libssl-dev gettext perl xz-utils
+          mkdir -p "$GIT_CACHE_DIR" "$CURL_BUILD"
+          curl -sSfL -o "$CURL_BUILD/curl-$CURL_VERSION.tar.xz" \
+            "https://github.com/curl/curl/releases/download/$CURL_TAG/curl-$CURL_VERSION.tar.xz"
+          echo "$CURL_SHA256  $CURL_BUILD/curl-$CURL_VERSION.tar.xz" | sha256sum -c -
+          tar -xJf "$CURL_BUILD/curl-$CURL_VERSION.tar.xz" -C "$CURL_BUILD"
+          (
+            cd "$CURL_BUILD/curl-$CURL_VERSION"
+            ./configure \
+              --prefix="$CURL_PREFIX" \
+              --with-openssl \
+              --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt \
+              --disable-ldap --disable-ldaps \
+              --without-libpsl --without-brotli --without-zstd \
+              --without-libidn2 --without-libssh2 \
+              --disable-docs --disable-manual \
+              LDFLAGS="-Wl,-rpath,$CURL_PREFIX/lib"
+            make -j"$(nproc)"
+            make install
+          )
           git clone --depth=1 --branch "$UPSTREAM_TAG" "$UPSTREAM_REPO" "$GIT_CACHE_DIR/src"
           actual_commit="$(git -C "$GIT_CACHE_DIR/src" rev-parse HEAD)"
           if [ "$actual_commit" != "$UPSTREAM_COMMIT" ]; then
             echo "UPSTREAM.lock mismatch: got $actual_commit expected $UPSTREAM_COMMIT" >&2
             exit 1
           fi
-          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" \
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease \
+            CURLDIR="$CURL_PREFIX" \
+            CURL_CONFIG="$CURL_PREFIX/bin/curl-config" \
+            CURL_LDFLAGS="-L$CURL_PREFIX/lib -Wl,-rpath,$CURL_PREFIX/lib -lcurl" \
+            prefix="$GIT_CACHE_DIR/install" \
             all t/helper/test-tool t/helper/test-fake-ssh t/unit-tests/bin/unit-tests GIT-BUILD-OPTIONS
-          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease prefix="$GIT_CACHE_DIR/install" install
+          make -C "$GIT_CACHE_DIR/src" -j"$(nproc)" NO_TCLTK=YesPlease \
+            CURLDIR="$CURL_PREFIX" \
+            CURL_CONFIG="$CURL_PREFIX/bin/curl-config" \
+            CURL_LDFLAGS="-L$CURL_PREFIX/lib -Wl,-rpath,$CURL_PREFIX/lib -lcurl" \
+            prefix="$GIT_CACHE_DIR/install" install
+          ldd "$GIT_CACHE_DIR/install/libexec/git-core/git-remote-http" | grep -F "$CURL_PREFIX/lib/libcurl.so"
 
       - name: Run V1 Git HTTPD 30/30 conformance suite
         run: |
           set -euo pipefail
           GIT_CACHE_DIR="$RUNNER_TEMP/git-2.52"
+          CURL_PREFIX="$GIT_CACHE_DIR/curl-8.16.0"
           REPORT="$RUNNER_TEMP/v1-suite.log"
+          export PATH="$CURL_PREFIX/bin:$PATH"
+          "$CURL_PREFIX/bin/curl" --version | head -n 2
+          ldd "$GIT_CACHE_DIR/install/libexec/git-core/git-remote-http" | grep -F "$CURL_PREFIX/lib/libcurl.so"
           set +e
           TMPDIR="$RUNNER_TEMP" bash scripts/run-git-suite.sh \
             --mode httpd \
@@ -135,14 +209,14 @@ jobs:
           set -e
           if [ "$rc" -ne 0 ]; then
             echo "=== Re-running failing V1 suites verbosely for diagnostics ==="
-            failed=$(grep -E '^t[0-9]+-.*\.sh[[:space:]]+\(Wstat:' "$REPORT" | awk '{print $1}' | tr '\n' ' ')
+            failed=$(grep -E '^t[0-9]+-.*\.sh[[:space:]]+\(Wstat:' "$REPORT" | awk '{print $1}' | tr '\n' ' ' || true)
             echo "Failed suites: $failed"
             "$GIT_CACHE_DIR/install/bin/git" --version
-            curl --version | head -n 2
+            "$CURL_PREFIX/bin/curl" --version | head -n 2
             for t in $failed; do
               echo "=== VERBOSE $t ==="
               env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                PATH="$RUNNER_TEMP/graft-suite-work/git-overlay:$GIT_CACHE_DIR/install/bin:/usr/local/bin:/usr/bin:/bin" \
+                PATH="$RUNNER_TEMP/graft-suite-work/git-overlay:$GIT_CACHE_DIR/install/bin:$CURL_PREFIX/bin:/usr/local/bin:/usr/bin:/bin" \
                 GIT_TEST_INSTALLED="$RUNNER_TEMP/graft-suite-work/git-overlay" \
                 GRAFT_REAL_GIT="$GIT_CACHE_DIR/install/bin/git" \
                 GRAFT_BIN="$RUNNER_TEMP/graft-suite-work/bin/graft" \
