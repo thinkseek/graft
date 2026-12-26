@@ -882,10 +882,10 @@ impl DataPlaneClient for DataPlane {
             let can_ff = gitexec::is_ancestor(&git_dir, &req.expected_base, &req.head_oid)
                 .map_err(internal_err)?;
             if !can_ff {
+                let base_short: String = req.expected_base.chars().take(12).collect();
+                let head_short: String = req.head_oid.chars().take(12).collect();
                 return Err(RpcError::Conflict(format!(
-                    "ff_only rejected: target base {} is not an ancestor of head {}",
-                    &req.expected_base[..req.expected_base.len().min(12)],
-                    &req.head_oid[..req.head_oid.len().min(12)],
+                    "ff_only rejected: target base {base_short} is not an ancestor of head {head_short}",
                 )));
             }
             if let Err(e) = gitexec::update_ref(
