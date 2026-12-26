@@ -4500,7 +4500,8 @@ fn write_sse_event(
     ev: &graft_core::model::Event,
 ) -> std::io::Result<()> {
     let data = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_string());
-    stream.write_all(format!("id: {}\nevent: {}\ndata: {data}\n\n", ev.seq, ev.kind).as_bytes())?;
+    let safe_kind = crate::webhook::sanitize_event_kind(&ev.kind);
+    stream.write_all(format!("id: {}\nevent: {safe_kind}\ndata: {data}\n\n", ev.seq).as_bytes())?;
     stream.flush()
 }
 

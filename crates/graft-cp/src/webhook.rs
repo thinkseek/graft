@@ -106,10 +106,10 @@ pub fn validate_webhook_url(raw: &str) -> CpResult<ParsedWebhookUrl> {
     }
     if trimmed
         .bytes()
-        .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\' || b == b'"')
+        .any(|b| b <= 0x20 || b >= 0x7f || b == b'\\' || b == b'"' || b == b'#')
     {
         return Err(CpError::invalid(
-            "webhook url contains forbidden whitespace or non-ASCII characters",
+            "webhook url contains forbidden whitespace, fragment, or non-ASCII characters",
         ));
     }
     let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
@@ -139,12 +139,15 @@ pub fn validate_webhook_url(raw: &str) -> CpResult<ParsedWebhookUrl> {
     } else {
         format!("/{path}")
     };
-    let host_header = if port == default_port {
-        host.clone()
-    } else if host.contains(':') {
-        format!("[{host}]:{port}")
+    let host_fmt = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        format!("{host}:{port}")
+        host.clone()
+    };
+    let host_header = if port == default_port {
+        host_fmt
+    } else {
+        format!("{host_fmt}:{port}")
     };
     Ok(ParsedWebhookUrl {
         scheme,
@@ -179,6 +182,21 @@ fn parse_authority(authority: &str, default_port: u16) -> CpResult<(String, u16)
             Ok((h.to_string(), port))
         }
         None => Ok((authority.to_string(), default_port)),
+    }
+}
+
+/// Sanitize an event kind before emitting it into HTTP or SSE headers so
+/// control/CRLF characters can never split headers or frames.
+#[must_use]
+pub fn sanitize_event_kind(kind: &str) -> String {
+    let cleaned: String = kind
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        .collect();
+    if cleaned.is_empty() {
+        "event".to_string()
+    } else {
+        cleaned
     }
 }
 
@@ -299,7 +317,8 @@ fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
             hmac_sha256_hex(target.secret.as_bytes(), &body)
         ))
     };
-    for attempt in 0..2 {
+    const RETRY_BACKOFF_MS: [u64; 2] = [100, 300];
+    for attempt in 0..=RETRY_BACKOFF_MS.len() {
         let ok = match parsed.scheme {
             WebhookScheme::Http {} => {
                 deliver_http(&parsed, event, &body, sig_header.as_deref()).is_ok()
@@ -311,8 +330,8 @@ fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
         if ok {
             return;
         }
-        if attempt == 0 {
-            std::thread::sleep(Duration::from_millis(150));
+        if let Some(&delay_ms) = RETRY_BACKOFF_MS.get(attempt) {
+            std::thread::sleep(Duration::from_millis(delay_ms));
         }
     }
 }
@@ -332,11 +351,12 @@ fn deliver_http(
     let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
 
+    let safe_kind = sanitize_event_kind(&event.kind);
     let mut head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: graft-webhook/1.0\r\nContent-Type: application/json\r\nX-Graft-Event: {}\r\nX-Graft-Delivery: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         parsed.path,
         parsed.host_header,
-        event.kind,
+        safe_kind,
         event.seq,
         body.len(),
     );
@@ -375,6 +395,7 @@ fn deliver_https(
     body: &[u8],
     sig: Option<&str>,
 ) -> Result<(), ()> {
+    let safe_kind = sanitize_event_kind(&event.kind);
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
@@ -395,7 +416,7 @@ fn deliver_https(
         "-H",
         "User-Agent: graft-webhook/1.0",
         "-H",
-        &format!("X-Graft-Event: {}", event.kind),
+        &format!("X-Graft-Event: {safe_kind}"),
         "-H",
         &format!("X-Graft-Delivery: {}", event.seq),
     ]);
@@ -454,8 +475,23 @@ mod tests {
     fn validate_webhook_url_enforces_scheme_and_no_userinfo() {
         assert!(validate_webhook_url("http://127.0.0.1:9000/hook").is_ok());
         assert!(validate_webhook_url("https://example.com/webhooks/graft").is_ok());
+        let v6 = validate_webhook_url("http://[::1]/hook").unwrap();
+        assert_eq!(v6.host_header, "[::1]");
+        let v6p = validate_webhook_url("http://[::1]:8080/hook").unwrap();
+        assert_eq!(v6p.host_header, "[::1]:8080");
+        assert!(validate_webhook_url("http://127.0.0.1:9000/hook#frag").is_err());
+        assert!(validate_webhook_url("http://example.com#frag").is_err());
         assert!(validate_webhook_url("ftp://example.com/hook").is_err());
         assert!(validate_webhook_url("http://user:pass@example.com/hook").is_err());
         assert!(validate_webhook_url("http://example.com/hook\r\nX: y").is_err());
+    }
+
+    #[test]
+    fn sanitize_event_kind_strips_crlf_injection() {
+        assert_eq!(
+            sanitize_event_kind("safe.event\r\nX-Injected: yes"),
+            "safe.eventX-Injected:yes"
+        );
+        assert_eq!(sanitize_event_kind("\r\n\t "), "event");
     }
 }

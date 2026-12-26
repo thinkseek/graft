@@ -1925,11 +1925,14 @@ impl Store {
         state: crate::webhook::WebhookState,
     ) -> CpResult<crate::webhook::WebhookView> {
         let parsed = crate::webhook::validate_webhook_url(url)?;
-        let clean_events: Vec<String> = events
-            .into_iter()
-            .map(|e| e.trim().to_string())
-            .filter(|e| !e.is_empty())
-            .collect();
+        let mut clean_events = Vec::with_capacity(events.len());
+        for raw in events {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CpError::invalid("webhook events entries cannot be empty"));
+            }
+            clean_events.push(trimmed.to_string());
+        }
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
             if st.webhooks.len() >= crate::webhook::MAX_WEBHOOKS_PER_REPO {
