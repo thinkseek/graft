@@ -3131,6 +3131,60 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn update_ref_zero_old_oid_cas_rejects_existing_and_never_clobbers() {
+        let dir = mk_tmp("cas-zero");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let tree = write_blob_tree(bare.to_str().unwrap());
+        let first = commit_tree(
+            bare.to_str().unwrap(),
+            &tree,
+            "",
+            "t",
+            "t@example.com",
+            "first",
+            &[],
+        )
+        .unwrap();
+        let second = commit_tree(
+            bare.to_str().unwrap(),
+            &tree,
+            &first,
+            "t",
+            "t@example.com",
+            "second",
+            &[],
+        )
+        .unwrap();
+        update_ref(bare.to_str().unwrap(), "refs/heads/main", &first, "").unwrap();
+
+        // Observed absent ref (zero OID) must fail once another commit exists
+        // and leave the concurrent commit untouched.
+        let err = update_ref(bare.to_str().unwrap(), "refs/heads/main", &second, ZERO_OID)
+            .expect_err("zero-old CAS must reject an existing ref");
+        assert!(
+            err.contains("already exists") || err.contains("cannot lock ref"),
+            "unexpected error: {err}"
+        );
+        let (oid, found) = resolve_ref(bare.to_str().unwrap(), &[], "refs/heads/main").unwrap();
+        assert!(found);
+        assert_eq!(oid, first, "existing ref must be preserved on CAS conflict");
+
+        // Zero-old CAS succeeds when the ref truly is absent.
+        update_ref(
+            bare.to_str().unwrap(),
+            "refs/heads/other",
+            &second,
+            ZERO_OID,
+        )
+        .unwrap();
+        let (oid2, found2) = resolve_ref(bare.to_str().unwrap(), &[], "refs/heads/other").unwrap();
+        assert!(found2);
+        assert_eq!(oid2, second);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn write_blob_tree(git_dir: &str) -> String {
         let out = run_with_stdin(
             git_dir,

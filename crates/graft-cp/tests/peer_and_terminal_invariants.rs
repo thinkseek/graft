@@ -1,0 +1,401 @@
+//! Regression tests for the round-3 protocol model P0 findings:
+//! 1. PeerOnly fast-forward must CAS with the observed old OID (zero OID),
+//!    and a CAS conflict must re-probe/reconcile instead of overwriting.
+//! 2. A failed staging-ref cleanup must keep `staged_oid` for retry.
+//! 3. Terminal changes (`Merged` / `Closed`) can never transition again.
+//! 4. `proc-receive` must roll back a `Queued` change when `update_ref` fails.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use graft_cp::controlplane::zero_change;
+use graft_cp::error::CpError;
+use graft_cp::timex;
+use graft_cp::{ControlPlane, Store};
+
+use graft_core::model::{
+    ChangeStateKind, PeerRelation, PeerStatus, PeerSyncState, RepoConfig, RepoModeKind,
+};
+use graft_core::wire::{HookRefUpdate, HookRequest, PeerProbeResponse};
+
+use common::MockDp;
+
+const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+struct Harness {
+    dir: PathBuf,
+    cp: Arc<ControlPlane>,
+    dp: Arc<MockDp>,
+}
+
+impl Harness {
+    fn new(label: &str) -> Self {
+        let mut dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        dir.push(format!(
+            "graft-cp-invariants-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let dp = MockDp::new();
+        let cp = Arc::new(ControlPlane::new(store, dp.clone(), "", "control-plane"));
+        Self { dir, cp, dp }
+    }
+
+    fn create_repo(&self, name: &str, primary_with_upstream: bool) {
+        let upstream = primary_with_upstream.then(|| "https://github.com/o/r.git".to_string());
+        let mut cfg = RepoConfig::new("o", name, upstream);
+        cfg.mode = RepoModeKind::Primary;
+        self.cp.store.create_repo(cfg).unwrap();
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn peer_only_fast_forward_uses_zero_oid_cas() {
+    let h = Harness::new("peer-only-cas");
+    h.create_repo("r", true);
+    let peer_oid = "d".repeat(40);
+    h.dp.probe_responses
+        .lock()
+        .unwrap()
+        .push_back(PeerProbeResponse {
+            local_oid: String::new(),
+            peer_oid: peer_oid.clone(),
+            relation: PeerRelation::PeerOnly {},
+        });
+
+    let st = h.cp.reconcile_peer("o", "r").unwrap();
+    assert_eq!(st.state, PeerSyncState::Synced {});
+
+    let reqs = h.dp.update_ref_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(reqs[0].r#ref, "refs/heads/main");
+    assert_eq!(reqs[0].new_oid, peer_oid);
+    assert_eq!(
+        reqs[0].expected_old_oid, ZERO_OID,
+        "PeerOnly must CAS against the observed absent ref (zero OID), got {:?}",
+        reqs[0].expected_old_oid
+    );
+}
+
+#[test]
+fn peer_fast_forward_cas_conflict_reprobes_and_reconciles() {
+    let h = Harness::new("peer-cas-retry");
+    h.create_repo("r", true);
+    let p1 = "d".repeat(40);
+    let l2 = "e".repeat(40);
+    let p2 = "f".repeat(40);
+    {
+        let mut q = h.dp.probe_responses.lock().unwrap();
+        q.push_back(PeerProbeResponse {
+            local_oid: String::new(),
+            peer_oid: p1,
+            relation: PeerRelation::PeerOnly {},
+        });
+        q.push_back(PeerProbeResponse {
+            local_oid: l2.clone(),
+            peer_oid: p2.clone(),
+            relation: PeerRelation::PeerAhead {},
+        });
+    }
+    *h.dp.update_ref_failures.lock().unwrap() = 1;
+
+    let st = h.cp.reconcile_peer("o", "r").unwrap();
+    assert_eq!(
+        st.state,
+        PeerSyncState::Synced {},
+        "CAS conflict must re-probe and reconcile: {st:?}"
+    );
+    assert_eq!(st.local_oid, p2);
+
+    let reqs = h.dp.update_ref_requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2, "expected retry after CAS conflict: {reqs:?}");
+    assert_eq!(reqs[0].expected_old_oid, ZERO_OID);
+    assert_eq!(reqs[1].expected_old_oid, l2);
+    assert_eq!(reqs[1].new_oid, p2);
+    let calls = h.dp.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.as_str() == "probe_peer_ref")
+            .count(),
+        2,
+        "calls: {calls:?}"
+    );
+}
+
+#[test]
+fn staging_cleanup_failure_retains_staged_oid_for_retry() {
+    let h = Harness::new("staging-retain");
+    h.create_repo("r", true);
+    let staged = "a".repeat(40);
+    let staged_at = timex::now();
+    let status = PeerStatus {
+        repo: "o/r".into(),
+        peer_url: "https://github.com/o/r.git".into(),
+        branch: "main".into(),
+        state: PeerSyncState::PendingPush {},
+        staged_oid: staged.clone(),
+        staged_at: Some(staged_at.clone()),
+        ..PeerStatus::default()
+    };
+    h.cp.store.update_peer_status("o", "r", status).unwrap();
+    *h.dp.fail_staging_delete.lock().unwrap() = true;
+
+    let st = h.cp.reconcile_peer("o", "r").unwrap();
+    assert_eq!(
+        st.staged_oid, staged,
+        "failed staging cleanup must retain staged_oid for retry: {st:?}"
+    );
+    assert_eq!(st.staged_at, Some(staged_at.clone()));
+    let stored = h.cp.store.get_peer_status("o", "r").unwrap().unwrap();
+    assert_eq!(stored.staged_oid, staged);
+
+    // Once cleanup succeeds on a later pass, staged_oid is cleared.
+    *h.dp.fail_staging_delete.lock().unwrap() = false;
+    let st2 = h.cp.reconcile_peer("o", "r").unwrap();
+    assert!(st2.staged_oid.is_empty(), "staged_oid must clear: {st2:?}");
+    assert!(st2.staged_at.is_none());
+}
+
+#[test]
+fn terminal_changes_reject_state_transitions() {
+    let h = Harness::new("terminal-store");
+    h.create_repo("r", false);
+    let store = &h.cp.store;
+
+    let mut open = zero_change();
+    open.change_id = "terminal-a".into();
+    open.title = "a".into();
+    open.source_ref = "refs/heads/a".into();
+    open.target_branch = "main".into();
+    open.head_oid = "1".repeat(40);
+    let saved = store.upsert_change("o", "r", open).unwrap();
+    let mut merged = saved.clone();
+    merged.state = ChangeStateKind::Merged;
+    let merged = store.upsert_change("o", "r", merged).unwrap();
+    assert_eq!(merged.state, ChangeStateKind::Merged);
+
+    // Merged is absorbing: every outbound transition (Queued/Open/Closed) fails.
+    for target in [
+        ChangeStateKind::Queued,
+        ChangeStateKind::Open,
+        ChangeStateKind::Closed,
+    ] {
+        let mut attempt = merged.clone();
+        attempt.state = target;
+        let err = store
+            .upsert_change("o", "r", attempt)
+            .expect_err("Merged must absorb every state transition");
+        assert!(
+            matches!(err, CpError::Invalid(_)),
+            "Merged -> {target:?}: unexpected error: {err}"
+        );
+        assert_eq!(
+            store.get_change("o", "r", merged.number).unwrap().state,
+            ChangeStateKind::Merged
+        );
+    }
+
+    // Closed rejects direct jumps to Merged / Queued.
+    let mut open2 = zero_change();
+    open2.change_id = "terminal-b".into();
+    open2.title = "b".into();
+    open2.source_ref = "refs/heads/b".into();
+    open2.target_branch = "main".into();
+    open2.head_oid = "2".repeat(40);
+    let saved2 = store.upsert_change("o", "r", open2).unwrap();
+    let mut closed = saved2.clone();
+    closed.state = ChangeStateKind::Closed;
+    let closed = store.upsert_change("o", "r", closed).unwrap();
+    for target in [ChangeStateKind::Merged, ChangeStateKind::Queued] {
+        let mut attempt = closed.clone();
+        attempt.state = target;
+        let err = store
+            .upsert_change("o", "r", attempt)
+            .expect_err("Closed may not jump directly to Merged/Queued");
+        assert!(
+            matches!(err, CpError::Invalid(_)),
+            "Closed -> {target:?}: unexpected error: {err}"
+        );
+        assert_eq!(
+            store.get_change("o", "r", closed.number).unwrap().state,
+            ChangeStateKind::Closed
+        );
+    }
+
+    // The batched shadow-sync upsert path enforces the same guard.
+    let mut batch_resurrect = closed.clone();
+    batch_resurrect.state = ChangeStateKind::Merged;
+    let batch_err = store
+        .sync_changes_batch("o", "r", vec![batch_resurrect], None)
+        .expect_err("batch sync must reject Closed -> Merged");
+    assert!(
+        matches!(batch_err, CpError::Invalid(_)),
+        "unexpected error: {batch_err}"
+    );
+    assert_eq!(
+        store.get_change("o", "r", closed.number).unwrap().state,
+        ChangeStateKind::Closed
+    );
+
+    // Control-plane land must also refuse a Closed change without touching DP.
+    let err =
+        h.cp.land_change("o", "r", closed.number, "actor")
+            .expect_err("land on Closed change must be rejected");
+    assert!(
+        matches!(err, CpError::Invalid(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        store.get_change("o", "r", closed.number).unwrap().state,
+        ChangeStateKind::Closed
+    );
+    assert!(
+        !h.dp.calls.lock().unwrap().iter().any(|c| c == "land"),
+        "Closed change must not reach DP land"
+    );
+
+    // Closed -> Open is the one legal reopen, and the reopened change can land.
+    let mut reopened = closed.clone();
+    reopened.state = ChangeStateKind::Open;
+    let reopened = store
+        .upsert_change("o", "r", reopened)
+        .expect("Closed -> Open explicit reopen must be allowed");
+    assert_eq!(reopened.state, ChangeStateKind::Open);
+    assert_eq!(
+        store.get_change("o", "r", closed.number).unwrap().state,
+        ChangeStateKind::Open
+    );
+    let landed = h.cp.land_change("o", "r", closed.number, "actor").unwrap();
+    assert_eq!(landed.state, ChangeStateKind::Merged);
+}
+
+#[test]
+fn proc_receive_rolls_back_queued_change_when_update_ref_fails() {
+    let h = Harness::new("proc-receive-rollback");
+    h.create_repo("r", false);
+    *h.dp.update_ref_failures.lock().unwrap() = 1;
+
+    let head = "9".repeat(40);
+    let req = HookRequest {
+        kind: "proc-receive".into(),
+        repo: "o/r".into(),
+        actor: "alice".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: ZERO_OID.into(),
+            new_oid: head,
+            ref_name: "refs/for/main".into(),
+        }],
+        push_options: Vec::new(),
+        git_env: Vec::new(),
+        principal: None,
+    };
+    let resp = h.cp.handle_hook(req).unwrap();
+    assert_eq!(resp.results.len(), 1);
+    assert!(
+        !resp.results[0].ok,
+        "update_ref failure must reject: {resp:?}"
+    );
+    let changes = h.cp.store.list_changes("o", "r", None).unwrap();
+    assert!(
+        changes.is_empty(),
+        "failed update_ref must not leave an orphan Queued change: {changes:?}"
+    );
+    let rows = h.cp.store.metrics_rows();
+    assert_eq!(
+        rows[0].snapshot.counters.changes_queued, 0,
+        "rejected update must not count queued changes"
+    );
+}
+
+#[test]
+fn proc_receive_rollback_restores_existing_change_state() {
+    let h = Harness::new("proc-receive-restore");
+    h.create_repo("r", false);
+    let mut existing = zero_change();
+    existing.change_id = "reuse-me".into();
+    existing.title = "previous title".into();
+    existing.source_ref = "refs/heads/previous".into();
+    existing.target_branch = "main".into();
+    existing.head_oid = "3".repeat(40);
+    existing.state = ChangeStateKind::Open;
+    let saved = h.cp.store.upsert_change("o", "r", existing).unwrap();
+    *h.dp.update_ref_failures.lock().unwrap() = 1;
+
+    let req = HookRequest {
+        kind: "proc-receive".into(),
+        repo: "o/r".into(),
+        actor: "alice".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: ZERO_OID.into(),
+            new_oid: "4".repeat(40),
+            ref_name: "refs/for/main".into(),
+        }],
+        push_options: vec!["change-id=reuse-me".into()],
+        git_env: Vec::new(),
+        principal: None,
+    };
+    let resp = h.cp.handle_hook(req).unwrap();
+    assert!(!resp.results[0].ok, "{resp:?}");
+    let after = h.cp.store.get_change("o", "r", saved.number).unwrap();
+    assert_eq!(
+        after.state,
+        ChangeStateKind::Open,
+        "failed update_ref must restore the pre-queued state: {after:?}"
+    );
+    assert_eq!(after.source_ref, "refs/heads/previous");
+    assert_eq!(after.head_oid, "3".repeat(40));
+}
+
+#[test]
+fn proc_receive_cannot_implicitly_resurrect_closed_change() {
+    let h = Harness::new("proc-receive-closed");
+    h.create_repo("r", false);
+    let mut existing = zero_change();
+    existing.change_id = "closed-cid".into();
+    existing.title = "already closed".into();
+    existing.source_ref = "refs/heads/old".into();
+    existing.target_branch = "main".into();
+    existing.head_oid = "5".repeat(40);
+    existing.state = ChangeStateKind::Closed;
+    let saved = h.cp.store.upsert_change("o", "r", existing).unwrap();
+
+    let req = HookRequest {
+        kind: "proc-receive".into(),
+        repo: "o/r".into(),
+        actor: "alice".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: ZERO_OID.into(),
+            new_oid: "6".repeat(40),
+            ref_name: "refs/for/main".into(),
+        }],
+        push_options: vec!["change-id=closed-cid".into()],
+        git_env: Vec::new(),
+        principal: None,
+    };
+    let resp = h.cp.handle_hook(req).unwrap();
+    assert!(
+        !resp.results[0].ok,
+        "proc-receive must not re-queue a Closed change: {resp:?}"
+    );
+    assert!(
+        h.dp.update_ref_requests.lock().unwrap().is_empty(),
+        "rejected Closed resurrection must not apply a virtual ref"
+    );
+    let after = h.cp.store.get_change("o", "r", saved.number).unwrap();
+    assert_eq!(after.state, ChangeStateKind::Closed);
+    assert_eq!(after.head_oid, "5".repeat(40));
+}

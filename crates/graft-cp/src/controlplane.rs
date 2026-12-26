@@ -2378,6 +2378,12 @@ impl ControlPlane {
         if c.state == ChangeStateKind::Merged {
             return Ok(c);
         }
+        if c.state == ChangeStateKind::Closed {
+            return Err(CpError::invalid(format!(
+                "change #{} is closed and cannot be landed",
+                c.number
+            )));
+        }
         let target = if c.target_branch.is_empty() {
             cfg.default_branch.clone()
         } else {
@@ -2625,6 +2631,17 @@ impl ControlPlane {
     /// 4-way state machine. Every outcome is durably persisted; peer outages
     /// are recorded as retryable status and the call returns `Ok(status)`.
     pub fn reconcile_peer(&self, owner: &str, name: &str) -> CpResult<PeerStatus> {
+        self.reconcile_peer_attempt(owner, name, true)
+    }
+
+    /// Single reconcile pass; `allow_retry` permits one full re-probe/reconcile
+    /// retry after a fast-forward CAS conflict.
+    fn reconcile_peer_attempt(
+        &self,
+        owner: &str,
+        name: &str,
+        allow_retry: bool,
+    ) -> CpResult<PeerStatus> {
         let cfg = self.store.get_repo(owner, name)?;
         if cfg.mode != graft_core::model::RepoModeKind::Primary {
             return Err(CpError::invalid(format!(
@@ -2730,8 +2747,7 @@ impl ControlPlane {
 
         match probe.relation {
             PeerRelation::EmptyBoth {} | PeerRelation::Equal {} => {
-                if !st.staged_oid.is_empty() {
-                    self.cleanup_peer_staging_ref(&cfg, &branch);
+                if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
                     st.staged_oid.clear();
                     st.staged_at = None;
                 }
@@ -2757,15 +2773,30 @@ impl ControlPlane {
             }
             PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
                 let epoch = self.store.next_ref_epoch(owner, name)?;
+                // Always CAS against the observed local OID. For `PeerOnly`
+                // the observed state is "ref absent", encoded by git as the
+                // all-zero old OID; never omit it or a concurrent local commit
+                // is clobbered.
+                let expected_old_oid = if probe.local_oid.is_empty() {
+                    ZERO_OID.to_string()
+                } else {
+                    probe.local_oid.clone()
+                };
                 let cas = self.dp.update_ref(UpdateRefRequest {
                     owner: owner.to_string(),
                     name: name.to_string(),
                     r#ref: format!("refs/heads/{branch}"),
                     new_oid: probe.peer_oid.clone(),
-                    expected_old_oid: probe.local_oid.clone(),
+                    expected_old_oid,
                     fencing_epoch: epoch,
                 });
                 if let Err(e) = cas {
+                    if allow_retry {
+                        // Release the shadow lock before re-probing so the
+                        // retry re-runs the full state machine (reconcile).
+                        drop(_guard);
+                        return self.reconcile_peer_attempt(owner, name, false);
+                    }
                     st.state = PeerSyncState::Failed {};
                     st.last_error = e.to_string();
                     st.consecutive_failures = st.consecutive_failures.saturating_add(1);
@@ -2780,8 +2811,7 @@ impl ControlPlane {
                     );
                     return Ok(st);
                 }
-                if !st.staged_oid.is_empty() {
-                    self.cleanup_peer_staging_ref(&cfg, &branch);
+                if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
                     st.staged_oid.clear();
                     st.staged_at = None;
                 }
@@ -2825,8 +2855,8 @@ impl ControlPlane {
                 });
                 match push {
                     Ok(_) => {
-                        if !st.staged_oid.is_empty() {
-                            self.cleanup_peer_staging_ref(&cfg, &branch);
+                        if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch)
+                        {
                             st.staged_oid.clear();
                             st.staged_at = None;
                         }
@@ -2873,11 +2903,10 @@ impl ControlPlane {
             PeerRelation::Diverged { merge_base } => {
                 // Clean up any stale staging ref left over before divergence so
                 // GitHub never leaks orphaned `refs/heads/graft-sync/<branch>`.
-                if prev.as_ref().is_some_and(|p| !p.staged_oid.is_empty()) {
-                    self.cleanup_peer_staging_ref(&cfg, &branch);
+                if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
+                    st.staged_oid.clear();
+                    st.staged_at = None;
                 }
-                st.staged_oid.clear();
-                st.staged_at = None;
                 // Idempotent per peer OID: reuse the live archive + open change
                 // without duplicating it.
                 let already = prev.as_ref().is_some_and(|p| {
@@ -3017,7 +3046,7 @@ impl ControlPlane {
         msg
     }
 
-    fn cleanup_peer_staging_ref(&self, cfg: &RepoConfig, branch: &str) {
+    fn cleanup_peer_staging_ref(&self, cfg: &RepoConfig, branch: &str) -> bool {
         let dest_ref = format!("refs/heads/graft-sync/{branch}");
         if let Err(err) = self.dp.push_upstream(UpstreamPushRequest {
             owner: cfg.owner.clone(),
@@ -3033,7 +3062,9 @@ impl ControlPlane {
                 cfg.full_name()
             ));
             self.count_metric(&cfg.owner, &cfg.name, |m| m.staging_cleanup_failed += 1);
+            return false;
         }
+        true
     }
 
     fn stage_peer_ref_for_checks(&self, cfg: &RepoConfig, branch: &str) -> Result<String, String> {
@@ -3058,7 +3089,7 @@ impl ControlPlane {
                     || lower.contains("fetch first")
                     || lower.contains("rejected")
                 {
-                    self.cleanup_peer_staging_ref(cfg, branch);
+                    let _ = self.cleanup_peer_staging_ref(cfg, branch);
                     self.dp
                         .push_upstream(req)
                         .map(|_| stage_ref)
@@ -3768,6 +3799,14 @@ impl ControlPlane {
                     continue;
                 }
             };
+            let prior = if evaluated.change_id.is_empty() {
+                None
+            } else {
+                self.store
+                    .get_change_by_change_id(owner, name, &evaluated.change_id)
+                    .ok()
+                    .flatten()
+            };
             let saved = match self.store.upsert_change(owner, name, evaluated) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3804,6 +3843,22 @@ impl ControlPlane {
                 })
             };
             if let Err(e) = apply_result {
+                // Never leave an orphan `Queued` change behind when the
+                // virtual ref could not be applied: restore the prior record
+                // or delete the freshly inserted one.
+                let rollback = match prior {
+                    Some(prev) => self.store.upsert_change(owner, name, prev).map(|_| ()),
+                    None => self
+                        .store
+                        .delete_change(owner, name, saved.number)
+                        .map(|_| ()),
+                };
+                if let Err(rb_err) = rollback {
+                    timex::log_line(format!(
+                        "WARN: rollback of queued change #{} for {owner}/{name} failed: {rb_err}",
+                        saved.number
+                    ));
+                }
                 results.push(HookRefResult {
                     ref_name: u.ref_name.clone(),
                     ok: false,
