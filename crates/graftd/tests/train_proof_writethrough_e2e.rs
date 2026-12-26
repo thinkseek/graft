@@ -3025,3 +3025,196 @@ fn test_issue20_pr_reviews_and_comments() {
     );
     assert_eq!(del_again, 404);
 }
+
+#[test]
+fn test_issue38_declarative_multi_repo_startup_and_org_bulk_onboarding() {
+    let scratch = ScratchDir::new("i38");
+    let home_dir = scratch.path().join("home");
+
+    // 1) Bootstrap single-directory home via `graftd init --home`.
+    let init_out = Command::new(graftd_bin())
+        .args(["init", "--home", home_dir.to_str().unwrap()])
+        .output()
+        .expect("run graftd init");
+    assert!(
+        init_out.status.success(),
+        "graftd init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let admin_token = fs::read_to_string(home_dir.join("config/admin.token"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Add a non-admin writer token to verify Admin RBAC on org bulk onboarding.
+    let writer_token = "w2-i38-writer-0002";
+    let tokens_path = home_dir.join("config/tokens.json");
+    let mut tok_list: Vec<Value> =
+        serde_json::from_slice(&fs::read(&tokens_path).unwrap()).unwrap();
+    tok_list.push(json!({
+        "id": "tok-writer-i38",
+        "token_sha256": sha256_hex(writer_token),
+        "principal": {"kind": "agent", "login": "writer-i38", "role": "write"},
+        "role": "write",
+        "repos": [],
+        "status": "active",
+        "created_at": "2026-01-01T00:00:00Z",
+    }));
+    fs::write(&tokens_path, serde_json::to_vec_pretty(&tok_list).unwrap()).unwrap();
+
+    // 2) Declare repos in BOTH config/graftd.json (`repos` array) and config/repos.json
+    //    (using the `spawn-graft.json` owner/repo map shape).
+    let graftd_cfg_path = home_dir.join("config/graftd.json");
+    let mut graftd_cfg: Value =
+        serde_json::from_slice(&fs::read(&graftd_cfg_path).unwrap()).unwrap();
+    graftd_cfg["repos"] = json!([
+        {"owner": "acme", "name": "core", "default_branch": "main", "mode": "primary"},
+        {"owner": "acme", "name": "web", "default_branch": "main", "mode": "primary"}
+    ]);
+    fs::write(
+        &graftd_cfg_path,
+        serde_json::to_vec_pretty(&graftd_cfg).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        home_dir.join("config/repos.json"),
+        serde_json::to_vec_pretty(&json!({
+            "repos": {
+                "thinkseek/graft": "primary",
+                "thinkseek/ignored": "off"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 3) Start graftd --home: all 3 active declared repos must exist and accept git push.
+    let addr1 = free_addr();
+    let log1 = scratch.path().join("graftd-1.log");
+    let guard1 = DaemonGuard::spawn(
+        &[
+            "--home",
+            home_dir.to_str().unwrap(),
+            "--listen",
+            &addr1.to_string(),
+            "--maintenance-interval",
+            "0",
+        ],
+        addr1,
+        &log1,
+    );
+
+    let (o1_code, o1) = api_json(
+        addr1,
+        "GET",
+        "/api/v1/orgs/acme/repos",
+        Some(&admin_token),
+        None,
+    );
+    assert_eq!(o1_code, 200, "GET /orgs/acme/repos: {o1}");
+    assert_eq!(o1["org"], "acme");
+    assert_eq!(o1["total_count"], 2);
+
+    let (o2_code, o2) = api_json(
+        addr1,
+        "GET",
+        "/api/v1/orgs/thinkseek/repos",
+        Some(&admin_token),
+        None,
+    );
+    assert_eq!(o2_code, 200, "GET /orgs/thinkseek/repos: {o2}");
+    assert_eq!(o2["total_count"], 1);
+    assert_eq!(o2["repos"][0]["name"], "graft");
+
+    // Push a real commit to declaratively reconciled `acme/core`.
+    let seed = scratch.path().join("seed-core");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i38"]);
+    git_ok(&seed, &["config", "user.email", "i38@acme.local"]);
+    fs::write(seed.join("README.md"), "acme core\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "init acme core"]);
+    let core_remote = auth_url(addr1, "acme", "core", writer_token);
+    git_ok(&seed, &["push", &core_remote, "main"]);
+
+    // 4) Restart graftd --home on a fresh port: declarative reconcile must be idempotent.
+    drop(guard1);
+    let addr2 = free_addr();
+    let log2 = scratch.path().join("graftd-2.log");
+    let _guard2 = DaemonGuard::spawn(
+        &[
+            "--home",
+            home_dir.to_str().unwrap(),
+            "--listen",
+            &addr2.to_string(),
+            "--maintenance-interval",
+            "0",
+        ],
+        addr2,
+        &log2,
+    );
+    let (o1_after, o1_body) = api_json(
+        addr2,
+        "GET",
+        "/api/v1/orgs/acme/repos",
+        Some(&admin_token),
+        None,
+    );
+    assert_eq!(o1_after, 200);
+    assert_eq!(o1_body["total_count"], 2);
+
+    // 5) POST /orgs/{org}/repos/bulk: Writer -> 403, invalid/dup -> 400, Admin -> 200 idempotent.
+    let bulk_req = json!({
+        "repos": [
+            {"name": "core", "mode": "primary"},
+            {"name": "cli", "mode": "primary"},
+            {"name": "sdk", "default_branch": "main", "mode": "primary"}
+        ]
+    });
+    let (forb, _) = api_json(
+        addr2,
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some(writer_token),
+        Some(&bulk_req),
+    );
+    assert_eq!(forb, 403, "Writer must not bulk-onboard org repos");
+
+    let (dup_code, _) = api_json(
+        addr2,
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some(&admin_token),
+        Some(&json!({"repos": [{"name": "dup"}, {"name": "dup"}]})),
+    );
+    assert_eq!(dup_code, 400);
+
+    let (bulk_code, bulk_resp) = api_json(
+        addr2,
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some(&admin_token),
+        Some(&bulk_req),
+    );
+    assert_eq!(bulk_code, 200, "bulk onboard: {bulk_resp}");
+    assert_eq!(bulk_resp["created"].as_array().unwrap().len(), 2);
+    assert_eq!(bulk_resp["existing"].as_array().unwrap().len(), 1);
+    assert_eq!(bulk_resp["total_count"], 3);
+
+    // Push a real commit to newly bulk-onboarded `acme/cli`.
+    let cli_remote = auth_url(addr2, "acme", "cli", writer_token);
+    git_ok(&seed, &["push", &cli_remote, "main"]);
+
+    let (final_code, final_org) = api_json(
+        addr2,
+        "GET",
+        "/api/v1/orgs/acme/repos",
+        Some(&admin_token),
+        None,
+    );
+    assert_eq!(final_code, 200);
+    assert_eq!(final_org["total_count"], 4);
+}

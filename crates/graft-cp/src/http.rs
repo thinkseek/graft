@@ -1533,6 +1533,46 @@ fn dispatch(
         return DispatchOutcome::Handled {};
     }
 
+    // -- organization repo enumeration & bulk onboarding (#38) -------------
+    if segs.len() >= 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "orgs"
+        && segs[4] == "repos"
+    {
+        let org = &segs[3];
+        if segs.len() == 5 {
+            match m {
+                "GET" => {
+                    let repos: Vec<_> = cp
+                        .store
+                        .list_repos()
+                        .into_iter()
+                        .filter(|c| c.owner == *org && token_allows_repo(&auth, &c.owner, &c.name))
+                        .collect();
+                    send_json_value(
+                        stream,
+                        200,
+                        serde_json::json!({
+                            "org": org,
+                            "total_count": repos.len(),
+                            "repos": repos,
+                        }),
+                    );
+                }
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return DispatchOutcome::Handled {};
+        }
+        if segs.len() == 6 && segs[5] == "bulk" {
+            match m {
+                "POST" => handle_org_bulk_repos(cp, stream, req, org, &auth),
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return DispatchOutcome::Handled {};
+        }
+    }
+
     // -- multi-DP node registry administration (#17) ------------------------
     if segs.len() >= 4
         && segs[0] == "api"
@@ -1796,6 +1836,17 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
+    // Org bulk onboarding (/api/v1/orgs/{org}/repos/bulk) -> Admin (#38).
+    if method == "POST"
+        && segs.len() == 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "orgs"
+        && segs[4] == "repos"
+        && segs[5] == "bulk"
+    {
+        return Some(Role::Admin);
+    }
     // Webhooks (/webhooks and /hooks) require Maintainer across all methods (#22).
     if segs.len() >= 6
         && segs[0] == "api"
@@ -1815,6 +1866,160 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     } else {
         None
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkOrgRepoEntry {
+    name: String,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    upstream_url: Option<String>,
+    #[serde(default)]
+    mirror_url: Option<String>,
+    #[serde(default)]
+    data_plane_node_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkOrgReposBody {
+    repos: Vec<BulkOrgRepoEntry>,
+}
+
+const MAX_BULK_ONBOARD_REPOS: usize = 100;
+
+fn is_valid_repo_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn handle_org_bulk_repos(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    org: &str,
+    auth: &HttpAuth,
+) {
+    if !is_valid_repo_slug(org) {
+        send_error(stream, 400, "invalid organization name");
+        return;
+    }
+    let body: BulkOrgReposBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid bulk repos body: {e}"));
+            return;
+        }
+    };
+    if body.repos.is_empty() || body.repos.len() > MAX_BULK_ONBOARD_REPOS {
+        send_error(
+            stream,
+            400,
+            &format!("repos batch must contain 1..={MAX_BULK_ONBOARD_REPOS} entries"),
+        );
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(body.repos.len());
+    let mut configs = Vec::with_capacity(body.repos.len());
+    for entry in body.repos {
+        let name = entry.name.trim();
+        if !is_valid_repo_slug(name) {
+            send_error(stream, 400, &format!("invalid repository name {name:?}"));
+            return;
+        }
+        if !seen.insert(name.to_string()) {
+            send_error(
+                stream,
+                400,
+                &format!("duplicate repository {name:?} in bulk batch"),
+            );
+            return;
+        }
+        if !token_allows_repo(auth, org, name) {
+            send_error(
+                stream,
+                403,
+                &format!("token is not authorized for repository {org}/{name}"),
+            );
+            return;
+        }
+        let mode = match entry.mode.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                match graft_core::model::RepoModeKind::from_wire(raw.trim()) {
+                    Some(m) => m,
+                    None => {
+                        send_error(stream, 400, &format!("invalid repo mode {raw:?}"));
+                        return;
+                    }
+                }
+            }
+            _ => graft_core::model::RepoModeKind::Primary,
+        };
+        let default_branch = entry
+            .default_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        let cfg = match repo_config_from_value(serde_json::json!({
+            "owner": org,
+            "name": name,
+            "default_branch": default_branch,
+            "mode": mode.as_str(),
+            "upstream_url": entry.upstream_url.as_deref().map(str::trim).unwrap_or(""),
+            "mirror_url": entry.mirror_url.as_deref().map(str::trim).unwrap_or(""),
+            "data_plane_node_id": entry.data_plane_node_id.as_deref().map(str::trim).unwrap_or(""),
+        })) {
+            Ok(c) => c,
+            Err(e) => {
+                send_cp_error(stream, &e);
+                return;
+            }
+        };
+        configs.push(cfg);
+    }
+
+    let mut created = Vec::new();
+    let mut existing = Vec::new();
+    for cfg in configs {
+        let owner = cfg.owner.clone();
+        let name = cfg.name.clone();
+        match cp.create_repo(cfg) {
+            Ok(saved) => created.push(saved),
+            Err(CpError::AlreadyExists(_)) => match cp.store.get_repo(&owner, &name) {
+                Ok(cur) => existing.push(cur),
+                Err(e) => {
+                    send_store_error(stream, &e);
+                    return;
+                }
+            },
+            Err(e) => {
+                send_cp_error(stream, &e);
+                return;
+            }
+        }
+    }
+    let total_count = created.len() + existing.len();
+    send_json_value(
+        stream,
+        200,
+        serde_json::json!({
+            "org": org,
+            "created": created,
+            "existing": existing,
+            "total_count": total_count,
+        }),
+    );
 }
 
 /// Handle `/api/v1/admin/nodes[/{id}/{action}]` (#17). RBAC (Admin) is enforced

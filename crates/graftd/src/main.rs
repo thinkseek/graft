@@ -77,6 +77,7 @@ struct DaemonConfig {
     tls: TlsConfig,
     proxy_trust: ProxyTrust,
     home_dir: Option<PathBuf>,
+    declarative_repos: Vec<graft_core::model::RepoConfig>,
 }
 
 /// True only for loopback listen hosts: `127.0.0.0/8`, `::1`, or `localhost`.
@@ -196,6 +197,7 @@ struct CliOverrides {
     tls_cert: Option<String>,
     tls_key: Option<String>,
     trust_proxy: Option<ProxyTrust>,
+    repos_file: Option<String>,
 }
 
 fn parse_cli_overrides(args: &[String]) -> Result<CliOverrides, String> {
@@ -235,6 +237,7 @@ fn parse_cli_overrides(args: &[String]) -> Result<CliOverrides, String> {
                 })?);
             }
             "tokens-file" => ov.tokens_file = Some(next_val(&mut i)?),
+            "repos-file" => ov.repos_file = Some(next_val(&mut i)?),
             "shadow-interval" => ov.shadow_interval = Some(parse_go_duration(&next_val(&mut i)?)?),
             "shadow-sync-on-start" => {
                 let b = match inline_val {
@@ -372,6 +375,10 @@ fn apply_home_file(
             ProxyTrust::Untrusted {}
         });
     }
+    if !file.repos.is_empty() {
+        let mut parsed = home::validate_declarative_repos(&file.repos)?;
+        cfg.declarative_repos.append(&mut parsed);
+    }
     Ok(())
 }
 
@@ -408,6 +415,7 @@ fn parse_args_with(
         tls: TlsConfig::Plain {},
         proxy_trust: ProxyTrust::Untrusted {},
         home_dir: None,
+        declarative_repos: Vec::new(),
     };
 
     if let Some(home_raw) = ov.home.or_else(|| env_nonempty(home::GRAFT_HOME_ENV)) {
@@ -429,6 +437,23 @@ fn parse_args_with(
                 &mut trust_proxy,
             )?;
         }
+        let default_repos = home.join("config").join("repos.json");
+        if default_repos.is_file() {
+            let specs = home::load_repos_file(&default_repos)?;
+            let mut parsed = home::validate_declarative_repos(&specs)?;
+            cfg.declarative_repos.append(&mut parsed);
+        }
+    }
+
+    if let Some(rf) = ov.repos_file.or_else(|| env_nonempty("GRAFT_REPOS_FILE")) {
+        let path = if let Some(ref home) = home_dir {
+            home::resolve_home_path(home, &rf)
+        } else {
+            PathBuf::from(&rf)
+        };
+        let specs = home::load_repos_file(&path)?;
+        let mut parsed = home::validate_declarative_repos(&specs)?;
+        cfg.declarative_repos.append(&mut parsed);
     }
 
     if let Some(tok) = env_nonempty("GRAFT_INTERNAL_TOKEN") {
@@ -736,6 +761,31 @@ fn build_token_registry(cfg: &DaemonConfig) -> Result<Arc<TokenRegistry>, String
     Ok(registry)
 }
 
+fn reconcile_declarative_repos(
+    cp: &ControlPlane,
+    specs: &[graft_core::model::RepoConfig],
+) -> Result<(), String> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let mut created = 0usize;
+    let mut existing = 0usize;
+    for spec in specs {
+        let coord = format!("{}/{}", spec.owner, spec.name);
+        match cp.create_repo(spec.clone()) {
+            Ok(_) => created += 1,
+            Err(graft_cp::CpError::AlreadyExists(_)) => existing += 1,
+            Err(e) => {
+                return Err(format!("reconcile declarative repository {coord}: {e}"));
+            }
+        }
+    }
+    log_line(format!(
+        "graftd: declarative repos reconciled (created={created}, existing={existing})"
+    ));
+    Ok(())
+}
+
 fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let self_bin = env::current_exe().ok();
     match cfg.role {
@@ -819,6 +869,27 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 None
             };
 
+            let self_url = if tls_config.is_none() && !cfg.listen.ends_with(":0") {
+                let u = format!("http://{}", cfg.listen);
+                dp.set_public_origin(u.clone());
+                dp.set_base_url(u.clone());
+                Some(u)
+            } else {
+                None
+            };
+            let reconciled_early = self_url.is_some() || tls_config.is_some();
+            if reconciled_early {
+                for repo in store.list_repos() {
+                    let _ = cp.dp.ensure_repo(EnsureRepoRequest {
+                        owner: repo.owner,
+                        name: repo.name,
+                        default_branch: repo.default_branch,
+                        bundle_uri: repo.bundle_uri,
+                    });
+                }
+                reconcile_declarative_repos(&cp, &cfg.declarative_repos)?;
+            }
+
             let srv = serve_with_tls_and_stream(
                 Arc::clone(&cp),
                 &cfg.listen,
@@ -836,13 +907,16 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             if tls_config.is_none() {
                 dp.set_base_url(self_url.clone());
             }
-            for repo in store.list_repos() {
-                let _ = cp.dp.ensure_repo(EnsureRepoRequest {
-                    owner: repo.owner,
-                    name: repo.name,
-                    default_branch: repo.default_branch,
-                    bundle_uri: repo.bundle_uri,
-                });
+            if !reconciled_early {
+                for repo in store.list_repos() {
+                    let _ = cp.dp.ensure_repo(EnsureRepoRequest {
+                        owner: repo.owner,
+                        name: repo.name,
+                        default_branch: repo.default_branch,
+                        bundle_uri: repo.bundle_uri,
+                    });
+                }
+                reconcile_declarative_repos(&cp, &cfg.declarative_repos)?;
             }
             let _shadow = start_loops_if_enabled(&cfg, &cp);
             log_line(format!(
@@ -892,6 +966,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 .with_dp_http_base(cfg.dp_url.clone()),
             );
             let tls_config = build_tls_config(&cfg)?;
+            reconcile_declarative_repos(&cp, &cfg.declarative_repos)?;
             let srv = serve_with_tls(Arc::clone(&cp), &cfg.listen, tls_config.clone(), None)?;
             let _shadow = start_loops_if_enabled(&cfg, &cp);
             let scheme = if tls_config.is_some() {

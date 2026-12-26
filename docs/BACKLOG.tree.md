@@ -11,7 +11,7 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**22 ✅ / 14 🟡 / 1 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**26 ✅ / 11 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
@@ -94,7 +94,8 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   │        证据: controlplane 分页/ETag；github_http.rs::paginates_beyond_100_and_honors_etag_304
 │   ├── #36 🟡 仅有只读 `/api/v1/persona/repos/.../pulls` 与 gate；缺完整 repositorywire/code_host.go 写适配器
 │   ├── #37 🟡 影子时间序列快照与 drift 账本/报告已交付；缺主干回归预测命中率指标（现有 ETag 命中率 + 原始 outcome）
-│   └── #38 ⬜ 无启动期声明式多仓配置加载、无组织枚举/批量接入（graftd home 生成的 repos 映射未被消费）
+│   └── #38 ✅ 启动期声明式多仓加载（`graftd.json` `repos` / `--repos-file` / `config/repos.json` / `spawn-graft.json` map）与组织枚举/批量接入（`GET /orgs/{org}/repos`、`POST /orgs/{org}/repos/bulk`）已交付
+│           证据: graftd/src/{home,main}.rs、graft-cp/src/http.rs；test_issue38_declarative_multi_repo_startup_and_org_bulk_onboarding
 ├── #7 Agent 体验 / CAS / 可观测 / Web
 │   ├── #39 ✅ graft CLI 子命令与紧凑输出（repo/changes/radar/train/land/lease/check/artifact/events/shadow/peer/doctor）
 │   │        证据: crates/graft/src/{args,commands}.rs；test_issue39_complete_graft_cli_subcommands_and_output
