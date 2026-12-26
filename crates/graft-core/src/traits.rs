@@ -14,10 +14,10 @@ use crate::wire::{
     LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse,
     MaintainRequest, MaintainResponse, PatchDiffRequest, PatchDiffResponse, PeerProbeRequest,
     PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
-    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref, RepoKey, ResolveRefRequest,
-    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
-    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
-    UpstreamPushResponse,
+    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, ReadGitBlobRequest,
+    ReadGitBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest,
+    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
 /// Closed error sum type across CP <-> DP boundaries.
@@ -54,6 +54,8 @@ pub trait DataPlaneClient: Send + Sync {
         &self,
         req: ReadBlobPreviewRequest,
     ) -> Result<ReadBlobPreviewResponse, RpcError>;
+    /// Read a size-bounded raw Git blob as standard base64 by OID or path (#19).
+    fn read_git_blob(&self, req: ReadGitBlobRequest) -> Result<ReadGitBlobResponse, RpcError>;
     /// Paginated commit log for the browser.
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError>;
     /// Bounded unified patch between two revisions (root commits supported).

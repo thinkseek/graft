@@ -2405,19 +2405,14 @@ fn dispatch_repo(
         };
     }
 
-    // refs / git refs
+    // refs / git data REST API (#19)
     if tail.len() == 1 && tail[0] == "refs" && m == "GET" {
         handle_refs(cp, stream, owner, repo, q);
         return DispatchOutcome::Handled {};
     }
-    if tail.len() == 2 && tail[0] == "git" && tail[1] == "refs" && m == "GET" {
-        handle_refs(cp, stream, owner, repo, q);
-        return DispatchOutcome::Handled {};
-    }
-
-    // git commits / compare
-    if tail.len() == 3 && tail[0] == "git" && tail[1] == "commits" && m == "GET" {
-        handle_git_commit(cp, stream, owner, repo, &tail[2]);
+    if tail.first().is_some_and(|t| t == "git" || t == "contents")
+        && dispatch_git_data(cp, stream, req, repo_ref, tail, q, auth)
+    {
         return DispatchOutcome::Handled {};
     }
     if tail.len() == 2 && tail[0] == "compare" && m == "GET" {
@@ -3006,6 +3001,397 @@ fn send_federation_error(stream: &mut TransportStream, err: &CpError) {
 // Individual handlers
 // ---------------------------------------------------------------------------
 
+fn caller_role(auth: &HttpAuth) -> Role {
+    match auth {
+        HttpAuth::Token(rec) => rec.role,
+        HttpAuth::Anonymous { dev_role, .. } => *dev_role,
+        HttpAuth::Invalid => Role::Read,
+    }
+}
+
+/// Dispatch GitHub-aligned Git Data REST API routes (`/git/*` and `/contents/*`, #19).
+fn dispatch_git_data(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    repo_ref: RepoRef<'_>,
+    tail: &[String],
+    q: &HashMap<String, String>,
+    auth: &HttpAuth,
+) -> bool {
+    let owner = repo_ref.owner;
+    let repo = repo_ref.name;
+    let m = req.method.as_str();
+    let role = caller_role(auth);
+
+    if tail[0] == "contents" {
+        if m != "GET" {
+            send_error(stream, 405, "method not allowed");
+            return true;
+        }
+        handle_git_contents(cp, stream, owner, repo, &tail[1..], q);
+        return true;
+    }
+
+    if tail.len() == 2 && tail[1] == "refs" {
+        match m {
+            "GET" => handle_refs(cp, stream, owner, repo, q),
+            "POST" => handle_create_git_ref(cp, stream, req, owner, repo, role),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+    if tail.len() >= 3 && matches!(tail[1].as_str(), "ref" | "refs") {
+        let raw_ref = tail[2..].join("/");
+        match m {
+            "GET" => handle_get_git_ref(cp, stream, owner, repo, &raw_ref, q),
+            "PATCH" => handle_update_git_ref(cp, stream, req, owner, repo, &raw_ref, role),
+            "DELETE" => handle_delete_git_ref(cp, stream, req, owner, repo, &raw_ref, role),
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return true;
+    }
+    if tail.len() == 3 && tail[1] == "commits" && m == "GET" {
+        handle_git_commit(cp, stream, owner, repo, &tail[2]);
+        return true;
+    }
+    if tail.len() == 3 && tail[1] == "trees" && m == "GET" {
+        handle_git_tree(cp, stream, owner, repo, &tail[2], q);
+        return true;
+    }
+    if tail.len() == 3 && tail[1] == "blobs" && m == "GET" {
+        handle_git_blob(cp, stream, owner, repo, &tail[2]);
+        return true;
+    }
+    false
+}
+
+fn handle_git_tree(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    q: &HashMap<String, String>,
+) {
+    if let Err(e) = cp.store.get_repo(owner, repo) {
+        send_store_error(stream, &e);
+        return;
+    }
+    let recursive = q
+        .get("recursive")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let req = graft_core::wire::ListTreeRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev: sha.to_string(),
+        path: String::new(),
+        recursive,
+    };
+    match cp.dp.list_tree(req) {
+        Ok(resp) => {
+            let tree: Vec<serde_json::Value> = resp
+                .entries
+                .iter()
+                .map(|e| {
+                    let typ = match e.kind {
+                        graft_core::wire::TreeEntryKind::Tree {} => "tree",
+                        graft_core::wire::TreeEntryKind::Submodule {} => "commit",
+                        graft_core::wire::TreeEntryKind::Blob {}
+                        | graft_core::wire::TreeEntryKind::Symlink {} => "blob",
+                    };
+                    let mut row = serde_json::json!({
+                        "path": e.path,
+                        "mode": e.mode,
+                        "type": typ,
+                        "sha": e.oid,
+                    });
+                    if typ == "blob" {
+                        row["size"] = serde_json::json!(e.size);
+                    }
+                    row
+                })
+                .collect();
+            let body = serde_json::json!({
+                "sha": resp.resolved_oid,
+                "tree": tree,
+                "truncated": resp.truncated_at.is_some(),
+            });
+            if is_full_hex_oid(sha) {
+                send_json_with_headers(
+                    stream,
+                    200,
+                    &[(
+                        "Cache-Control".to_string(),
+                        "private, max-age=31536000, immutable".to_string(),
+                    )],
+                    &body,
+                );
+            } else {
+                send_json_value(stream, 200, body);
+            }
+        }
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+fn handle_git_blob(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    sha: &str,
+) {
+    if let Err(e) = cp.store.get_repo(owner, repo) {
+        send_store_error(stream, &e);
+        return;
+    }
+    let max_bytes = 1_048_576usize;
+    let req = graft_core::wire::ReadGitBlobRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        lookup: graft_core::wire::BlobLookup::Oid {
+            oid: sha.to_string(),
+        },
+        max_bytes,
+    };
+    match cp.dp.read_git_blob(req) {
+        Ok(resp) if resp.truncated => send_error(
+            stream,
+            413,
+            &format!(
+                "blob {} size {} exceeds {} byte Git Data REST limit",
+                resp.oid, resp.size, max_bytes
+            ),
+        ),
+        Ok(resp) => {
+            let body = serde_json::json!({
+                "sha": resp.oid,
+                "size": resp.size,
+                "encoding": "base64",
+                "content": resp.content_base64,
+            });
+            send_json_with_headers(
+                stream,
+                200,
+                &[(
+                    "Cache-Control".to_string(),
+                    "private, max-age=31536000, immutable".to_string(),
+                )],
+                &body,
+            );
+        }
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+fn handle_git_contents(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    path_segs: &[String],
+    q: &HashMap<String, String>,
+) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let rel_path = path_segs.join("/");
+    if !rel_path.is_empty() && !is_valid_repo_rel_path(&rel_path) {
+        send_error(stream, 400, "invalid repository relative path");
+        return;
+    }
+    let rev = browse_ref(q, &cfg.default_branch);
+    let max_bytes = 1_048_576usize;
+
+    if !rel_path.is_empty() {
+        let blob_req = graft_core::wire::ReadGitBlobRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            lookup: graft_core::wire::BlobLookup::Path {
+                rev: rev.clone(),
+                path: rel_path.clone(),
+            },
+            max_bytes,
+        };
+        match cp.dp.read_git_blob(blob_req) {
+            Ok(resp) if resp.truncated => {
+                send_error(
+                    stream,
+                    413,
+                    &format!(
+                        "file {rel_path:?} size {} exceeds {max_bytes} byte limit",
+                        resp.size
+                    ),
+                );
+                return;
+            }
+            Ok(resp) => {
+                let name = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                send_json_value(
+                    stream,
+                    200,
+                    serde_json::json!({
+                        "type": "file",
+                        "encoding": "base64",
+                        "size": resp.size,
+                        "name": name,
+                        "path": rel_path,
+                        "content": resp.content_base64,
+                        "sha": resp.oid,
+                        "ref": rev,
+                    }),
+                );
+                return;
+            }
+            Err(graft_core::traits::RpcError::NotFound(_)) => {
+                // Fall through to directory listing in case rel_path is a tree.
+            }
+            Err(e) => {
+                send_rpc_error(stream, e);
+                return;
+            }
+        }
+    }
+
+    let tree_req = graft_core::wire::ListTreeRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev,
+        path: rel_path,
+        recursive: false,
+    };
+    match cp.dp.list_tree(tree_req) {
+        Ok(resp) => {
+            let items: Vec<serde_json::Value> = resp
+                .entries
+                .iter()
+                .map(|e| {
+                    let typ = match e.kind {
+                        graft_core::wire::TreeEntryKind::Tree {} => "dir",
+                        graft_core::wire::TreeEntryKind::Symlink {} => "symlink",
+                        graft_core::wire::TreeEntryKind::Submodule {} => "submodule",
+                        graft_core::wire::TreeEntryKind::Blob {} => "file",
+                    };
+                    serde_json::json!({
+                        "type": typ,
+                        "name": e.name,
+                        "path": e.path,
+                        "sha": e.oid,
+                        "size": e.size,
+                    })
+                })
+                .collect();
+            send_json_value(stream, 200, serde_json::Value::Array(items));
+        }
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+fn handle_get_git_ref(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    raw_ref: &str,
+    q: &HashMap<String, String>,
+) {
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    match cp.get_git_ref(owner, repo, raw_ref, show_all) {
+        Ok((full_ref, oid)) => send_json_value(
+            stream,
+            200,
+            serde_json::json!({
+                "ref": full_ref,
+                "object": {"sha": oid, "type": "commit"},
+            }),
+        ),
+        Err(e) => send_cp_error(stream, &e),
+    }
+}
+
+fn handle_create_git_ref(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    role: Role,
+) {
+    let v = body_value(req);
+    let raw_ref = v["ref"].as_str().unwrap_or("");
+    let sha = v["sha"].as_str().unwrap_or("");
+    match cp.create_git_ref(owner, repo, raw_ref, sha, role) {
+        Ok((full_ref, oid, epoch)) => send_json_value(
+            stream,
+            201,
+            serde_json::json!({
+                "ref": full_ref,
+                "object": {"sha": oid, "type": "commit"},
+                "fencing_epoch": epoch,
+            }),
+        ),
+        Err(e) => send_cp_error(stream, &e),
+    }
+}
+
+fn handle_update_git_ref(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    raw_ref: &str,
+    role: Role,
+) {
+    let v = body_value(req);
+    let update = crate::controlplane::GitRefUpdate {
+        ref_name: raw_ref.to_string(),
+        new_oid: v["sha"].as_str().unwrap_or("").to_string(),
+        expected_old_oid: v["expected_old_sha"].as_str().unwrap_or("").to_string(),
+        force: v["force"].as_bool().unwrap_or(false),
+    };
+    match cp.update_git_ref(owner, repo, update, role) {
+        Ok((full_ref, oid, epoch)) => send_json_value(
+            stream,
+            200,
+            serde_json::json!({
+                "ref": full_ref,
+                "object": {"sha": oid, "type": "commit"},
+                "fencing_epoch": epoch,
+            }),
+        ),
+        Err(e) => send_cp_error(stream, &e),
+    }
+}
+
+fn handle_delete_git_ref(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    raw_ref: &str,
+    role: Role,
+) {
+    let expected = if req.body.is_empty() {
+        String::new()
+    } else {
+        body_value(req)["expected_old_sha"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    match cp.delete_git_ref(owner, repo, raw_ref, &expected, role) {
+        Ok((_full_ref, _epoch)) => send_bytes(stream, 204, "application/json", &[], b""),
+        Err(e) => send_cp_error(stream, &e),
+    }
+}
+
 fn handle_refs(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -3082,6 +3468,7 @@ fn handle_browse_tree(
         name: repo.to_string(),
         rev,
         path,
+        recursive: false,
     };
     match cp.dp.list_tree(req) {
         Ok(resp) if immutable => send_json_with_headers(

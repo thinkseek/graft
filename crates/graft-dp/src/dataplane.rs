@@ -774,6 +774,14 @@ impl DataPlaneClient for DataPlane {
         gitexec::read_blob_preview(&git_dir, &[], &req).map_err(browse_err)
     }
 
+    fn read_git_blob(
+        &self,
+        req: graft_core::wire::ReadGitBlobRequest,
+    ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::read_git_blob(&git_dir, &[], &req).map_err(browse_err)
+    }
+
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
         gitexec::list_commits(&git_dir, &[], &req).map_err(browse_err)
@@ -829,7 +837,20 @@ impl DataPlaneClient for DataPlane {
             &req.new_oid,
             &req.expected_old_oid,
         )
-        .map_err(internal_err)
+        .map_err(|e| {
+            let low = e.to_ascii_lowercase();
+            if low.contains("cannot lock ref")
+                || low.contains("but expected")
+                || low.contains("already exists")
+                || low.contains("reference already exists")
+            {
+                RpcError::Conflict(e)
+            } else if low.contains("invalid ref") || low.contains("not a valid") {
+                RpcError::BadRequest(e)
+            } else {
+                internal_err(e)
+            }
+        })
     }
 
     fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {

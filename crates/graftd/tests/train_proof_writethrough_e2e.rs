@@ -3923,3 +3923,327 @@ fn test_issue18_odb_reftable_compaction_and_shallow_safety() {
     );
     assert_eq!(fs::read_to_string(&shallow_file).unwrap().trim(), main_oid);
 }
+
+#[test]
+fn test_issue19_github_aligned_git_data_rest_api() {
+    let scratch = ScratchDir::new("i19");
+    let tokens = TokenSet {
+        reader: "i19-reader".into(),
+        writer: "i19-writer".into(),
+        maintainer: "i19-maint".into(),
+        admin: "i19-admin".into(),
+    };
+    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    // Create primary repo and a shadow_read_only repo (for write-guard test).
+    let (rc1, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({"owner": "acme", "name": "i19", "default_branch": "main", "mode": "primary"})),
+    );
+    assert_eq!(rc1, 201);
+    let (rc2, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({
+            "owner": "acme",
+            "name": "i19-ro",
+            "default_branch": "main",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://github.com/acme/i19-ro.git"
+        })),
+    );
+    assert_eq!(rc2, 201);
+
+    // Seed two commits on main + one diverged commit on a side branch.
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i19"]);
+    git_ok(&seed, &["config", "user.email", "i19@acme.local"]);
+    fs::create_dir_all(seed.join("src/nested")).unwrap();
+    fs::write(seed.join("README.md"), "# hello graft\n").unwrap();
+    fs::write(
+        seed.join("src/nested/mod.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "c1"]);
+    let c1_sha = git_ok(&seed, &["rev-parse", "HEAD"]).trim().to_string();
+    let c1_tree = git_ok(&seed, &["rev-parse", "HEAD^{tree}"])
+        .trim()
+        .to_string();
+    let blob_sha = git_ok(&seed, &["rev-parse", "HEAD:src/nested/mod.rs"])
+        .trim()
+        .to_string();
+
+    fs::write(seed.join("README.md"), "# hello graft v2\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "c2"]);
+    let c2_sha = git_ok(&seed, &["rev-parse", "HEAD"]).trim().to_string();
+
+    git_ok(&seed, &["checkout", "-b", "diverged", &c1_sha]);
+    fs::write(seed.join("diverged.txt"), "side\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "diverged commit"]);
+    let div_sha = git_ok(&seed, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let remote = auth_url(addr, "acme", "i19", &tokens.writer);
+    git_ok(&seed, &["push", &remote, "main"]);
+    git_ok(&seed, &["push", &remote, "diverged"]);
+
+    // 1) GET /git/trees/{sha} (non-recursive + recursive=1, by commit SHA and raw tree SHA).
+    let (t1_code, t1) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/acme/i19/git/trees/{c1_tree}"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(t1_code, 200, "non-recursive tree: {t1}");
+    assert_eq!(t1["sha"], c1_tree);
+    assert_eq!(t1["truncated"], false);
+    let t1_paths: Vec<&str> = t1["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(t1_paths.contains(&"README.md"));
+    assert!(t1_paths.contains(&"src"));
+    assert!(!t1_paths.contains(&"src/nested/mod.rs"));
+
+    let (t2_code, t2) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/acme/i19/git/trees/{c1_sha}?recursive=1"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(t2_code, 200, "recursive tree: {t2}");
+    let t2_paths: Vec<&str> = t2["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        t2_paths.contains(&"src/nested/mod.rs"),
+        "recursive tree missing nested file: {t2_paths:?}"
+    );
+
+    // 2) GET /git/blobs/{sha} (base64 + immutable cache header + bad SHA 400).
+    let (b_code, b_hdrs, b_bytes) = http_call(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/acme/i19/git/blobs/{blob_sha}"),
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(b_code, 200);
+    assert!(
+        b_hdrs
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v.contains("immutable"))
+    );
+    let b_json: Value = serde_json::from_slice(&b_bytes).unwrap();
+    assert_eq!(b_json["sha"], blob_sha);
+    assert_eq!(b_json["encoding"], "base64");
+    assert_eq!(
+        b_json["content"],
+        graft_core::wire::encode_base64(b"pub fn answer() -> u32 { 42 }\n")
+    );
+    let (bad_b_code, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i19/git/blobs/not-a-sha",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(bad_b_code, 400);
+
+    // 3) GET /contents/{path...}?ref= (root dir, subdir, file base64, traversal 400).
+    let (cr_code, cr) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i19/contents?ref=main",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(cr_code, 200);
+    assert!(
+        cr.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "src" && e["type"] == "dir")
+    );
+
+    let (cf_code, cf) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/acme/i19/contents/src/nested/mod.rs?ref={c1_sha}"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(cf_code, 200, "contents file: {cf}");
+    assert_eq!(cf["type"], "file");
+    assert_eq!(cf["name"], "mod.rs");
+    assert_eq!(cf["sha"], blob_sha);
+    assert_eq!(
+        cf["content"],
+        graft_core::wire::encode_base64(b"pub fn answer() -> u32 { 42 }\n")
+    );
+    let (trav_code, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i19/contents/%2e%2e/secret?ref=main",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(trav_code, 400);
+
+    // 4) POST / PATCH / DELETE /git/refs with FencingEpoch CAS + guards.
+    // 4a) ShadowReadOnly repo forbids ref create.
+    let (ro_code, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i19-ro/git/refs",
+        Some(&tokens.maintainer),
+        Some(&json!({"ref": "refs/heads/x", "sha": c1_sha})),
+    );
+    assert_eq!(ro_code, 403);
+
+    // 4b) Internal/hidden ref namespace rejected.
+    let (hid_code, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i19/git/refs",
+        Some(&tokens.maintainer),
+        Some(&json!({"ref": "refs/graft/cob/evil", "sha": c1_sha})),
+    );
+    assert_eq!(hid_code, 403);
+
+    // 4c) Create ref atomically -> 201 + fencing_epoch >= 1; duplicate -> 409.
+    let (c_ref_code, c_ref) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i19/git/refs",
+        Some(&tokens.writer),
+        Some(&json!({"ref": "refs/heads/feat/api-ref", "sha": c1_sha})),
+    );
+    assert_eq!(c_ref_code, 201, "create ref: {c_ref}");
+    assert_eq!(c_ref["ref"], "refs/heads/feat/api-ref");
+    assert_eq!(c_ref["object"]["sha"], c1_sha);
+    let ep1 = c_ref["fencing_epoch"].as_u64().unwrap();
+    assert!(ep1 >= 1);
+
+    let (dup_ref_code, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i19/git/refs",
+        Some(&tokens.writer),
+        Some(&json!({"ref": "refs/heads/feat/api-ref", "sha": c1_sha})),
+    );
+    assert_eq!(dup_ref_code, 409, "duplicate ref create must 409");
+
+    // 4d) GET /git/ref/heads/feat/api-ref returns created SHA.
+    let (g_ref_code, g_ref) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i19/git/ref/heads/feat/api-ref",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(g_ref_code, 200);
+    assert_eq!(g_ref["object"]["sha"], c1_sha);
+
+    // 4e) PATCH fast-forward c1 -> c2 succeeds and bumps fencing_epoch; stale CAS -> 409.
+    let (cas_bad, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i19/git/refs/heads/feat/api-ref",
+        Some(&tokens.writer),
+        Some(&json!({"sha": c2_sha, "expected_old_sha": c2_sha})),
+    );
+    assert_eq!(cas_bad, 409);
+
+    let (ff_code, ff_body) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i19/git/refs/heads/feat/api-ref",
+        Some(&tokens.writer),
+        Some(&json!({"sha": c2_sha, "expected_old_sha": c1_sha})),
+    );
+    assert_eq!(ff_code, 200, "FF update: {ff_body}");
+    let ep2 = ff_body["fencing_epoch"].as_u64().unwrap();
+    assert!(ep2 > ep1);
+
+    // 4f) Non-FF update c2 -> div_sha: without force -> 409; force as Writer -> 403; force as Maintainer -> 200.
+    let (non_ff_code, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i19/git/refs/heads/feat/api-ref",
+        Some(&tokens.writer),
+        Some(&json!({"sha": div_sha, "force": false})),
+    );
+    assert_eq!(non_ff_code, 409);
+
+    let (force_w_code, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i19/git/refs/heads/feat/api-ref",
+        Some(&tokens.writer),
+        Some(&json!({"sha": div_sha, "force": true})),
+    );
+    assert_eq!(force_w_code, 403);
+
+    let (force_m_code, force_m) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i19/git/refs/heads/feat/api-ref",
+        Some(&tokens.maintainer),
+        Some(&json!({"sha": div_sha, "force": true})),
+    );
+    assert_eq!(force_m_code, 200, "maintainer force update: {force_m}");
+    assert_eq!(force_m["object"]["sha"], div_sha);
+    assert!(force_m["fencing_epoch"].as_u64().unwrap() > ep2);
+
+    // 4g) DELETE default branch forbidden (403); DELETE feature branch -> 204 then GET -> 404.
+    let (del_main, _) = api_json(
+        addr,
+        "DELETE",
+        "/api/v1/repos/acme/i19/git/refs/heads/main",
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(del_main, 403);
+
+    let (del_feat, _, _) = http_call(
+        addr,
+        "DELETE",
+        "/api/v1/repos/acme/i19/git/refs/heads/feat/api-ref",
+        &[],
+        Some(&bearer(&tokens.writer)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(del_feat, 204);
+
+    let (gone_code, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i19/git/ref/heads/feat/api-ref",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(gone_code, 404);
+}

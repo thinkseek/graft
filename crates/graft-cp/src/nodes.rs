@@ -327,6 +327,13 @@ impl DataPlaneClient for DataPlaneRouter {
         route_simple!(self, read_blob_preview, req)
     }
 
+    fn read_git_blob(
+        &self,
+        req: graft_core::wire::ReadGitBlobRequest,
+    ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
+        route_simple!(self, read_git_blob, req)
+    }
+
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
         route_simple!(self, list_commits, req)
     }
