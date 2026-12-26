@@ -50,7 +50,7 @@ pub use model::{
 };
 pub use policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, evaluate_path_policy, parse_policy_file,
-    scan_content,
+    parse_policy_file_strict, scan_content,
 };
 pub use traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 pub use wire::{SpawnBundleIngestDPRequest, SpawnBundleIngestRequest, SpawnBundleIngestResponse};

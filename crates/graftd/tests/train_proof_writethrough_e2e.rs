@@ -3418,3 +3418,215 @@ fn test_issue28_dangling_deletion_scan_and_budget_threshold_alerts() {
     assert_eq!(core_alert["threshold"], 1);
     assert_eq!(core_alert["changes"], json!([pr1, pr2]));
 }
+
+#[test]
+fn test_issue41_and_33_prometheus_metrics_readyz_and_strict_policy() {
+    let scratch = ScratchDir::new("i41_33");
+    let tokens = TokenSet {
+        reader: "i41-reader".into(),
+        writer: "i41-writer".into(),
+        maintainer: "i41-maint".into(),
+        admin: "i41-admin".into(),
+    };
+    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    // 1) GET /readyz is unauthenticated and reports ready=true with store & data_plane ok.
+    let (rz_code, rz_body) = api_json(addr, "GET", "/readyz", None, None);
+    assert_eq!(rz_code, 200, "/readyz failed: {rz_body}");
+    assert_eq!(rz_body["ok"], true);
+    assert_eq!(rz_body["ready"], true);
+    assert_eq!(rz_body["checks"]["store"], "ok");
+    assert_eq!(rz_body["checks"]["data_plane"], "ok");
+
+    // 2) Create two repos so we can test Prometheus metrics + scoped token isolation.
+    for repo in ["i41", "other"] {
+        let (rc, _) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos",
+            Some(&tokens.admin),
+            Some(
+                &json!({"owner": "acme", "name": repo, "default_branch": "main", "mode": "primary"}),
+            ),
+        );
+        assert_eq!(rc, 201);
+    }
+
+    // Create a repo-scoped Read token restricted only to acme/i41.
+    let (sc_code, sc_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/auth/tokens",
+        Some(&tokens.admin),
+        Some(&json!({
+            "login": "prom-scraper",
+            "kind": "agent",
+            "role": "read",
+            "repos": ["acme/i41"]
+        })),
+    );
+    assert_eq!(sc_code, 201, "create scoped token: {sc_body}");
+    let scoped_reader = sc_body["token"].as_str().unwrap().to_string();
+
+    // 3) Strict policy schema validation (#33) on push of `.graft/policy.json`.
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i33"]);
+    git_ok(&seed, &["config", "user.email", "i33@acme.local"]);
+    fs::create_dir_all(seed.join(".graft")).unwrap();
+    let maint_remote = auth_url(addr, "acme", "i41", &tokens.maintainer);
+
+    // 3a) Unknown top-level key ("hotspot_path" typo) -> REJECTED.
+    fs::write(
+        seed.join(".graft/policy.json"),
+        r#"{"hotspot_path":["src/lib.rs"]}"#,
+    )
+    .unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "bad top-level key"]);
+    let bad_top = git_cmd(&seed, &["push", &maint_remote, "main"]);
+    assert!(
+        !bad_top.status.success(),
+        "push with unknown top-level key must fail"
+    );
+    let stderr_top = String::from_utf8_lossy(&bad_top.stderr);
+    assert!(
+        stderr_top.contains("invalid_policy") && stderr_top.contains("unknown field"),
+        "expected invalid_policy/unknown field, got: {stderr_top}"
+    );
+
+    // 3b) Unknown nested key inside budget_thresholds -> REJECTED.
+    fs::write(
+        seed.join(".graft/policy.json"),
+        r#"{"budget_thresholds":{"max_typo":1}}"#,
+    )
+    .unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "--amend", "-m", "bad nested key"]);
+    let bad_nested = git_cmd(&seed, &["push", &maint_remote, "main"]);
+    assert!(!bad_nested.status.success());
+    let stderr_nested = String::from_utf8_lossy(&bad_nested.stderr);
+    assert!(
+        stderr_nested.contains("invalid_policy") && stderr_nested.contains("unknown field"),
+        "expected nested unknown field reject, got: {stderr_nested}"
+    );
+
+    // 3c) Invalid regex inside custom_rules -> REJECTED.
+    fs::write(
+        seed.join(".graft/policy.json"),
+        r#"{"custom_rules":[{"id":"bad-re","pattern":"[unclosed"}]}"#,
+    )
+    .unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "--amend", "-m", "bad regex"]);
+    let bad_re = git_cmd(&seed, &["push", &maint_remote, "main"]);
+    assert!(!bad_re.status.success());
+    let stderr_re = String::from_utf8_lossy(&bad_re.stderr);
+    assert!(
+        stderr_re.contains("invalid_policy") && stderr_re.contains("bad-re"),
+        "expected invalid regex reject, got: {stderr_re}"
+    );
+
+    // 3d) Valid policy.json (with alias + valid budget_thresholds + valid regex) -> ACCEPTED.
+    fs::write(
+        seed.join(".graft/policy.json"),
+        serde_json::to_string_pretty(&json!({
+            "hotspots": ["src/hot.rs"],
+            "budget_thresholds": {"max_active_deletions": 3},
+            "custom_rules": [{"id": "tok", "pattern": "MY_SECRET_[0-9]+"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "--amend", "-m", "valid policy"]);
+    git_ok(&seed, &["push", &maint_remote, "main"]);
+
+    // 4) Prometheus /metrics auth & exposition format (#41).
+    let (unauth_code, _, _) = http_call(addr, "GET", "/metrics", &[], None, b"").unwrap();
+    assert_eq!(
+        unauth_code, 401,
+        "GET /metrics must require auth in strict mode"
+    );
+
+    let (prom_code, prom_hdrs, prom_bytes) = http_call(
+        addr,
+        "GET",
+        "/metrics",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(prom_code, 200);
+    let ct = prom_hdrs
+        .iter()
+        .find(|(k, _)| k == "content-type")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    assert!(
+        ct.starts_with("text/plain; version=0.0.4"),
+        "unexpected Content-Type: {ct}"
+    );
+    let prom_text = String::from_utf8(prom_bytes).unwrap();
+    for needle in [
+        "# TYPE graft_build_info gauge",
+        "graft_build_info{",
+        "graft_repos_total 2",
+        "graft_runtime_http_auth_denied_total ",
+        "graft_quarantine_rejected_total 3",
+        "graft_repo_git_pushes_total{repo=\"acme/i41\"} ",
+        "graft_repo_quarantine_rejected_total{repo=\"acme/i41\"} 3",
+    ] {
+        assert!(
+            prom_text.contains(needle),
+            "Prometheus output missing `{needle}`:\n{prom_text}"
+        );
+    }
+
+    // 4b) /api/v1/metrics?format=prometheus returns Prometheus text; default remains JSON.
+    let (q_code, q_hdrs, q_bytes) = http_call(
+        addr,
+        "GET",
+        "/api/v1/metrics?format=prometheus",
+        &[],
+        Some(&bearer(&tokens.reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(q_code, 200);
+    assert!(
+        q_hdrs
+            .iter()
+            .any(|(k, v)| k == "content-type" && v.starts_with("text/plain; version=0.0.4"))
+    );
+    assert!(
+        String::from_utf8(q_bytes)
+            .unwrap()
+            .contains("graft_build_info{")
+    );
+
+    let (json_code, json_body) =
+        api_json(addr, "GET", "/api/v1/metrics", Some(&tokens.reader), None);
+    assert_eq!(json_code, 200);
+    assert_eq!(json_body["totals"]["quarantine_rejected"], 3);
+
+    // 4c) Scoped reader calling /metrics must only see acme/i41, never acme/other.
+    let (sc_m_code, _, sc_m_bytes) = http_call(
+        addr,
+        "GET",
+        "/metrics",
+        &[],
+        Some(&bearer(&scoped_reader)),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(sc_m_code, 200);
+    let sc_text = String::from_utf8(sc_m_bytes).unwrap();
+    assert!(sc_text.contains("graft_repos_total 1"), "{sc_text}");
+    assert!(sc_text.contains("repo=\"acme/i41\""), "{sc_text}");
+    assert!(!sc_text.contains("acme/other"), "scope leak: {sc_text}");
+}

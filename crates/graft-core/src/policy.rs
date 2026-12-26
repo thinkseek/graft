@@ -327,6 +327,103 @@ pub fn parse_policy_file(raw: &str) -> Result<PolicyFile, PolicyError> {
     serde_json::from_str(raw).map_err(|e| PolicyError::InvalidPolicy(e.to_string()))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictCustomScanRule {
+    id: String,
+    pattern: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictBudgetThresholds {
+    #[serde(default)]
+    max_hotspot_changes: u64,
+    #[serde(default)]
+    max_active_touched_paths: u64,
+    #[serde(default)]
+    max_active_deletions: u64,
+    #[serde(default)]
+    max_core_changes: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictPolicyFile {
+    #[serde(default)]
+    protected_paths: Vec<String>,
+    #[serde(default, alias = "hotspots")]
+    hotspot_paths: Vec<String>,
+    #[serde(default)]
+    core_paths: Vec<String>,
+    #[serde(default)]
+    generated_globs: Vec<String>,
+    #[serde(default)]
+    privacy_literals: Vec<String>,
+    #[serde(default)]
+    max_blob_bytes: u64,
+    #[serde(default)]
+    max_scan_bytes: u64,
+    #[serde(default)]
+    custom_rules: Vec<StrictCustomScanRule>,
+    #[serde(default)]
+    scan_exclude_globs: Vec<String>,
+    #[serde(default)]
+    required_checks: Vec<String>,
+    #[serde(default, alias = "sorted_union_manifests", alias = "union_manifests")]
+    union_sorted_manifests: Vec<String>,
+    #[serde(default, alias = "generated_conflicts")]
+    generated_conflict_policy: Option<MechanicalStrategy>,
+    #[serde(default)]
+    budget_thresholds: StrictBudgetThresholds,
+}
+
+/// Strictly parse `.graft/policy.json` rejecting unknown top-level and nested
+/// fields as well as invalid custom scan rule patterns (#33).
+pub fn parse_policy_file_strict(raw: &str) -> Result<PolicyFile, PolicyError> {
+    let strict: StrictPolicyFile =
+        serde_json::from_str(raw).map_err(|e| PolicyError::InvalidPolicy(e.to_string()))?;
+    let custom_rules: Vec<CustomScanRule> = strict
+        .custom_rules
+        .into_iter()
+        .map(|r| CustomScanRule {
+            id: r.id,
+            pattern: r.pattern,
+            description: r.description,
+        })
+        .collect();
+    for r in &custom_rules {
+        if r.id.trim().is_empty() {
+            return Err(PolicyError::InvalidPolicy(
+                "custom_rules entry has empty id".to_string(),
+            ));
+        }
+    }
+    compile_custom_rules(&custom_rules).map_err(PolicyError::InvalidPolicy)?;
+    Ok(PolicyFile {
+        protected_paths: strict.protected_paths,
+        hotspot_paths: strict.hotspot_paths,
+        core_paths: strict.core_paths,
+        generated_globs: strict.generated_globs,
+        privacy_literals: strict.privacy_literals,
+        max_blob_bytes: strict.max_blob_bytes,
+        max_scan_bytes: strict.max_scan_bytes,
+        custom_rules,
+        scan_exclude_globs: strict.scan_exclude_globs,
+        required_checks: strict.required_checks,
+        union_sorted_manifests: strict.union_sorted_manifests,
+        generated_conflict_policy: strict.generated_conflict_policy,
+        budget_thresholds: BudgetThresholds {
+            max_hotspot_changes: strict.budget_thresholds.max_hotspot_changes,
+            max_active_touched_paths: strict.budget_thresholds.max_active_touched_paths,
+            max_active_deletions: strict.budget_thresholds.max_active_deletions,
+            max_core_changes: strict.budget_thresholds.max_core_changes,
+        },
+    })
+}
+
 /// Build the trusted policy from repo config + trusted-base blobs.
 ///
 /// Mirrors `policy.BuildTrustedPolicy`. The `core_paths` carried inside the
@@ -1280,5 +1377,36 @@ mod tests {
             custom.budget_thresholds.resolved().max_hotspot_changes,
             DEFAULT_MAX_HOTSPOT_CHANGES
         );
+    }
+
+    #[test]
+    fn parse_policy_file_strict_rejects_unknown_fields_and_bad_regex() {
+        let valid = r#"{
+            "hotspots": ["shared/hot.rs"],
+            "core_paths": ["core/**"],
+            "budget_thresholds": {"max_active_deletions": 2},
+            "custom_rules": [{"id": "tok", "pattern": "SECRET_[0-9]+"}]
+        }"#;
+        let pf = parse_policy_file_strict(valid).expect("valid policy");
+        assert_eq!(pf.hotspot_paths, vec!["shared/hot.rs".to_string()]);
+        assert_eq!(pf.budget_thresholds.max_active_deletions, 2);
+
+        let err_top = parse_policy_file_strict(r#"{"hotspot_path":["a.rs"]}"#).unwrap_err();
+        assert!(err_top.to_string().contains("unknown field"));
+
+        let err_nested =
+            parse_policy_file_strict(r#"{"budget_thresholds":{"max_typo":1}}"#).unwrap_err();
+        assert!(err_nested.to_string().contains("unknown field"));
+
+        let err_rule = parse_policy_file_strict(
+            r#"{"custom_rules":[{"id":"r1","pattern":"ok","extra":true}]}"#,
+        )
+        .unwrap_err();
+        assert!(err_rule.to_string().contains("unknown field"));
+
+        let err_regex =
+            parse_policy_file_strict(r#"{"custom_rules":[{"id":"bad","pattern":"[unclosed"}]}"#)
+                .unwrap_err();
+        assert!(err_regex.to_string().contains("bad"));
     }
 }
