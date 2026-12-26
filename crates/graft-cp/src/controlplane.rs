@@ -2378,6 +2378,12 @@ impl ControlPlane {
         if c.state == ChangeStateKind::Merged {
             return Ok(c);
         }
+        if c.state == ChangeStateKind::Closed {
+            return Err(CpError::invalid(format!(
+                "change #{} is closed and cannot be landed",
+                c.number
+            )));
+        }
         let target = if c.target_branch.is_empty() {
             cfg.default_branch.clone()
         } else {
@@ -2654,14 +2660,12 @@ impl ControlPlane {
             })
         };
 
-        let probe = self.dp.probe_peer_ref(PeerProbeRequest {
+        let mut probe = match self.dp.probe_peer_ref(PeerProbeRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             peer_url: cfg.upstream_url.clone(),
             branch: branch.clone(),
-        });
-
-        let probe = match probe {
+        }) {
             Ok(p) => p,
             Err(e) => {
                 // Network/outage boundary: resolve the current local tip best
@@ -2719,259 +2723,290 @@ impl ControlPlane {
             }
         };
 
-        let mut st = base_status();
-        st.repo = key.clone();
-        st.peer_url = cfg.upstream_url.clone();
-        st.branch = branch.clone();
-        st.local_oid = probe.local_oid.clone();
-        st.peer_oid = probe.peer_oid.clone();
-        st.relation = probe.relation.clone();
-        st.last_sync_at = timex::now();
+        let mut attempts: u8 = 0;
+        loop {
+            let mut st = base_status();
+            st.repo = key.clone();
+            st.peer_url = cfg.upstream_url.clone();
+            st.branch = branch.clone();
+            st.local_oid = probe.local_oid.clone();
+            st.peer_oid = probe.peer_oid.clone();
+            st.relation = probe.relation.clone();
+            st.last_sync_at = timex::now();
 
-        match probe.relation {
-            PeerRelation::EmptyBoth {} | PeerRelation::Equal {} => {
-                if !st.staged_oid.is_empty() {
-                    self.cleanup_peer_staging_ref(&cfg, &branch);
-                    st.staged_oid.clear();
-                    st.staged_at = None;
-                }
-                st.state = PeerSyncState::Synced {};
-                st.last_synced_oid = probe.local_oid.clone();
-                st.consecutive_failures = 0;
-                st.last_error = String::new();
-                st.diverged_archive_ref.clear();
-                st.diverged_change_number = 0;
-                st.last_diverged_peer_oid.clear();
-                let _ = self.store.close_stale_peer_diverged_changes(
-                    owner,
-                    name,
-                    &branch,
-                    None,
-                    "resolved: branch converged",
-                );
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_ok += 1
-                    })?;
-                Ok(st)
-            }
-            PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
-                let epoch = self.store.next_ref_epoch(owner, name)?;
-                let cas = self.dp.update_ref(UpdateRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    r#ref: format!("refs/heads/{branch}"),
-                    new_oid: probe.peer_oid.clone(),
-                    expected_old_oid: probe.local_oid.clone(),
-                    fencing_epoch: epoch,
-                });
-                if let Err(e) = cas {
-                    st.state = PeerSyncState::Failed {};
-                    st.last_error = e.to_string();
-                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                    self.store
-                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                            m.peer_reconcile_failed += 1
-                        })?;
-                    self.store.emit(
-                        &key,
-                        "peer.sync_failed",
-                        serde_json::json!({"error": e.to_string(), "phase": "fast_forward"}),
-                    );
-                    return Ok(st);
-                }
-                if !st.staged_oid.is_empty() {
-                    self.cleanup_peer_staging_ref(&cfg, &branch);
-                    st.staged_oid.clear();
-                    st.staged_at = None;
-                }
-                st.state = PeerSyncState::Synced {};
-                st.local_oid = probe.peer_oid.clone();
-                st.last_synced_oid = probe.peer_oid.clone();
-                st.consecutive_failures = 0;
-                st.last_error = String::new();
-                st.diverged_archive_ref.clear();
-                st.diverged_change_number = 0;
-                st.last_diverged_peer_oid.clear();
-                let _ = self.store.close_stale_peer_diverged_changes(
-                    owner,
-                    name,
-                    &branch,
-                    None,
-                    "resolved: fast-forwarded to peer",
-                );
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_ok += 1;
-                        m.peer_fast_forwards += 1;
-                    })?;
-                self.store.emit(
-                    &key,
-                    "peer.fast_forwarded",
-                    serde_json::json!({"peer_oid": probe.peer_oid, "branch": branch}),
-                );
-                Ok(st)
-            }
-            PeerRelation::LocalOnly {} | PeerRelation::LocalAhead {} => {
-                let ref_name = format!("refs/heads/{branch}");
-                let push = self.dp.push_upstream(UpstreamPushRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    upstream_url: cfg.upstream_url.clone(),
-                    source_ref: ref_name.clone(),
-                    dest_ref: ref_name,
-                    default_branch: branch.clone(),
-                    policy: UpstreamPushPolicy::DefaultBranchFastForward {},
-                });
-                match push {
-                    Ok(_) => {
-                        if !st.staged_oid.is_empty() {
-                            self.cleanup_peer_staging_ref(&cfg, &branch);
-                            st.staged_oid.clear();
-                            st.staged_at = None;
-                        }
-                        st.state = PeerSyncState::Synced {};
-                        st.peer_oid = probe.local_oid.clone();
-                        st.last_synced_oid = probe.local_oid.clone();
-                        st.consecutive_failures = 0;
-                        st.last_error = String::new();
-                        st.diverged_archive_ref.clear();
-                        st.diverged_change_number = 0;
-                        st.last_diverged_peer_oid.clear();
-                        let _ = self.store.close_stale_peer_diverged_changes(
-                            owner,
-                            name,
-                            &branch,
-                            None,
-                            "resolved: pushed converged branch to peer",
-                        );
-                        self.store.update_peer_status_and_metrics(
-                            owner,
-                            name,
-                            st.clone(),
-                            |m| {
-                                m.peer_reconcile_ok += 1;
-                                m.peer_pushes += 1;
-                            },
-                        )?;
-                        self.store.emit(
-                            &key,
-                            "peer.pushed",
-                            serde_json::json!({"local_oid": probe.local_oid, "branch": branch}),
-                        );
-                        Ok(st)
+            let outcome = match probe.relation.clone() {
+                PeerRelation::EmptyBoth {} | PeerRelation::Equal {} => {
+                    if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
+                        st.staged_oid.clear();
+                        st.staged_at = None;
                     }
-                    Err(e) => self.handle_peer_push_rejected(
-                        &cfg,
+                    st.state = PeerSyncState::Synced {};
+                    st.last_synced_oid = probe.local_oid.clone();
+                    st.consecutive_failures = 0;
+                    st.last_error = String::new();
+                    st.diverged_archive_ref.clear();
+                    st.diverged_change_number = 0;
+                    st.last_diverged_peer_oid.clear();
+                    let _ = self.store.close_stale_peer_diverged_changes(
+                        owner,
+                        name,
                         &branch,
-                        &probe.local_oid,
-                        st,
-                        &e.to_string(),
-                    ),
-                }
-            }
-            PeerRelation::Diverged { merge_base } => {
-                // Clean up any stale staging ref left over before divergence so
-                // GitHub never leaks orphaned `refs/heads/graft-sync/<branch>`.
-                if prev.as_ref().is_some_and(|p| !p.staged_oid.is_empty()) {
-                    self.cleanup_peer_staging_ref(&cfg, &branch);
-                }
-                st.staged_oid.clear();
-                st.staged_at = None;
-                // Idempotent per peer OID: reuse the live archive + open change
-                // without duplicating it.
-                let already = prev.as_ref().is_some_and(|p| {
-                    p.last_diverged_peer_oid == probe.peer_oid
-                        && !p.diverged_archive_ref.is_empty()
-                        && p.diverged_change_number > 0
-                        && self
-                            .store
-                            .get_change(owner, name, p.diverged_change_number)
-                            .map(|c| {
-                                matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued)
-                            })
-                            .unwrap_or(false)
-                });
-                if already {
-                    let p = prev.expect("already implies prev");
-                    st.state = PeerSyncState::Diverged {};
-                    st.relation = PeerRelation::Diverged {
-                        merge_base: merge_base.clone(),
-                    };
-                    st.diverged_archive_ref = p.diverged_archive_ref.clone();
-                    st.diverged_change_number = p.diverged_change_number;
-                    st.last_diverged_peer_oid = p.last_diverged_peer_oid.clone();
+                        None,
+                        "resolved: branch converged",
+                    );
                     self.store
                         .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
                             m.peer_reconcile_ok += 1
                         })?;
-                    return Ok(st);
+                    Ok(st)
                 }
+                PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
+                    let epoch = self.store.next_ref_epoch(owner, name)?;
+                    // Always CAS against the observed local OID. For `PeerOnly`
+                    // the observed state is "ref absent", which git encodes as the
+                    // all-zero old OID (`update-ref <ref> <new> 0000...`); never
+                    // omit the old OID or a concurrent local commit is clobbered.
+                    let expected_old_oid = if probe.local_oid.is_empty() {
+                        ZERO_OID.to_string()
+                    } else {
+                        probe.local_oid.clone()
+                    };
+                    let cas = self.dp.update_ref(UpdateRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        r#ref: format!("refs/heads/{branch}"),
+                        new_oid: probe.peer_oid.clone(),
+                        expected_old_oid,
+                        fencing_epoch: epoch,
+                    });
+                    if let Err(e) = cas {
+                        if attempts == 0 {
+                            attempts += 1;
+                            if let Ok(next_probe) = self.dp.probe_peer_ref(PeerProbeRequest {
+                                owner: owner.to_string(),
+                                name: name.to_string(),
+                                peer_url: cfg.upstream_url.clone(),
+                                branch: branch.clone(),
+                            }) {
+                                probe = next_probe;
+                                continue;
+                            }
+                        }
+                        st.state = PeerSyncState::Failed {};
+                        st.last_error = e.to_string();
+                        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                        self.store.update_peer_status_and_metrics(
+                            owner,
+                            name,
+                            st.clone(),
+                            |m| m.peer_reconcile_failed += 1,
+                        )?;
+                        self.store.emit(
+                            &key,
+                            "peer.sync_failed",
+                            serde_json::json!({"error": e.to_string(), "phase": "fast_forward"}),
+                        );
+                        return Ok(st);
+                    }
+                    if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
+                        st.staged_oid.clear();
+                        st.staged_at = None;
+                    }
+                    st.state = PeerSyncState::Synced {};
+                    st.local_oid = probe.peer_oid.clone();
+                    st.last_synced_oid = probe.peer_oid.clone();
+                    st.consecutive_failures = 0;
+                    st.last_error = String::new();
+                    st.diverged_archive_ref.clear();
+                    st.diverged_change_number = 0;
+                    st.last_diverged_peer_oid.clear();
+                    let _ = self.store.close_stale_peer_diverged_changes(
+                        owner,
+                        name,
+                        &branch,
+                        None,
+                        "resolved: fast-forwarded to peer",
+                    );
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_ok += 1;
+                            m.peer_fast_forwards += 1;
+                        })?;
+                    self.store.emit(
+                        &key,
+                        "peer.fast_forwarded",
+                        serde_json::json!({"peer_oid": probe.peer_oid, "branch": branch}),
+                    );
+                    Ok(st)
+                }
+                PeerRelation::LocalOnly {} | PeerRelation::LocalAhead {} => {
+                    let ref_name = format!("refs/heads/{branch}");
+                    let push = self.dp.push_upstream(UpstreamPushRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        upstream_url: cfg.upstream_url.clone(),
+                        source_ref: ref_name.clone(),
+                        dest_ref: ref_name,
+                        default_branch: branch.clone(),
+                        policy: UpstreamPushPolicy::DefaultBranchFastForward {},
+                    });
+                    match push {
+                        Ok(_) => {
+                            if !st.staged_oid.is_empty()
+                                && self.cleanup_peer_staging_ref(&cfg, &branch)
+                            {
+                                st.staged_oid.clear();
+                                st.staged_at = None;
+                            }
+                            st.state = PeerSyncState::Synced {};
+                            st.peer_oid = probe.local_oid.clone();
+                            st.last_synced_oid = probe.local_oid.clone();
+                            st.consecutive_failures = 0;
+                            st.last_error = String::new();
+                            st.diverged_archive_ref.clear();
+                            st.diverged_change_number = 0;
+                            st.last_diverged_peer_oid.clear();
+                            let _ = self.store.close_stale_peer_diverged_changes(
+                                owner,
+                                name,
+                                &branch,
+                                None,
+                                "resolved: pushed converged branch to peer",
+                            );
+                            self.store.update_peer_status_and_metrics(
+                                owner,
+                                name,
+                                st.clone(),
+                                |m| {
+                                    m.peer_reconcile_ok += 1;
+                                    m.peer_pushes += 1;
+                                },
+                            )?;
+                            self.store.emit(
+                                &key,
+                                "peer.pushed",
+                                serde_json::json!({"local_oid": probe.local_oid, "branch": branch}),
+                            );
+                            Ok(st)
+                        }
+                        Err(e) => self.handle_peer_push_rejected(
+                            &cfg,
+                            &branch,
+                            &probe.local_oid,
+                            st,
+                            &e.to_string(),
+                        ),
+                    }
+                }
+                PeerRelation::Diverged { merge_base } => {
+                    // Clean up any stale staging ref left over before divergence so
+                    // GitHub never leaks orphaned `refs/heads/graft-sync/<branch>`.
+                    if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
+                        st.staged_oid.clear();
+                        st.staged_at = None;
+                    }
+                    // Idempotent per peer OID: reuse the live archive + open change
+                    // without duplicating it.
+                    let already = prev.as_ref().is_some_and(|p| {
+                        p.last_diverged_peer_oid == probe.peer_oid
+                            && !p.diverged_archive_ref.is_empty()
+                            && p.diverged_change_number > 0
+                            && self
+                                .store
+                                .get_change(owner, name, p.diverged_change_number)
+                                .map(|c| {
+                                    matches!(
+                                        c.state,
+                                        ChangeStateKind::Open | ChangeStateKind::Queued
+                                    )
+                                })
+                                .unwrap_or(false)
+                    });
+                    if already {
+                        let p = prev.expect("already implies prev");
+                        st.state = PeerSyncState::Diverged {};
+                        st.relation = PeerRelation::Diverged {
+                            merge_base: merge_base.clone(),
+                        };
+                        st.diverged_archive_ref = p.diverged_archive_ref.clone();
+                        st.diverged_change_number = p.diverged_change_number;
+                        st.last_diverged_peer_oid = p.last_diverged_peer_oid.clone();
+                        self.store.update_peer_status_and_metrics(
+                            owner,
+                            name,
+                            st.clone(),
+                            |m| m.peer_reconcile_ok += 1,
+                        )?;
+                        return Ok(st);
+                    }
 
-                let short_len = 8.min(probe.peer_oid.len());
-                let short8 = &probe.peer_oid[..short_len];
-                let unix_secs = timex::now().unix_seconds();
-                let archive_ref = format!("refs/graft/peer-diverged/{branch}/{unix_secs}-{short8}");
-                let epoch = self.store.next_ref_epoch(owner, name)?;
-                self.dp.update_ref(UpdateRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    r#ref: archive_ref.clone(),
-                    new_oid: probe.peer_oid.clone(),
-                    expected_old_oid: String::new(),
-                    fencing_epoch: epoch,
-                })?;
-
-                let id_len = 12.min(probe.peer_oid.len());
-                let change_id = format!("peer-diverged-{}", &probe.peer_oid[..id_len]);
-                let mut change = zero_change();
-                change.change_id = change_id.clone();
-                change.title =
-                    format!("peer diverged merge: {short8} on {branch} (archive {short8})");
-                change.source_ref = archive_ref.clone();
-                change.target_branch = branch.clone();
-                change.head_oid = probe.peer_oid.clone();
-                change.base_oid = merge_base.clone();
-                change.state = ChangeStateKind::Open;
-                change.author = Principal {
-                    kind: PrincipalKind::Agent,
-                    login: "graft-peer".to_string(),
-                    ..zero_principal()
-                };
-                let (evaluated, _tp) = self.evaluate_change(owner, name, &[], change)?;
-                let saved = self.store.upsert_change(owner, name, evaluated)?;
-                let _ = self.store.close_stale_peer_diverged_changes(
-                    owner,
-                    name,
-                    &branch,
-                    Some(saved.number),
-                    &format!("superseded by newer peer tip {short8}"),
-                );
-
-                st.state = PeerSyncState::Diverged {};
-                st.relation = PeerRelation::Diverged { merge_base };
-                st.diverged_archive_ref = archive_ref.clone();
-                st.diverged_change_number = saved.number;
-                st.last_diverged_peer_oid = probe.peer_oid.clone();
-                st.consecutive_failures = 0;
-                st.last_error = String::new();
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_ok += 1;
-                        m.peer_diverged += 1;
+                    let short_len = 8.min(probe.peer_oid.len());
+                    let short8 = &probe.peer_oid[..short_len];
+                    let unix_secs = timex::now().unix_seconds();
+                    let archive_ref =
+                        format!("refs/graft/peer-diverged/{branch}/{unix_secs}-{short8}");
+                    let epoch = self.store.next_ref_epoch(owner, name)?;
+                    self.dp.update_ref(UpdateRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        r#ref: archive_ref.clone(),
+                        new_oid: probe.peer_oid.clone(),
+                        expected_old_oid: String::new(),
+                        fencing_epoch: epoch,
                     })?;
-                self.store.emit(
-                    &key,
-                    "peer.diverged",
-                    serde_json::json!({
-                        "change_number": saved.number,
-                        "change_id": change_id,
-                        "archive_ref": archive_ref,
-                        "peer_oid": probe.peer_oid,
-                    }),
-                );
-                Ok(st)
-            }
+
+                    let id_len = 12.min(probe.peer_oid.len());
+                    let change_id = format!("peer-diverged-{}", &probe.peer_oid[..id_len]);
+                    let mut change = zero_change();
+                    change.change_id = change_id.clone();
+                    change.title =
+                        format!("peer diverged merge: {short8} on {branch} (archive {short8})");
+                    change.source_ref = archive_ref.clone();
+                    change.target_branch = branch.clone();
+                    change.head_oid = probe.peer_oid.clone();
+                    change.base_oid = merge_base.clone();
+                    change.state = ChangeStateKind::Open;
+                    change.author = Principal {
+                        kind: PrincipalKind::Agent,
+                        login: "graft-peer".to_string(),
+                        ..zero_principal()
+                    };
+                    let (evaluated, _tp) = self.evaluate_change(owner, name, &[], change)?;
+                    let saved = self.store.upsert_change(owner, name, evaluated)?;
+                    let _ = self.store.close_stale_peer_diverged_changes(
+                        owner,
+                        name,
+                        &branch,
+                        Some(saved.number),
+                        &format!("superseded by newer peer tip {short8}"),
+                    );
+
+                    st.state = PeerSyncState::Diverged {};
+                    st.relation = PeerRelation::Diverged { merge_base };
+                    st.diverged_archive_ref = archive_ref.clone();
+                    st.diverged_change_number = saved.number;
+                    st.last_diverged_peer_oid = probe.peer_oid.clone();
+                    st.consecutive_failures = 0;
+                    st.last_error = String::new();
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_ok += 1;
+                            m.peer_diverged += 1;
+                        })?;
+                    self.store.emit(
+                        &key,
+                        "peer.diverged",
+                        serde_json::json!({
+                            "change_number": saved.number,
+                            "change_id": change_id,
+                            "archive_ref": archive_ref,
+                            "peer_oid": probe.peer_oid,
+                        }),
+                    );
+                    Ok(st)
+                }
+            };
+            return outcome;
         }
     }
 
@@ -3017,7 +3052,7 @@ impl ControlPlane {
         msg
     }
 
-    fn cleanup_peer_staging_ref(&self, cfg: &RepoConfig, branch: &str) {
+    fn cleanup_peer_staging_ref(&self, cfg: &RepoConfig, branch: &str) -> bool {
         let dest_ref = format!("refs/heads/graft-sync/{branch}");
         if let Err(err) = self.dp.push_upstream(UpstreamPushRequest {
             owner: cfg.owner.clone(),
@@ -3033,7 +3068,9 @@ impl ControlPlane {
                 cfg.full_name()
             ));
             self.count_metric(&cfg.owner, &cfg.name, |m| m.staging_cleanup_failed += 1);
+            return false;
         }
+        true
     }
 
     fn stage_peer_ref_for_checks(&self, cfg: &RepoConfig, branch: &str) -> Result<String, String> {
@@ -3058,7 +3095,7 @@ impl ControlPlane {
                     || lower.contains("fetch first")
                     || lower.contains("rejected")
                 {
-                    self.cleanup_peer_staging_ref(cfg, branch);
+                    let _ = self.cleanup_peer_staging_ref(cfg, branch);
                     self.dp
                         .push_upstream(req)
                         .map(|_| stage_ref)
@@ -3768,6 +3805,14 @@ impl ControlPlane {
                     continue;
                 }
             };
+            let prior = if evaluated.change_id.is_empty() {
+                None
+            } else {
+                self.store
+                    .get_change_by_change_id(owner, name, &evaluated.change_id)
+                    .ok()
+                    .flatten()
+            };
             let saved = match self.store.upsert_change(owner, name, evaluated) {
                 Ok(c) => c,
                 Err(e) => {
@@ -3804,6 +3849,22 @@ impl ControlPlane {
                 })
             };
             if let Err(e) = apply_result {
+                // Never leave an orphan `Queued` change behind when the
+                // virtual ref could not be applied: restore the prior record
+                // or delete the freshly inserted one.
+                let rollback = match prior {
+                    Some(prev) => self.store.upsert_change(owner, name, prev).map(|_| ()),
+                    None => self
+                        .store
+                        .delete_change(owner, name, saved.number)
+                        .map(|_| ()),
+                };
+                if let Err(rb_err) = rollback {
+                    timex::log_line(format!(
+                        "WARN: rollback of queued change #{} for {owner}/{name} failed: {rb_err}",
+                        saved.number
+                    ));
+                }
                 results.push(HookRefResult {
                     ref_name: u.ref_name.clone(),
                     ok: false,

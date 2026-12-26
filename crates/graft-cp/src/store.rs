@@ -893,7 +893,7 @@ impl Store {
                     .ok_or_else(|| CpError::NotFound(key.clone()))?
                     .clone()
             };
-            let (saved, _, event_kind) = apply_change_upsert_locked(&mut candidate, c);
+            let (saved, _, event_kind) = apply_change_upsert_locked(&mut candidate, c)?;
             let now_unix = timex::now().unix_seconds();
             let _ = prune_expired_closed_changes(&mut candidate, now_unix, None);
             let payload = serde_json::to_value(&saved)?;
@@ -913,7 +913,7 @@ impl Store {
                 .repos
                 .get(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            let (returned, stored, next_num, event_kind) = prepare_change_upsert(st, c);
+            let (returned, stored, next_num, event_kind) = prepare_change_upsert(st, c)?;
             let entry = ChangeWalEntry {
                 r#gen: st.journal_gen,
                 next_change_number: next_num,
@@ -978,7 +978,7 @@ impl Store {
             let mut events: Vec<(&'static str, serde_json::Value)> = Vec::new();
             let mut dirty = false;
             for c in upserts {
-                let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c);
+                let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c)?;
                 if changed {
                     dirty = true;
                     events.push((event_kind, serde_json::to_value(&saved)?));
@@ -1033,6 +1033,47 @@ impl Store {
             .find(|c| c.number == number)
             .cloned()
             .ok_or_else(|| CpError::NotFound(format!("change #{number}")))
+    }
+
+    /// Look up a change by its stable `change_id` (empty ids never match).
+    pub fn get_change_by_change_id(
+        &self,
+        owner: &str,
+        name: &str,
+        change_id: &str,
+    ) -> CpResult<Option<Change>> {
+        if change_id.is_empty() {
+            return Ok(None);
+        }
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        Ok(st
+            .changes
+            .iter()
+            .find(|c| c.change_id == change_id)
+            .cloned())
+    }
+
+    /// Delete one change record by number (used to roll back a newly created
+    /// `Queued` change whose virtual ref failed to apply).
+    pub fn delete_change(&self, owner: &str, name: &str, number: i64) -> CpResult<bool> {
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            let before = st.changes.len();
+            st.changes.retain(|c| c.number != number);
+            if st.changes.len() == before {
+                return Ok((false, false, Vec::new()));
+            }
+            Ok((
+                true,
+                true,
+                vec![("change.deleted", serde_json::json!({"number": number}))],
+            ))
+        })
     }
 
     /// List only active (`Open` | `Queued`) changes sorted by number without
@@ -2380,9 +2421,30 @@ fn compact_repo_state(st: &mut RepoState) {
     bound_tail(&mut st.artifacts, MAX_ARTIFACTS_PER_REPO);
 }
 
+/// Terminal changes (`Merged` / `Closed`) are immutable: re-queueing or
+/// re-merging one would resurrect it and allow a double land.
+fn validate_change_transition(existing: &Change, incoming: &Change) -> CpResult<()> {
+    if matches!(
+        existing.state,
+        ChangeStateKind::Merged | ChangeStateKind::Closed
+    ) && existing.state != incoming.state
+    {
+        return Err(CpError::invalid(format!(
+            "change #{} is terminal ({}) and cannot transition to {}",
+            existing.number,
+            existing.state.as_str(),
+            incoming.state.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Pure preview of a change upsert without mutating `st` so the O(1) WAL can
 /// be fsynced before modifying in-memory state.
-fn prepare_change_upsert(st: &RepoState, mut c: Change) -> (Change, Change, i64, &'static str) {
+fn prepare_change_upsert(
+    st: &RepoState,
+    mut c: Change,
+) -> CpResult<(Change, Change, i64, &'static str)> {
     if c.updated_at.is_zero() {
         c.updated_at = timex::now();
     }
@@ -2390,13 +2452,14 @@ fn prepare_change_upsert(st: &RepoState, mut c: Change) -> (Change, Change, i64,
         c.target_branch = st.config.default_branch.clone();
     }
     if let Some(i) = find_matching_change_idx(&st.changes, &c) {
+        validate_change_transition(&st.changes[i], &c)?;
         c.number = st.changes[i].number;
         if c.change_id.is_empty() {
             c.change_id = st.changes[i].change_id.clone();
         }
         let mut stored = c.clone();
         compact_archived_change(&mut stored);
-        return (c, stored, st.next_change_number, "change.updated");
+        return Ok((c, stored, st.next_change_number, "change.updated"));
     }
     let mut next_num = st.next_change_number;
     if c.number <= 0 {
@@ -2410,10 +2473,13 @@ fn prepare_change_upsert(st: &RepoState, mut c: Change) -> (Change, Change, i64,
     }
     let mut stored = c.clone();
     compact_archived_change(&mut stored);
-    (c, stored, next_num, "change.created")
+    Ok((c, stored, next_num, "change.created"))
 }
 
-fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, Change, &'static str) {
+fn apply_change_upsert_locked(
+    st: &mut RepoState,
+    mut c: Change,
+) -> CpResult<(Change, Change, &'static str)> {
     if c.updated_at.is_zero() {
         c.updated_at = timex::now();
     }
@@ -2422,6 +2488,7 @@ fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, Cha
     }
     let matched = find_matching_change_idx(&st.changes, &c);
     if let Some(i) = matched {
+        validate_change_transition(&st.changes[i], &c)?;
         let existing_num = st.changes[i].number;
         let existing_id = st.changes[i].change_id.clone();
         c.number = existing_num;
@@ -2431,7 +2498,7 @@ fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, Cha
         let mut stored = c.clone();
         compact_archived_change(&mut stored);
         st.changes[i] = stored.clone();
-        return (c, stored, "change.updated");
+        return Ok((c, stored, "change.updated"));
     }
     if c.number <= 0 {
         c.number = st.next_change_number;
@@ -2445,13 +2512,13 @@ fn apply_change_upsert_locked(st: &mut RepoState, mut c: Change) -> (Change, Cha
     let mut stored = c.clone();
     compact_archived_change(&mut stored);
     st.changes.push(stored.clone());
-    (c, stored, "change.created")
+    Ok((c, stored, "change.created"))
 }
 
 fn apply_change_upsert_if_changed_locked(
     st: &mut RepoState,
     mut c: Change,
-) -> (Change, &'static str, bool) {
+) -> CpResult<(Change, &'static str, bool)> {
     if c.updated_at.is_zero() {
         c.updated_at = timex::now();
     }
@@ -2459,6 +2526,7 @@ fn apply_change_upsert_if_changed_locked(
         c.target_branch = st.config.default_branch.clone();
     }
     if let Some(i) = find_matching_change_idx(&st.changes, &c) {
+        validate_change_transition(&st.changes[i], &c)?;
         c.number = st.changes[i].number;
         if c.change_id.is_empty() {
             c.change_id = st.changes[i].change_id.clone();
@@ -2466,13 +2534,13 @@ fn apply_change_upsert_if_changed_locked(
         let mut stored = c.clone();
         compact_archived_change(&mut stored);
         if st.changes[i] == stored {
-            return (c, "change.updated", false);
+            return Ok((c, "change.updated", false));
         }
         st.changes[i] = stored;
-        return (c, "change.updated", true);
+        return Ok((c, "change.updated", true));
     }
-    let (saved, _, kind) = apply_change_upsert_locked(st, c);
-    (saved, kind, true)
+    let (saved, _, kind) = apply_change_upsert_locked(st, c)?;
+    Ok((saved, kind, true))
 }
 
 fn find_matching_change_idx(changes: &[Change], c: &Change) -> Option<usize> {

@@ -1,7 +1,7 @@
 //! A scripted in-crate `DataPlaneClient` for integration tests. It never
 //! touches git; every RPC returns deterministic canned values.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use sha2::Digest;
@@ -17,8 +17,8 @@ use graft_core::wire::{
     PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
     ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref, ResolveRefRequest,
     ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
-    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
-    UpstreamPushResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushPolicy,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 #[derive(Default)]
@@ -26,6 +26,10 @@ pub struct MockDp {
     pub calls: Mutex<Vec<String>>,
     pub artifacts: Mutex<HashMap<String, (Vec<u8>, ArtifactMeta)>>,
     pub conflict: Mutex<bool>,
+    pub probe_responses: Mutex<VecDeque<PeerProbeResponse>>,
+    pub update_ref_requests: Mutex<Vec<UpdateRefRequest>>,
+    pub update_ref_failures: Mutex<usize>,
+    pub fail_staging_delete: Mutex<bool>,
 }
 
 impl MockDp {
@@ -207,8 +211,16 @@ impl DataPlaneClient for MockDp {
         })
     }
 
-    fn update_ref(&self, _req: UpdateRefRequest) -> Result<(), RpcError> {
+    fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
         self.record("update_ref");
+        self.update_ref_requests.lock().unwrap().push(req);
+        let mut failures = self.update_ref_failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(RpcError::Conflict(
+                "ref moved: stale expected_old_oid".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -219,8 +231,15 @@ impl DataPlaneClient for MockDp {
         })
     }
 
-    fn push_upstream(&self, _req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
+    fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
         self.record("push_upstream");
+        if matches!(req.policy, UpstreamPushPolicy::StagingRefDelete {})
+            && *self.fail_staging_delete.lock().unwrap()
+        {
+            return Err(RpcError::BadGateway(
+                "mock staging delete failed".to_string(),
+            ));
+        }
         Ok(UpstreamPushResponse {
             pushed: true,
             message: "mock push ok".to_string(),
@@ -239,6 +258,9 @@ impl DataPlaneClient for MockDp {
 
     fn probe_peer_ref(&self, _req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
         self.record("probe_peer_ref");
+        if let Some(resp) = self.probe_responses.lock().unwrap().pop_front() {
+            return Ok(resp);
+        }
         Ok(PeerProbeResponse {
             local_oid: "a".repeat(40),
             peer_oid: "a".repeat(40),

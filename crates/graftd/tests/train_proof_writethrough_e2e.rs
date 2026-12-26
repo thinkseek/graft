@@ -2166,8 +2166,10 @@ fn test_issue20_pr_patch_merge_files_commits() {
     assert_eq!(commits[0]["subject"], "pr commit two");
     assert_eq!(commits[1]["subject"], "pr commit one");
 
-    // 3) PATCH /pulls/1 updates title, draft, and state (close then reopen).
-    let patch1 = json!({"title": "Refined PR #20", "draft": true, "state": "closed"});
+    // 3) PATCH /pulls/1 updates title, draft, and state. Terminal states are
+    //    absorbing, so an open PR may stay open while closed/merged PRs reject
+    //    state transitions with 409.
+    let patch1 = json!({"title": "Refined PR #20", "draft": true, "state": "open"});
     let (pc1, pbody1) = api_json(
         addr,
         "PATCH",
@@ -2175,10 +2177,10 @@ fn test_issue20_pr_patch_merge_files_commits() {
         Some(&tokens.writer),
         Some(&patch1),
     );
-    assert_eq!(pc1, 200, "PATCH close: {pbody1}");
+    assert_eq!(pc1, 200, "PATCH update: {pbody1}");
     assert_eq!(pbody1["title"], "Refined PR #20");
     assert_eq!(pbody1["draft"], true);
-    assert_eq!(pbody1["state"], "closed");
+    assert_eq!(pbody1["state"], "open");
 
     let patch2 = json!({"draft": false, "state": "open"});
     let (pc2, pbody2) = api_json(
@@ -2188,7 +2190,7 @@ fn test_issue20_pr_patch_merge_files_commits() {
         Some(&tokens.writer),
         Some(&patch2),
     );
-    assert_eq!(pc2, 200, "PATCH reopen: {pbody2}");
+    assert_eq!(pc2, 200, "PATCH reopen-state: {pbody2}");
     assert!(!pbody2["draft"].as_bool().unwrap_or(false));
     assert_eq!(pbody2["state"], "open");
 

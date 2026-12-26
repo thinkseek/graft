@@ -4417,11 +4417,14 @@ fn handle_patch_change(
         c.claim_issue = claim.trim().to_string();
     }
     if let Some(state_raw) = patch.state {
-        if c.state == graft_core::model::ChangeStateKind::Merged {
+        if matches!(
+            c.state,
+            graft_core::model::ChangeStateKind::Merged | graft_core::model::ChangeStateKind::Closed
+        ) {
             send_error(
                 stream,
                 409,
-                "cannot change state of an already merged change",
+                "cannot change state of a terminal (merged or closed) change",
             );
             return;
         }
