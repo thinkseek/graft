@@ -1,11 +1,14 @@
 //! Single-directory host configuration (`GRAFT_HOME` / `--home`) and
 //! idempotent 1-command bootstrap (`graftd init`).
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use graft_core::model::{Principal, PrincipalKind, Role, Timestamp, TokenRecord, TokenStatus};
+use graft_core::model::{
+    Principal, PrincipalKind, RepoConfig, RepoModeKind, Role, Timestamp, TokenRecord, TokenStatus,
+};
 use graft_cp::auth::{generate_raw_token, hash_token};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -55,6 +58,177 @@ pub(crate) struct GraftdFileConfig {
     pub(crate) tls_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) trust_proxy: Option<bool>,
+    /// Declarative multi-repo manifest reconciled idempotently on daemon start (#38).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) repos: Vec<DeclarativeRepoSpec>,
+}
+
+/// One repository entry in a declarative startup manifest (`graftd.json` or `--repos-file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeclarativeRepoSpec {
+    pub(crate) owner: String,
+    pub(crate) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upstream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mirror_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) data_plane_node_id: Option<String>,
+}
+
+pub(crate) fn is_valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+impl DeclarativeRepoSpec {
+    pub(crate) fn to_repo_config(&self) -> Result<RepoConfig, String> {
+        let owner = self.owner.trim();
+        let name = self.name.trim();
+        if !is_valid_slug(owner) || !is_valid_slug(name) {
+            return Err(format!(
+                "invalid declarative repo coordinate {owner:?}/{name:?}"
+            ));
+        }
+        let default_branch = self
+            .default_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+        let mode = match self.mode.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => RepoModeKind::from_wire(raw.trim())
+                .ok_or_else(|| format!("invalid mode {raw:?} for {owner}/{name}"))?,
+            _ => RepoModeKind::Primary,
+        };
+        graft_cp::compat::repo_config_from_value(json!({
+            "owner": owner,
+            "name": name,
+            "default_branch": default_branch,
+            "mode": mode.as_str(),
+            "upstream_url": self.upstream_url.as_deref().map(str::trim).unwrap_or(""),
+            "mirror_url": self.mirror_url.as_deref().map(str::trim).unwrap_or(""),
+            "data_plane_node_id": self.data_plane_node_id.as_deref().map(str::trim).unwrap_or(""),
+        }))
+        .map_err(|e| format!("invalid declarative repo {owner}/{name}: {e}"))
+    }
+}
+
+/// Validate a declarative repo list fail-closed (no invalid coordinates, no duplicates).
+pub(crate) fn validate_declarative_repos(
+    specs: &[DeclarativeRepoSpec],
+) -> Result<Vec<RepoConfig>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let cfg = spec.to_repo_config()?;
+        let key = format!("{}/{}", cfg.owner, cfg.name);
+        if !seen.insert(key.clone()) {
+            return Err(format!("duplicate declarative repository {key:?}"));
+        }
+        out.push(cfg);
+    }
+    Ok(out)
+}
+
+/// Load declarative repo specs from a JSON file supporting:
+/// - `[ { "owner": ..., "name": ..., ... }, ... ]`
+/// - `{ "repos": [ ... ] }`
+/// - `{ "repos": { "owner/repo": "primary" | { "mode": ..., "default_branch": ... } } }`
+///   (the `spawn-graft.json` map shape emitted by `graftd init`).
+pub(crate) fn load_repos_file(path: &Path) -> Result<Vec<DeclarativeRepoSpec>, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    if val.is_array() {
+        return serde_json::from_value(val).map_err(|e| format!("decode {}: {e}", path.display()));
+    }
+    let Some(repos_field) = val.get("repos") else {
+        return Err(format!(
+            "{}: expected JSON array or object with \"repos\" field",
+            path.display()
+        ));
+    };
+    if repos_field.is_array() {
+        return serde_json::from_value(repos_field.clone())
+            .map_err(|e| format!("decode {} repos array: {e}", path.display()));
+    }
+    let Some(map) = repos_field.as_object() else {
+        return Err(format!(
+            "{}: \"repos\" must be an array or owner/repo object map",
+            path.display()
+        ));
+    };
+    let mut specs = Vec::with_capacity(map.len());
+    for (coord, entry) in map {
+        let Some((owner, name)) = coord.split_once('/') else {
+            return Err(format!(
+                "{}: invalid repo key {coord:?} (want owner/name)",
+                path.display()
+            ));
+        };
+        let spec = if let Some(mode_str) = entry.as_str() {
+            if mode_str.trim().eq_ignore_ascii_case("off") {
+                continue;
+            }
+            DeclarativeRepoSpec {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                default_branch: None,
+                mode: Some(mode_str.to_string()),
+                upstream_url: None,
+                mirror_url: None,
+                data_plane_node_id: None,
+            }
+        } else if let Some(obj) = entry.as_object() {
+            let mode = obj.get("mode").and_then(|v| v.as_str()).map(str::to_string);
+            if mode
+                .as_deref()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("off"))
+            {
+                continue;
+            }
+            DeclarativeRepoSpec {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                default_branch: obj
+                    .get("default_branch")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                mode,
+                upstream_url: obj
+                    .get("upstream_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                mirror_url: obj
+                    .get("mirror_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                data_plane_node_id: obj
+                    .get("data_plane_node_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            }
+        } else {
+            return Err(format!(
+                "{}: repo {coord:?} value must be a mode string or object",
+                path.display()
+            ));
+        };
+        specs.push(spec);
+    }
+    Ok(specs)
 }
 
 pub(crate) fn load_home_config(home: &Path) -> Result<Option<GraftdFileConfig>, String> {
@@ -249,12 +423,14 @@ fn init_home_dir(home: &Path, listen: &str, mode: InitMode) -> Result<(), String
     Ok(())
 }
 
-fn loopback_client_url(listen: &str) -> String {
+pub(crate) fn loopback_client_url(listen: &str) -> String {
     let trimmed = listen.trim();
     if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
         format!("http://127.0.0.1:{port}")
     } else if let Some(port) = trimmed.strip_prefix("[::]:") {
         format!("http://[::1]:{port}")
+    } else if let Some(port) = trimmed.strip_prefix(':') {
+        format!("http://127.0.0.1:{port}")
     } else {
         format!("http://{trimmed}")
     }
