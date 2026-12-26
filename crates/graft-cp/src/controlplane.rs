@@ -14,14 +14,15 @@ use std::time::{Duration, Instant};
 use graft_core::model::{
     Attestation, AttestationVerdictKind, AuthMode, BudgetAlertKind, BudgetThresholdAlert, Change,
     ChangeStateKind, DaemonMetrics, DanglingDeletionAlert, DanglingReferenceReason, DataPlaneNode,
-    HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair, PeerRelation,
-    PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval, RadarReport,
-    RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot, ShadowStatus, StagedPeerSummary,
-    Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
+    DataPlaneNodeStatus, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict,
+    OverlapPair, PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind,
+    ProtectedApproval, RadarReport, RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot,
+    ShadowStatus, StagedPeerSummary, Timestamp, TokenRecord, TrainEntry, TrainEntryStatus,
+    TrainExecutionReport, TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, classify_conflicts, compile_custom_rules,
-    evaluate_path_policy, is_mechanical_only,
+    evaluate_path_policy, is_mechanical_only, parse_policy_file_strict,
 };
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
@@ -526,6 +527,36 @@ impl ControlPlane {
                 sse_dropped_events: self.store.sse_dropped_events(),
             },
         }
+    }
+
+    /// Evaluate daemon readiness for `GET /readyz` (#41).
+    /// Returns `(ready, json_body)` without leaking repository names.
+    #[must_use]
+    pub fn readiness(&self) -> (bool, serde_json::Value) {
+        let store_ok =
+            !self.store.data_dir().as_os_str().is_empty() && self.store.data_dir().is_dir();
+        let repos_count = self.store.list_repos().len();
+        let dp_nodes = self.nodes.list();
+        let dp_ok = dp_nodes.is_empty()
+            || dp_nodes
+                .iter()
+                .any(|n| !matches!(n.status, DataPlaneNodeStatus::Unhealthy {}));
+        let ready = store_ok && dp_ok;
+        let body = serde_json::json!({
+            "ok": ready,
+            "ready": ready,
+            "role": self.role,
+            "version": graft_core::BUILD_VERSION,
+            "commit": graft_core::BUILD_GIT_SHA,
+            "uptime_secs": self.started_at.elapsed().as_secs(),
+            "repos": repos_count,
+            "dp_nodes": dp_nodes.len(),
+            "checks": {
+                "store": if store_ok { "ok" } else { "unavailable" },
+                "data_plane": if dp_ok { "ok" } else { "unhealthy" },
+            },
+        });
+        (ready, body)
     }
 
     /// Record an HTTP 401/403 denial without ever logging secrets.
@@ -3342,6 +3373,50 @@ impl ControlPlane {
                     )],
                     results: Vec::new(),
                 };
+            }
+            // Strict schema validation whenever a push adds/modifies `.graft/policy.json` (#33).
+            if diff.all.iter().any(|p| p == ".graft/policy.json")
+                && !diff.deleted.iter().any(|p| p == ".graft/policy.json")
+            {
+                match self.dp.read_blob(ReadBlobRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: u.new_oid.clone(),
+                    path: ".graft/policy.json".to_string(),
+                    git_env: req.git_env.clone(),
+                }) {
+                    Ok(blob) if blob.found => {
+                        if let Err(err) = parse_policy_file_strict(&blob.content) {
+                            let summary = format!(".graft/policy.json rejected: {err}");
+                            self.record_quarantine_reject(
+                                owner,
+                                name,
+                                &u.ref_name,
+                                "invalid_policy",
+                                "strict-policy-schema",
+                                &summary,
+                            );
+                            return HookResponse {
+                                allowed: false,
+                                messages: vec![format!(
+                                    "[graft] REJECT (invalid_policy / strict-policy-schema): {summary}"
+                                )],
+                                results: Vec::new(),
+                            };
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let summary = format!("failed reading .graft/policy.json: {e}");
+                        return HookResponse {
+                            allowed: false,
+                            messages: vec![format!(
+                                "[graft] REJECT (invalid_policy / strict-policy-schema): {summary}"
+                            )],
+                            results: Vec::new(),
+                        };
+                    }
+                }
             }
             let diff_base = if diff.has_merge_base && !diff.merge_base.is_empty() {
                 diff.merge_base.clone()

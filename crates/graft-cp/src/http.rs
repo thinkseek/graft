@@ -1287,7 +1287,7 @@ fn dispatch(
     let q = query_map(query);
     let m = req.method.as_str();
 
-    // -- health -------------------------------------------------------------
+    // -- health & readiness (#41) -------------------------------------------
     if m == "GET" && segs == ["healthz"] {
         send_json_value(
             stream,
@@ -1299,6 +1299,11 @@ fn dispatch(
                 "commit": graft_core::BUILD_GIT_SHA,
             }),
         );
+        return DispatchOutcome::Handled {};
+    }
+    if m == "GET" && segs == ["readyz"] {
+        let (ready, body) = cp.readiness();
+        send_json_value(stream, if ready { 200 } else { 503 }, body);
         return DispatchOutcome::Handled {};
     }
 
@@ -1351,7 +1356,7 @@ fn dispatch(
 
     // -- external API AuthN/AuthZ (#16) -------------------------------------
     let auth = cp.authenticate_http(header(req, "Authorization"));
-    if segs.first().is_some_and(|s| s == "api" || s == "persona") {
+    if segs.first().is_some_and(|s| s == "api" || s == "persona") || segs == ["metrics"] {
         let required = required_api_role(m, &segs);
         if cp.auth_mode.is_strict() {
             match &auth {
@@ -1397,56 +1402,25 @@ fn dispatch(
     }
 
     // -- observability metrics (Role::Read; filtered by token repo scope) ---
-    if m == "GET" && segs == ["api", "v1", "metrics"] {
-        let mut metrics = cp.daemon_metrics();
-        if matches!(&auth, HttpAuth::Token(rec) if !rec.repos.is_empty()) {
-            metrics.repos.retain(|r| {
-                r.repo
-                    .split_once('/')
-                    .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
-            });
-            metrics.unhealthy_peers.retain(|r| {
-                r.split_once('/')
-                    .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
-            });
-            metrics.staged_peers.retain(|s| {
-                s.repo
-                    .split_once('/')
-                    .is_some_and(|(o, n)| token_allows_repo(&auth, o, n))
-            });
-            let mut totals = graft_core::model::RepoMetrics::default();
-            for r in &metrics.repos {
-                let c = &r.counters;
-                totals.git_fetches = totals.git_fetches.saturating_add(c.git_fetches);
-                totals.git_pushes = totals.git_pushes.saturating_add(c.git_pushes);
-                totals.changes_queued = totals.changes_queued.saturating_add(c.changes_queued);
-                totals.lands_ok = totals.lands_ok.saturating_add(c.lands_ok);
-                totals.lands_failed = totals.lands_failed.saturating_add(c.lands_failed);
-                totals.train_executes = totals.train_executes.saturating_add(c.train_executes);
-                totals.peer_reconcile_ok =
-                    totals.peer_reconcile_ok.saturating_add(c.peer_reconcile_ok);
-                totals.peer_reconcile_failed = totals
-                    .peer_reconcile_failed
-                    .saturating_add(c.peer_reconcile_failed);
-                totals.peer_pushes = totals.peer_pushes.saturating_add(c.peer_pushes);
-                totals.peer_fast_forwards = totals
-                    .peer_fast_forwards
-                    .saturating_add(c.peer_fast_forwards);
-                totals.peer_diverged = totals.peer_diverged.saturating_add(c.peer_diverged);
-                totals.shadow_sync_ok = totals.shadow_sync_ok.saturating_add(c.shadow_sync_ok);
-                totals.shadow_sync_failed = totals
-                    .shadow_sync_failed
-                    .saturating_add(c.shadow_sync_failed);
-                totals.quarantine_rejected = totals
-                    .quarantine_rejected
-                    .saturating_add(c.quarantine_rejected);
-                totals.staging_cleanup_failed = totals
-                    .staging_cleanup_failed
-                    .saturating_add(c.staging_cleanup_failed);
-            }
-            metrics.totals = totals;
+    if m == "GET" && (segs == ["metrics"] || segs == ["api", "v1", "metrics"]) {
+        let metrics = scoped_daemon_metrics(cp, &auth);
+        let want_prom = segs == ["metrics"]
+            || q.get("format").is_some_and(|f| {
+                f.eq_ignore_ascii_case("prometheus") || f.eq_ignore_ascii_case("text")
+            })
+            || wants_prometheus_accept(header(req, "Accept"));
+        if want_prom {
+            let text = render_prometheus_metrics(&metrics);
+            send_bytes(
+                stream,
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                &[],
+                text.as_bytes(),
+            );
+        } else {
+            send_json(stream, 200, &metrics);
         }
-        send_json(stream, 200, &metrics);
         return DispatchOutcome::Handled {};
     }
 
@@ -1734,6 +1708,258 @@ fn challenge_for_authorization(authorization: Option<&str>) -> &'static str {
     }
 }
 
+fn scoped_daemon_metrics(cp: &ControlPlane, auth: &HttpAuth) -> graft_core::model::DaemonMetrics {
+    let mut metrics = cp.daemon_metrics();
+    if matches!(auth, HttpAuth::Token(rec) if !rec.repos.is_empty()) {
+        metrics.repos.retain(|r| {
+            r.repo
+                .split_once('/')
+                .is_some_and(|(o, n)| token_allows_repo(auth, o, n))
+        });
+        metrics.unhealthy_peers.retain(|r| {
+            r.split_once('/')
+                .is_some_and(|(o, n)| token_allows_repo(auth, o, n))
+        });
+        metrics.staged_peers.retain(|s| {
+            s.repo
+                .split_once('/')
+                .is_some_and(|(o, n)| token_allows_repo(auth, o, n))
+        });
+        let mut totals = graft_core::model::RepoMetrics::default();
+        for r in &metrics.repos {
+            let c = &r.counters;
+            totals.git_fetches = totals.git_fetches.saturating_add(c.git_fetches);
+            totals.git_pushes = totals.git_pushes.saturating_add(c.git_pushes);
+            totals.changes_queued = totals.changes_queued.saturating_add(c.changes_queued);
+            totals.lands_ok = totals.lands_ok.saturating_add(c.lands_ok);
+            totals.lands_failed = totals.lands_failed.saturating_add(c.lands_failed);
+            totals.train_executes = totals.train_executes.saturating_add(c.train_executes);
+            totals.peer_reconcile_ok = totals.peer_reconcile_ok.saturating_add(c.peer_reconcile_ok);
+            totals.peer_reconcile_failed = totals
+                .peer_reconcile_failed
+                .saturating_add(c.peer_reconcile_failed);
+            totals.peer_pushes = totals.peer_pushes.saturating_add(c.peer_pushes);
+            totals.peer_fast_forwards = totals
+                .peer_fast_forwards
+                .saturating_add(c.peer_fast_forwards);
+            totals.peer_diverged = totals.peer_diverged.saturating_add(c.peer_diverged);
+            totals.shadow_sync_ok = totals.shadow_sync_ok.saturating_add(c.shadow_sync_ok);
+            totals.shadow_sync_failed = totals
+                .shadow_sync_failed
+                .saturating_add(c.shadow_sync_failed);
+            totals.quarantine_rejected = totals
+                .quarantine_rejected
+                .saturating_add(c.quarantine_rejected);
+            totals.staging_cleanup_failed = totals
+                .staging_cleanup_failed
+                .saturating_add(c.staging_cleanup_failed);
+        }
+        metrics.totals = totals;
+    }
+    metrics
+}
+
+fn wants_prometheus_accept(accept: Option<&str>) -> bool {
+    let Some(raw) = accept else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("application/json") {
+        return false;
+    }
+    lower.contains("application/openmetrics-text") || lower.contains("text/plain")
+}
+
+fn escape_prom_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_prometheus_metrics(m: &graft_core::model::DaemonMetrics) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(
+        out,
+        "# HELP graft_build_info Build version, commit SHA, and daemon role.\n\
+         # TYPE graft_build_info gauge\n\
+         graft_build_info{{version=\"{}\",commit=\"{}\",role=\"{}\"}} 1",
+        escape_prom_label(&m.version),
+        escape_prom_label(&m.commit),
+        escape_prom_label(&m.role),
+    );
+    let scalars: &[(&str, &str, &str, u64)] = &[
+        (
+            "graft_uptime_seconds",
+            "gauge",
+            "Control plane uptime in seconds.",
+            m.uptime_secs,
+        ),
+        (
+            "graft_repos_total",
+            "gauge",
+            "Visible repositories.",
+            m.repos.len() as u64,
+        ),
+        (
+            "graft_unhealthy_peers",
+            "gauge",
+            "Primary repositories with unhealthy peers.",
+            m.unhealthy_peers.len() as u64,
+        ),
+        (
+            "graft_staged_peers",
+            "gauge",
+            "Primary repositories with staged peer refs.",
+            m.staged_peers.len() as u64,
+        ),
+        (
+            "graft_runtime_overflow_active",
+            "gauge",
+            "Active HTTP overflow requests.",
+            m.runtime.overflow_active,
+        ),
+        (
+            "graft_runtime_sse_active",
+            "gauge",
+            "Active SSE connections.",
+            m.runtime.sse_active,
+        ),
+        (
+            "graft_runtime_http_auth_denied_total",
+            "counter",
+            "HTTP 401/403 denials.",
+            m.runtime.http_auth_denied,
+        ),
+        (
+            "graft_runtime_http_5xx_total",
+            "counter",
+            "HTTP 5xx responses.",
+            m.runtime.http_5xx,
+        ),
+        (
+            "graft_runtime_sse_dropped_events_total",
+            "counter",
+            "Dropped SSE subscriber events.",
+            m.runtime.sse_dropped_events,
+        ),
+        (
+            "graft_git_fetches_total",
+            "counter",
+            "Total Git fetches across repos.",
+            m.totals.git_fetches,
+        ),
+        (
+            "graft_git_pushes_total",
+            "counter",
+            "Total Git pushes across repos.",
+            m.totals.git_pushes,
+        ),
+        (
+            "graft_changes_queued_total",
+            "counter",
+            "Total changes queued.",
+            m.totals.changes_queued,
+        ),
+        (
+            "graft_lands_ok_total",
+            "counter",
+            "Total successful lands.",
+            m.totals.lands_ok,
+        ),
+        (
+            "graft_lands_failed_total",
+            "counter",
+            "Total failed lands.",
+            m.totals.lands_failed,
+        ),
+        (
+            "graft_train_executes_total",
+            "counter",
+            "Total speculative train executions.",
+            m.totals.train_executes,
+        ),
+        (
+            "graft_quarantine_rejected_total",
+            "counter",
+            "Total quarantine policy rejections.",
+            m.totals.quarantine_rejected,
+        ),
+        (
+            "graft_peer_reconcile_ok_total",
+            "counter",
+            "Total successful peer reconciles.",
+            m.totals.peer_reconcile_ok,
+        ),
+        (
+            "graft_peer_reconcile_failed_total",
+            "counter",
+            "Total failed peer reconciles.",
+            m.totals.peer_reconcile_failed,
+        ),
+        (
+            "graft_peer_diverged_total",
+            "counter",
+            "Total peer divergence events.",
+            m.totals.peer_diverged,
+        ),
+    ];
+    for (name, kind, help, val) in scalars {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {val}"
+        );
+    }
+    if !m.repos.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP graft_repo_open_changes Open changes per repository.\n# TYPE graft_repo_open_changes gauge"
+        );
+        for r in &m.repos {
+            let _ = writeln!(
+                out,
+                "graft_repo_open_changes{{repo=\"{}\",mode=\"{}\"}} {}",
+                escape_prom_label(&r.repo),
+                escape_prom_label(r.mode.as_str()),
+                r.open_changes
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP graft_repo_git_pushes_total Git pushes per repository.\n# TYPE graft_repo_git_pushes_total counter"
+        );
+        for r in &m.repos {
+            let _ = writeln!(
+                out,
+                "graft_repo_git_pushes_total{{repo=\"{}\"}} {}",
+                escape_prom_label(&r.repo),
+                r.counters.git_pushes
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP graft_repo_quarantine_rejected_total Quarantine rejections per repository.\n# TYPE graft_repo_quarantine_rejected_total counter"
+        );
+        for r in &m.repos {
+            let _ = writeln!(
+                out,
+                "graft_repo_quarantine_rejected_total{{repo=\"{}\"}} {}",
+                escape_prom_label(&r.repo),
+                r.counters.quarantine_rejected
+            );
+        }
+    }
+    out
+}
+
 /// Role required for an external API route. `None` means no RBAC gate (the
 /// route is not part of the authenticated API surface).
 fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
@@ -1791,8 +2017,8 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
-    // GET /api/v1/metrics -> Read (explicit for the observability surface).
-    if method == "GET" && segs == ["api", "v1", "metrics"] {
+    // GET /metrics and GET /api/v1/metrics -> Read (explicit for observability).
+    if method == "GET" && (segs == ["metrics"] || segs == ["api", "v1", "metrics"]) {
         return Some(Role::Read);
     }
     // Multi-DP node administration (#17): every /api/v1/admin/nodes* route
@@ -5106,5 +5332,21 @@ mod link1_route_tests {
         let (scheme, host) = effective_origin(true, None, None, "loop:1");
         assert_eq!(scheme, "https");
         assert_eq!(host, "loop:1");
+    }
+
+    #[test]
+    fn prometheus_metrics_escape_labels_and_require_read_role() {
+        use super::{escape_prom_label, wants_prometheus_accept};
+        assert_eq!(
+            required_api_role("GET", &["metrics".to_string()]),
+            Some(Role::Read)
+        );
+        assert_eq!(escape_prom_label("a\"b\\c\nd\re"), "a\\\"b\\\\c\\nde");
+        assert!(wants_prometheus_accept(Some(
+            "application/openmetrics-text;version=1.0.0"
+        )));
+        assert!(wants_prometheus_accept(Some("text/plain; version=0.0.4")));
+        assert!(!wants_prometheus_accept(Some("application/json")));
+        assert!(!wants_prometheus_accept(Some("*/*")));
     }
 }

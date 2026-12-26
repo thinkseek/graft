@@ -6,6 +6,7 @@
 //! chronological comparison without touching the crate's private fields.
 
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use graft_core::model::Timestamp;
@@ -52,12 +53,31 @@ pub fn cmp(a: &Timestamp, b: &Timestamp) -> Ordering {
     sort_key(a).cmp(&sort_key(b))
 }
 
+fn json_logs_enabled() -> bool {
+    static JSON_LOGS: OnceLock<bool> = OnceLock::new();
+    *JSON_LOGS.get_or_init(|| {
+        std::env::var("GRAFT_LOG_FORMAT")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"))
+    })
+}
+
 /// Emit one runtime log line to stderr with a whole-second UTC RFC3339 prefix:
-/// `<YYYY-MM-DDTHH:MM:SSZ> <message>`. Every graftd background-loop and
+/// `<YYYY-MM-DDTHH:MM:SSZ> <message>` (or JSON `{"ts":...,"msg":...}` when
+/// `GRAFT_LOG_FORMAT=json` is set, #41). Every graftd background-loop and
 /// lifecycle line goes through this so `/data/graft/logs/graftd.log` is
 /// fully time-searchable across days.
 pub fn log_line(message: impl std::fmt::Display) {
-    eprintln!("{} {message}", now().to_rfc3339_secs_utc());
+    let ts = now().to_rfc3339_secs_utc();
+    if json_logs_enabled() {
+        let line = serde_json::json!({
+            "ts": ts,
+            "msg": message.to_string(),
+        });
+        eprintln!("{line}");
+    } else {
+        eprintln!("{ts} {message}");
+    }
 }
 
 /// True when `a` is strictly after `b` (mirrors Go `Time.After`).

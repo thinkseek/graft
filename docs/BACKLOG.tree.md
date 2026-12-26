@@ -1,6 +1,6 @@
 # Graft Issue Graph & Backlog Truth Index (`全量任务与代码核验状态` · SSOT)
 
-> 代码核验基线：[`thinkseek/graft@fee2a76`](https://github.com/thinkseek/graft/commit/fee2a76)（`origin/main`，2026-12-25）。
+> 代码核验基线：[`thinkseek/graft@715ac84`](https://github.com/thinkseek/graft/commit/715ac84) + Wave 3（`#28`/`#33`/`#41`，`origin/main`，2026-12-26）。
 > 本文件**不再描述旧 Go 布局**（`cmd/`、`internal/`、`nwverse/graft@897173f`）；当前实现为 Rust workspace（`crates/graft-core|graft-cp|graft-dp|graft|graftd|graft-git`，详见 [SPINE.tree.md](SPINE.tree.md) §3）。
 >
 > GitHub Issue [#1–#45](https://github.com/thinkseek/graft/issues) 均已被关闭，但“关闭”不等于能力入仓。下表的交付状态以**当前 `origin/main` 代码与真实 `cargo test`/E2E 证据**为准，遵守 [VERIFICATION.tree.md](VERIFICATION.tree.md) 的唯一公式 `Done(I) ⇔ V0 ∧ V1 ∧ V2(I) ∧ V3(I)`。
@@ -11,17 +11,17 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**26 ✅ / 11 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**29 ✅ / 8 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
 | [#1](https://github.com/thinkseek/graft/issues/1) | Git 协议与传输层（Archive/SSH/Bundle-URI/HTTP2） | 4 ✅ · 1 🟡 | `graft-dp/{httpdcompat,ssh,lfs,gitexec}.rs` |
 | [#2](https://github.com/thinkseek/graft/issues/2) | CP/DP 契约、持久化、鉴权、多 DP、ODB 维护 | 3 ✅ · 2 🟡 | `graft-cp/{store,nodes,auth}.rs`、`graft-dp/{dataplane,gitexec}.rs` |
-| [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 1 ✅ · 4 🟡 | `graft-cp/{http,github,compat}.rs` |
-| [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 4 ✅ · 1 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
-| [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 4 ✅ · 1 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
-| [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 2 ✅ · 2 🟡 · 1 ⬜ | `graft-cp/{controlplane,github,http,store}.rs` |
-| [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 2 ✅ · 2 🟡 | `crates/graft`、`graft-cp/http.rs`、`web_ui.html` |
+| [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 4 ✅ · 1 🟡 | `graft-cp/{http,github,webhook,compat}.rs` |
+| [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 5 ✅ · 0 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
+| [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
+| [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 3 ✅ · 2 🟡 | `graft-cp/{controlplane,github,http,store}.rs`、`graftd/{home,main}.rs` |
+| [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 3 ✅ · 1 🟡 | `crates/graft`、`graft-cp/{http,timex}.rs`、`web_ui.html` |
 | [#8](https://github.com/thinkseek/graft/issues/8) | CI、混沌、发布与 systemd 升级 | 2 ✅ · 1 🟡 | `scripts/{check,release,verify-and-tag}.sh`、`deploy/systemd/` |
 
 > 旧文档中的 `Depends-On` DAG 仍作为历史依赖保留在 §2；当前 `origin/main` 已合入其中绝大多数前置。
@@ -29,7 +29,7 @@
 ## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
+thinkseek/graft :: BACKLOG_VERIFIED [29✅ · 8🟡 · 0⬜]
 ├── #1 Git 协议与传输层
 │   ├── #9  ✅ upload-archive 与 /all 路由一致性
 │   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
@@ -86,8 +86,8 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   │        证据: store 租约；test_issue31_lease_boundary_overlap_enforcement_and_auto_release
 │   ├── #32 ✅ LandChange/Persona 面强制精确 (base_oid, head_oid, policy_hash) 证明门禁
 │   │        证据: test_issue32_enforce_exact_head_policy_hash_attestation_gate
-│   └── #33 🟡 `**` 递归 Globstar 已交付（pattern.rs 含测试）；`.graft/policy.json` 严格未知字段校验未实现
-│              （PolicyFile 显式忽略未知字段，兼容 Go 行为）
+│   └── #33 ✅ `**` 递归 Globstar（`pattern.rs`）+ 推送期 `.graft/policy.json` 严格未知字段与自定义正则 fail-closed 校验（`parse_policy_file_strict`）已交付
+│           证据: graft-core/src/{pattern,policy}.rs、graft-cp/src/controlplane.rs::handle_hook；test_issue41_and_33_prometheus_metrics_readyz_and_strict_policy
 ├── #6 persona 对接与组织多仓
 │   ├── #34 ✅ ModeShadowWriteThrough 本地预检 → 上游分支 + PR 同步（本地 mock GitHub 实证）
 │   │        证据: test_issue34_shadow_write_through_upstream_push_and_pr_sync
@@ -101,7 +101,8 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   ├── #39 ✅ graft CLI 子命令与紧凑输出（repo/changes/radar/train/land/lease/check/artifact/events/shadow/peer/doctor）
 │   │        证据: crates/graft/src/{args,commands}.rs；test_issue39_complete_graft_cli_subcommands_and_output
 │   ├── #40 🟡 SHA-256 CAS 存取、change 元数据与 TTL sweep 已交付；缺流式传输、Range、按 change 列举过滤、artifacts/* 迁移工具
-│   ├── #41 🟡 JSON `/api/v1/metrics`、`/healthz`、session-id 透传已交付；缺 slog/tracing、Prometheus 文本格式与 `/readyz`
+│   ├── #41 ✅ JSON `/api/v1/metrics`、Prometheus 0.0.4 文本 `/metrics`（+ `?format=prometheus`/`Accept` 协商与按仓鉴权隔离）、`/healthz`、`/readyz` 就绪探针、可选 `GRAFT_LOG_FORMAT=json` 结构化日志与 session-id 透传已交付
+│   │        证据: graft-cp/src/{http,controlplane,timex}.rs；test_issue41_and_33_prometheus_metrics_readyz_and_strict_policy
 │   └── #42 ✅ 零依赖只读 Web 看板 `/` 与 `/index.html`（Radar/Train/Shadow/Leases/Attestations）
 │              证据: graft-cp/src/http.rs:1300（路由 `/`、`/index.html`）；graft-cp/src/web_ui.html；web_ui_and_browse_e2e.rs
 └── #8 验证自动化 / 混沌 / 发布
