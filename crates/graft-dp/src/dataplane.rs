@@ -1601,9 +1601,21 @@ impl DataPlaneClient for DataPlane {
         }
         let art_root = self.artifacts_dir(owner, name);
         fs::create_dir_all(&art_root).map_err(internal_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&art_root, fs::Permissions::from_mode(0o700));
+        }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = art_root.join(format!(".upload-{}-{seq}.tmp", std::process::id()));
-        let mut tmp_file = fs::File::create(&tmp_path).map_err(internal_err)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut tmp_file = opts.open(&tmp_path).map_err(internal_err)?;
 
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
@@ -1631,6 +1643,11 @@ impl DataPlaneClient for DataPlane {
         if let Err(e) = fs::create_dir_all(&art_dir) {
             let _ = fs::remove_file(&tmp_path);
             return Err(internal_err(e));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&art_dir, fs::Permissions::from_mode(0o700));
         }
         let blob_path = art_dir.join(&digest);
         if blob_path.exists() {

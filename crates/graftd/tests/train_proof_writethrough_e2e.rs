@@ -4662,6 +4662,29 @@ fn test_issue40_streaming_cas_artifacts_range_and_migrator() {
         fs::metadata(&cp_repo_json).unwrap().len() < 64 * 1024,
         "artifact binary leaked into cp-state"
     );
+    // Stored CAS blob and artifact directories must preserve owner-only permissions (0600 / 0700).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let art_root = data_dir.join("dp-artifacts").join("acme").join("i40");
+        let art_shard = art_root.join(&expected_digest[..2]);
+        let blob_path = art_shard.join(&expected_digest);
+        assert_eq!(
+            fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "CAS blob must be mode 0600"
+        );
+        assert_eq!(
+            fs::metadata(&art_root).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "artifact root dir must be mode 0700"
+        );
+        assert_eq!(
+            fs::metadata(&art_shard).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "artifact shard dir must be mode 0700"
+        );
+    }
 
     // 2) HTTP Range (206 / suffix / 416) & ETag (If-None-Match -> 304) streaming download.
     let art_path = format!("/api/v1/repos/acme/i40/artifacts/{expected_digest}");

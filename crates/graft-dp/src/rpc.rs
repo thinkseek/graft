@@ -483,8 +483,14 @@ impl DataPlaneClient for RemoteDataPlaneClient {
         } else {
             (false, 0, content_len.saturating_sub(1), content_len)
         };
+        let safe_digest = hdr("X-Graft-Digest")
+            .filter(|raw| {
+                let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .unwrap_or(digest);
         let meta = ArtifactMeta {
-            digest: hdr("X-Graft-Digest").unwrap_or(digest).to_string(),
+            digest: sanitize_header_val(safe_digest, digest),
             filename: hdr("X-Graft-Filename").unwrap_or("").to_string(),
             content_type: hdr("Content-Type")
                 .unwrap_or("application/octet-stream")
