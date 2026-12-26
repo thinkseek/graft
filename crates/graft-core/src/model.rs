@@ -2068,6 +2068,79 @@ pub struct ShadowSnapshot {
     pub alerted_prs: Vec<i64>,
 }
 
+/// Deterministic follow-up classification for a previously drift-alerted PR (#37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DriftOutcome {
+    /// PR stayed open and resolved the alerted conflict/overlap prior to landing.
+    ConflictResolved {},
+    /// PR was closed without merging after the drift alert.
+    ClosedWithoutMerge {},
+    /// PR merged and a failing attestation was recorded on its head or the new base.
+    MainRegressionConfirmed {},
+    /// PR merged after revising its head commit following the drift alert.
+    MergedAfterFix {},
+    /// PR merged at the exact alerted head commit with no failing check (false positive).
+    MergedUnchanged {},
+    /// Pre-#37 legacy ledger record (or pruned change) where merged vs closed was not split.
+    ClosedOrMergedLegacy {},
+}
+
+impl DriftOutcome {
+    /// Canonical snake_case outcome string stored in `DriftHitRecord.outcome`.
+    #[must_use]
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::ConflictResolved {} => "conflict_resolved",
+            Self::ClosedWithoutMerge {} => "closed_without_merge",
+            Self::MainRegressionConfirmed {} => "main_regression_confirmed",
+            Self::MergedAfterFix {} => "merged_after_fix",
+            Self::MergedUnchanged {} => "merged_unchanged",
+            Self::ClosedOrMergedLegacy {} => "closed_or_merged_after_alert",
+        }
+    }
+
+    /// Parse legacy or current `DriftHitRecord.outcome` strings deterministically.
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim() {
+            "conflict_resolved" => Self::ConflictResolved {},
+            "closed_without_merge" => Self::ClosedWithoutMerge {},
+            "main_regression_confirmed" => Self::MainRegressionConfirmed {},
+            "merged_after_fix" => Self::MergedAfterFix {},
+            "merged_unchanged" => Self::MergedUnchanged {},
+            _ => Self::ClosedOrMergedLegacy {},
+        }
+    }
+
+    /// True when this reconciled outcome corroborates the drift prediction.
+    #[must_use]
+    pub fn is_predicted_hit(self) -> bool {
+        matches!(
+            self,
+            Self::ConflictResolved {}
+                | Self::ClosedWithoutMerge {}
+                | Self::MainRegressionConfirmed {}
+                | Self::MergedAfterFix {}
+        )
+    }
+
+    /// True when this reconciled outcome represents a false-positive alert.
+    #[must_use]
+    pub fn is_false_positive(self) -> bool {
+        matches!(self, Self::MergedUnchanged {})
+    }
+
+    /// True when the risk was intercepted before landing on the target branch.
+    #[must_use]
+    pub fn is_early_interception(self) -> bool {
+        matches!(
+            self,
+            Self::ConflictResolved {} | Self::ClosedWithoutMerge {}
+        )
+    }
+}
+
 /// Follow-up record for a previously flagged PR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftHitRecord {
@@ -2076,6 +2149,22 @@ pub struct DriftHitRecord {
     pub base_oid: String,
     pub previous_alerts: Vec<String>,
     pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome_kind: Option<DriftOutcome>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alerted_head_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_head_oid: String,
+}
+
+impl DriftHitRecord {
+    /// Return the typed [`DriftOutcome`], falling back to parsing `outcome` for
+    /// pre-#37 persisted ledger entries.
+    #[must_use]
+    pub fn resolved_outcome(&self) -> DriftOutcome {
+        self.outcome_kind
+            .unwrap_or_else(|| DriftOutcome::from_wire(&self.outcome))
+    }
 }
 
 /// Rolling shadow report.
@@ -2094,6 +2183,28 @@ pub struct ShadowReport {
     pub hidden_ref_count: i64,
     pub total_alerted_prs: i64,
     pub confirmed_followups: i64,
+    #[serde(default)]
+    pub predicted_hits: i64,
+    #[serde(default)]
+    pub false_positives: i64,
+    #[serde(default)]
+    pub prediction_hit_rate: f64,
+    #[serde(default)]
+    pub early_interception_count: i64,
+    #[serde(default)]
+    pub early_interception_rate: f64,
+    #[serde(default)]
+    pub resolved_before_merge_count: i64,
+    #[serde(default)]
+    pub closed_without_merge_count: i64,
+    #[serde(default)]
+    pub main_regression_confirmed_count: i64,
+    #[serde(default)]
+    pub merged_after_fix_count: i64,
+    #[serde(default)]
+    pub merged_unchanged_count: i64,
+    #[serde(default)]
+    pub legacy_followup_count: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_snapshots: Vec<ShadowSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2343,5 +2454,50 @@ mod tests {
             serde_json::to_string(&TrainEntryStatus::Blocked).unwrap(),
             "\"blocked\""
         );
+    }
+
+    #[test]
+    fn drift_outcome_roundtrip_and_legacy_compat() {
+        let legacy: DriftHitRecord = serde_json::from_str(
+            r#"{
+                "observed_at": "2026-12-25T19:22:37Z",
+                "pr_number": 41696,
+                "base_oid": "423dd9a49933f993b99497476083a82322688627",
+                "previous_alerts": ["overlap"],
+                "outcome": "closed_or_merged_after_alert"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.resolved_outcome(),
+            DriftOutcome::ClosedOrMergedLegacy {}
+        );
+        assert!(!legacy.resolved_outcome().is_predicted_hit());
+        assert!(!legacy.resolved_outcome().is_false_positive());
+
+        let legacy_resolved: DriftHitRecord = serde_json::from_str(
+            r#"{
+                "observed_at": "2026-12-25T19:22:37Z",
+                "pr_number": 41697,
+                "base_oid": "423dd9a49933f993b99497476083a82322688627",
+                "previous_alerts": ["conflict"],
+                "outcome": "conflict_resolved"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_resolved.resolved_outcome(),
+            DriftOutcome::ConflictResolved {}
+        );
+        assert!(legacy_resolved.resolved_outcome().is_predicted_hit());
+        assert!(legacy_resolved.resolved_outcome().is_early_interception());
+
+        let fp = DriftOutcome::MergedUnchanged {};
+        let enc = serde_json::to_string(&fp).unwrap();
+        assert_eq!(enc, r#"{"kind":"merged_unchanged"}"#);
+        let dec: DriftOutcome = serde_json::from_str(&enc).unwrap();
+        assert_eq!(dec, fp);
+        assert!(dec.is_false_positive());
+        assert!(!dec.is_predicted_hit());
     }
 }

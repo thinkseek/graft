@@ -6,7 +6,7 @@
 //! `RepoState` struct; Go `null` slices and zero-value enum strings are
 //! tolerated via [`crate::compat`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -17,10 +17,10 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 
 use graft_core::model::{
-    ArtifactMeta, Attestation, Change, ChangeStateKind, DriftHitRecord, Event, Lease,
-    LeaseScopeKind, PeerStatus, Principal, ProtectedApproval, RepoConfig, RepoMetrics,
-    RepoMetricsSnapshot, RepoModeKind, RepoPatch, ShadowReport, ShadowSnapshot, ShadowStatus,
-    path_prefix_overlaps, validate_repo_mode_transition,
+    ArtifactMeta, Attestation, AttestationVerdictKind, Change, ChangeStateKind, DriftHitRecord,
+    DriftOutcome, Event, Lease, LeaseScopeKind, PeerStatus, Principal, ProtectedApproval,
+    RepoConfig, RepoMetrics, RepoMetricsSnapshot, RepoModeKind, RepoPatch, ShadowReport,
+    ShadowSnapshot, ShadowStatus, path_prefix_overlaps, validate_repo_mode_transition,
 };
 
 use crate::compat::normalize_go_json;
@@ -55,6 +55,9 @@ pub struct RepoState {
     pub drift_ledger: Vec<DriftHitRecord>,
     #[serde(default)]
     pub alerted_pr_notes: std::collections::BTreeMap<i64, Vec<String>>,
+    /// First observed `head_oid` when a PR entered `alerted_pr_notes` (#37).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alerted_pr_heads: std::collections::BTreeMap<i64, String>,
     /// One-time exact-head protected-path approvals (only token digests).
     #[serde(default)]
     pub approvals: Vec<ProtectedApproval>,
@@ -410,6 +413,7 @@ impl Store {
             shadow_history: Vec::new(),
             drift_ledger: Vec::new(),
             alerted_pr_notes: std::collections::BTreeMap::new(),
+            alerted_pr_heads: std::collections::BTreeMap::new(),
             approvals: Vec::new(),
             metrics: RepoMetrics::default(),
             spawn_quorum_term: 0,
@@ -1785,9 +1789,52 @@ impl Store {
             hidden_ref_count: 0,
             total_alerted_prs: 0,
             confirmed_followups: st.drift_ledger.len() as i64,
+            predicted_hits: 0,
+            false_positives: 0,
+            prediction_hit_rate: 0.0,
+            early_interception_count: 0,
+            early_interception_rate: 0.0,
+            resolved_before_merge_count: 0,
+            closed_without_merge_count: 0,
+            main_regression_confirmed_count: 0,
+            merged_after_fix_count: 0,
+            merged_unchanged_count: 0,
+            legacy_followup_count: 0,
             recent_snapshots: Vec::new(),
             drift_ledger: st.drift_ledger.clone(),
         };
+
+        for rec in &st.drift_ledger {
+            let kind = rec.resolved_outcome();
+            match kind {
+                DriftOutcome::ConflictResolved {} => rep.resolved_before_merge_count += 1,
+                DriftOutcome::ClosedWithoutMerge {} => rep.closed_without_merge_count += 1,
+                DriftOutcome::MainRegressionConfirmed {} => {
+                    rep.main_regression_confirmed_count += 1
+                }
+                DriftOutcome::MergedAfterFix {} => rep.merged_after_fix_count += 1,
+                DriftOutcome::MergedUnchanged {} => rep.merged_unchanged_count += 1,
+                DriftOutcome::ClosedOrMergedLegacy {} => rep.legacy_followup_count += 1,
+            }
+            if kind.is_predicted_hit() {
+                rep.predicted_hits += 1;
+            }
+            if kind.is_false_positive() {
+                rep.false_positives += 1;
+            }
+            if kind.is_early_interception() {
+                rep.early_interception_count += 1;
+            }
+        }
+        let classified = rep.predicted_hits + rep.false_positives;
+        if classified > 0 {
+            rep.prediction_hit_rate = rep.predicted_hits as f64 / classified as f64;
+        }
+        let total_reconciled = st.drift_ledger.len() as i64;
+        if total_reconciled > 0 {
+            rep.early_interception_rate =
+                rep.early_interception_count as f64 / total_reconciled as f64;
+        }
 
         if st.shadow_history.is_empty() {
             return Ok(rep);
@@ -2421,17 +2468,47 @@ fn find_matching_change_idx(changes: &[Change], c: &Change) -> Option<usize> {
     None
 }
 
+fn classify_reconciled_drift(
+    change: Option<&Change>,
+    alerted_head_oid: &str,
+    snap_base_oid: &str,
+    attestations: &[Attestation],
+) -> (DriftOutcome, String) {
+    let Some(c) = change else {
+        return (DriftOutcome::ClosedOrMergedLegacy {}, String::new());
+    };
+    let resolved_head = c.head_oid.clone();
+    let kind = match c.state {
+        ChangeStateKind::Open | ChangeStateKind::Queued => DriftOutcome::ConflictResolved {},
+        ChangeStateKind::Closed => DriftOutcome::ClosedWithoutMerge {},
+        ChangeStateKind::Merged => {
+            let has_failure = attestations.iter().any(|a| {
+                a.verdict == AttestationVerdictKind::Fail
+                    && ((!resolved_head.is_empty() && a.head_oid == resolved_head)
+                        || (!snap_base_oid.is_empty() && a.head_oid == snap_base_oid))
+            });
+            let head_revised = !alerted_head_oid.is_empty()
+                && !resolved_head.is_empty()
+                && alerted_head_oid != resolved_head;
+            if has_failure {
+                DriftOutcome::MainRegressionConfirmed {}
+            } else if head_revised {
+                DriftOutcome::MergedAfterFix {}
+            } else {
+                DriftOutcome::MergedUnchanged {}
+            }
+        }
+    };
+    (kind, resolved_head)
+}
+
 fn apply_shadow_snapshot_locked(
     st: &mut RepoState,
     snap: ShadowSnapshot,
     active_alerts: &BTreeMap<i64, Vec<String>>,
 ) {
-    let open_set: BTreeSet<i64> = st
-        .changes
-        .iter()
-        .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
-        .map(|c| c.number)
-        .collect();
+    let changes_by_num: HashMap<i64, Change> =
+        st.changes.iter().map(|c| (c.number, c.clone())).collect();
 
     let prev_keys: Vec<i64> = st.alerted_pr_notes.keys().copied().collect();
     for pr_num in prev_keys {
@@ -2440,24 +2517,37 @@ fn apply_shadow_snapshot_locked(
         }
         let mut prev_alerts = st.alerted_pr_notes.remove(&pr_num).unwrap_or_default();
         bound_alerts(&mut prev_alerts);
-        let outcome = if open_set.contains(&pr_num) {
-            "conflict_resolved"
-        } else {
-            "closed_or_merged_after_alert"
-        };
+        let alerted_head_oid = st.alerted_pr_heads.remove(&pr_num).unwrap_or_default();
+        let (outcome_kind, resolved_head_oid) = classify_reconciled_drift(
+            changes_by_num.get(&pr_num),
+            &alerted_head_oid,
+            &snap.base_oid,
+            &st.attestations,
+        );
         st.drift_ledger.push(DriftHitRecord {
             observed_at: snap.synced_at.clone(),
             pr_number: pr_num,
             base_oid: snap.base_oid.clone(),
             previous_alerts: prev_alerts,
-            outcome: outcome.to_string(),
+            outcome: outcome_kind.as_wire_str().to_string(),
+            outcome_kind: Some(outcome_kind),
+            alerted_head_oid,
+            resolved_head_oid,
         });
     }
     for (pr_num, notes) in active_alerts {
         let mut bounded = notes.clone();
         bound_alerts(&mut bounded);
         st.alerted_pr_notes.insert(*pr_num, bounded);
+        st.alerted_pr_heads.entry(*pr_num).or_insert_with(|| {
+            changes_by_num
+                .get(pr_num)
+                .map(|c| c.head_oid.clone())
+                .unwrap_or_default()
+        });
     }
+    st.alerted_pr_heads
+        .retain(|pr_num, _| st.alerted_pr_notes.contains_key(pr_num));
 
     st.shadow_history.push(snap);
     if st.shadow_history.len() > 500 {

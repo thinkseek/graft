@@ -822,6 +822,40 @@ fn render_shadow_report(value: &Value) -> String {
         as_i64(value, "total_alerted_prs"),
         as_i64(value, "confirmed_followups")
     ));
+    let pred_hits = as_i64(value, "predicted_hits");
+    let false_pos = as_i64(value, "false_positives");
+    let early_cnt = as_i64(value, "early_interception_count");
+    let hit_rate = value
+        .get("prediction_hit_rate")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let early_rate = value
+        .get("early_interception_rate")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    if value.get("prediction_hit_rate").is_some() || pred_hits > 0 || false_pos > 0 {
+        out.push_str(&format!(
+            "  prediction hit rate: {:.1}% (hits={} false_positives={})\n",
+            hit_rate * 100.0,
+            pred_hits,
+            false_pos
+        ));
+        out.push_str(&format!(
+            "  early interception: {:.1}% ({}/{})\n",
+            early_rate * 100.0,
+            early_cnt,
+            as_i64(value, "confirmed_followups")
+        ));
+        out.push_str(&format!(
+            "  outcomes: resolved={} closed={} regression={} merged_fix={} merged_unchanged={} legacy={}\n",
+            as_i64(value, "resolved_before_merge_count"),
+            as_i64(value, "closed_without_merge_count"),
+            as_i64(value, "main_regression_confirmed_count"),
+            as_i64(value, "merged_after_fix_count"),
+            as_i64(value, "merged_unchanged_count"),
+            as_i64(value, "legacy_followup_count")
+        ));
+    }
     let ledger = as_array(value, "drift_ledger");
     if !ledger.is_empty() {
         out.push_str(&format!("  drift records: {}\n", ledger.len()));
