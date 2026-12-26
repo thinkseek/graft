@@ -16,8 +16,10 @@
   --blue:#7fb4e8; --blue-soft:rgba(127,180,232,.14);
   --shadow:0 18px 50px rgba(0,0,0,.42);
   --radius:14px; --radius-sm:9px;
-  --mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,Consolas,"Liberation Mono",monospace;
-  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+  --mono:"JetBrains Mono",ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono","PingFang SC","Noto Sans SC","Microsoft YaHei",monospace;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",Roboto,Helvetica,Arial,sans-serif;
+  --serif:"Source Serif 4",Georgia,"Noto Serif SC","Source Han Serif SC","Songti SC","Hiragino Mincho ProN",serif;
+  --literary:"LXGW WenKai","Kaiti SC","STKaiti","Noto Serif SC",serif;
   --code-bg:#0e1211; --code-border:#202826;
 }
 html[data-theme="light"]{
@@ -36,17 +38,19 @@ html[data-theme="light"]{
    the hidden attribute's default display:none. */
 [hidden]{display:none !important}
 html,body{margin:0;padding:0}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;font-optical-sizing:auto;font-kerning:normal;font-synthesis:style;text-autospace:ideograph-alpha ideograph-numeric;line-break:strict}
 body{
   background:var(--bg); color:var(--ink); font-family:var(--sans);
-  font-size:15px; line-height:1.55; min-height:100vh;
+  font-size:15px; line-height:1.62; min-height:100vh;
   overflow-x:clip;
-  -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+  -webkit-font-smoothing:antialiased;
 }
+h1,h2,h3,h4,.page-title{text-wrap:balance}
+p,.page-sub{text-wrap:pretty}
 a{color:var(--accent); text-decoration:none}
 a:hover{text-decoration:underline}
 button{font-family:inherit}
-code,pre,.mono{font-family:var(--mono)}
+code,pre,.mono{font-family:var(--mono);font-variant-ligatures:none;font-feature-settings:"liga" 0,"calt" 0}
 ::selection{background:var(--accent-soft)}
 :focus-visible{outline:2px solid var(--accent); outline-offset:2px; border-radius:6px}
 .wrap{max-width:1240px; margin:0 auto; padding:0 28px}
@@ -246,19 +250,21 @@ html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{c
 .pill-row{display:flex; flex-wrap:wrap; gap:6px; margin-top:8px}
 
 /* markdown */
-.md{font-size:15px; line-height:1.7}
-.md h1,.md h2,.md h3,.md h4{letter-spacing:-.02em; line-height:1.3; margin:1.4em 0 .6em; font-weight:750}
+.md{font-size:15px; line-height:1.72}
+.md :is(h1,h2,h3,h4,p,ul,ol,blockquote){max-width:65ch}
+.md h1,.md h2,.md h3,.md h4{letter-spacing:-.02em; line-height:1.28; font-weight:700; text-wrap:balance}
 .md h1:first-child,.md h2:first-child{margin-top:0}
-.md h1{font-size:1.7em;border-bottom:1px solid var(--border);padding-bottom:.35em}
-.md h2{font-size:1.35em;border-bottom:1px solid var(--border);padding-bottom:.3em}
-.md h3{font-size:1.15em}
-.md p{margin:.7em 0}
+.md h1{font-size:1.65em;margin:1.6em 0 .55em;border-bottom:1px solid var(--border);padding-bottom:.35em}
+.md h2{font-size:1.35em;margin:1.5em 0 .45em;border-bottom:1px solid var(--border);padding-bottom:.3em}
+.md h3{font-size:1.15em;margin:1.3em 0 .4em}
+.md h4{font-size:1em;margin:1.15em 0 .3em;letter-spacing:-.01em}
+.md p{margin:.7em 0;text-wrap:pretty}
 .md ul,.md ol{padding-left:1.5em; margin:.7em 0}
-.md li{margin:.25em 0}
-.md code{background:var(--surface-2); border:1px solid var(--border); border-radius:6px; padding:.12em .42em; font-size:.86em}
+.md li{margin:.25em 0;text-wrap:pretty}
+.md code{background:var(--surface-2); border:1px solid var(--border); border-radius:6px; padding:.12em .42em; font-size:.875em}
 .md pre{background:var(--code-bg); border:1px solid var(--code-border); border-radius:11px; padding:15px 17px; overflow:auto}
 .md pre code{background:none;border:0;padding:0;font-size:13px}
-.md blockquote{margin:.9em 0; padding:.2em 1em; border-left:3px solid var(--accent); color:var(--muted); background:var(--surface-2); border-radius:0 8px 8px 0}
+.md blockquote{margin:.9em 0; padding:.35em 1em; border-left:3px solid var(--accent); font-family:var(--serif); line-height:1.82; color:var(--muted); background:var(--surface-2); border-radius:0 8px 8px 0}
 .md table{border-collapse:collapse; width:100%; margin:1em 0; display:block; overflow-x:auto}
 .md th,.md td{border:1px solid var(--border); padding:8px 13px; text-align:left; font-size:13.5px}
 .md th{background:var(--surface-2); font-weight:700}
