@@ -5,19 +5,19 @@
 //! operation goes through [`graft_core::traits::DataPlaneClient`]; this crate
 //! never depends on `graft-dp` and never spawns `git`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use graft_core::model::{
-    Attestation, AttestationVerdictKind, AuthMode, Change, ChangeStateKind, DaemonMetrics,
-    DataPlaneNode, HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair,
-    PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval,
-    RadarReport, RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot, ShadowStatus,
-    StagedPeerSummary, Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport,
-    TrainReport,
+    Attestation, AttestationVerdictKind, AuthMode, BudgetAlertKind, BudgetThresholdAlert, Change,
+    ChangeStateKind, DaemonMetrics, DanglingDeletionAlert, DanglingReferenceReason, DataPlaneNode,
+    HotspotContention, Mergeability, MergeabilityKind, OverlapConflict, OverlapPair, PeerRelation,
+    PeerStatus, PeerSyncState, Principal, PrincipalKind, ProtectedApproval, RadarReport,
+    RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot, ShadowStatus, StagedPeerSummary,
+    Timestamp, TokenRecord, TrainEntry, TrainEntryStatus, TrainExecutionReport, TrainReport,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, classify_conflicts, compile_custom_rules,
@@ -121,7 +121,7 @@ pub struct RuntimeTelemetry {
 struct RadarCacheKey {
     base_oid: String,
     policy_hash: String,
-    changes: Vec<(i64, String, ChangeStateKind, usize)>,
+    changes: Vec<(i64, String, ChangeStateKind, usize, usize, usize)>,
 }
 
 /// Cache key for [`TrainReport`] pinned to base, policy hash, and active
@@ -1015,7 +1015,16 @@ impl ControlPlane {
             policy_hash: tp.policy_hash.clone(),
             changes: changes
                 .iter()
-                .map(|c| (c.number, c.head_oid.clone(), c.state, c.touched_paths.len()))
+                .map(|c| {
+                    (
+                        c.number,
+                        c.head_oid.clone(),
+                        c.state,
+                        c.touched_paths.len(),
+                        c.deleted_paths.len(),
+                        c.core_paths.len(),
+                    )
+                })
                 .collect(),
         };
         if let Some((cached_key, cached_rep)) = self
@@ -1186,6 +1195,9 @@ impl ControlPlane {
         }
         contention.sort_by(|a, b| a.hotspot.cmp(&b.hotspot));
 
+        let dangling_deletions = self.scan_dangling_deletions(owner, name, &changes);
+        let budget_alerts = evaluate_budget_alerts(&tp, &changes, &contention);
+
         let report = RadarReport {
             repo: repo_key.clone(),
             base_branch: cfg.default_branch,
@@ -1193,6 +1205,8 @@ impl ControlPlane {
             active_changes: changes.len() as i64,
             pair_overlaps: pairs,
             hotspot_contention: contention,
+            dangling_deletions,
+            budget_alerts,
             generated_at: timex::now(),
         };
         self.radar_cache
@@ -1200,6 +1214,144 @@ impl ControlPlane {
             .expect("radar cache poisoned")
             .insert(repo_key, (radar_key, Arc::new(report.clone())));
         Ok(report)
+    }
+
+    /// Scan active changes for references to paths deleted by sibling changes (#28).
+    fn scan_dangling_deletions(
+        &self,
+        owner: &str,
+        name: &str,
+        changes: &[Change],
+    ) -> Vec<DanglingDeletionAlert> {
+        let mut deletions: Vec<(&str, i64)> = Vec::new();
+        for c in changes {
+            for p in &c.deleted_paths {
+                if !p.is_empty() {
+                    deletions.push((p.as_str(), c.number));
+                }
+            }
+        }
+        if deletions.is_empty() {
+            return Vec::new();
+        }
+        deletions.sort_unstable();
+        deletions.dedup();
+
+        let deleted_by_change: HashMap<i64, HashSet<&str>> = changes
+            .iter()
+            .map(|c| {
+                (
+                    c.number,
+                    c.deleted_paths.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        let needle_sets: Vec<(&str, i64, Vec<String>)> = deletions
+            .iter()
+            .map(|(path, num)| (*path, *num, deleted_path_needles(path)))
+            .collect();
+
+        let mut alerts: Vec<DanglingDeletionAlert> = Vec::new();
+        let mut direct_flagged: HashSet<(&str, i64, i64)> = HashSet::new();
+
+        for other in changes {
+            if alerts.len() >= MAX_DANGLING_ALERTS {
+                break;
+            }
+            let other_deleted = &deleted_by_change[&other.number];
+            let other_touched: HashSet<&str> =
+                other.touched_paths.iter().map(String::as_str).collect();
+
+            // 1) Direct overlap: sibling touches/modifies a path being deleted.
+            for (del_path, del_by) in &deletions {
+                if *del_by == other.number || other_deleted.contains(*del_path) {
+                    continue;
+                }
+                if other_touched.contains(*del_path) {
+                    direct_flagged.insert((*del_path, *del_by, other.number));
+                    alerts.push(DanglingDeletionAlert {
+                        deleted_path: (*del_path).to_string(),
+                        deleted_by: *del_by,
+                        referenced_by: other.number,
+                        reason: DanglingReferenceReason::TouchedDeletedPath {},
+                    });
+                    if alerts.len() >= MAX_DANGLING_ALERTS {
+                        break;
+                    }
+                }
+            }
+            if alerts.len() >= MAX_DANGLING_ALERTS || other.head_oid.is_empty() {
+                continue;
+            }
+
+            // 2) Bounded content scan: read sibling's non-deleted touched blobs once.
+            let mut candidate_paths: Vec<&str> = other
+                .touched_paths
+                .iter()
+                .map(String::as_str)
+                .filter(|p| !p.is_empty() && !other_deleted.contains(*p))
+                .collect();
+            candidate_paths.sort_unstable();
+            candidate_paths.dedup();
+            candidate_paths.truncate(MAX_DANGLING_BLOBS_PER_CHANGE);
+
+            let mut blobs: Vec<(&str, String)> = Vec::new();
+            for path in candidate_paths {
+                let Ok(resp) = self.dp.read_blob(ReadBlobRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: other.head_oid.clone(),
+                    path: path.to_string(),
+                    git_env: Vec::new(),
+                }) else {
+                    continue;
+                };
+                if !resp.found
+                    || resp.content.is_empty()
+                    || resp.content.len() > MAX_DANGLING_BLOB_BYTES
+                    || resp.content.as_bytes().contains(&0)
+                {
+                    continue;
+                }
+                blobs.push((path, resp.content));
+            }
+
+            for (del_path, del_by, needles) in &needle_sets {
+                if alerts.len() >= MAX_DANGLING_ALERTS {
+                    break;
+                }
+                if *del_by == other.number
+                    || other_deleted.contains(*del_path)
+                    || direct_flagged.contains(&(*del_path, *del_by, other.number))
+                {
+                    continue;
+                }
+                for (ref_path, content) in &blobs {
+                    if *ref_path == *del_path {
+                        continue;
+                    }
+                    if needles.iter().any(|n| blob_references_needle(content, n)) {
+                        alerts.push(DanglingDeletionAlert {
+                            deleted_path: (*del_path).to_string(),
+                            deleted_by: *del_by,
+                            referenced_by: other.number,
+                            reason: DanglingReferenceReason::ContentReference {
+                                referencing_path: (*ref_path).to_string(),
+                            },
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        alerts.sort_by(|a, b| {
+            a.deleted_path
+                .cmp(&b.deleted_path)
+                .then_with(|| a.deleted_by.cmp(&b.deleted_by))
+                .then_with(|| a.referenced_by.cmp(&b.referenced_by))
+        });
+        alerts
     }
 
     // -- train -------------------------------------------------------------
@@ -4067,6 +4219,8 @@ impl ControlPlane {
             active_changes: 0,
             pair_overlaps: Vec::new(),
             hotspot_contention: Vec::new(),
+            dangling_deletions: Vec::new(),
+            budget_alerts: Vec::new(),
             generated_at: timex::now(),
         });
         let train = train.unwrap_or_else(|| TrainReport {
@@ -4134,6 +4288,33 @@ impl ControlPlane {
             );
             alerts.push(msg.clone());
             for pr in &hc.changes {
+                alerted_map.entry(*pr).or_default().push(msg.clone());
+            }
+        }
+        for dd in &radar.dangling_deletions {
+            let detail = match &dd.reason {
+                DanglingReferenceReason::TouchedDeletedPath {} => {
+                    "touches deleted path".to_string()
+                }
+                DanglingReferenceReason::ContentReference { referencing_path } => {
+                    format!("references deleted path in {referencing_path}")
+                }
+            };
+            let msg = format!(
+                "Dangling deletion: PR #{} deletes {} while PR #{} {detail}",
+                dd.deleted_by, dd.deleted_path, dd.referenced_by
+            );
+            alerts.push(msg.clone());
+            alerted_map
+                .entry(dd.deleted_by)
+                .or_default()
+                .push(msg.clone());
+            alerted_map.entry(dd.referenced_by).or_default().push(msg);
+        }
+        for ba in &radar.budget_alerts {
+            let msg = format!("Budget alert: {}", ba.summary);
+            alerts.push(msg.clone());
+            for pr in &ba.changes {
                 alerted_map.entry(*pr).or_default().push(msg.clone());
             }
         }
@@ -4812,6 +4993,184 @@ fn conflict_entry(c: &Change, base_oid: &str, mr: &MergeTreeResult) -> TrainEntr
     entry
 }
 
+const MAX_DANGLING_ALERTS: usize = 64;
+const MAX_DANGLING_BLOBS_PER_CHANGE: usize = 16;
+const MAX_DANGLING_BLOB_BYTES: usize = 64 * 1024;
+const MIN_DANGLING_NEEDLE_LEN: usize = 5;
+
+const GENERIC_DANGLING_STEMS: &[&str] = &[
+    "index", "mod", "lib", "main", "init", "__init__", "utils", "util", "common", "types",
+    "config", "tests", "test", "readme", "license", "error", "errors", "model", "models",
+];
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn deleted_path_needles(deleted_path: &str) -> Vec<String> {
+    let norm = deleted_path.trim_start_matches("./");
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: &str| {
+        if !s.is_empty() && !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+
+    push_unique(norm);
+
+    let no_ext = match norm.rsplit_once('.') {
+        Some((prefix, ext)) if !ext.contains('/') && !prefix.is_empty() => prefix,
+        _ => norm,
+    };
+    if no_ext.len() >= MIN_DANGLING_NEEDLE_LEN {
+        push_unique(no_ext);
+    }
+    if let Some((_, sub)) = no_ext.split_once('/')
+        && sub.contains('/')
+        && sub.len() >= MIN_DANGLING_NEEDLE_LEN
+    {
+        push_unique(sub);
+    }
+
+    let file_name = norm.rsplit('/').next().unwrap_or(norm);
+    if file_name.len() >= MIN_DANGLING_NEEDLE_LEN {
+        push_unique(file_name);
+    }
+    let stem = file_name
+        .rsplit_once('.')
+        .map_or(file_name, |(prefix, _)| prefix);
+    let stem_lower = stem.to_ascii_lowercase();
+    if stem.len() >= MIN_DANGLING_NEEDLE_LEN
+        && !GENERIC_DANGLING_STEMS.contains(&stem_lower.as_str())
+    {
+        push_unique(stem);
+    }
+    out
+}
+
+fn blob_references_needle(content: &str, needle: &str) -> bool {
+    if needle.is_empty() || content.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(rel) = content[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = content[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let right_ok = content[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn evaluate_budget_alerts(
+    tp: &TrustedPolicy,
+    changes: &[Change],
+    contention: &[HotspotContention],
+) -> Vec<BudgetThresholdAlert> {
+    let lim = tp.budget_thresholds.resolved();
+    let mut alerts: Vec<BudgetThresholdAlert> = Vec::new();
+
+    for hc in contention {
+        let count = hc.changes.len() as u64;
+        if count > lim.max_hotspot_changes {
+            alerts.push(BudgetThresholdAlert {
+                kind: BudgetAlertKind::HotspotContention {},
+                target: hc.hotspot.clone(),
+                current: count,
+                threshold: lim.max_hotspot_changes,
+                changes: hc.changes.clone(),
+                summary: format!(
+                    "hotspot {} touched by {} active changes (threshold {})",
+                    hc.hotspot, count, lim.max_hotspot_changes
+                ),
+            });
+        }
+    }
+
+    let mut unique_touched: BTreeSet<&str> = BTreeSet::new();
+    let mut touching_changes: Vec<i64> = Vec::new();
+    let mut unique_deleted: BTreeSet<&str> = BTreeSet::new();
+    let mut deleting_changes: Vec<i64> = Vec::new();
+    let mut core_changes: Vec<i64> = Vec::new();
+    for c in changes {
+        if !c.touched_paths.is_empty() {
+            touching_changes.push(c.number);
+            for p in &c.touched_paths {
+                unique_touched.insert(p.as_str());
+            }
+        }
+        if !c.deleted_paths.is_empty() {
+            deleting_changes.push(c.number);
+            for p in &c.deleted_paths {
+                unique_deleted.insert(p.as_str());
+            }
+        }
+        if !c.core_paths.is_empty() {
+            core_changes.push(c.number);
+        }
+    }
+    touching_changes.sort_unstable();
+    deleting_changes.sort_unstable();
+    core_changes.sort_unstable();
+
+    let touched_count = unique_touched.len() as u64;
+    if touched_count > lim.max_active_touched_paths {
+        alerts.push(BudgetThresholdAlert {
+            kind: BudgetAlertKind::CumulativeTouchedPaths {},
+            target: "repo".to_string(),
+            current: touched_count,
+            threshold: lim.max_active_touched_paths,
+            changes: touching_changes,
+            summary: format!(
+                "active changes touch {touched_count} distinct paths (threshold {})",
+                lim.max_active_touched_paths
+            ),
+        });
+    }
+
+    let deleted_count = unique_deleted.len() as u64;
+    if deleted_count > lim.max_active_deletions {
+        alerts.push(BudgetThresholdAlert {
+            kind: BudgetAlertKind::CumulativeDeletions {},
+            target: "repo".to_string(),
+            current: deleted_count,
+            threshold: lim.max_active_deletions,
+            changes: deleting_changes,
+            summary: format!(
+                "active changes delete {deleted_count} distinct paths (threshold {})",
+                lim.max_active_deletions
+            ),
+        });
+    }
+
+    let core_count = core_changes.len() as u64;
+    if core_count > lim.max_core_changes {
+        alerts.push(BudgetThresholdAlert {
+            kind: BudgetAlertKind::CoreBlastSpread {},
+            target: "core_paths".to_string(),
+            current: core_count,
+            threshold: lim.max_core_changes,
+            changes: core_changes,
+            summary: format!(
+                "{core_count} active changes touch core paths (threshold {})",
+                lim.max_core_changes
+            ),
+        });
+    }
+
+    alerts
+}
+
 /// Persona-facing live gate evaluation (#32).
 #[derive(Debug, Clone, Default)]
 pub struct PersonaGate {
@@ -5473,5 +5832,23 @@ mod wave1_tests {
         assert_eq!(shared.len(), MAX_RADAR_SHARED_PATHS);
         assert_eq!(shared[0], "dir/file_0000.rs");
         assert_eq!(shared[MAX_RADAR_SHARED_PATHS - 1], "dir/file_0255.rs");
+    }
+
+    #[test]
+    fn dangling_needle_matching_respects_identifier_boundaries_and_utf8() {
+        let needles = deleted_path_needles("src/legacy_token.rs");
+        assert!(needles.contains(&"src/legacy_token.rs".to_string()));
+        assert!(needles.contains(&"legacy_token".to_string()));
+        assert!(blob_references_needle(
+            "// 中文注释\nuse crate::legacy_token::verify;\n",
+            "legacy_token"
+        ));
+        assert!(!blob_references_needle(
+            "let legacy_token_v2 = true;\n",
+            "legacy_token"
+        ));
+        // Generic stems like index/mod must not match arbitrary words.
+        let generic = deleted_path_needles("src/mod.rs");
+        assert!(!generic.contains(&"mod".to_string()));
     }
 }

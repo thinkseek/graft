@@ -1873,6 +1873,53 @@ pub struct HotspotContention {
     pub changes: Vec<i64>,
 }
 
+/// Why an active change is flagged as referencing a path deleted by another
+/// active change (#28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DanglingReferenceReason {
+    /// The sibling change directly touches or modifies the deleted path.
+    TouchedDeletedPath {},
+    /// A file touched by the sibling change still references the deleted path
+    /// or module symbol in its blob content.
+    ContentReference { referencing_path: String },
+}
+
+/// Alert emitted when one active change deletes a path that another active
+/// change still touches or references (#28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DanglingDeletionAlert {
+    pub deleted_path: String,
+    pub deleted_by: i64,
+    pub referenced_by: i64,
+    pub reason: DanglingReferenceReason,
+}
+
+/// Category of cumulative blast/budget threshold breach across active
+/// changes (#28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BudgetAlertKind {
+    HotspotContention {},
+    CumulativeTouchedPaths {},
+    CumulativeDeletions {},
+    CoreBlastSpread {},
+}
+
+/// Alert emitted when active changes exceed a cumulative blast or budget
+/// threshold (#28).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetThresholdAlert {
+    #[serde(flatten)]
+    pub kind: BudgetAlertKind,
+    pub target: String,
+    pub current: u64,
+    pub threshold: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<i64>,
+    pub summary: String,
+}
+
 /// Radar report for a repository.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RadarReport {
@@ -1882,6 +1929,10 @@ pub struct RadarReport {
     pub active_changes: i64,
     pub pair_overlaps: Vec<OverlapPair>,
     pub hotspot_contention: Vec<HotspotContention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dangling_deletions: Vec<DanglingDeletionAlert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budget_alerts: Vec<BudgetThresholdAlert>,
     pub generated_at: Timestamp,
 }
 
