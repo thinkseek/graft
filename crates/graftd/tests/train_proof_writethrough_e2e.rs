@@ -2177,6 +2177,83 @@ fn test_issue20_pr_patch_merge_files_commits() {
     assert!(!pbody2["draft"].as_bool().unwrap_or(false));
     assert_eq!(pbody2["state"], "open");
 
+    // 3b) PATCH target_branch validates branch existence and recomputes base_oid/files/commits.
+    let ghost_patch = json!({"target_branch": "ghost-branch"});
+    let (gc, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1"),
+        Some(&tokens.writer),
+        Some(&ghost_patch),
+    );
+    assert_eq!(gc, 400, "nonexistent target_branch must be rejected");
+
+    // Push a `dev` branch pointing at `pr_head` so diff/commits against `dev` must become empty.
+    git_ok(&w, &["push", "origin", "feat/pr20:refs/heads/dev"]);
+    let to_dev = json!({"target_branch": "dev"});
+    let (dc, dbody) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1"),
+        Some(&tokens.writer),
+        Some(&to_dev),
+    );
+    assert_eq!(dc, 200, "retarget to dev: {dbody}");
+    assert_eq!(dbody["target_branch"], "dev");
+    assert_eq!(dbody["base_oid"], pr_head);
+    assert_eq!(dbody["mergeability"]["base_oid"], pr_head);
+
+    let (fc_dev, fbody_dev) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/files"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(fc_dev, 200, "GET /files after retarget dev: {fbody_dev}");
+    assert_eq!(fbody_dev["files"].as_array().unwrap().len(), 0);
+
+    let (cc_dev, cbody_dev) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/commits"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(cc_dev, 200, "GET /commits after retarget dev: {cbody_dev}");
+    assert_eq!(cbody_dev["commits"].as_array().unwrap().len(), 0);
+
+    // Retarget back to main and verify files/commits recompute cleanly.
+    let to_main = json!({"target_branch": "main"});
+    let (rc, rbody) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1"),
+        Some(&tokens.writer),
+        Some(&to_main),
+    );
+    assert_eq!(rc, 200, "retarget back to main: {rbody}");
+    assert_eq!(rbody["target_branch"], "main");
+    assert_ne!(rbody["base_oid"], pr_head);
+    let (fc_main, fbody_main) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/files"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(fc_main, 200);
+    assert_eq!(fbody_main["files"].as_array().unwrap().len(), 3);
+    let (cc_main, cbody_main) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/commits"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(cc_main, 200);
+    assert_eq!(cbody_main["commits"].as_array().unwrap().len(), 2);
+
     // 4) PUT /pulls/1/merge enforces Maintainer RBAC (Writer -> 403).
     let merge_req = json!({"merge_method": "merge"});
     let (w_code, _) = api_json(

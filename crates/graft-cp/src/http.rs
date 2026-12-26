@@ -3094,6 +3094,7 @@ fn handle_patch_change(
             }
         }
     }
+    let mut retargeted = false;
     if let Some(target) = patch.target_branch.or(patch.base) {
         if c.state == graft_core::model::ChangeStateKind::Merged {
             send_error(stream, 409, "cannot retarget an already merged change");
@@ -3104,11 +3105,44 @@ fn handle_patch_change(
             send_error(stream, 400, "target_branch cannot be empty");
             return;
         }
+        let resolved = match cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: format!("refs/heads/{trimmed}"),
+            git_env: Vec::new(),
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                send_rpc_error(stream, e);
+                return;
+            }
+        };
+        if !resolved.found || resolved.oid.is_empty() {
+            send_error(stream, 400, &format!("target branch {trimmed:?} not found"));
+            return;
+        }
         c.target_branch = trimmed.to_string();
+        retargeted = true;
     }
+    let mut c = if retargeted {
+        match cp.evaluate_change(owner, repo, &[], c) {
+            Ok((evaluated, _)) => evaluated,
+            Err(e) => {
+                send_store_error(stream, &e);
+                return;
+            }
+        }
+    } else {
+        c
+    };
     c.updated_at = crate::timex::now();
     match cp.store.upsert_change(owner, repo, c) {
-        Ok(saved) => send_json(stream, 200, &saved),
+        Ok(saved) => {
+            if saved.state == graft_core::model::ChangeStateKind::Closed {
+                let _ = cp.store.auto_release_for_change(owner, repo, &saved);
+            }
+            send_json(stream, 200, &saved)
+        }
         Err(e) => send_store_error(stream, &e),
     }
 }
