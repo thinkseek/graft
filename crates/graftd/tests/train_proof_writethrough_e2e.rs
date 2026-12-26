@@ -2071,3 +2071,147 @@ fn test_issue27_land_modes_and_post_land_mergeability_recomputation() {
     );
     assert_eq!(bare_ok(&bare, &["show", "main:unrelated.txt"]), "u=from-c3");
 }
+
+#[test]
+fn test_issue20_pr_patch_merge_files_commits() {
+    let scratch = ScratchDir::new("i20");
+    let tokens = TokenSet {
+        reader: "w2-i20-reader-0001".into(),
+        writer: "w2-i20-writer-0002".into(),
+        maintainer: "w2-i20-maint-0003".into(),
+        admin: "w2-i20-admin-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+    let repo = "prrest";
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        repo,
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+
+    let remote = auth_url(addr, "nwverse", repo, &tokens.writer);
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i20"]);
+    git_ok(&seed, &["config", "user.email", "i20@nwverse.local"]);
+    fs::write(seed.join("keep.txt"), "v1\n").unwrap();
+    fs::write(seed.join("drop.txt"), "bye\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "base commit"]);
+    git_ok(&seed, &["remote", "add", "origin", &remote]);
+    git_ok(&seed, &["push", "-u", "origin", "main"]);
+    let bare = bare_repo(&data_dir, "nwverse", repo);
+
+    // Push a 2-commit PR adding added.txt, modifying keep.txt, removing drop.txt.
+    let w = scratch.path().join("w-pr");
+    git_ok(scratch.path(), &["clone", &remote, w.to_str().unwrap()]);
+    git_ok(&w, &["config", "user.name", "i20"]);
+    git_ok(&w, &["config", "user.email", "i20@nwverse.local"]);
+    git_ok(&w, &["checkout", "-b", "feat/pr20"]);
+    fs::write(w.join("added.txt"), "new\n").unwrap();
+    fs::write(w.join("keep.txt"), "v2\n").unwrap();
+    git_ok(&w, &["add", "added.txt", "keep.txt"]);
+    git_ok(&w, &["commit", "-m", "pr commit one"]);
+    fs::remove_file(w.join("drop.txt")).unwrap();
+    git_ok(&w, &["add", "-A"]);
+    git_ok(&w, &["commit", "-m", "pr commit two"]);
+    let pr_head = git_ok(&w, &["rev-parse", "HEAD"]);
+    git_ok(&w, &["push", "-u", "origin", "feat/pr20"]);
+
+    // 1) GET /pulls/1/files returns exact added/modified/removed breakdown.
+    let (fc, fbody) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/files"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(fc, 200, "GET /files: {fbody}");
+    let files = fbody["files"].as_array().unwrap();
+    assert!(files.contains(&json!({"filename": "added.txt", "status": "added"})));
+    assert!(files.contains(&json!({"filename": "keep.txt", "status": "modified"})));
+    assert!(files.contains(&json!({"filename": "drop.txt", "status": "removed"})));
+
+    // 2) GET /pulls/1/commits returns ONLY the 2 PR commits (excluding base).
+    let (cc, cbody) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/commits"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(cc, 200, "GET /commits: {cbody}");
+    let commits = cbody["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 2, "must exclude base commit: {cbody}");
+    assert_eq!(commits[0]["subject"], "pr commit two");
+    assert_eq!(commits[1]["subject"], "pr commit one");
+
+    // 3) PATCH /pulls/1 updates title, draft, and state (close then reopen).
+    let patch1 = json!({"title": "Refined PR #20", "draft": true, "state": "closed"});
+    let (pc1, pbody1) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1"),
+        Some(&tokens.writer),
+        Some(&patch1),
+    );
+    assert_eq!(pc1, 200, "PATCH close: {pbody1}");
+    assert_eq!(pbody1["title"], "Refined PR #20");
+    assert_eq!(pbody1["draft"], true);
+    assert_eq!(pbody1["state"], "closed");
+
+    let patch2 = json!({"draft": false, "state": "open"});
+    let (pc2, pbody2) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1"),
+        Some(&tokens.writer),
+        Some(&patch2),
+    );
+    assert_eq!(pc2, 200, "PATCH reopen: {pbody2}");
+    assert!(!pbody2["draft"].as_bool().unwrap_or(false));
+    assert_eq!(pbody2["state"], "open");
+
+    // 4) PUT /pulls/1/merge enforces Maintainer RBAC (Writer -> 403).
+    let merge_req = json!({"merge_method": "merge"});
+    let (w_code, _) = api_json(
+        addr,
+        "PUT",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/merge"),
+        Some(&tokens.writer),
+        Some(&merge_req),
+    );
+    assert_eq!(w_code, 403, "PUT /merge must require Maintainer");
+
+    // 5) Maintainer PUT /pulls/1/merge with merge_method=merge creates 2-parent merge.
+    let (mc, mbody) = api_json(
+        addr,
+        "PUT",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1/merge"),
+        Some(&tokens.maintainer),
+        Some(&merge_req),
+    );
+    assert_eq!(mc, 200, "PUT /merge: {mbody}");
+    assert_eq!(mbody["merged"], true);
+    let sha = mbody["sha"].as_str().unwrap();
+    let parents_line = bare_ok(&bare, &["rev-list", "--parents", "-n", "1", sha]);
+    let parents: Vec<&str> = parents_line.split_whitespace().collect();
+    assert_eq!(parents.len(), 3, "2-parent merge commit expected");
+    assert_eq!(parents[2], pr_head);
+
+    // 6) PATCH state on an already merged PR is rejected with 409 Conflict.
+    let close_merged = json!({"state": "closed"});
+    let (cm_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/pulls/1"),
+        Some(&tokens.writer),
+        Some(&close_merged),
+    );
+    assert_eq!(cm_code, 409, "cannot close already merged PR");
+}

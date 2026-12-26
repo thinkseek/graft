@@ -2601,6 +2601,12 @@ pub fn list_commits(
     let limit = req.limit.clamp(1, 100);
     let skip = req.skip;
     let oid = resolve_commit_oid(git_dir, extra_env, &req.rev)?;
+    let exclude_arg = if req.exclude.trim().is_empty() {
+        None
+    } else {
+        let ex_oid = resolve_commit_oid(git_dir, extra_env, req.exclude.trim())?;
+        Some(format!("^{ex_oid}"))
+    };
 
     // Git `%xNN` escapes emit the unit/record separators; the record
     // separator (`%x1e`) is what lets multi-line commit bodies stay bounded to
@@ -2613,6 +2619,9 @@ pub fn list_commits(
         format!("-n{}", limit + 1),
         oid,
     ];
+    if let Some(ex) = exclude_arg {
+        args.push(ex);
+    }
     if !path.is_empty() {
         args.push("--".into());
         args.push(path.clone());

@@ -404,6 +404,10 @@ pub struct ListCommitsRequest {
     pub owner: String,
     pub name: String,
     pub rev: String,
+    /// Optional base revision to exclude (`git log <rev> ^<exclude>`), used by
+    /// PR commit listings (#20). Empty keeps legacy full-history traversal.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exclude: String,
     #[serde(default)]
     pub path: String,
     pub limit: usize,
