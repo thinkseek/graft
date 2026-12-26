@@ -1862,3 +1862,212 @@ fn test_issue26_generated_conflict_policy_resolution() {
         },
     );
 }
+
+#[test]
+fn test_issue27_land_modes_and_post_land_mergeability_recomputation() {
+    let scratch = ScratchDir::new("i27");
+    let tokens = TokenSet {
+        reader: "w2-i27-reader-0001".into(),
+        writer: "w2-i27-writer-0002".into(),
+        maintainer: "w2-i27-maint-0003".into(),
+        admin: "w2-i27-admin-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+    let repo = "landmodes";
+    let _created = create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        repo,
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+
+    let remote = auth_url(addr, "nwverse", repo, &tokens.writer);
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i27"]);
+    git_ok(&seed, &["config", "user.email", "i27@nwverse.local"]);
+    fs::write(seed.join("shared.txt"), "line1=base\n").unwrap();
+    fs::write(seed.join("unrelated.txt"), "u=base\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "init"]);
+    git_ok(&seed, &["remote", "add", "origin", &remote]);
+    git_ok(&seed, &["push", "-u", "origin", "main"]);
+    let bare = bare_repo(&data_dir, "nwverse", repo);
+
+    // 1) ff_only on a strictly linear 2-commit branch advances main directly
+    //    to head_oid without minting a new commit.
+    let w_ff = scratch.path().join("w-ff");
+    git_ok(scratch.path(), &["clone", &remote, w_ff.to_str().unwrap()]);
+    git_ok(&w_ff, &["config", "user.name", "i27"]);
+    git_ok(&w_ff, &["config", "user.email", "i27@nwverse.local"]);
+    git_ok(&w_ff, &["checkout", "-b", "feat/ff"]);
+    fs::write(w_ff.join("ff1.txt"), "one\n").unwrap();
+    git_ok(&w_ff, &["add", "ff1.txt"]);
+    git_ok(&w_ff, &["commit", "-m", "ff step 1"]);
+    fs::write(w_ff.join("ff2.txt"), "two\n").unwrap();
+    git_ok(&w_ff, &["add", "ff2.txt"]);
+    git_ok(&w_ff, &["commit", "-m", "ff step 2"]);
+    let ff_head = git_ok(&w_ff, &["rev-parse", "HEAD"]);
+    git_ok(&w_ff, &["push", "-u", "origin", "feat/ff"]);
+
+    // Reject unknown land mode fail-closed with 400.
+    let bad_body = json!({"mode": "bogus_mode"});
+    let (bad_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/1/land"),
+        Some(&tokens.maintainer),
+        Some(&bad_body),
+    );
+    assert_eq!(bad_code, 400, "invalid mode must fail closed with 400");
+
+    let ff_body = json!({"mode": "ff_only"});
+    let (ff_code, ff_land) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/1/land"),
+        Some(&tokens.maintainer),
+        Some(&ff_body),
+    );
+    assert_eq!(ff_code, 200, "ff_only land failed: {ff_land}");
+    assert_eq!(ff_land["merged_commit_oid"], ff_head);
+    assert_eq!(bare_ok(&bare, &["rev-parse", "refs/heads/main"]), ff_head);
+
+    // 2) Push three concurrent branches from the same post-FF base:
+    //    #2 feat/squash (edits shared.txt)
+    //    #3 feat/clean  (edits unrelated.txt)
+    //    #4 feat/conflict (edits shared.txt -> conflicts with #2)
+    let make_pr = |dir_name: &str, branch: &str, file: &str, content: &str, msg: &str| -> String {
+        let dir = scratch.path().join(dir_name);
+        git_ok(scratch.path(), &["clone", &remote, dir.to_str().unwrap()]);
+        git_ok(&dir, &["config", "user.name", "i27"]);
+        git_ok(&dir, &["config", "user.email", "i27@nwverse.local"]);
+        git_ok(&dir, &["checkout", "-b", branch]);
+        fs::write(dir.join(file), content).unwrap();
+        git_ok(&dir, &["add", file]);
+        git_ok(&dir, &["commit", "-m", msg]);
+        let sha = git_ok(&dir, &["rev-parse", "HEAD"]);
+        git_ok(&dir, &["push", "-u", "origin", branch]);
+        sha
+    };
+    let _c2_head = make_pr(
+        "w-c2",
+        "feat/squash",
+        "shared.txt",
+        "line1=from-c2\n",
+        "c2 shared",
+    );
+    let c3_head = make_pr(
+        "w-c3",
+        "feat/clean",
+        "unrelated.txt",
+        "u=from-c3\n",
+        "c3 clean",
+    );
+    let _c4_head = make_pr(
+        "w-c4",
+        "feat/conflict",
+        "shared.txt",
+        "line1=from-c4\n",
+        "c4 conflict",
+    );
+
+    // Before #2 lands, both #3 and #4 are clean against main.
+    let (_, c3_before) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/3"),
+        Some(&tokens.reader),
+        None,
+    );
+    let (_, c4_before) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/4"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(c3_before["change"]["mergeability"]["kind"], "clean");
+    assert_eq!(c4_before["change"]["mergeability"]["kind"], "clean");
+
+    // 3) Land #2 with default squash (omitted body): 1-parent commit on ff_head.
+    let (sq_code, sq_land) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/2/land"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(sq_code, 200, "squash land failed: {sq_land}");
+    let sq_oid = sq_land["merged_commit_oid"].as_str().unwrap().to_string();
+    let sq_line = bare_ok(&bare, &["rev-list", "--parents", "-n", "1", &sq_oid]);
+    let sq_parents: Vec<&str> = sq_line.split_whitespace().collect();
+    assert_eq!(sq_parents, vec![sq_oid.as_str(), ff_head.as_str()]);
+
+    // 4) Immediately after #2 lands (zero manual radar/simulate calls),
+    //    in-flight mergeability of #3 and #4 is recomputed against sq_oid:
+    //    #3 remains clean on sq_oid; #4 flips to conflict on shared.txt!
+    let (_, c3_after) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/3"),
+        Some(&tokens.reader),
+        None,
+    );
+    let (_, c4_after) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/4"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(c3_after["change"]["base_oid"], sq_oid);
+    assert_eq!(c3_after["change"]["mergeability"]["kind"], "clean");
+    assert_eq!(c4_after["change"]["base_oid"], sq_oid);
+    assert_eq!(c4_after["change"]["mergeability"]["kind"], "conflict");
+    assert_eq!(
+        c4_after["change"]["mergeability"]["conflict_paths"],
+        json!(["shared.txt"])
+    );
+
+    // 5) Attempting ff_only on diverged #3 is rejected with 409 Conflict and
+    //    leaves main at sq_oid.
+    let (non_ff_code, non_ff_body) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/3/land"),
+        Some(&tokens.maintainer),
+        Some(&ff_body),
+    );
+    assert_eq!(non_ff_code, 409, "non-FF must return 409: {non_ff_body}");
+    assert_eq!(bare_ok(&bare, &["rev-parse", "refs/heads/main"]), sq_oid);
+
+    // 6) Landing diverged #3 with mode=merge creates a genuine 2-parent merge
+    //    commit (parent1=sq_oid, parent2=c3_head) preserving both files.
+    let mg_body = json!({"mode": "merge"});
+    let (mg_code, mg_land) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/changes/3/land"),
+        Some(&tokens.maintainer),
+        Some(&mg_body),
+    );
+    assert_eq!(mg_code, 200, "merge land failed: {mg_land}");
+    let mg_oid = mg_land["merged_commit_oid"].as_str().unwrap().to_string();
+    let mg_line = bare_ok(&bare, &["rev-list", "--parents", "-n", "1", &mg_oid]);
+    let mg_parents: Vec<&str> = mg_line.split_whitespace().collect();
+    assert_eq!(
+        mg_parents,
+        vec![mg_oid.as_str(), sq_oid.as_str(), c3_head.as_str()],
+        "merge mode must create a genuine 2-parent commit"
+    );
+    assert_eq!(
+        bare_ok(&bare, &["show", "main:shared.txt"]),
+        "line1=from-c2"
+    );
+    assert_eq!(bare_ok(&bare, &["show", "main:unrelated.txt"]), "u=from-c3");
+}

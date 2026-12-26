@@ -1975,6 +1975,9 @@ impl ControlPlane {
                     }),
                 );
             }
+            // #27: recompute mergeability for all remaining open changes on the
+            // advanced default branch so in-flight PRs reflect the new tip.
+            self.recompute_open_mergeability(&cfg, &cfg.default_branch, &tip);
             // Durable async peer push trigger after the branch advanced.
             self.queue_peer_push(&cfg, &tip);
         }
@@ -2012,8 +2015,9 @@ impl ControlPlane {
 
     // -- land --------------------------------------------------------------
 
-    /// Fence and instruct the Data Plane to land a change. Every terminal
-    /// outcome is counted durably (`lands_ok` / `lands_failed`).
+    /// Fence and instruct the Data Plane to land a change using the default
+    /// `Squash {}` strategy. Every terminal outcome is counted durably
+    /// (`lands_ok` / `lands_failed`).
     pub fn land_change(
         &self,
         owner: &str,
@@ -2021,7 +2025,27 @@ impl ControlPlane {
         number: i64,
         actor: &str,
     ) -> CpResult<Change> {
-        match self.land_change_inner(owner, name, number, actor) {
+        self.land_change_with_mode(
+            owner,
+            name,
+            number,
+            actor,
+            graft_core::wire::LandMode::Squash {},
+        )
+    }
+
+    /// Fence and instruct the Data Plane to land a change using an explicit
+    /// [`graft_core::wire::LandMode`] (`squash`, `merge`, or `ff_only`), then
+    /// recompute mergeability for all remaining open in-flight changes (#27).
+    pub fn land_change_with_mode(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        actor: &str,
+        mode: graft_core::wire::LandMode,
+    ) -> CpResult<Change> {
+        match self.land_change_inner(owner, name, number, actor, mode) {
             Ok(change) => {
                 self.count_metric(owner, name, |m| m.lands_ok += 1);
                 Ok(change)
@@ -2039,6 +2063,7 @@ impl ControlPlane {
         name: &str,
         number: i64,
         actor: &str,
+        mode: graft_core::wire::LandMode,
     ) -> CpResult<Change> {
         let cfg = self.store.get_repo(owner, name)?;
         if cfg.mode == graft_core::model::RepoModeKind::ShadowReadOnly {
@@ -2118,13 +2143,14 @@ impl ControlPlane {
         let land_res = self.dp.land(LandRequest {
             owner: owner.to_string(),
             name: name.to_string(),
-            target_branch: target,
+            target_branch: target.clone(),
             expected_base: base_res.oid.clone(),
             head_oid: c.head_oid.clone(),
             actor: actor.to_string(),
             commit_message: msg,
             fencing_epoch: epoch,
             second_parent_oid,
+            mode,
         })?;
         if !land_res.clean {
             return Err(CpError::invalid(format!(
@@ -2142,9 +2168,93 @@ impl ControlPlane {
         // #31: landing auto-releases the author's matching issue/path leases;
         // the store broadcasts `lease.released` for each one.
         let _released = self.store.auto_release_for_change(owner, name, &saved)?;
+        // #27: recompute mergeability for all remaining open changes targeting
+        // this branch so in-flight PRs immediately reflect the new tip.
+        self.recompute_open_mergeability(&cfg, &target, &new_tip);
         // Durable async peer push trigger: never block `/land` on peer I/O.
         self.queue_peer_push(&cfg, &new_tip);
         Ok(saved)
+    }
+
+    /// Recompute mergeability for every open change targeting `target_branch`
+    /// against `new_tip` in one batched Data Plane `batch_merge_tree` RPC (#27).
+    /// Best-effort: never fails an already-committed land.
+    fn recompute_open_mergeability(&self, cfg: &RepoConfig, target_branch: &str, new_tip: &str) {
+        if new_tip.is_empty() {
+            return;
+        }
+        let Ok(open_changes) =
+            self.store
+                .list_changes(&cfg.owner, &cfg.name, Some(ChangeStateKind::Open))
+        else {
+            return;
+        };
+        let candidates: Vec<Change> = open_changes
+            .into_iter()
+            .filter(|c| {
+                let effective = if c.target_branch.is_empty() {
+                    cfg.default_branch.as_str()
+                } else {
+                    c.target_branch.as_str()
+                };
+                effective == target_branch && !c.head_oid.is_empty()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let jobs: Vec<MergeTreeJob> = candidates
+            .iter()
+            .map(|c| MergeTreeJob {
+                merge_base: String::new(),
+                tree_a: new_tip.to_string(),
+                tree_b: c.head_oid.clone(),
+                resolutions: Vec::new(),
+            })
+            .collect();
+        let Ok(batch) = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            jobs,
+            git_env: Vec::new(),
+        }) else {
+            return;
+        };
+        let tp = self.load_trusted_policy(cfg, new_tip, &[]);
+        let now = timex::now();
+        for (mut change, res) in candidates.into_iter().zip(batch.results) {
+            change.base_oid = new_tip.to_string();
+            change.mergeability = if !res.error.is_empty() {
+                Mergeability {
+                    kind: MergeabilityKind::Unchecked,
+                    base_oid: new_tip.to_string(),
+                    head_oid: change.head_oid.clone(),
+                    reason: res.error,
+                    ..zero_mergeability()
+                }
+            } else if res.clean {
+                Mergeability {
+                    kind: MergeabilityKind::Clean,
+                    base_oid: new_tip.to_string(),
+                    head_oid: change.head_oid.clone(),
+                    result_tree_oid: res.tree_oid,
+                    ..zero_mergeability()
+                }
+            } else {
+                let mechanical = is_mechanical_only(&tp, &res.conflict_paths);
+                Mergeability {
+                    kind: MergeabilityKind::Conflict,
+                    base_oid: new_tip.to_string(),
+                    head_oid: change.head_oid.clone(),
+                    result_tree_oid: res.tree_oid,
+                    conflict_paths: res.conflict_paths,
+                    mechanical_only: mechanical,
+                    reason: String::new(),
+                }
+            };
+            change.updated_at = now.clone();
+            let _ = self.store.upsert_change(&cfg.owner, &cfg.name, change);
+        }
     }
 
     /// Wake the unified background loop immediately after a local advance.
