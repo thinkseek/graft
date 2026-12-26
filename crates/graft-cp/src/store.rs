@@ -19,8 +19,9 @@ use sha2::{Digest, Sha256};
 use graft_core::model::{
     ArtifactMeta, Attestation, AttestationVerdictKind, Change, ChangeStateKind, DriftHitRecord,
     DriftOutcome, Event, Lease, LeaseScopeKind, PeerStatus, Principal, ProtectedApproval,
-    RepoConfig, RepoMetrics, RepoMetricsSnapshot, RepoModeKind, RepoPatch, ShadowReport,
-    ShadowSnapshot, ShadowStatus, path_prefix_overlaps, validate_repo_mode_transition,
+    RepoConfig, RepoMetrics, RepoMetricsSnapshot, RepoModeKind, RepoPatch, ShadowObservationBasis,
+    ShadowReport, ShadowSnapshot, ShadowStatus, path_prefix_overlaps,
+    validate_repo_mode_transition,
 };
 
 use crate::compat::normalize_go_json;
@@ -1777,8 +1778,14 @@ impl Store {
         let inner = self.inner.read().expect("store lock poisoned");
         let st = inner.repos.get(&key).ok_or(CpError::NotFound(key))?;
 
+        let observation_basis = if matches!(st.config.mode, RepoModeKind::ShadowReadOnly) {
+            ShadowObservationBasis::PassiveShadowCorrelation {}
+        } else {
+            ShadowObservationBasis::ActiveEnforcement {}
+        };
         let mut rep = ShadowReport {
             repo: st.config.full_name(),
+            observation_basis,
             samples_count: st.shadow_history.len() as i64,
             window_start: None,
             window_end: None,
@@ -1789,9 +1796,13 @@ impl Store {
             hidden_ref_count: 0,
             total_alerted_prs: 0,
             confirmed_followups: st.drift_ledger.len() as i64,
+            classified_followup_count: 0,
             predicted_hits: 0,
             false_positives: 0,
             prediction_hit_rate: 0.0,
+            prediction_hit_rate_all_followups: 0.0,
+            observed_pre_merge_resolution_count: 0,
+            observed_pre_merge_resolution_rate: 0.0,
             early_interception_count: 0,
             early_interception_rate: 0.0,
             resolved_before_merge_count: 0,
@@ -1823,17 +1834,30 @@ impl Store {
                 rep.false_positives += 1;
             }
             if kind.is_early_interception() {
-                rep.early_interception_count += 1;
+                rep.observed_pre_merge_resolution_count += 1;
             }
         }
         let classified = rep.predicted_hits + rep.false_positives;
+        rep.classified_followup_count = classified;
         if classified > 0 {
             rep.prediction_hit_rate = rep.predicted_hits as f64 / classified as f64;
         }
         let total_reconciled = st.drift_ledger.len() as i64;
         if total_reconciled > 0 {
-            rep.early_interception_rate =
-                rep.early_interception_count as f64 / total_reconciled as f64;
+            rep.prediction_hit_rate_all_followups =
+                rep.predicted_hits as f64 / total_reconciled as f64;
+            rep.observed_pre_merge_resolution_rate =
+                rep.observed_pre_merge_resolution_count as f64 / total_reconciled as f64;
+        }
+        // Only credit causal early interception when Graft actively enforces
+        // or notifies PRs; a `shadow_read_only` observer has zero outbound
+        // effect on upstream PR authors.
+        if matches!(
+            observation_basis,
+            ShadowObservationBasis::ActiveEnforcement {}
+        ) {
+            rep.early_interception_count = rep.observed_pre_merge_resolution_count;
+            rep.early_interception_rate = rep.observed_pre_merge_resolution_rate;
         }
 
         if st.shadow_history.is_empty() {
@@ -3540,6 +3564,7 @@ mod tests {
         let dir = temp_dir();
         let store = Store::open(&dir).unwrap();
         let mut cfg = RepoConfig::new("o", "drift", None);
+        cfg.mode = RepoModeKind::ShadowReadOnly;
         cfg.closed_change_retention_seconds = 3600;
         store.create_repo(cfg).unwrap();
 
@@ -3656,6 +3681,72 @@ mod tests {
             rep.drift_ledger[0].resolved_outcome(),
             DriftOutcome::ClosedOrMergedLegacy {}
         );
+        assert_eq!(
+            rep.observation_basis,
+            ShadowObservationBasis::PassiveShadowCorrelation {}
+        );
+        assert_eq!(rep.classified_followup_count, 0);
+        assert_eq!(rep.early_interception_count, 0);
+        assert_eq!(rep.early_interception_rate, 0.0);
+
+        // Passive shadow repo with mixed resolved + legacy entries must NEVER credit
+        // causal early interception, and must expose all-followups denominator honestly.
+        store
+            .upsert_change(
+                "o",
+                "drift",
+                mk(3, ChangeStateKind::Open, "3".repeat(40), timex::now()),
+            )
+            .unwrap();
+        {
+            let mut inner = store.inner.write().unwrap();
+            let st = inner.repos.get_mut("o/drift").unwrap();
+            st.alerted_pr_notes.insert(3, vec!["conflict alert".into()]);
+            st.alerted_pr_heads.insert(3, "3".repeat(40));
+        }
+        let snap2 = ShadowSnapshot {
+            synced_at: timex::now(),
+            base_oid: "b".repeat(40),
+            repo_disk_bytes: 0,
+            hidden_ref_count: 0,
+            open_pr_count: 1,
+            conflict_pr_count: 0,
+            overlap_pair_count: 0,
+            hotspot_contention: 0,
+            train_clean_count: 0,
+            train_blocked_count: 0,
+            etag_hit: false,
+            pruned_pr_refs: 0,
+            sync_duration_ms: 1,
+            alerted_prs: vec![],
+        };
+        store
+            .record_shadow_snapshot("o", "drift", snap2, &BTreeMap::new())
+            .unwrap();
+        let rep2 = store.get_shadow_report("o", "drift").unwrap();
+        assert_eq!(rep2.confirmed_followups, 2);
+        assert_eq!(rep2.classified_followup_count, 1);
+        assert_eq!(rep2.legacy_followup_count, 1);
+        assert!((rep2.prediction_hit_rate - 1.0).abs() < 1e-9);
+        assert!((rep2.prediction_hit_rate_all_followups - 0.5).abs() < 1e-9);
+        assert_eq!(rep2.observed_pre_merge_resolution_count, 1);
+        assert!((rep2.observed_pre_merge_resolution_rate - 0.5).abs() < 1e-9);
+        assert_eq!(rep2.early_interception_count, 0);
+        assert_eq!(rep2.early_interception_rate, 0.0);
+
+        // Switching to Primary switches observation_basis to ActiveEnforcement and
+        // credits causal early interception.
+        {
+            let mut inner = store.inner.write().unwrap();
+            inner.repos.get_mut("o/drift").unwrap().config.mode = RepoModeKind::Primary;
+        }
+        let rep_active = store.get_shadow_report("o", "drift").unwrap();
+        assert_eq!(
+            rep_active.observation_basis,
+            ShadowObservationBasis::ActiveEnforcement {}
+        );
+        assert_eq!(rep_active.early_interception_count, 1);
+        assert!((rep_active.early_interception_rate - 0.5).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

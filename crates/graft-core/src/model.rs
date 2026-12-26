@@ -2167,10 +2167,32 @@ impl DriftHitRecord {
     }
 }
 
+/// Causal basis for interpreting a [`ShadowReport`]'s follow-up ledger.
+///
+/// A `shadow_read_only` repository never comments on, blocks, or modifies
+/// upstream PRs, so follow-up outcomes are strictly passive post-hoc
+/// correlation and must never be reported as causal interception.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ShadowObservationBasis {
+    /// Read-only shadow polling with zero outbound notifications or gating.
+    PassiveShadowCorrelation {},
+    /// Active Graft enforcement (`primary` / `shadow_active`) with gating.
+    ActiveEnforcement {},
+}
+
+impl Default for ShadowObservationBasis {
+    fn default() -> Self {
+        Self::PassiveShadowCorrelation {}
+    }
+}
+
 /// Rolling shadow report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowReport {
     pub repo: String,
+    #[serde(default)]
+    pub observation_basis: ShadowObservationBasis,
     pub samples_count: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_start: Option<Timestamp>,
@@ -2184,11 +2206,19 @@ pub struct ShadowReport {
     pub total_alerted_prs: i64,
     pub confirmed_followups: i64,
     #[serde(default)]
+    pub classified_followup_count: i64,
+    #[serde(default)]
     pub predicted_hits: i64,
     #[serde(default)]
     pub false_positives: i64,
     #[serde(default)]
     pub prediction_hit_rate: f64,
+    #[serde(default)]
+    pub prediction_hit_rate_all_followups: f64,
+    #[serde(default)]
+    pub observed_pre_merge_resolution_count: i64,
+    #[serde(default)]
+    pub observed_pre_merge_resolution_rate: f64,
     #[serde(default)]
     pub early_interception_count: i64,
     #[serde(default)]

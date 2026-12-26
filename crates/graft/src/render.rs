@@ -799,7 +799,19 @@ fn short(oid: &str) -> String {
 
 fn render_shadow_report(value: &Value) -> String {
     let mut out = String::new();
+    let basis = value
+        .get("observation_basis")
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("passive_shadow_correlation");
     out.push_str(&format!("Shadow report for {}\n", as_str(value, "repo")));
+    if basis == "passive_shadow_correlation" {
+        out.push_str(
+            "  observation basis: passive_shadow_correlation (read-only; no causal interception)\n",
+        );
+    } else {
+        out.push_str(&format!("  observation basis: {basis}\n"));
+    }
     out.push_str(&format!("  samples: {}\n", as_i64(value, "samples_count")));
     out.push_str(&format!(
         "  avg sync duration: {} ms\n",
@@ -824,9 +836,21 @@ fn render_shadow_report(value: &Value) -> String {
     ));
     let pred_hits = as_i64(value, "predicted_hits");
     let false_pos = as_i64(value, "false_positives");
+    let classified = as_i64(value, "classified_followup_count");
+    let confirmed = as_i64(value, "confirmed_followups");
+    let legacy = as_i64(value, "legacy_followup_count");
+    let obs_pre_cnt = as_i64(value, "observed_pre_merge_resolution_count");
+    let obs_pre_rate = value
+        .get("observed_pre_merge_resolution_rate")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
     let early_cnt = as_i64(value, "early_interception_count");
     let hit_rate = value
         .get("prediction_hit_rate")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let hit_rate_all = value
+        .get("prediction_hit_rate_all_followups")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     let early_rate = value
@@ -835,17 +859,36 @@ fn render_shadow_report(value: &Value) -> String {
         .unwrap_or(0.0);
     if value.get("prediction_hit_rate").is_some() || pred_hits > 0 || false_pos > 0 {
         out.push_str(&format!(
-            "  prediction hit rate: {:.1}% (hits={} false_positives={})\n",
+            "  prediction hit rate (classified): {:.1}% (hits={} false_positives={} classified={}/{} legacy={} all_followups={:.1}%)\n",
             hit_rate * 100.0,
             pred_hits,
-            false_pos
+            false_pos,
+            classified,
+            confirmed,
+            legacy,
+            hit_rate_all * 100.0
         ));
         out.push_str(&format!(
-            "  early interception: {:.1}% ({}/{})\n",
-            early_rate * 100.0,
-            early_cnt,
-            as_i64(value, "confirmed_followups")
+            "  observed pre-merge resolution: {:.1}% ({}/{})\n",
+            obs_pre_rate * 100.0,
+            obs_pre_cnt,
+            confirmed
         ));
+        if basis == "passive_shadow_correlation" {
+            out.push_str(&format!(
+                "  causal early interception: {:.1}% ({}/{}, passive shadow)\n",
+                early_rate * 100.0,
+                early_cnt,
+                confirmed
+            ));
+        } else {
+            out.push_str(&format!(
+                "  causal early interception: {:.1}% ({}/{})\n",
+                early_rate * 100.0,
+                early_cnt,
+                confirmed
+            ));
+        }
         out.push_str(&format!(
             "  outcomes: resolved={} closed={} regression={} merged_fix={} merged_unchanged={} legacy={}\n",
             as_i64(value, "resolved_before_merge_count"),
@@ -853,7 +896,7 @@ fn render_shadow_report(value: &Value) -> String {
             as_i64(value, "main_regression_confirmed_count"),
             as_i64(value, "merged_after_fix_count"),
             as_i64(value, "merged_unchanged_count"),
-            as_i64(value, "legacy_followup_count")
+            legacy
         ));
     }
     let ledger = as_array(value, "drift_ledger");

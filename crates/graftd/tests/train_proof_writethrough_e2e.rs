@@ -5133,9 +5133,15 @@ fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
     assert_eq!(rep["merged_after_fix_count"], 1);
     assert_eq!(rep["merged_unchanged_count"], 1);
     assert_eq!(rep["legacy_followup_count"], 0);
+    // Primary repo: active enforcement credits causal early interception.
+    assert_eq!(rep["observation_basis"]["kind"], "active_enforcement");
+    assert_eq!(rep["classified_followup_count"], 5);
     assert_eq!(rep["predicted_hits"], 4);
     assert_eq!(rep["false_positives"], 1);
     assert!((rep["prediction_hit_rate"].as_f64().unwrap() - 0.8).abs() < 1e-9);
+    assert!((rep["prediction_hit_rate_all_followups"].as_f64().unwrap() - 0.8).abs() < 1e-9);
+    assert_eq!(rep["observed_pre_merge_resolution_count"], 2);
+    assert!((rep["observed_pre_merge_resolution_rate"].as_f64().unwrap() - 0.4).abs() < 1e-9);
     assert_eq!(rep["early_interception_count"], 2);
     assert!((rep["early_interception_rate"].as_f64().unwrap() - 0.4).abs() < 1e-9);
 
@@ -5152,7 +5158,7 @@ fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
     assert_eq!(outcome_of(n_fix), "merged_after_fix");
     assert_eq!(outcome_of(n_fp), "merged_unchanged");
 
-    // Verify `graft shadow report` CLI compact human output renders the new metrics.
+    // Verify `graft shadow report` CLI compact human output renders active basis.
     let graft_cli = graftd_bin().with_file_name("graft");
     let cli_out = Command::new(&graft_cli)
         .args([
@@ -5173,12 +5179,81 @@ fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
     );
     let stdout = String::from_utf8_lossy(&cli_out.stdout);
     assert!(
-        stdout.contains("prediction hit rate: 80.0% (hits=4 false_positives=1)"),
+        stdout.contains("observation basis: active_enforcement"),
+        "CLI output missing active basis: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "prediction hit rate (classified): 80.0% (hits=4 false_positives=1 classified=5/5 legacy=0 all_followups=80.0%)"
+        ),
         "CLI output missing hit rate: {stdout}"
     );
     assert!(
-        stdout.contains("early interception: 40.0% (2/5)"),
-        "CLI output missing early interception: {stdout}"
+        stdout.contains("observed pre-merge resolution: 40.0% (2/5)"),
+        "CLI output missing observed pre-merge resolution: {stdout}"
+    );
+    assert!(
+        stdout.contains("causal early interception: 40.0% (2/5)"),
+        "CLI output missing active interception line: {stdout}"
+    );
+
+    // Switch repo to shadow_read_only: passive observation MUST NOT claim causal
+    // early interception (0/5), while preserving observational pre-merge correlation.
+    let (patch_code, patch_body) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i37",
+        Some(&tokens.admin),
+        Some(&json!({"mode": "shadow_read_only"})),
+    );
+    assert_eq!(patch_code, 200, "switch to shadow_read_only: {patch_body}");
+    let (ro_code, ro_rep) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i37/shadow/report",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(ro_code, 200, "passive shadow report: {ro_rep}");
+    assert_eq!(
+        ro_rep["observation_basis"]["kind"],
+        "passive_shadow_correlation"
+    );
+    assert_eq!(ro_rep["observed_pre_merge_resolution_count"], 2);
+    assert!(
+        (ro_rep["observed_pre_merge_resolution_rate"]
+            .as_f64()
+            .unwrap()
+            - 0.4)
+            .abs()
+            < 1e-9
+    );
+    assert_eq!(ro_rep["early_interception_count"], 0);
+    assert_eq!(ro_rep["early_interception_rate"].as_f64().unwrap(), 0.0);
+
+    let cli_ro = Command::new(&graft_cli)
+        .args([
+            "shadow",
+            "report",
+            "acme/i37",
+            "--server",
+            &format!("http://{addr}"),
+            "--token",
+            &tokens.reader,
+        ])
+        .output()
+        .expect("run graft shadow report (passive)");
+    assert!(cli_ro.status.success());
+    let ro_stdout = String::from_utf8_lossy(&cli_ro.stdout);
+    assert!(
+        ro_stdout.contains(
+            "observation basis: passive_shadow_correlation (read-only; no causal interception)"
+        ),
+        "CLI passive output missing observation basis: {ro_stdout}"
+    );
+    assert!(
+        ro_stdout.contains("causal early interception: 0.0% (0/5, passive shadow)"),
+        "CLI passive output missing zero causal interception: {ro_stdout}"
     );
 }
 
