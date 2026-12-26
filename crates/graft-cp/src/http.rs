@@ -3086,15 +3086,6 @@ fn handle_persona_create_pull(
         send_error(stream, 400, "head or source_ref is required");
         return;
     }
-    let source_ref = if raw_src.starts_with("refs/") {
-        raw_src.to_string()
-    } else {
-        format!("refs/heads/{raw_src}")
-    };
-    if source_ref.starts_with("refs/graft/") || source_ref.contains("..") {
-        send_error(stream, 400, "invalid source_ref");
-        return;
-    }
     let cfg = match cp.store.get_repo(owner, repo) {
         Ok(c) => c,
         Err(e) => {
@@ -3102,12 +3093,37 @@ fn handle_persona_create_pull(
             return;
         }
     };
-    let target_branch = if !body.target_branch.trim().is_empty() {
-        body.target_branch.trim().to_string()
-    } else if !body.base.trim().is_empty() {
-        body.base.trim().to_string()
+    let candidate_src = if raw_src.starts_with("refs/") {
+        raw_src.to_string()
     } else {
-        cfg.default_branch.clone()
+        format!("refs/heads/{raw_src}")
+    };
+    let source_ref = match crate::controlplane::normalize_public_git_ref(&candidate_src) {
+        Ok(r) if !crate::controlplane::is_hidden_ref(&r, &cfg.hide_ref_prefixes) => r,
+        _ => {
+            send_error(stream, 400, "invalid or hidden source_ref");
+            return;
+        }
+    };
+    let raw_target = if !body.target_branch.trim().is_empty() {
+        body.target_branch.trim()
+    } else if !body.base.trim().is_empty() {
+        body.base.trim()
+    } else {
+        cfg.default_branch.as_str()
+    };
+    let target_full = format!(
+        "refs/heads/{}",
+        raw_target.strip_prefix("refs/heads/").unwrap_or(raw_target)
+    );
+    let target_branch = match crate::controlplane::normalize_public_git_ref(&target_full) {
+        Ok(r) if !crate::controlplane::is_hidden_ref(&r, &cfg.hide_ref_prefixes) => {
+            r.strip_prefix("refs/heads/").unwrap_or(&r).to_string()
+        }
+        _ => {
+            send_error(stream, 400, "invalid or hidden target_branch");
+            return;
+        }
     };
     let mut head_oid = if !body.head_oid.trim().is_empty() {
         body.head_oid.trim().to_string()
@@ -6112,6 +6128,11 @@ fn persona_delivery_gate(c: &graft_core::model::Change, gate: &PersonaGate) -> D
         ChangeStateKind::Merged => DeliveryGateState::Merged {},
         ChangeStateKind::Closed => DeliveryGateState::Closed {},
         ChangeStateKind::Open | ChangeStateKind::Queued => {
+            if gate.base_oid.is_empty() {
+                return DeliveryGateState::Blocked {
+                    reason: format!("target branch {} does not exist", c.target_branch),
+                };
+            }
             if c.draft {
                 return DeliveryGateState::Blocked {
                     reason: "draft PR".to_string(),
@@ -6204,6 +6225,13 @@ fn persona_status(
     };
     let delivery_gate = Some(persona_delivery_gate(c, gate));
     let merge_proof = Some(persona_merge_proof(c, gate));
+    let mergeable = if matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued)
+        && gate.base_oid.is_empty()
+    {
+        MergeabilityKind::Unchecked.as_str().to_string()
+    } else {
+        c.mergeability.kind.as_str().to_string()
+    };
     PersonaPRStatus {
         number: c.number.to_string(),
         canonical_url: canonical,
@@ -6219,7 +6247,7 @@ fn persona_status(
         base_ref: c.target_branch.clone(),
         base_sha: c.base_oid.clone(),
         merge_commit: c.merged_commit_oid.clone(),
-        mergeable: c.mergeability.kind.as_str().to_string(),
+        mergeable,
         ci_state: gate.ci_state.clone(),
         policy_hash: gate.policy_hash.clone(),
         gate_reason: gate.gate_reason.clone(),

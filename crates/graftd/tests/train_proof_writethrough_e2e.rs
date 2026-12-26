@@ -5416,7 +5416,8 @@ fn test_issue36_persona_code_host_adapter_full_contract() {
         "unit"
     );
 
-    // 5) Gate-controlled merge via POST /api/v1/persona/repos/acme/p36/pulls/{n}/merge succeeds!
+    // 5) Gate-controlled merge via POST /api/v1/persona/repos/acme/p36/pulls/{n}/merge succeeds
+    //    AND preserves exact merge_proof base_oid + exact_attestations after target tip moves (Defect 1).
     let (ok_m_code, ok_m) = api_json(
         addr,
         "POST",
@@ -5428,7 +5429,79 @@ fn test_issue36_persona_code_host_adapter_full_contract() {
     assert_eq!(ok_m["merged"], true);
     assert_eq!(ok_m["pr"]["state"], "merged");
     assert_eq!(ok_m["pr"]["delivery_gate"]["kind"], "merged");
+    assert_eq!(ok_m["pr"]["ci_state"], "passed");
+    assert_eq!(ok_m["pr"]["merge_proof"]["base_oid"], base_sha);
+    assert_eq!(
+        ok_m["pr"]["merge_proof"]["exact_attestations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(!ok_m["sha"].as_str().unwrap().is_empty());
+
+    // Re-fetching merged PR still preserves authorizing base_oid and exact_attestations.
+    let (gm_after_code, gm_after) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(gm_after_code, 200);
+    assert_eq!(gm_after["merge_proof"]["base_oid"], base_sha);
+    assert_eq!(
+        gm_after["merge_proof"]["exact_attestations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(gm_after["ci_state"], "passed");
+
+    // 5b) Nonexistent target branch must NEVER report clean/ready (Defect 2).
+    let (ghost_code, ghost) = api_json(
+        addr,
+        "POST",
+        "/api/v1/persona/repos/acme/p36/pulls",
+        Some(&tokens.writer),
+        Some(&json!({
+            "title": "targeting nonexistent branch",
+            "head": "feat/adapter",
+            "base": "ghost-branch",
+        })),
+    );
+    assert_eq!(ghost_code, 201, "ghost target create: {ghost}");
+    assert_eq!(ghost["mergeable"], "unchecked");
+    assert_eq!(ghost["delivery_gate"]["kind"], "blocked");
+    assert!(
+        ghost["delivery_gate"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ghost-branch")
+    );
+
+    // 5c) Hidden/internal/malformed refs must be rejected with 400 (Defect 3).
+    for bad_payload in [
+        json!({"title": "bad1", "head": "refs/heads/evidence/secret"}),
+        json!({"title": "bad2", "head": "refs/pull/1/head"}),
+        json!({"title": "bad3", "head": "refs/graft/internal"}),
+        json!({"title": "bad4", "head": "feat~1"}),
+        json!({"title": "bad5", "head": "feat\u{0000}nul"}),
+        json!({"title": "bad6", "head": "feat/adapter", "base": "evidence/hidden"}),
+    ] {
+        let (bad_code, _) = api_json(
+            addr,
+            "POST",
+            "/api/v1/persona/repos/acme/p36/pulls",
+            Some(&tokens.writer),
+            Some(&bad_payload),
+        );
+        assert_eq!(
+            bad_code, 400,
+            "must reject hidden/invalid ref: {bad_payload}"
+        );
+    }
 
     // 6) GET /api/v1/persona/repos/acme/p36/events SSE replay returns real events.
     let mut sse = TcpStream::connect(addr).unwrap();

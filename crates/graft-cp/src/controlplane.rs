@@ -1746,6 +1746,11 @@ impl ControlPlane {
     // -- #32 exact proof gate ---------------------------------------------
 
     /// Live policy triple + Persona-facing gate evaluation for one change.
+    ///
+    /// For terminal changes (`Merged` / `Closed`), preserves the persisted
+    /// `c.base_oid` so `merge_proof` and `exact_attestations` remain bound to
+    /// the base commit that authorized the merge rather than drifting onto the
+    /// moved target tip (#36).
     pub fn persona_gate(&self, owner: &str, name: &str, c: &Change) -> CpResult<PersonaGate> {
         let cfg = self.store.get_repo(owner, name)?;
         let target = if c.target_branch.is_empty() {
@@ -1753,13 +1758,23 @@ impl ControlPlane {
         } else {
             c.target_branch.clone()
         };
-        let base_res = self.dp.resolve_ref(ResolveRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            rev: format!("refs/heads/{target}"),
-            git_env: Vec::new(),
-        });
-        let base_oid = base_res.map(|r| r.oid).unwrap_or_default();
+        let base_oid = if matches!(c.state, ChangeStateKind::Merged | ChangeStateKind::Closed)
+            && !c.base_oid.is_empty()
+        {
+            c.base_oid.clone()
+        } else {
+            let base_res = self.dp.resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{target}"),
+                git_env: Vec::new(),
+            });
+            base_res
+                .ok()
+                .filter(|r| r.found)
+                .map(|r| r.oid)
+                .unwrap_or_default()
+        };
         let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
         let exact = if base_oid.is_empty() {
             Vec::new()
