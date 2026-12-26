@@ -346,33 +346,232 @@ impl DataPlaneClient for RemoteDataPlaneClient {
         name: &str,
         digest: &str,
     ) -> Result<(Vec<u8>, ArtifactMeta), RpcError> {
-        let url = format!(
-            "{}/internal/dp/artifacts/{}/{name}/{digest}",
-            self.base_url,
-            urlencode(owner)
+        match self.open_artifact_stream(owner, name, digest, None)? {
+            graft_core::traits::ArtifactOpenOutcome::Stream(mut s) => {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut s.body, &mut data)
+                    .map_err(|e| RpcError::Internal(format!("read remote artifact: {e}")))?;
+                Ok((data, s.meta))
+            }
+            graft_core::traits::ArtifactOpenOutcome::Unsatisfiable { .. } => {
+                Err(RpcError::NotFound("artifact not found".into()))
+            }
+        }
+    }
+
+    fn put_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        reader: &mut dyn Read,
+    ) -> Result<ArtifactMeta, RpcError> {
+        let (addr, host_hdr) = parse_plain_http_addr(&self.base_url)?;
+        let target = format!(
+            "/internal/dp/artifacts/{}/{}?filename={}&change={change_num}",
+            urlencode(owner),
+            urlencode(name),
+            urlencode(filename)
         );
-        let mut headers = Vec::new();
-        headers.extend(self.auth_headers());
-        let resp = self.request_with_retry("GET", &url, headers, None)?;
-        if resp.status == 404 {
+        let mut stream = TcpStream::connect(&addr)
+            .map_err(|e| RpcError::BadGateway(format!("connect dp {addr}: {e}")))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+        let safe_ct = sanitize_header_val(content_type, "application/octet-stream");
+        let mut head = format!(
+            "PUT {target} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: {safe_ct}\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n"
+        );
+        if !self.token.is_empty() {
+            head.push_str(&format!("{INTERNAL_TOKEN_HEADER}: {}\r\n", self.token));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .map_err(|e| RpcError::BadGateway(format!("write artifact head: {e}")))?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| RpcError::BadRequest(format!("read artifact stream: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            graft_core::http_body::write_chunk(&mut stream, &buf[..n])
+                .map_err(|e| RpcError::BadGateway(format!("write artifact chunk: {e}")))?;
+        }
+        graft_core::http_body::finish_chunked(&mut stream)
+            .map_err(|e| RpcError::BadGateway(format!("finish artifact stream: {e}")))?;
+
+        let mut resp_reader = BufReader::new(stream);
+        let (status, _hdrs) = read_http_response_head(&mut resp_reader)?;
+        let mut body = Vec::new();
+        let _ = resp_reader.take(1024 * 1024).read_to_end(&mut body);
+        if status >= 400 {
+            return Err(map_http_error(status, &body, "artifact put"));
+        }
+        serde_json::from_slice(&body).map_err(|e| RpcError::Internal(e.to_string()))
+    }
+
+    fn open_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+        range: Option<&str>,
+    ) -> Result<graft_core::traits::ArtifactOpenOutcome, RpcError> {
+        let (addr, host_hdr) = parse_plain_http_addr(&self.base_url)?;
+        let target = format!(
+            "/internal/dp/artifacts/{}/{}/{}",
+            urlencode(owner),
+            urlencode(name),
+            urlencode(digest)
+        );
+        let mut stream = TcpStream::connect(&addr)
+            .map_err(|e| RpcError::BadGateway(format!("connect dp {addr}: {e}")))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+        let mut head =
+            format!("GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n");
+        if !self.token.is_empty() {
+            head.push_str(&format!("{INTERNAL_TOKEN_HEADER}: {}\r\n", self.token));
+        }
+        if let Some(r) = range
+            && !r.trim().is_empty()
+            && !r.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            head.push_str(&format!("Range: {}\r\n", r.trim()));
+        }
+        head.push_str("\r\n");
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.flush())
+            .map_err(|e| RpcError::BadGateway(format!("write artifact get: {e}")))?;
+
+        let mut resp_reader = BufReader::new(stream);
+        let (status, hdrs) = read_http_response_head(&mut resp_reader)?;
+        let hdr = |k: &str| -> Option<&str> {
+            hdrs.iter()
+                .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.as_str())
+        };
+        if status == 416 {
+            let total_size = hdr("Content-Range")
+                .and_then(|v| v.rsplit_once('/'))
+                .and_then(|(_, tot)| tot.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok(graft_core::traits::ArtifactOpenOutcome::Unsatisfiable { total_size });
+        }
+        if status == 404 {
             return Err(RpcError::NotFound("artifact not found".into()));
         }
-        if resp.status >= 400 {
-            return Err(map_http_error(resp.status, &resp.body, "artifact get"));
+        if status >= 400 {
+            let mut body = Vec::new();
+            let _ = resp_reader.take(64 * 1024).read_to_end(&mut body);
+            return Err(map_http_error(status, &body, "artifact get"));
         }
+        let content_len = hdr("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        let (is_partial, range_start, range_end_inclusive, total_size) = if status == 206
+            && let Some(cr) = hdr("Content-Range")
+            && let Some(parsed) = parse_content_range_header(cr)
+        {
+            (true, parsed.0, parsed.1, parsed.2)
+        } else {
+            (false, 0, content_len.saturating_sub(1), content_len)
+        };
         let meta = ArtifactMeta {
-            digest: digest.to_string(),
-            filename: resp.header("X-Graft-Filename").unwrap_or("").to_string(),
-            content_type: resp
-                .header("Content-Type")
+            digest: hdr("X-Graft-Digest").unwrap_or(digest).to_string(),
+            filename: hdr("X-Graft-Filename").unwrap_or("").to_string(),
+            content_type: hdr("Content-Type")
                 .unwrap_or("application/octet-stream")
                 .to_string(),
-            size_bytes: resp.body.len() as i64,
+            size_bytes: total_size as i64,
             change_number: 0,
             created_at: graft_core::model::Timestamp::now_utc(),
         };
-        Ok((resp.body, meta))
+        let body: Box<dyn Read + Send> = Box::new(resp_reader.take(content_len));
+        Ok(graft_core::traits::ArtifactOpenOutcome::Stream(
+            graft_core::traits::ArtifactStream {
+                meta,
+                total_size,
+                range_start,
+                range_end_inclusive,
+                is_partial,
+                body,
+            },
+        ))
     }
+}
+
+fn sanitize_header_val(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .take(256)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn parse_plain_http_addr(base_url: &str) -> Result<(String, String), RpcError> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| RpcError::BadGateway(format!("unsupported dp scheme: {base_url}")))?;
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() {
+        return Err(RpcError::BadGateway(format!("invalid dp url: {base_url}")));
+    }
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    Ok((addr, host_port.to_string()))
+}
+
+fn read_http_response_head<R: Read>(
+    reader: &mut BufReader<R>,
+) -> Result<(u16, Vec<(String, String)>), RpcError> {
+    let line = read_bounded_line(reader, MAX_HTTP_LINE_BYTES)
+        .map_err(|_| RpcError::BadGateway("malformed dp response line".into()))?
+        .ok_or_else(|| RpcError::BadGateway("empty dp response".into()))?;
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| RpcError::BadGateway(format!("invalid dp status line: {line:?}")))?;
+    let mut headers = Vec::new();
+    loop {
+        let hline = read_bounded_line(reader, MAX_HTTP_LINE_BYTES)
+            .map_err(|_| RpcError::BadGateway("oversized dp header".into()))?
+            .unwrap_or_default();
+        if hline.is_empty() || hline == "\r\n" || hline == "\n" {
+            break;
+        }
+        if let Some((k, v)) = hline.trim_end_matches(['\r', '\n']).split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    Ok((status, headers))
+}
+
+fn parse_content_range_header(raw: &str) -> Option<(u64, u64, u64)> {
+    let rest = raw.trim().strip_prefix("bytes ")?.trim();
+    let (span, tot) = rest.split_once('/')?;
+    let (s, e) = span.split_once('-')?;
+    Some((
+        s.trim().parse().ok()?,
+        e.trim().parse().ok()?,
+        tot.trim().parse().ok()?,
+    ))
 }
 
 /// Minimal percent-encoding for path/query components.
@@ -779,6 +978,10 @@ impl DataPlane {
         if crate::lfs::handle_streaming_lfs(self, reader, req, framing, expect) {
             return true;
         }
+        if req.path.starts_with("/internal/dp/artifacts/") {
+            self.stream_internal_artifact(reader, req, framing, expect);
+            return true;
+        }
         match classify_git_path(&req.path) {
             Some(GitPath::Rpc {
                 owner,
@@ -821,6 +1024,117 @@ impl DataPlane {
             }
             _ => false,
         }
+    }
+
+    fn stream_internal_artifact<S: Read + Write>(
+        &self,
+        reader: &mut BufReader<S>,
+        req: &HttpRequest,
+        framing: BodyFraming,
+        expect: ExpectContinue,
+    ) {
+        const MAX_INTERNAL_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+        if !self.authorized_internal(req) {
+            write_reply(reader.get_mut(), error_reply(403, "invalid internal token"));
+            return;
+        }
+        let rest = match req.path.strip_prefix("/internal/dp/artifacts/") {
+            Some(r) => r,
+            None => {
+                write_reply(reader.get_mut(), error_reply(404, "bad artifact path"));
+                return;
+            }
+        };
+        let parts: Vec<&str> = rest.split('/').collect();
+        let method = req.method.to_ascii_uppercase();
+        if parts.len() == 2 && method == "PUT" {
+            if matches!(expect, ExpectContinue::Requested {}) {
+                let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = reader.get_mut().flush();
+            }
+            let filename = query_value(&req.raw_query, "filename")
+                .map(percent_decode)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "artifact.bin".to_string());
+            let change_num: i64 = query_value(&req.raw_query, "change")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let ct = req
+                .header("Content-Type")
+                .unwrap_or("application/octet-stream");
+            let (res, exceeded) = {
+                let mut body_reader =
+                    FramedBodyReader::new(reader, framing, MAX_INTERNAL_ARTIFACT_BYTES);
+                let res = self.put_artifact_stream(
+                    parts[0],
+                    parts[1],
+                    &filename,
+                    ct,
+                    change_num,
+                    &mut body_reader,
+                );
+                (res, body_reader.exceeded_limit())
+            };
+            let out = reader.get_mut();
+            if exceeded {
+                write_reply(out, error_reply(413, "artifact exceeds maximum size limit"));
+                return;
+            }
+            match res {
+                Ok(meta) => write_reply(out, json_reply(201, &meta)),
+                Err(e) => write_reply(out, rpc_error_reply(e)),
+            }
+            return;
+        }
+        if parts.len() == 3 && method == "GET" {
+            let out = reader.get_mut();
+            match self.open_artifact_stream(parts[0], parts[1], parts[2], req.header("Range")) {
+                Ok(graft_core::traits::ArtifactOpenOutcome::Unsatisfiable { total_size }) => {
+                    let head = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nAccept-Ranges: bytes\r\n\
+                         Content-Range: bytes */{total_size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = out.write_all(head.as_bytes());
+                    let _ = out.flush();
+                }
+                Ok(graft_core::traits::ArtifactOpenOutcome::Stream(mut s)) => {
+                    let len = if s.is_partial {
+                        s.range_end_inclusive - s.range_start + 1
+                    } else {
+                        s.total_size
+                    };
+                    let status_line = if s.is_partial {
+                        "HTTP/1.1 206 Partial Content"
+                    } else {
+                        "HTTP/1.1 200 OK"
+                    };
+                    let safe_ct =
+                        sanitize_header_val(&s.meta.content_type, "application/octet-stream");
+                    let safe_fname = sanitize_header_val(&s.meta.filename, "artifact.bin");
+                    let mut head = format!(
+                        "{status_line}\r\nContent-Type: {safe_ct}\r\nAccept-Ranges: bytes\r\n\
+                         ETag: \"{}\"\r\nX-Graft-Digest: {}\r\nX-Graft-Filename: {safe_fname}\r\n",
+                        s.meta.digest, s.meta.digest
+                    );
+                    if s.is_partial {
+                        head.push_str(&format!(
+                            "Content-Range: bytes {}-{}/{}\r\n",
+                            s.range_start, s.range_end_inclusive, s.total_size
+                        ));
+                    }
+                    head.push_str(&format!(
+                        "Content-Length: {len}\r\nConnection: close\r\n\r\n"
+                    ));
+                    if out.write_all(head.as_bytes()).is_ok() {
+                        let _ = std::io::copy(&mut s.body, out);
+                        let _ = out.flush();
+                    }
+                }
+                Err(e) => write_reply(out, rpc_error_reply(e)),
+            }
+            return;
+        }
+        write_reply(reader.get_mut(), error_reply(405, "method not allowed"));
     }
 
     fn stream_bundle<W: Write>(

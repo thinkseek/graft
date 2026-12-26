@@ -11,7 +11,7 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**33 ✅ / 4 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**34 ✅ / 3 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
@@ -21,7 +21,7 @@
 | [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 5 ✅ · 0 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
 | [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
 | [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 3 ✅ · 2 🟡 | `graft-cp/{controlplane,github,http,store}.rs`、`graftd/{home,main}.rs` |
-| [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 3 ✅ · 1 🟡 | `crates/graft`、`graft-cp/{http,timex}.rs`、`web_ui.html` |
+| [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 4 ✅ · 0 🟡 | `crates/graft`、`graft-cp/{http,timex}.rs`、`web_ui.html` |
 | [#8](https://github.com/thinkseek/graft/issues/8) | CI、混沌、发布与 systemd 升级 | 2 ✅ · 1 🟡 | `scripts/{check,release,verify-and-tag}.sh`、`deploy/systemd/` |
 
 > 旧文档中的 `Depends-On` DAG 仍作为历史依赖保留在 §2；当前 `origin/main` 已合入其中绝大多数前置。
@@ -29,7 +29,7 @@
 ## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-thinkseek/graft :: BACKLOG_VERIFIED [33✅ · 4🟡 · 0⬜]
+thinkseek/graft :: BACKLOG_VERIFIED [34✅ · 3🟡 · 0⬜]
 ├── #1 Git 协议与传输层
 │   ├── #9  ✅ upload-archive 与 /all 路由一致性
 │   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
@@ -99,7 +99,8 @@ thinkseek/graft :: BACKLOG_VERIFIED [33✅ · 4🟡 · 0⬜]
 ├── #7 Agent 体验 / CAS / 可观测 / Web
 │   ├── #39 ✅ graft CLI 子命令与紧凑输出（repo/changes/radar/train/land/lease/check/artifact/events/shadow/peer/doctor）
 │   │        证据: crates/graft/src/{args,commands}.rs；test_issue39_complete_graft_cli_subcommands_and_output
-│   ├── #40 🟡 SHA-256 CAS 存取、change 元数据与 TTL sweep 已交付；缺流式传输、Range、按 change 列举过滤、artifacts/* 迁移工具
+│   ├── #40 ✅ SHA-256 CAS 64 KiB 流式上传/下载（CP 零缓冲零落盘 + 临时文件原子 rename）、HTTP `Range`（`206`/`416`）与 `ETag`（`304`）、`GET /artifacts?change=<n>` 过滤及离线 `graft artifact migrate-refs` 迁移工具已交付
+│   │        证据: graft-core/src/traits.rs::ArtifactStream、graft-dp/src/{dataplane,rpc}.rs、graft-cp/src/http.rs::try_handle_streaming_artifact、crates/graft/src/commands.rs::artifact_migrate_refs；test_issue40_streaming_cas_artifacts_range_and_migrator
 │   ├── #41 ✅ JSON `/api/v1/metrics`、Prometheus 0.0.4 文本 `/metrics`（+ `?format=prometheus`/`Accept` 协商与按仓鉴权隔离）、`/healthz`、`/readyz` 就绪探针、可选 `GRAFT_LOG_FORMAT=json` 结构化日志与 session-id 透传已交付
 │   │        证据: graft-cp/src/{http,controlplane,timex}.rs；test_issue41_and_33_prometheus_metrics_readyz_and_strict_policy
 │   └── #42 ✅ 零依赖只读 Web 看板 `/` 与 `/index.html`（Radar/Train/Shadow/Leases/Attestations）

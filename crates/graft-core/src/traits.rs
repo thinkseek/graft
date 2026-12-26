@@ -39,6 +39,22 @@ pub enum RpcError {
     Internal(String),
 }
 
+/// Streaming CAS artifact handle returned by [`DataPlaneClient::open_artifact_stream`] (#40).
+pub struct ArtifactStream {
+    pub meta: ArtifactMeta,
+    pub total_size: u64,
+    pub range_start: u64,
+    pub range_end_inclusive: u64,
+    pub is_partial: bool,
+    pub body: Box<dyn std::io::Read + Send>,
+}
+
+/// Closed outcome of opening a CAS artifact stream with an optional HTTP `Range` (#40).
+pub enum ArtifactOpenOutcome {
+    Stream(ArtifactStream),
+    Unsatisfiable { total_size: u64 },
+}
+
 /// Sole boundary through which Control Plane invokes Git ODB, merge compute, federation refs, and CAS I/O.
 pub trait DataPlaneClient: Send + Sync {
     fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError>;
@@ -98,6 +114,59 @@ pub trait DataPlaneClient: Send + Sync {
         name: &str,
         digest: &str,
     ) -> Result<(Vec<u8>, ArtifactMeta), RpcError>;
+    /// Stream an artifact payload directly into CAS without full-body RAM buffering (#40).
+    fn put_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        filename: &str,
+        content_type: &str,
+        change_num: i64,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<ArtifactMeta, RpcError> {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| RpcError::BadRequest(format!("read artifact body: {e}")))?;
+        self.put_artifact(owner, name, filename, content_type, change_num, &buf)
+    }
+    /// Open a streaming CAS artifact reader supporting optional RFC 9110 `Range` (#40).
+    fn open_artifact_stream(
+        &self,
+        owner: &str,
+        name: &str,
+        digest: &str,
+        range: Option<&str>,
+    ) -> Result<ArtifactOpenOutcome, RpcError> {
+        let (data, meta) = self.get_artifact(owner, name, digest)?;
+        let total_size = data.len() as u64;
+        match crate::http_body::parse_http_range(range, total_size) {
+            crate::http_body::RangeParseResult::Unsatisfiable {} => {
+                Ok(ArtifactOpenOutcome::Unsatisfiable { total_size })
+            }
+            crate::http_body::RangeParseResult::Satisfiable { start, end } => {
+                let slice = data[start as usize..=end as usize].to_vec();
+                Ok(ArtifactOpenOutcome::Stream(ArtifactStream {
+                    meta,
+                    total_size,
+                    range_start: start,
+                    range_end_inclusive: end,
+                    is_partial: true,
+                    body: Box::new(std::io::Cursor::new(slice)),
+                }))
+            }
+            crate::http_body::RangeParseResult::None {} => {
+                Ok(ArtifactOpenOutcome::Stream(ArtifactStream {
+                    meta,
+                    total_size,
+                    range_start: 0,
+                    range_end_inclusive: total_size.saturating_sub(1),
+                    is_partial: false,
+                    body: Box::new(std::io::Cursor::new(data)),
+                }))
+            }
+        }
+    }
 }
 
 /// Sole boundary through which Data Plane queries authorization and receive hooks.
