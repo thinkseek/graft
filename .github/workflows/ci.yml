@@ -73,7 +73,10 @@ jobs:
 
   v1-git-httpd-suite:
     name: "V1: Upstream Git v2.52.0 HTTPD 30/30 Conformance"
-    runs-on: ubuntu-latest
+    # Pin standard GitHub-hosted ubuntu-24.04 LTS so libcurl (8.5.x) matches the
+    # pinned git@v2.52.0 HTTPD test expectations (libcurl >= 8.14 on newer Ubuntu
+    # alters cookie-jar trailing slashes and rejects bare-LF test fixtures).
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -94,7 +97,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/git-2.52
-          key: graft-git-v252-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
+          key: graft-git-v252-u2404-v2-${{ runner.os }}-${{ hashFiles('ref/git-testsuite/UPSTREAM.lock') }}
 
       - name: Build pinned upstream Git binary & helpers on cache miss
         if: steps.cache-git.outputs.cache-hit != 'true'

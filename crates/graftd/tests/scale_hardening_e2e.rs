@@ -270,12 +270,12 @@ fn test_scale_pipe_deadlock_streaming_packfile_and_train_singleflight() {
     let chunk_len = 2 * 1024 * 1024;
     let mut buf = vec![0u8; chunk_len];
     for idx in 0..35 {
-        for word in buf.chunks_exact_mut(8) {
+        for word in buf.as_chunks_mut::<8>().0 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
             let x = state ^ (state >> 29);
-            word.copy_from_slice(&x.to_le_bytes());
+            *word = x.to_le_bytes();
         }
         fs::write(big.join(format!("blob_{idx:02}.bin")), &buf).unwrap();
     }
