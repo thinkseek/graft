@@ -3933,7 +3933,7 @@ fn test_issue19_github_aligned_git_data_rest_api() {
         maintainer: "i19-maint".into(),
         admin: "i19-admin".into(),
     };
-    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+    let (addr, _daemon, data_dir) = spawn_strict(&scratch, &tokens);
 
     // Create primary repo and a shadow_read_only repo (for write-guard test).
     let (rc1, _) = api_json(
@@ -4246,4 +4246,45 @@ fn test_issue19_github_aligned_git_data_rest_api() {
         None,
     );
     assert_eq!(gone_code, 404);
+
+    // 5) Hidden-ref read enforcement across /git/ref, /contents, and /git/trees.
+    let bare_dir = data_dir
+        .join("dp-repos")
+        .join("acme")
+        .join("i19")
+        .join("repo.git");
+    git_ok(
+        &bare_dir,
+        &["update-ref", "refs/graft/audit-secret", &c1_sha],
+    );
+    git_ok(
+        &bare_dir,
+        &["update-ref", "refs/heads/artifacts/hidden", &c1_sha],
+    );
+    for hidden_path in [
+        "/api/v1/repos/acme/i19/git/ref/refs/graft/audit-secret",
+        "/api/v1/repos/acme/i19/git/ref/graft/audit-secret",
+        "/api/v1/repos/acme/i19/git/ref/heads/artifacts/hidden",
+        "/api/v1/repos/acme/i19/contents/README.md?ref=refs/graft/audit-secret",
+        "/api/v1/repos/acme/i19/contents/README.md?ref=graft/audit-secret",
+        "/api/v1/repos/acme/i19/contents/README.md?ref=refs/heads/artifacts/hidden",
+        "/api/v1/repos/acme/i19/contents/README.md?ref=artifacts/hidden",
+        "/api/v1/repos/acme/i19/git/trees/refs%2Fgraft%2Faudit-secret",
+        "/api/v1/repos/acme/i19/git/trees/refs%2Fheads%2Fartifacts%2Fhidden",
+    ] {
+        let (code, body) = api_json(addr, "GET", hidden_path, Some(&tokens.reader), None);
+        assert_eq!(
+            code, 404,
+            "hidden ref route {hidden_path} must 404, got {body}"
+        );
+    }
+    let (all_code, all_ref) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i19/git/ref/refs/graft/audit-secret?view=all",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(all_code, 200);
+    assert_eq!(all_ref["object"]["sha"], c1_sha);
 }

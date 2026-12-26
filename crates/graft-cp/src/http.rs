@@ -3074,8 +3074,16 @@ fn handle_git_tree(
     sha: &str,
     q: &HashMap<String, String>,
 ) {
-    if let Err(e) = cp.store.get_repo(owner, repo) {
-        send_store_error(stream, &e);
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
         return;
     }
     let recursive = q
@@ -3206,6 +3214,11 @@ fn handle_git_contents(
         return;
     }
     let rev = browse_ref(q, &cfg.default_branch);
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
+        return;
+    }
     let max_bytes = 1_048_576usize;
 
     if !rel_path.is_empty() {

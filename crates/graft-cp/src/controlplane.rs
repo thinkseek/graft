@@ -4618,7 +4618,8 @@ impl ControlPlane {
         Ok(resp)
     }
 
-    /// Git Data API: resolve a single ref respecting `hide_ref_prefixes` (#19).
+    /// Git Data API: resolve a single ref respecting `refs/graft/` and
+    /// `hide_ref_prefixes` (#19).
     pub fn get_git_ref(
         &self,
         owner: &str,
@@ -4628,17 +4629,21 @@ impl ControlPlane {
     ) -> CpResult<(String, String)> {
         let cfg = self.store.get_repo(owner, name)?;
         let trimmed = raw_ref.trim().trim_start_matches('/');
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains("@{")
+            || trimmed
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'\\'))
+        {
+            return Err(CpError::invalid(format!("invalid ref name: {raw_ref:?}")));
+        }
         let full_ref = if trimmed.starts_with("refs/") {
             trimmed.to_string()
         } else {
             format!("refs/{trimmed}")
         };
-        if !show_all
-            && cfg
-                .hide_ref_prefixes
-                .iter()
-                .any(|p| !p.is_empty() && full_ref.starts_with(p))
-        {
+        if !show_all && is_hidden_ref(&full_ref, &cfg.hide_ref_prefixes) {
             return Err(CpError::not_found(format!("ref {full_ref} not found")));
         }
         let resolved = self.dp.resolve_ref(ResolveRefRequest {
@@ -5840,21 +5845,42 @@ pub fn fallback_shadow_status(cfg: &RepoConfig) -> ShadowStatus {
     }
 }
 
+/// True when `full_ref` belongs to the internal `refs/graft/` namespace or
+/// matches any configured `hide_ref_prefixes` entry (#19).
+#[must_use]
+pub fn is_hidden_ref(full_ref: &str, hide_prefixes: &[String]) -> bool {
+    full_ref.starts_with("refs/graft/")
+        || hide_prefixes
+            .iter()
+            .any(|p| !p.is_empty() && full_ref.starts_with(p))
+}
+
+/// True when a user-supplied revision expression (such as `refs/graft/x`,
+/// `graft/x`, `refs/heads/artifacts/x`, `artifacts/x`, or `...~1` / `...^{tree}`)
+/// names a ref hidden in the default view (#19).
+#[must_use]
+pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
+    let trimmed = rev.trim().trim_start_matches('/');
+    let base = trimmed
+        .split(['^', '~', ':', '@'])
+        .next()
+        .unwrap_or(trimmed);
+    if base.is_empty() {
+        return false;
+    }
+    if base.starts_with("refs/") {
+        return is_hidden_ref(base, hide_prefixes);
+    }
+    is_hidden_ref(&format!("refs/{base}"), hide_prefixes)
+        || is_hidden_ref(&format!("refs/heads/{base}"), hide_prefixes)
+        || is_hidden_ref(&format!("refs/tags/{base}"), hide_prefixes)
+}
+
 /// Reference list helper used by the HTTP refs endpoint.
 #[must_use]
 pub fn filter_refs(refs: Vec<Ref>, hide_prefixes: &[String], show_all: bool) -> Vec<Ref> {
     refs.into_iter()
-        .filter(|r| {
-            if show_all {
-                return true;
-            }
-            if r.name.starts_with("refs/graft/") {
-                return false;
-            }
-            !hide_prefixes
-                .iter()
-                .any(|p| !p.is_empty() && r.name.starts_with(p))
-        })
+        .filter(|r| show_all || !is_hidden_ref(&r.name, hide_prefixes))
         .collect()
 }
 
@@ -6264,6 +6290,41 @@ mod wave1_tests {
             assert!(
                 normalize_public_git_ref(bad).is_err(),
                 "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_revision_blocks_graft_and_configured_prefixes_across_shorthands() {
+        let hide = vec![
+            "refs/heads/artifacts/".to_string(),
+            "refs/pull/".to_string(),
+        ];
+        for hidden in [
+            "refs/graft/audit-secret",
+            "graft/audit-secret",
+            "refs/graft/audit-secret~1",
+            "refs/heads/artifacts/hidden",
+            "heads/artifacts/hidden",
+            "artifacts/hidden",
+            "refs/heads/artifacts/hidden^{tree}",
+            "refs/pull/12/head",
+            "pull/12/head",
+        ] {
+            assert!(
+                is_hidden_revision(hidden, &hide),
+                "must treat {hidden:?} as hidden"
+            );
+        }
+        for public in [
+            "main",
+            "refs/heads/main",
+            "feat/api-ref",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert!(
+                !is_hidden_revision(public, &hide),
+                "must allow public revision {public:?}"
             );
         }
     }
