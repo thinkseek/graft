@@ -265,6 +265,9 @@ html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{c
 .md pre{background:var(--code-bg); border:1px solid var(--code-border); border-radius:11px; padding:15px 17px; overflow:auto}
 .md pre code{background:none;border:0;padding:0;font-size:13px}
 .md blockquote{margin:.9em 0; padding:.35em 1em; border-left:3px solid var(--accent); font-family:var(--serif); line-height:1.82; color:var(--muted); background:var(--surface-2); border-radius:0 8px 8px 0}
+.md .prose-poetry{max-width:65ch; margin:.9em 0; padding:14px 18px; border-radius:10px; border:1px solid var(--border); background:var(--surface-2); font-family:var(--literary); font-weight:400; font-size:16px; letter-spacing:.12em; line-height:2.15; hanging-punctuation:allow-end; font-feature-settings:"halt" 1}
+.md .prose-poetry .punc{opacity:.45}
+.md .prose-poetry-vertical{writing-mode:vertical-rl; text-orientation:upright; max-height:280px; overflow-x:auto}
 .md table{border-collapse:collapse; width:100%; margin:1em 0; display:block; overflow-x:auto}
 .md th,.md td{border:1px solid var(--border); padding:8px 13px; text-align:left; font-size:13.5px}
 .md th{background:var(--surface-2); font-weight:700}
@@ -1659,6 +1662,15 @@ function renderMarkdown(src, ctx){
     var cm=line.match(/^\u0002CODE(\d+)\u0002$/);
     if(cm){
       var cb=codeBlocks[Number(cm[1])];
+      var plang=(cb.lang||"").trim().toLowerCase();
+      if(plang==="poetry"||plang==="poem"||plang==="verse"||plang==="poetry-vertical"){
+        var pcls=plang==="poetry-vertical"?"prose-poetry prose-poetry-vertical":"prose-poetry";
+        var plines=cb.code.split("\n").filter(function(l){return l.trim().length>0;}).map(function(l){
+          return esc(l).replace(/([，。！？；、])/g,'<span class="punc">$1</span>');
+        }).join("<br>");
+        html+='<div class="'+pcls+'">'+plines+"</div>";
+        i++; continue;
+      }
       var hl=highlightCode(cb.code, langFor("x."+(cb.lang||"txt")) || cb.lang);
       html+='<pre><code>'+hl+"</code></pre>";
       i++; continue;
