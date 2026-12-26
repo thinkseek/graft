@@ -11,12 +11,12 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**29 ✅ / 8 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**31 ✅ / 6 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
 | [#1](https://github.com/thinkseek/graft/issues/1) | Git 协议与传输层（Archive/SSH/Bundle-URI/HTTP2） | 4 ✅ · 1 🟡 | `graft-dp/{httpdcompat,ssh,lfs,gitexec}.rs` |
-| [#2](https://github.com/thinkseek/graft/issues/2) | CP/DP 契约、持久化、鉴权、多 DP、ODB 维护 | 3 ✅ · 2 🟡 | `graft-cp/{store,nodes,auth}.rs`、`graft-dp/{dataplane,gitexec}.rs` |
+| [#2](https://github.com/thinkseek/graft/issues/2) | CP/DP 契约、持久化、鉴权、多 DP、ODB 维护 | 5 ✅ · 0 🟡 | `graft-cp/{store,nodes,auth}.rs`、`graft-dp/{dataplane,gitexec}.rs` |
 | [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 4 ✅ · 1 🟡 | `graft-cp/{http,github,webhook,compat}.rs` |
 | [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 5 ✅ · 0 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
 | [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
@@ -29,7 +29,7 @@
 ## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-thinkseek/graft :: BACKLOG_VERIFIED [29✅ · 8🟡 · 0⬜]
+thinkseek/graft :: BACKLOG_VERIFIED [31✅ · 6🟡 · 0⬜]
 ├── #1 Git 协议与传输层
 │   ├── #9  ✅ upload-archive 与 /all 路由一致性
 │   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
@@ -45,15 +45,14 @@ thinkseek/graft :: BACKLOG_VERIFIED [29✅ · 8🟡 · 0⬜]
 │   ├── #14 ✅ FencingEpoch 高水位原子落盘并跨重启恢复
 │   │        证据: graft-dp/src/dataplane.rs load_persisted_epochs/check_epoch（epoch.meta temp+fsync+rename）；
 │   │        dp_e2e.rs epoch_meta_persists_across_restart
-│   ├── #15 🟡 存储 WAL 增量追加 + 分页/压缩（list_changes_paged、HTTP offset/limit/compact）已交付；
-│   │        “按时间保留窗口”未实现（当前为数量上限 + 已闭单压缩）
+│   ├── #15 ✅ 存储 WAL 增量追加 + 分页/压缩 + 闭单按时间保留窗口（`closed_change_retention_seconds`、`compact_closed_changes`、启动/WAL/维护联动剔除且保序）已交付
+│   │        证据: graft-cp/src/store.rs::{prune_expired_closed_changes,compact_closed_changes}；test_issue15_closed_change_retention_window_and_wal_compaction
 │   ├── #16 ✅ 组织级 AuthN/AuthZ、Principal 强绑定、防 X-Graft-Actor 伪造
 │   │        证据: graft-cp/src/auth.rs；test_issue16_authn_authz_principal_binding_and_anti_spoof
 │   ├── #17 ✅ 多 DP 节点注册表、按仓路由、RPC 熔断/幂等重试
 │   │        证据: graft-cp/src/nodes.rs；test_issue17_multi_dp_registry_routing_and_retry
-│   └── #18 🟡 ODB 维护已交付 geometric repack + --write-midx + commit-graph + CAS 制品 GC；
-│              缺显式 reftable 压缩/git gc（reftable 仅在初始化时使用）
-│              证据: gitexec::maintain_odb；dataplane sweep_artifacts
+│   └── #18 ✅ ODB 维护（geometric repack + `--write-midx` + commit-graph + 显式 `pack-refs --auto/--all` reftable 压缩 + CAS 制品 TTL GC + shallow 边界保护）已交付
+│           证据: graft-dp/src/gitexec.rs::{maintain_odb,count_ref_fragments}、dataplane::maintain；test_issue18_odb_reftable_compaction_and_shallow_safety
 ├── #3 GitHub 对齐 REST / Git Data / PR / 事件 / 状态
 │   ├── #19 🟡 只读 graft 原生 tree/blob/refs/commits 路由；无 GitHub 形态 /git/blobs|trees|refs CRUD 与 /contents 写入
 │   │        证据: graft-cp/src/http.rs（GET refs/tree/blob/commits）

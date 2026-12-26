@@ -4488,7 +4488,8 @@ impl ControlPlane {
         err
     }
 
-    /// Maintenance: geometric repack / CAS GC / bundle refresh via DP.
+    /// Maintenance: geometric repack / reftable pack-refs / CAS GC / bundle
+    /// refresh via DP plus CP closed-change retention compaction (#15, #18).
     pub fn maintain_repo(
         &self,
         owner: &str,
@@ -4496,16 +4497,34 @@ impl ControlPlane {
         artifact_max_age_sec: i64,
         refresh_bundle: bool,
     ) -> CpResult<graft_core::wire::MaintainResponse> {
+        self.maintain_repo_with_retention(owner, name, artifact_max_age_sec, refresh_bundle, None)
+    }
+
+    /// Maintenance with optional per-call override for
+    /// `closed_change_retention_seconds` (#15, #18).
+    pub fn maintain_repo_with_retention(
+        &self,
+        owner: &str,
+        name: &str,
+        artifact_max_age_sec: i64,
+        refresh_bundle: bool,
+        closed_change_retention_seconds: Option<u64>,
+    ) -> CpResult<graft_core::wire::MaintainResponse> {
         let cfg = self.store.get_repo(owner, name)?;
         let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
         let _guard = lock.lock().expect("shadow lock poisoned");
-        Ok(self.dp.maintain(MaintainRequest {
+        let mut resp = self.dp.maintain(MaintainRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             default_branch: cfg.default_branch,
             artifact_max_age_seconds: artifact_max_age_sec,
             refresh_bundle,
-        })?)
+        })?;
+        let pruned =
+            self.store
+                .compact_closed_changes(owner, name, closed_change_retention_seconds)?;
+        resp.closed_changes_pruned = pruned as i64;
+        Ok(resp)
     }
 
     /// Spawn the periodic shadow-sync loop (method form on an `Arc`).
@@ -4894,14 +4913,17 @@ pub fn start_maintenance_loop(
                 }
                 match cp.maintain_repo(&cfg.owner, &cfg.name, artifact_max_age_sec, true) {
                     Ok(r) => timex::log_line(format!(
-                        "maintenance {} ok: packs={}->{} disk={:.1}MiB->{:.1}MiB bundle={:.1}MiB artifacts_swept={} duration={}ms",
+                        "maintenance {} ok: packs={}->{} refs={}->{} disk={:.1}MiB->{:.1}MiB bundle={:.1}MiB artifacts_swept={} closed_pruned={} duration={}ms",
                         cfg.full_name(),
                         r.packs_before,
                         r.packs_after,
+                        r.ref_tables_before,
+                        r.ref_tables_after,
                         r.disk_bytes_before as f64 / 1024.0 / 1024.0,
                         r.disk_bytes_after as f64 / 1024.0 / 1024.0,
                         r.bundle_bytes as f64 / 1024.0 / 1024.0,
                         r.artifacts_swept,
+                        r.closed_changes_pruned,
                         r.duration_ms
                     )),
                     Err(e) => {

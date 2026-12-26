@@ -3630,3 +3630,296 @@ fn test_issue41_and_33_prometheus_metrics_readyz_and_strict_policy() {
     assert!(sc_text.contains("repo=\"acme/i41\""), "{sc_text}");
     assert!(!sc_text.contains("acme/other"), "scope leak: {sc_text}");
 }
+
+#[test]
+fn test_issue15_closed_change_retention_window_and_wal_compaction() {
+    let scratch = ScratchDir::new("i15");
+    let tokens = TokenSet {
+        reader: "i15-reader".into(),
+        writer: "i15-writer".into(),
+        maintainer: "i15-maint".into(),
+        admin: "i15-admin".into(),
+    };
+    let (addr, daemon, data_dir) = spawn_strict(&scratch, &tokens);
+
+    let (rc, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({"owner": "acme", "name": "i15", "default_branch": "main", "mode": "primary"})),
+    );
+    assert_eq!(rc, 201);
+
+    // Seed base branch + 3 feature branches.
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i15"]);
+    git_ok(&seed, &["config", "user.email", "i15@acme.local"]);
+    fs::write(seed.join("README.md"), "base\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "init"]);
+    let remote = auth_url(addr, "acme", "i15", &tokens.writer);
+    git_ok(&seed, &["push", &remote, "main"]);
+
+    let mk_pr = |branch: &str, file: &str| -> i64 {
+        git_ok(&seed, &["checkout", "main"]);
+        git_ok(&seed, &["checkout", "-b", branch]);
+        fs::write(seed.join(file), format!("{branch}\n")).unwrap();
+        git_ok(&seed, &["add", "."]);
+        git_ok(&seed, &["commit", "-m", branch]);
+        git_ok(&seed, &["push", &remote, branch]);
+        let (code, body) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/i15/pulls",
+            Some(&tokens.writer),
+            Some(&json!({
+                "title": branch,
+                "source_ref": format!("refs/heads/{branch}"),
+                "target_branch": "main"
+            })),
+        );
+        assert_eq!(code, 201, "create PR {branch}: {body}");
+        body["number"].as_i64().unwrap()
+    };
+
+    let pr1 = mk_pr("feat-close", "f1.txt");
+    let pr2 = mk_pr("feat-merge", "f2.txt");
+    let pr3 = mk_pr("feat-open", "f3.txt");
+    assert_eq!((pr1, pr2, pr3), (1, 2, 3));
+
+    // Close PR #1 via PATCH, merge PR #2 via land, leave PR #3 open.
+    let (cl_code, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i15/pulls/1",
+        Some(&tokens.writer),
+        Some(&json!({"state": "closed"})),
+    );
+    assert_eq!(cl_code, 200);
+    let (land_code, land_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i15/changes/2/land",
+        Some(&tokens.maintainer),
+        Some(&json!({})),
+    );
+    assert_eq!(land_code, 200, "land PR #2: {land_body}");
+
+    // Configure retention window via PATCH /repos/{o}/{r} (wide 3600s -> 0 pruned).
+    let (p_code, p_body) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i15",
+        Some(&tokens.maintainer),
+        Some(&json!({"closed_change_retention_seconds": 3600})),
+    );
+    assert_eq!(p_code, 200, "patch retention: {p_body}");
+    assert_eq!(p_body["closed_change_retention_seconds"], 3600);
+
+    let (m1_code, m1_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i15/maintenance",
+        Some(&tokens.maintainer),
+        Some(&json!({})),
+    );
+    assert_eq!(m1_code, 200, "maintenance wide window: {m1_body}");
+    assert_eq!(m1_body["closed_changes_pruned"].as_i64().unwrap_or(0), 0);
+
+    // Wait 2s, then set tight 1s retention window and trigger maintenance -> prunes #1 & #2, keeps #3.
+    std::thread::sleep(Duration::from_secs(2));
+    let (p2_code, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/i15",
+        Some(&tokens.maintainer),
+        Some(&json!({"closed_change_retention_seconds": 1})),
+    );
+    assert_eq!(p2_code, 200);
+
+    let (m2_code, m2_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i15/maintenance",
+        Some(&tokens.maintainer),
+        Some(&json!({})),
+    );
+    assert_eq!(m2_code, 200, "maintenance tight window: {m2_body}");
+    assert_eq!(m2_body["closed_changes_pruned"], 2);
+
+    let (list_code, list_body) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i15/pulls?state=all",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(list_code, 200);
+    let nums: Vec<i64> = list_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["number"].as_i64().unwrap())
+        .collect();
+    assert_eq!(nums, vec![3], "only open PR #3 must remain: {list_body}");
+
+    // Restart graftd against same data_dir: pruned state persists and next PR gets #4.
+    drop(daemon);
+    let addr2 = free_addr();
+    let tokens_file = scratch.path().join("tokens.json");
+    let log2 = scratch.path().join("graftd-2.log");
+    let _daemon2 = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr2.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_file.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        addr2,
+        &log2,
+    );
+    let remote2 = auth_url(addr2, "acme", "i15", &tokens.writer);
+    git_ok(&seed, &["checkout", "main"]);
+    git_ok(&seed, &["checkout", "-b", "feat-after-prune"]);
+    fs::write(seed.join("f4.txt"), "after\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "after prune"]);
+    git_ok(&seed, &["push", &remote2, "feat-after-prune"]);
+    let (pr4_code, pr4_body) = api_json(
+        addr2,
+        "POST",
+        "/api/v1/repos/acme/i15/pulls",
+        Some(&tokens.writer),
+        Some(&json!({
+            "title": "after prune",
+            "source_ref": "refs/heads/feat-after-prune",
+            "target_branch": "main"
+        })),
+    );
+    assert_eq!(pr4_code, 201);
+    assert_eq!(pr4_body["number"], 4, "numbering must stay monotonic");
+}
+
+#[test]
+fn test_issue18_odb_reftable_compaction_and_shallow_safety() {
+    let scratch = ScratchDir::new("i18");
+    let tokens = TokenSet {
+        reader: "i18-reader".into(),
+        writer: "i18-writer".into(),
+        maintainer: "i18-maint".into(),
+        admin: "i18-admin".into(),
+    };
+    let (addr, _daemon, data_dir) = spawn_strict(&scratch, &tokens);
+
+    let (rc, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({"owner": "acme", "name": "i18", "default_branch": "main", "mode": "primary"})),
+    );
+    assert_eq!(rc, 201);
+
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i18"]);
+    git_ok(&seed, &["config", "user.email", "i18@acme.local"]);
+    fs::write(seed.join("README.md"), "reftable test\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "c1"]);
+    let remote = auth_url(addr, "acme", "i18", &tokens.writer);
+    git_ok(&seed, &["push", &remote, "main"]);
+
+    // Push 14 separate branch refs so multiple reftable `.ref` slices accumulate.
+    for i in 0..14 {
+        let b = format!("b-{i:02}");
+        git_ok(&seed, &["push", &remote, &format!("HEAD:refs/heads/{b}")]);
+    }
+
+    // Upload a CAS artifact and wait 2s so TTL sweep exercises CAS GC too.
+    let (art_code, _, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i18/artifacts?name=build.log",
+        &[],
+        Some(&bearer(&tokens.writer)),
+        b"build ok\n",
+    )
+    .unwrap();
+    assert_eq!(art_code, 201);
+    std::thread::sleep(Duration::from_secs(2));
+
+    let (m_code, m_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i18/maintenance",
+        Some(&tokens.maintainer),
+        Some(&json!({"artifact_max_age_seconds": 1, "refresh_bundle": true})),
+    );
+    assert_eq!(m_code, 200, "maintenance failed: {m_body}");
+    assert_eq!(m_body["commit_graph_written"], true);
+    assert_eq!(m_body["artifacts_swept"], 1);
+    assert!(m_body["bundle_bytes"].as_i64().unwrap_or(0) > 0);
+    let ref_before = m_body["ref_tables_before"].as_i64().unwrap_or(0);
+    let ref_after = m_body["ref_tables_after"].as_i64().unwrap_or(0);
+    assert!(
+        ref_before > 1,
+        "expected multiple ref fragments before compaction, got {m_body}"
+    );
+    assert!(
+        ref_after <= 1,
+        "expected reftable/refs compacted to <=1 fragment, got {m_body}"
+    );
+
+    // All 15 branches (main + b-00..b-13) must remain readable after compaction.
+    let (refs_code, refs_body) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i18/refs",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(refs_code, 200);
+    assert_eq!(refs_body.as_array().unwrap().len(), 15);
+
+    // Shallow boundary safety: place a real shallow boundary file on the bare repo
+    // (pointing at main's commit OID) and confirm maintenance never destroys it.
+    let bare_dir = data_dir
+        .join("dp-repos")
+        .join("acme")
+        .join("i18")
+        .join("repo.git");
+    let main_oid = git_ok(&bare_dir, &["rev-parse", "refs/heads/main"])
+        .trim()
+        .to_string();
+    let shallow_file = bare_dir.join("shallow");
+    fs::write(&shallow_file, format!("{main_oid}\n")).unwrap();
+
+    let (m2_code, m2_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i18/maintenance",
+        Some(&tokens.maintainer),
+        Some(&json!({})),
+    );
+    assert_eq!(m2_code, 200, "shallow maintenance failed: {m2_body}");
+    assert!(
+        shallow_file.exists(),
+        "maintenance must preserve shallow boundary file"
+    );
+    assert_eq!(fs::read_to_string(&shallow_file).unwrap().trim(), main_oid);
+}

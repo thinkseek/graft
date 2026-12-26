@@ -1163,6 +1163,7 @@ mod tests {
             required_checks: Vec::new(),
             github_repo: String::new(),
             github_api_base: String::new(),
+            closed_change_retention_seconds: 0,
             created_at: crate::model::Timestamp::default(),
         }
     }

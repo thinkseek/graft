@@ -749,6 +749,12 @@ pub struct MaintainResponse {
     pub disk_bytes_after: i64,
     pub packs_before: i64,
     pub packs_after: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub ref_tables_before: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub ref_tables_after: i64,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub closed_changes_pruned: i64,
     pub artifacts_swept: i64,
     pub artifacts_bytes_swept: i64,
     pub commit_graph_written: bool,
