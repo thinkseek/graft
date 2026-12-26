@@ -5181,3 +5181,289 @@ fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
         "CLI output missing early interception: {stdout}"
     );
 }
+
+#[test]
+fn test_issue36_persona_code_host_adapter_full_contract() {
+    let scratch = ScratchDir::new("i36");
+    let tokens = TokenSet {
+        reader: "w6-i36-reader-0001".into(),
+        writer: "w6-i36-writer-0002".into(),
+        maintainer: "w6-i36-maint-0003".into(),
+        admin: "w6-i36-admin-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    // Repo A: primary repo with required check `unit` configured in .graft/policy.json.
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "p36",
+        json!({"mode": "primary", "default_branch": "main"}),
+    );
+    // Repo B: shadow_read_only repo — every Persona write route MUST return 403.
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "ro36",
+        json!({"mode": "shadow_read_only", "default_branch": "main"}),
+    );
+
+    let maint_remote = auth_url(addr, "acme", "p36", &tokens.maintainer);
+    let remote = auth_url(addr, "acme", "p36", &tokens.writer);
+    let work = init_work(&scratch.path().join("work"));
+    fs::create_dir_all(work.join(".graft")).unwrap();
+    fs::write(
+        work.join(".graft/policy.json"),
+        r#"{"required_checks":["unit"]}"#,
+    )
+    .unwrap();
+    fs::write(work.join("app.txt"), "v1\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "init with required check"]);
+    let base_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["remote", "add", "origin", &remote]);
+    git_ok(&work, &["push", &maint_remote, "main:refs/heads/main"]);
+
+    // Push a feature branch directly to refs/heads/feat/persona-demo (note: push creates PR #1,
+    // and we also exercise explicit POST /api/v1/persona/repos/acme/p36/pulls on a second branch).
+    git_ok(&work, &["checkout", "-b", "feat/adapter", &base_sha]);
+    fs::write(work.join("adapter.txt"), "hello adapter\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "add adapter"]);
+    let head_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "origin", "feat/adapter"]);
+
+    // 1) POST /api/v1/persona/repos/acme/p36/pulls creates/evaluates PR with structured merge_proof & delivery_gate.
+    let (cr_code, cr) = api_json(
+        addr,
+        "POST",
+        "/api/v1/persona/repos/acme/p36/pulls",
+        Some(&tokens.writer),
+        Some(&json!({
+            "title": "feat: persona code-host adapter",
+            "head": "feat/adapter",
+            "base": "main",
+        })),
+    );
+    assert_eq!(cr_code, 201, "persona create pull: {cr}");
+    let pr_num = cr["number"].as_str().unwrap().to_string();
+    assert_eq!(cr["state"], "open");
+    assert_eq!(cr["mergeable"], "clean");
+    assert_ne!(cr["mergeable"], "UNKNOWN");
+    assert_eq!(cr["ci_state"], "pending");
+    assert_eq!(cr["delivery_gate"]["kind"], "pending");
+    assert_eq!(cr["merge_proof"]["base_oid"], base_sha);
+    assert_eq!(cr["merge_proof"]["head_oid"], head_sha);
+    assert!(
+        !cr["merge_proof"]["merge_tree_oid"]
+            .as_str()
+            .unwrap()
+            .is_empty(),
+        "clean PR must carry merge_tree_oid in merge_proof: {cr}"
+    );
+    let policy_hash = cr["merge_proof"]["policy_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!policy_hash.is_empty());
+
+    // 2) GET /pulls?state=open|closed|bad + RepoMode shadow_read_only write guardrails (403).
+    let (lo_code, lo) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/acme/p36/pulls?state=open",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lo_code, 200);
+    assert!(!lo.as_array().unwrap().is_empty());
+
+    let (lc_code, lc) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/acme/p36/pulls?state=closed",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lc_code, 200);
+    assert_eq!(lc.as_array().unwrap().len(), 0);
+
+    let (lb_code, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/acme/p36/pulls?state=bogus",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lb_code, 400);
+
+    let (ro_create, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/persona/repos/acme/ro36/pulls",
+        Some(&tokens.writer),
+        Some(&json!({"title": "blocked", "head": "feat/x"})),
+    );
+    assert_eq!(
+        ro_create, 403,
+        "shadow_read_only must reject persona POST /pulls"
+    );
+
+    let (ro_comment, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/persona/repos/acme/ro36/pulls/1/comments",
+        Some(&tokens.writer),
+        Some(&json!({"body": "blocked"})),
+    );
+    assert_eq!(
+        ro_comment, 403,
+        "shadow_read_only must reject persona POST /comments"
+    );
+
+    let (ro_merge, _) = api_json(
+        addr,
+        "PUT",
+        "/api/v1/persona/repos/acme/ro36/pulls/1/merge",
+        Some(&tokens.maintainer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert_eq!(
+        ro_merge, 403,
+        "shadow_read_only must reject persona PUT /merge"
+    );
+
+    // 3) POST & GET /pulls/{n}/comments with server-bound author identity.
+    let (cm_code, cm) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}/comments"),
+        Some(&tokens.writer),
+        Some(&json!({"body": "ready once unit passes"})),
+    );
+    assert_eq!(cm_code, 201, "persona comment: {cm}");
+    let (cl_code, cl) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}/comments"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(cl_code, 200);
+    assert_eq!(cl.as_array().unwrap().len(), 1);
+    assert_eq!(cl[0]["body"], "ready once unit passes");
+
+    // 4) RBAC & gate enforcement on merge: Writer -> 403; Maintainer before check -> 412/409.
+    let (wm_code, _) = api_json(
+        addr,
+        "PUT",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}/merge"),
+        Some(&tokens.writer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert_eq!(wm_code, 403, "Writer must be forbidden from Persona merge");
+
+    let (gm_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}/merge"),
+        Some(&tokens.maintainer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert!(
+        gm_code == 412 || gm_code == 409,
+        "missing required check must block Persona merge, got {gm_code}"
+    );
+
+    // Record exact-triple passing attestation -> delivery_gate flips to Ready + exact_attestations populated.
+    let (att_code, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p36/attestations",
+        Some(&tokens.writer),
+        Some(&json!({
+            "check_id": "unit",
+            "base_oid": base_sha,
+            "head_oid": head_sha,
+            "verdict": "pass",
+            "policy_hash": policy_hash,
+            "summary": "all unit tests green",
+        })),
+    );
+    assert_eq!(att_code, 201);
+
+    let (g2_code, g2) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(g2_code, 200);
+    assert_eq!(g2["ci_state"], "passed");
+    assert_eq!(g2["delivery_gate"]["kind"], "ready");
+    assert_eq!(
+        g2["merge_proof"]["exact_attestations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        g2["merge_proof"]["exact_attestations"][0]["check_id"],
+        "unit"
+    );
+
+    // 5) Gate-controlled merge via POST /api/v1/persona/repos/acme/p36/pulls/{n}/merge succeeds!
+    let (ok_m_code, ok_m) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/persona/repos/acme/p36/pulls/{pr_num}/merge"),
+        Some(&tokens.maintainer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert_eq!(ok_m_code, 200, "persona merge failed: {ok_m}");
+    assert_eq!(ok_m["merged"], true);
+    assert_eq!(ok_m["pr"]["state"], "merged");
+    assert_eq!(ok_m["pr"]["delivery_gate"]["kind"], "merged");
+    assert!(!ok_m["sha"].as_str().unwrap().is_empty());
+
+    // 6) GET /api/v1/persona/repos/acme/p36/events SSE replay returns real events.
+    let mut sse = TcpStream::connect(addr).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let sse_req = format!(
+        "GET /api/v1/persona/repos/acme/p36/events?since=0 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+        tokens.reader
+    );
+    sse.write_all(sse_req.as_bytes()).unwrap();
+    let mut sse_txt = String::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match sse.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                sse_txt.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                if sse_txt.contains(": connected to acme/p36")
+                    && sse_txt.contains("event: comment.created")
+                    && sse_txt.contains("event: attestation.recorded")
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        sse_txt.starts_with("HTTP/1.1 200 ") && sse_txt.contains("text/event-stream"),
+        "persona SSE failed: {sse_txt}"
+    );
+    assert!(
+        sse_txt.contains(": connected to acme/p36")
+            && sse_txt.contains("event: comment.created")
+            && sse_txt.contains("event: attestation.recorded"),
+        "persona SSE missing connected/replay events: {sse_txt}"
+    );
+}

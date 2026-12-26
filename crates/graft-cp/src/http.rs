@@ -25,10 +25,14 @@ use graft_core::http_body::{
     max_git_body_bytes, read_bounded_line, write_chunk,
 };
 use graft_core::model::{
-    ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, Principal, Role, Timestamp,
+    ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, MergeabilityKind, Principal, RepoModeKind,
+    Role, Timestamp,
 };
 use graft_core::tls::TransportStream;
-use graft_core::wire::{INTERNAL_TOKEN_HEADER, PersonaPRStatus, SpawnBundleIngestRequest};
+use graft_core::wire::{
+    DeliveryGateState, INTERNAL_TOKEN_HEADER, MergeProof, MergeProofAttestation, PersonaPRStatus,
+    SpawnBundleIngestRequest,
+};
 
 use crate::auth::{HttpAuth, repo_scope_allows};
 use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
@@ -1611,11 +1615,8 @@ fn dispatch(
             );
             return DispatchOutcome::Handled {};
         }
-        return if dispatch_persona(cp, stream, req, owner, repo, &segs[6..], &q) {
-            DispatchOutcome::Handled {}
-        } else {
-            DispatchOutcome::Unhandled {}
-        };
+        let repo_ref = RepoRef { owner, name: repo };
+        return dispatch_persona(cp, stream, req, repo_ref, &segs[6..], &q, &auth);
     }
 
     // -- federation (repo-scope enforced) -----------------------------------
@@ -2051,6 +2052,18 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
         && segs[2] == "repos"
         && matches!(segs[5].as_str(), "changes" | "pulls")
         && ((segs[7] == "land" && method == "POST") || (segs[7] == "merge" && method == "PUT"))
+    {
+        return Some(Role::Maintainer);
+    }
+    // PUT|POST /api/v1/persona/repos/{o}/{r}/pulls/{n}/merge -> Maintainer (#36).
+    if segs.len() == 9
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "persona"
+        && segs[3] == "repos"
+        && segs[6] == "pulls"
+        && segs[8] == "merge"
+        && matches!(method, "PUT" | "POST")
     {
         return Some(Role::Maintainer);
     }
@@ -2828,40 +2841,72 @@ fn dispatch_repo(
     DispatchOutcome::Unhandled {}
 }
 
+fn ensure_persona_writable(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+) -> bool {
+    match cp.store.get_repo(owner, repo) {
+        Ok(cfg) if cfg.mode == RepoModeKind::ShadowReadOnly => {
+            send_error(
+                stream,
+                403,
+                "repository is in shadow_read_only mode; persona writes are forbidden",
+            );
+            false
+        }
+        Ok(_) => true,
+        Err(e) => {
+            send_store_error(stream, &e);
+            false
+        }
+    }
+}
+
 fn dispatch_persona(
     cp: &ControlPlane,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
-    owner: &str,
-    repo: &str,
+    repo_ref: RepoRef<'_>,
     tail: &[String],
     q: &HashMap<String, String>,
-) -> bool {
+    auth: &HttpAuth,
+) -> DispatchOutcome {
+    let RepoRef { owner, name: repo } = repo_ref;
     let m = req.method.as_str();
-    // /persona/repos/{o}/{r}/pulls (collection)
-    if tail.len() == 1 && tail[0] == "pulls" && m == "GET" {
-        let (scheme, host) = request_origin(cp, req);
-        match cp.store.list_changes(owner, repo, None) {
-            Ok(changes) => {
-                let statuses: Vec<PersonaPRStatus> = changes
-                    .iter()
-                    .map(|c| {
-                        let gate = cp.persona_gate(owner, repo, c).unwrap_or_default();
-                        persona_status(c, &scheme, &host, owner, repo, &gate)
-                    })
-                    .collect();
-                send_json(stream, 200, &statuses);
+    let token_principal: Option<Principal> = match auth {
+        HttpAuth::Token(rec) => Some(rec.principal.clone()),
+        _ => None,
+    };
+
+    // GET / POST /persona/repos/{o}/{r}/pulls
+    if tail.len() == 1 && tail[0] == "pulls" {
+        match m {
+            "GET" => handle_persona_list_pulls(cp, stream, req, owner, repo, q),
+            "POST" => {
+                if ensure_persona_writable(cp, stream, owner, repo) {
+                    handle_persona_create_pull(
+                        cp,
+                        stream,
+                        req,
+                        owner,
+                        repo,
+                        token_principal.as_ref(),
+                    );
+                }
             }
-            Err(e) => send_store_error(stream, &e),
+            _ => send_error(stream, 405, "method not allowed"),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
-    // /persona/repos/{o}/{r}/pulls/{number}
+
+    // GET /persona/repos/{o}/{r}/pulls/{number}
     if tail.len() == 2 && tail[0] == "pulls" && m == "GET" {
         let (scheme, host) = request_origin(cp, req);
         let Ok(number) = tail[1].parse::<i64>() else {
             send_error(stream, 400, "invalid change number");
-            return true;
+            return DispatchOutcome::Handled {};
         };
         match cp.store.get_change(owner, repo, number) {
             Ok(c) => {
@@ -2874,10 +2919,321 @@ fn dispatch_persona(
             }
             Err(e) => send_store_error(stream, &e),
         }
-        return true;
+        return DispatchOutcome::Handled {};
     }
-    let _ = q;
-    false
+
+    // PUT|POST /persona/repos/{o}/{r}/pulls/{number}/merge (#36)
+    if tail.len() == 3 && tail[0] == "pulls" && tail[2] == "merge" {
+        if matches!(m, "PUT" | "POST") {
+            if ensure_persona_writable(cp, stream, owner, repo) {
+                let actor = token_principal
+                    .as_ref()
+                    .map(|p| p.login.clone())
+                    .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
+                handle_persona_merge_pull(cp, stream, req, owner, repo, &tail[1], &actor);
+            }
+        } else {
+            send_error(stream, 405, "method not allowed");
+        }
+        return DispatchOutcome::Handled {};
+    }
+
+    // GET|POST /persona/repos/{o}/{r}/pulls/{number}/comments (#36)
+    if tail.len() == 3 && tail[0] == "pulls" && tail[2] == "comments" {
+        match m {
+            "GET" => handle_list_comments(cp, stream, owner, repo, &tail[1], q),
+            "POST" => {
+                if ensure_persona_writable(cp, stream, owner, repo) {
+                    handle_create_comment(
+                        cp,
+                        stream,
+                        req,
+                        owner,
+                        repo,
+                        &tail[1],
+                        token_principal.as_ref(),
+                    );
+                }
+            }
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+
+    // GET /persona/repos/{o}/{r}/events SSE reuse (#36, #22)
+    if tail.len() == 1 && tail[0] == "events" && m == "GET" {
+        if cp.store.get_repo(owner, repo).is_err() {
+            send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+            return DispatchOutcome::Handled {};
+        }
+        let since = q
+            .get("since")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .or_else(|| header(req, "last-event-id").and_then(|v| v.trim().parse::<i64>().ok()))
+            .map(|n| n.max(0));
+        let event_types: Vec<String> = q
+            .get("types")
+            .or_else(|| q.get("type"))
+            .or_else(|| q.get("event"))
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        return DispatchOutcome::UpgradeSse {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            since,
+            event_types,
+        };
+    }
+
+    DispatchOutcome::Unhandled {}
+}
+
+fn handle_persona_list_pulls(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    q: &HashMap<String, String>,
+) {
+    let raw_state = q.get("state").map(|s| s.trim()).unwrap_or("");
+    let state_filter = if raw_state.is_empty() || raw_state.eq_ignore_ascii_case("all") {
+        None
+    } else {
+        match parse_change_state(raw_state) {
+            Some(k) => Some(k),
+            None => {
+                send_error(stream, 400, "invalid state query parameter");
+                return;
+            }
+        }
+    };
+    let (scheme, host) = request_origin(cp, req);
+    match cp.store.list_changes(owner, repo, None) {
+        Ok(changes) => {
+            let statuses: Vec<PersonaPRStatus> = changes
+                .iter()
+                .filter(|c| match state_filter {
+                    None => true,
+                    Some(ChangeStateKind::Open) => {
+                        matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued)
+                    }
+                    Some(want) => c.state == want,
+                })
+                .map(|c| {
+                    let gate = cp.persona_gate(owner, repo, c).unwrap_or_default();
+                    persona_status(c, &scheme, &host, owner, repo, &gate)
+                })
+                .collect();
+            send_json(stream, 200, &statuses);
+        }
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PersonaCreatePullBody {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    source_ref: String,
+    #[serde(default)]
+    head: String,
+    #[serde(default)]
+    target_branch: String,
+    #[serde(default)]
+    base: String,
+    #[serde(default)]
+    head_oid: String,
+    #[serde(default)]
+    head_sha: String,
+    #[serde(default)]
+    base_oid: String,
+    #[serde(default)]
+    base_sha: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    claim_issue: String,
+}
+
+fn handle_persona_create_pull(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    token_principal: Option<&Principal>,
+) {
+    let body: PersonaCreatePullBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid persona pull body: {e}"));
+            return;
+        }
+    };
+    let raw_src = if !body.source_ref.trim().is_empty() {
+        body.source_ref.trim()
+    } else {
+        body.head.trim()
+    };
+    if raw_src.is_empty() {
+        send_error(stream, 400, "head or source_ref is required");
+        return;
+    }
+    let source_ref = if raw_src.starts_with("refs/") {
+        raw_src.to_string()
+    } else {
+        format!("refs/heads/{raw_src}")
+    };
+    if source_ref.starts_with("refs/graft/") || source_ref.contains("..") {
+        send_error(stream, 400, "invalid source_ref");
+        return;
+    }
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let target_branch = if !body.target_branch.trim().is_empty() {
+        body.target_branch.trim().to_string()
+    } else if !body.base.trim().is_empty() {
+        body.base.trim().to_string()
+    } else {
+        cfg.default_branch.clone()
+    };
+    let mut head_oid = if !body.head_oid.trim().is_empty() {
+        body.head_oid.trim().to_string()
+    } else {
+        body.head_sha.trim().to_string()
+    };
+    if head_oid.is_empty()
+        && let Ok(res) = cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: source_ref.clone(),
+            git_env: Vec::new(),
+        })
+        && res.found
+    {
+        head_oid = res.oid;
+    }
+    let base_oid = if !body.base_oid.trim().is_empty() {
+        body.base_oid.trim().to_string()
+    } else {
+        body.base_sha.trim().to_string()
+    };
+    let author = token_principal.cloned().unwrap_or_else(|| Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: header(req, "X-Graft-Actor")
+            .unwrap_or("anonymous")
+            .to_string(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: None,
+    });
+    let mut c = match change_from_value(serde_json::json!({
+        "title": if body.title.trim().is_empty() { raw_src } else { body.title.trim() },
+        "source_ref": source_ref,
+        "target_branch": target_branch,
+        "head_oid": head_oid,
+        "base_oid": base_oid,
+        "state": "open",
+        "draft": body.draft,
+        "claim_issue": body.claim_issue,
+    })) {
+        Ok(c) => c,
+        Err(e) => {
+            send_cp_error(stream, &e);
+            return;
+        }
+    };
+    c.author = author;
+    let (scheme, host) = request_origin(cp, req);
+    match cp.evaluate_change(owner, repo, &[], c) {
+        Ok((evaluated, _)) => match cp.store.upsert_change(owner, repo, evaluated) {
+            Ok(saved) => {
+                let gate = cp.persona_gate(owner, repo, &saved).unwrap_or_default();
+                send_json(
+                    stream,
+                    201,
+                    &persona_status(&saved, &scheme, &host, owner, repo, &gate),
+                );
+            }
+            Err(e) => send_store_error(stream, &e),
+        },
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_persona_merge_pull(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    actor: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let raw_mode = if req.body.is_empty() || req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        String::new()
+    } else {
+        match serde_json::from_slice::<MergePullBody>(&req.body) {
+            Ok(b) => {
+                let _ = (b.commit_title, b.commit_message);
+                if !b.merge_method.trim().is_empty() {
+                    b.merge_method
+                } else {
+                    b.mode
+                }
+            }
+            Err(e) => {
+                send_error(stream, 400, &format!("invalid merge body: {e}"));
+                return;
+            }
+        }
+    };
+    let mode = match graft_core::wire::LandMode::parse_str(&raw_mode) {
+        Ok(m) => m,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let (scheme, host) = request_origin(cp, req);
+    match cp.land_change_with_mode(owner, repo, num, actor, mode) {
+        Ok(merged) => {
+            let gate = cp.persona_gate(owner, repo, &merged).unwrap_or_default();
+            let pr = persona_status(&merged, &scheme, &host, owner, repo, &gate);
+            send_json(
+                stream,
+                200,
+                &serde_json::json!({
+                    "sha": merged.merged_commit_oid,
+                    "merged": true,
+                    "message": "Pull Request successfully merged",
+                    "pr": pr,
+                }),
+            );
+        }
+        Err(e @ CpError::NotFound(_)) => send_store_error(stream, &e),
+        Err(e @ CpError::PreconditionFailed(_)) => send_cp_error(stream, &e),
+        Err(e @ CpError::Forbidden(_)) => send_error(stream, 403, &e.to_string()),
+        Err(e @ CpError::Invalid(_)) => send_error(stream, 400, &e.to_string()),
+        Err(e) => send_error(stream, 409, &e.to_string()),
+    }
 }
 
 fn dispatch_federation(
@@ -5751,6 +6107,83 @@ fn handle_get_artifact(
     }
 }
 
+fn persona_delivery_gate(c: &graft_core::model::Change, gate: &PersonaGate) -> DeliveryGateState {
+    match c.state {
+        ChangeStateKind::Merged => DeliveryGateState::Merged {},
+        ChangeStateKind::Closed => DeliveryGateState::Closed {},
+        ChangeStateKind::Open | ChangeStateKind::Queued => {
+            if c.draft {
+                return DeliveryGateState::Blocked {
+                    reason: "draft PR".to_string(),
+                };
+            }
+            if c.mergeability.kind == MergeabilityKind::Conflict {
+                let reason = if c.mergeability.conflict_paths.is_empty() {
+                    "merge conflict".to_string()
+                } else {
+                    format!(
+                        "merge conflict: {}",
+                        c.mergeability.conflict_paths.join(", ")
+                    )
+                };
+                return DeliveryGateState::Blocked { reason };
+            }
+            if gate.ci_state == "failed" {
+                return DeliveryGateState::Blocked {
+                    reason: gate.gate_reason.clone(),
+                };
+            }
+            if c.mergeability.kind == MergeabilityKind::Unchecked {
+                return DeliveryGateState::Pending {
+                    reason: if c.mergeability.reason.is_empty() {
+                        "mergeability unchecked".to_string()
+                    } else {
+                        c.mergeability.reason.clone()
+                    },
+                };
+            }
+            if gate.ci_state == "pending" {
+                return DeliveryGateState::Pending {
+                    reason: gate.gate_reason.clone(),
+                };
+            }
+            DeliveryGateState::Ready {}
+        }
+    }
+}
+
+fn persona_merge_proof(c: &graft_core::model::Change, gate: &PersonaGate) -> MergeProof {
+    let base_oid = if !gate.base_oid.is_empty() {
+        gate.base_oid.clone()
+    } else if !c.mergeability.base_oid.is_empty() {
+        c.mergeability.base_oid.clone()
+    } else {
+        c.base_oid.clone()
+    };
+    let exact_attestations = gate
+        .exact_attestations
+        .iter()
+        .map(|a| MergeProofAttestation {
+            id: a.id.clone(),
+            check_id: a.check_id.clone(),
+            verdict: a.verdict.as_str().to_string(),
+            base_oid: a.base_oid.clone(),
+            head_oid: a.head_oid.clone(),
+            policy_hash: a.policy_hash.clone(),
+            base_also_failed: a.base_also_failed,
+            recorded_at: a.recorded_at.clone(),
+        })
+        .collect();
+    MergeProof {
+        base_oid,
+        head_oid: c.head_oid.clone(),
+        merge_tree_oid: c.mergeability.result_tree_oid.clone(),
+        speculative_tree_oid: c.speculative_tree_oid.clone(),
+        policy_hash: gate.policy_hash.clone(),
+        exact_attestations,
+    }
+}
+
 fn persona_status(
     c: &graft_core::model::Change,
     scheme: &str,
@@ -5769,6 +6202,8 @@ fn persona_status(
     } else {
         c.upstream_url.clone()
     };
+    let delivery_gate = Some(persona_delivery_gate(c, gate));
+    let merge_proof = Some(persona_merge_proof(c, gate));
     PersonaPRStatus {
         number: c.number.to_string(),
         canonical_url: canonical,
@@ -5788,6 +6223,8 @@ fn persona_status(
         ci_state: gate.ci_state.clone(),
         policy_hash: gate.policy_hash.clone(),
         gate_reason: gate.gate_reason.clone(),
+        delivery_gate,
+        merge_proof,
         author: c.author.login.clone(),
         train_position: c.train_position,
         blast_modules: c.blast_modules.clone(),
@@ -5948,6 +6385,22 @@ mod link1_route_tests {
                 "{path} GET must not require Maintainer"
             );
         }
+        // Persona adapter merge requires Maintainer for both PUT and POST (#36).
+        for m in ["PUT", "POST"] {
+            assert_eq!(
+                required_api_role(m, &segs("/api/v1/persona/repos/acme/widgets/pulls/1/merge")),
+                Some(Role::Maintainer),
+                "persona merge {m} must require Maintainer"
+            );
+        }
+        assert_eq!(
+            required_api_role("POST", &segs("/api/v1/persona/repos/acme/widgets/pulls")),
+            Some(Role::Write)
+        );
+        assert_eq!(
+            required_api_role("GET", &segs("/api/v1/persona/repos/acme/widgets/events")),
+            Some(Role::Read)
+        );
     }
 
     #[test]

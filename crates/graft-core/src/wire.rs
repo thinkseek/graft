@@ -917,6 +917,57 @@ pub struct HookResponse {
     pub results: Vec<HookRefResult>,
 }
 
+/// Closed delivery-gate state for Persona Code-Host adapters (#36).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryGateState {
+    /// Mergeability is clean and all required exact-triple checks pass.
+    Ready {},
+    /// Awaiting mergeability evaluation or required checks.
+    Pending {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
+    /// Blocked by merge conflict, failing required check, or draft status.
+    Blocked {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reason: String,
+    },
+    /// Change has already been merged.
+    Merged {},
+    /// Change was closed without merging.
+    Closed {},
+}
+
+/// One exact-triple attestation embedded in [`MergeProof`] (#36).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeProofAttestation {
+    pub id: String,
+    pub check_id: String,
+    pub verdict: String,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub policy_hash: String,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub base_also_failed: bool,
+    pub recorded_at: Timestamp,
+}
+
+/// Deterministic merge-proof summary returned by Persona Code-Host endpoints (#36).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeProof {
+    pub base_oid: String,
+    pub head_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merge_tree_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative_tree_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exact_attestations: Vec<MergeProofAttestation>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersonaPRStatus {
     pub number: String,
@@ -939,6 +990,12 @@ pub struct PersonaPRStatus {
     /// `base_also_failed=true`). Empty when the gate is satisfied/unspecified.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gate_reason: String,
+    /// Closed delivery-gate verdict (#36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_gate: Option<DeliveryGateState>,
+    /// Structured merge proof carrying merge/speculative tree OIDs and exact attestations (#36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_proof: Option<MergeProof>,
     pub author: String,
     #[serde(default, skip_serializing_if = "crate::model::is_default")]
     pub train_position: i64,
@@ -1267,5 +1324,60 @@ mod tests {
         ] {
             assert!(!is_valid_bundle_filename(bad), "must reject {bad}");
         }
+    }
+
+    #[test]
+    fn persona_pr_status_golden_contract_and_legacy_compat() {
+        // Legacy pre-#36 JSON without delivery_gate / merge_proof must deserialize cleanly.
+        let legacy_json = r#"{
+            "number": "42",
+            "canonical_url": "https://graft.local/acme/app/pull/42",
+            "title": "feat: add cache",
+            "state": "open",
+            "draft": false,
+            "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head_ref": "feat/cache",
+            "base_ref": "main",
+            "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "mergeable": "clean",
+            "ci_state": "passed",
+            "author": "alice",
+            "updated_at": "2026-12-26T12:00:00Z"
+        }"#;
+        let legacy: PersonaPRStatus = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.number, "42");
+        assert_eq!(legacy.mergeable, "clean");
+        assert!(legacy.delivery_gate.is_none());
+        assert!(legacy.merge_proof.is_none());
+
+        // Current #36 golden JSON serializes closed DeliveryGateState + MergeProof cleanly.
+        let mut full = legacy;
+        full.delivery_gate = Some(DeliveryGateState::Ready {});
+        full.merge_proof = Some(MergeProof {
+            base_oid: "b".repeat(40),
+            head_oid: "a".repeat(40),
+            merge_tree_oid: "c".repeat(40),
+            speculative_tree_oid: String::new(),
+            policy_hash: "sha256:test".to_string(),
+            exact_attestations: vec![MergeProofAttestation {
+                id: "att-1".to_string(),
+                check_id: "unit".to_string(),
+                verdict: "pass".to_string(),
+                base_oid: "b".repeat(40),
+                head_oid: "a".repeat(40),
+                policy_hash: "sha256:test".to_string(),
+                base_also_failed: false,
+                recorded_at: Timestamp::parse("2026-12-26T12:00:00Z").unwrap(),
+            }],
+        });
+        let val = serde_json::to_value(&full).unwrap();
+        assert_eq!(val["delivery_gate"]["kind"], "ready");
+        assert_eq!(val["merge_proof"]["merge_tree_oid"], "c".repeat(40));
+        assert_eq!(
+            val["merge_proof"]["exact_attestations"][0]["check_id"],
+            "unit"
+        );
+        let roundtrip: PersonaPRStatus = serde_json::from_value(val).unwrap();
+        assert_eq!(roundtrip, full);
     }
 }

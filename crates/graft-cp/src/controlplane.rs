@@ -1772,6 +1772,7 @@ impl ControlPlane {
             &tp.required_checks,
             &exact,
             &tp.policy_hash,
+            &base_oid,
         ))
     }
 
@@ -5558,12 +5559,14 @@ fn evaluate_budget_alerts(
     alerts
 }
 
-/// Persona-facing live gate evaluation (#32).
+/// Persona-facing live gate evaluation (#32, #36).
 #[derive(Debug, Clone, Default)]
 pub struct PersonaGate {
+    pub base_oid: String,
     pub policy_hash: String,
     pub ci_state: String,
     pub gate_reason: String,
+    pub exact_attestations: Vec<Attestation>,
 }
 
 /// One failed required check in a proof gate.
@@ -5681,7 +5684,12 @@ fn slot_passes(required: &[String], exact: &[Attestation]) -> bool {
 }
 
 /// Build the Persona CI state + reason from live exact-triple attestations.
-fn persona_gate_from(required: &[String], exact: &[Attestation], policy_hash: &str) -> PersonaGate {
+fn persona_gate_from(
+    required: &[String],
+    exact: &[Attestation],
+    policy_hash: &str,
+    base_oid: &str,
+) -> PersonaGate {
     let mut by_check: HashMap<&str, &Attestation> = HashMap::new();
     for a in exact {
         by_check.insert(a.check_id.as_str(), a);
@@ -5747,9 +5755,11 @@ fn persona_gate_from(required: &[String], exact: &[Attestation], policy_hash: &s
     }
 
     PersonaGate {
+        base_oid: base_oid.to_string(),
         policy_hash: policy_hash.to_string(),
         ci_state,
         gate_reason: reasons.join("; "),
+        exact_attestations: exact.to_vec(),
     }
 }
 
