@@ -157,6 +157,63 @@ fn has_pem(text: &str) -> bool {
 // TrustedPolicy
 // ---------------------------------------------------------------------------
 
+/// Default cumulative blast/budget alert thresholds (#28).
+pub const DEFAULT_MAX_HOTSPOT_CHANGES: u64 = 2;
+pub const DEFAULT_MAX_ACTIVE_TOUCHED_PATHS: u64 = 50;
+pub const DEFAULT_MAX_ACTIVE_DELETIONS: u64 = 10;
+pub const DEFAULT_MAX_CORE_CHANGES: u64 = 3;
+
+/// Configurable cumulative blast/budget alert thresholds (#28).
+/// Zero fields fall back to the documented defaults via [`Self::resolved`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetThresholds {
+    #[serde(default)]
+    pub max_hotspot_changes: u64,
+    #[serde(default)]
+    pub max_active_touched_paths: u64,
+    #[serde(default)]
+    pub max_active_deletions: u64,
+    #[serde(default)]
+    pub max_core_changes: u64,
+}
+
+impl BudgetThresholds {
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        self.max_hotspot_changes == 0
+            && self.max_active_touched_paths == 0
+            && self.max_active_deletions == 0
+            && self.max_core_changes == 0
+    }
+
+    /// Fill zero thresholds with the documented defaults.
+    #[must_use]
+    pub const fn resolved(&self) -> Self {
+        Self {
+            max_hotspot_changes: if self.max_hotspot_changes > 0 {
+                self.max_hotspot_changes
+            } else {
+                DEFAULT_MAX_HOTSPOT_CHANGES
+            },
+            max_active_touched_paths: if self.max_active_touched_paths > 0 {
+                self.max_active_touched_paths
+            } else {
+                DEFAULT_MAX_ACTIVE_TOUCHED_PATHS
+            },
+            max_active_deletions: if self.max_active_deletions > 0 {
+                self.max_active_deletions
+            } else {
+                DEFAULT_MAX_ACTIVE_DELETIONS
+            },
+            max_core_changes: if self.max_core_changes > 0 {
+                self.max_core_changes
+            } else {
+                DEFAULT_MAX_CORE_CHANGES
+            },
+        }
+    }
+}
+
 /// Pure data + logic trusted policy (zero IO).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrustedPolicy {
@@ -180,6 +237,10 @@ pub struct TrustedPolicy {
     pub union_sorted_manifests: Vec<String>,
     /// Default action for conflicts on `linguist-generated` paths (#26).
     pub generated_conflict_policy: Option<MechanicalStrategy>,
+    /// Cumulative blast/budget alert thresholds (#28). Default (all zeros)
+    /// omits the field from the policy hash preimage for legacy compatibility.
+    #[serde(default, skip_serializing_if = "BudgetThresholds::is_default")]
+    pub budget_thresholds: BudgetThresholds,
 }
 
 impl TrustedPolicy {
@@ -255,6 +316,9 @@ pub struct PolicyFile {
     /// Default generated-file conflict action: `take-base` or `regenerate`.
     #[serde(default, alias = "generated_conflicts")]
     pub generated_conflict_policy: Option<MechanicalStrategy>,
+    /// Cumulative blast/budget alert thresholds (#28).
+    #[serde(default)]
+    pub budget_thresholds: BudgetThresholds,
 }
 
 /// Parse `.graft/policy.json`. Unknown fields are ignored (Go's overlay
@@ -298,6 +362,7 @@ pub fn build_trusted_policy(
         required_checks: cfg.required_checks.clone(),
         union_sorted_manifests: Vec::new(),
         generated_conflict_policy: None,
+        budget_thresholds: BudgetThresholds::default(),
     };
 
     if !core_paths_raw.is_empty() {
@@ -327,6 +392,9 @@ pub fn build_trusted_policy(
         tp.union_sorted_manifests.extend(ov.union_sorted_manifests);
         if ov.generated_conflict_policy.is_some() {
             tp.generated_conflict_policy = ov.generated_conflict_policy;
+        }
+        if !ov.budget_thresholds.is_default() {
+            tp.budget_thresholds = ov.budget_thresholds;
         }
     }
 
@@ -403,6 +471,7 @@ pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedP
         },
         union_sorted_manifests: file.union_sorted_manifests.clone(),
         generated_conflict_policy: file.generated_conflict_policy,
+        budget_thresholds: file.budget_thresholds,
     };
     tp.core_paths = dedup_sort(tp.core_paths);
     tp.protected_paths = dedup_sort(tp.protected_paths);
@@ -454,6 +523,12 @@ pub fn go_policy_preimage(tp: &TrustedPolicy) -> String {
     if let Some(strategy) = tp.generated_conflict_policy {
         preimage.push_str(",\"GeneratedConflictPolicy\":");
         preimage.push_str(&serde_json::to_string(&strategy).expect("strategy serializes"));
+    }
+    if !tp.budget_thresholds.is_default() {
+        preimage.push_str(",\"BudgetThresholds\":");
+        preimage.push_str(
+            &serde_json::to_string(&tp.budget_thresholds).expect("budget thresholds serialize"),
+        );
     }
     preimage.push('}');
     preimage
@@ -1174,5 +1249,36 @@ mod tests {
 
         let ok = scan_content("normal", "+++ b/a\n+hi\n", &[], true);
         assert!(ok.allowed);
+    }
+
+    #[test]
+    fn budget_thresholds_preserve_legacy_hash_and_rotate_when_configured() {
+        let c = cfg();
+        let legacy = build_trusted_policy(&c, "", "", "");
+        let default_ov = build_trusted_policy(&c, "", "", r#"{"budget_thresholds":{}}"#);
+        assert_eq!(legacy.policy_hash, default_ov.policy_hash);
+        assert_eq!(
+            default_ov.budget_thresholds.resolved(),
+            BudgetThresholds {
+                max_hotspot_changes: DEFAULT_MAX_HOTSPOT_CHANGES,
+                max_active_touched_paths: DEFAULT_MAX_ACTIVE_TOUCHED_PATHS,
+                max_active_deletions: DEFAULT_MAX_ACTIVE_DELETIONS,
+                max_core_changes: DEFAULT_MAX_CORE_CHANGES,
+            }
+        );
+
+        let custom = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"budget_thresholds":{"max_active_deletions":2,"max_core_changes":1}}"#,
+        );
+        assert_ne!(custom.policy_hash, legacy.policy_hash);
+        assert_eq!(custom.budget_thresholds.resolved().max_active_deletions, 2);
+        assert_eq!(custom.budget_thresholds.resolved().max_core_changes, 1);
+        assert_eq!(
+            custom.budget_thresholds.resolved().max_hotspot_changes,
+            DEFAULT_MAX_HOTSPOT_CHANGES
+        );
     }
 }

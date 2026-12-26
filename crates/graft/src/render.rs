@@ -342,7 +342,39 @@ fn render_radar(value: &Value) -> String {
             out.push_str(&format!("    {hotspot}: {changes}\n"));
         }
     }
-    if overlaps.is_empty() && hotspots.is_empty() {
+    let dangling = as_array(value, "dangling_deletions");
+    if !dangling.is_empty() {
+        out.push_str(&format!("  dangling deletions: {}\n", dangling.len()));
+        for item in dangling {
+            let path = as_str(item, "deleted_path");
+            let deleted_by = as_i64(item, "deleted_by");
+            let referenced_by = as_i64(item, "referenced_by");
+            let reason = item
+                .get("reason")
+                .map(|r| {
+                    let kind = as_str(r, "kind");
+                    let ref_path = as_str(r, "referencing_path");
+                    if ref_path.is_empty() {
+                        kind.to_string()
+                    } else {
+                        format!("{kind} ({ref_path})")
+                    }
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    {path}: deleted by #{deleted_by}, referenced by #{referenced_by} [{reason}]\n"
+            ));
+        }
+    }
+    let budget = as_array(value, "budget_alerts");
+    if !budget.is_empty() {
+        out.push_str(&format!("  budget alerts: {}\n", budget.len()));
+        for item in budget {
+            let summary = as_str(item, "summary");
+            out.push_str(&format!("    {summary}\n"));
+        }
+    }
+    if overlaps.is_empty() && hotspots.is_empty() && dangling.is_empty() && budget.is_empty() {
         out.push_str("  no overlaps or hotspot contention detected.\n");
     }
     out

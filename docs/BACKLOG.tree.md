@@ -75,7 +75,8 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   │        证据: graft-core/src/mechanical.rs；test_issue26_mechanical_conflict_auto_resolution、test_issue26_generated_conflict_policy_resolution（PR #74 `8b99b29`）
 │   ├── #27 ✅ 封闭 ADT `wire::LandMode`（`squash`/`merge`/`ff_only`）+ `graft land --mode` + 落地后全量在途 Open PR 批量重算 Mergeability
 │   │        证据: graft-core/src/wire.rs::LandMode；graft-dp/src/dataplane.rs::land；graft-cp/src/controlplane.rs::{land_change_with_mode,recompute_open_mergeability}；test_issue27_land_modes_and_post_land_mergeability_recomputation
-│   └── #28 🟡 已采集 deleted_paths 并做热点聚合/雷达提示；缺删除路径悬空引用扫描与累计预算阈值告警
+│   └── #28 ✅ 删除路径悬空引用扫描（直接触碰 + 有界 ODB 内容引用边界匹配）与策略可配置累计预算阈值告警（Hotspot/TouchedPaths/Deletions/CoreBlast）已交付
+│           证据: graft-core/src/{model,policy}.rs、graft-cp/src/controlplane.rs::{scan_dangling_deletions,evaluate_budget_alerts}；test_issue28_dangling_deletion_scan_and_budget_threshold_alerts
 ├── #5 可信策略 / 扫描 / 租约 / 证明
 │   ├── #29 ✅ 修复 allow-protected 自声明绕过，改为 RBAC + 一次性审批 token
 │   │        证据: controlplane 受保护路径裁决；test_issue29_fix_allow_protected_path_bypass_vulnerability

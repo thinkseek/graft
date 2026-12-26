@@ -3218,3 +3218,203 @@ fn test_issue38_declarative_multi_repo_startup_and_org_bulk_onboarding() {
     assert_eq!(final_code, 200);
     assert_eq!(final_org["total_count"], 4);
 }
+
+#[test]
+fn test_issue28_dangling_deletion_scan_and_budget_threshold_alerts() {
+    let scratch = ScratchDir::new("i28");
+    let tokens = TokenSet {
+        reader: "i28-reader".into(),
+        writer: "i28-writer".into(),
+        maintainer: "i28-maint".into(),
+        admin: "i28-admin".into(),
+    };
+    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    let (rc, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({
+            "owner": "acme",
+            "name": "i28",
+            "default_branch": "main",
+            "mode": "primary"
+        })),
+    );
+    assert_eq!(rc, 201);
+
+    // Seed base branch with .graft/policy.json custom budget_thresholds, hotspot, core_paths,
+    // and two files that PR #1 will delete.
+    let seed = scratch.path().join("seed");
+    git_ok(
+        scratch.path(),
+        &["init", "-b", "main", seed.to_str().unwrap()],
+    );
+    git_ok(&seed, &["config", "user.name", "i28"]);
+    git_ok(&seed, &["config", "user.email", "i28@acme.local"]);
+    fs::create_dir_all(seed.join(".graft")).unwrap();
+    fs::create_dir_all(seed.join("src")).unwrap();
+    fs::create_dir_all(seed.join("shared")).unwrap();
+    fs::create_dir_all(seed.join("core")).unwrap();
+    fs::write(
+        seed.join(".graft/policy.json"),
+        serde_json::to_string_pretty(&json!({
+            "hotspots": ["shared/hot.rs"],
+            "core_paths": ["core/**"],
+            "budget_thresholds": {
+                "max_hotspot_changes": 1,
+                "max_active_touched_paths": 3,
+                "max_active_deletions": 1,
+                "max_core_changes": 1
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(seed.join("src/legacy_token.rs"), "pub fn verify() {}\n").unwrap();
+    fs::write(seed.join("src/old_helper.rs"), "pub fn help() {}\n").unwrap();
+    fs::write(seed.join("shared/hot.rs"), "pub const HOT: u32 = 1;\n").unwrap();
+    fs::write(seed.join("core/engine.rs"), "pub fn run() {}\n").unwrap();
+    fs::write(seed.join("core/router.rs"), "pub fn route() {}\n").unwrap();
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "init i28"]);
+    let maint_remote = auth_url(addr, "acme", "i28", &tokens.maintainer);
+    git_ok(&seed, &["push", &maint_remote, "main"]);
+    let remote = auth_url(addr, "acme", "i28", &tokens.writer);
+
+    let make_branch_and_pr = |branch: &str, title: &str, mutate: &dyn Fn(&Path)| -> i64 {
+        let wt = scratch.path().join(format!("wt-{branch}"));
+        git_ok(
+            scratch.path(),
+            &["clone", "--branch", "main", &remote, wt.to_str().unwrap()],
+        );
+        git_ok(&wt, &["config", "user.name", "i28"]);
+        git_ok(&wt, &["config", "user.email", "i28@acme.local"]);
+        git_ok(&wt, &["checkout", "-b", branch]);
+        mutate(&wt);
+        git_ok(&wt, &["add", "-A"]);
+        git_ok(&wt, &["commit", "-m", title]);
+        git_ok(&wt, &["push", "origin", branch]);
+        let (code, body) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/i28/pulls",
+            Some(&tokens.writer),
+            Some(&json!({
+                "title": title,
+                "source_ref": format!("refs/heads/{branch}"),
+                "target_branch": "main"
+            })),
+        );
+        assert_eq!(code, 201, "create PR {title}: {body}");
+        body["number"].as_i64().unwrap()
+    };
+
+    // PR #1: deletes two files, touches hotspot + core.
+    let pr1 = make_branch_and_pr("delete-legacy", "delete legacy modules", &|wt| {
+        fs::remove_file(wt.join("src/legacy_token.rs")).unwrap();
+        fs::remove_file(wt.join("src/old_helper.rs")).unwrap();
+        fs::write(wt.join("shared/hot.rs"), "pub const HOT: u32 = 2;\n").unwrap();
+        fs::write(wt.join("core/engine.rs"), "pub fn run() { /* v2 */ }\n").unwrap();
+    });
+
+    // PR #2: directly modifies the deleted file + touches hotspot + core.
+    let pr2 = make_branch_and_pr("touch-deleted", "modify legacy token directly", &|wt| {
+        fs::write(
+            wt.join("src/legacy_token.rs"),
+            "pub fn verify() { /* updated */ }\n",
+        )
+        .unwrap();
+        fs::write(wt.join("shared/hot.rs"), "pub const HOT: u32 = 3;\n").unwrap();
+        fs::write(wt.join("core/router.rs"), "pub fn route() { /* v2 */ }\n").unwrap();
+    });
+
+    // PR #3: adds a new consumer file referencing `legacy_token` in blob content.
+    let pr3 = make_branch_and_pr(
+        "ref-deleted",
+        "add consumer referencing legacy token",
+        &|wt| {
+            fs::write(
+                wt.join("src/consumer.rs"),
+                "use crate::legacy_token::verify;\npub fn call() { verify(); }\n",
+            )
+            .unwrap();
+        },
+    );
+
+    // PR #4: unrelated change mentioning `legacy_token_v2` (must NOT trigger false positive).
+    let pr4 = make_branch_and_pr("unrelated-v2", "add docs for legacy_token_v2", &|wt| {
+        fs::write(
+            wt.join("notes.md"),
+            "Migrated cleanly to legacy_token_v2 without touching old modules.\n",
+        )
+        .unwrap();
+    });
+
+    let (radar_code, radar) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i28/radar",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(radar_code, 200, "radar failed: {radar}");
+
+    let dangling = radar["dangling_deletions"]
+        .as_array()
+        .expect("dangling_deletions array");
+    assert!(
+        dangling.iter().any(|d| {
+            d["deleted_path"] == "src/legacy_token.rs"
+                && d["deleted_by"] == pr1
+                && d["referenced_by"] == pr2
+                && d["reason"]["kind"] == "touched_deleted_path"
+        }),
+        "missing direct TouchedDeletedPath alert: {dangling:?}"
+    );
+    assert!(
+        dangling.iter().any(|d| {
+            d["deleted_path"] == "src/legacy_token.rs"
+                && d["deleted_by"] == pr1
+                && d["referenced_by"] == pr3
+                && d["reason"]["kind"] == "content_reference"
+                && d["reason"]["referencing_path"] == "src/consumer.rs"
+        }),
+        "missing ContentReference alert for src/consumer.rs: {dangling:?}"
+    );
+    assert!(
+        !dangling.iter().any(|d| d["referenced_by"] == pr4),
+        "false positive dangling alert on unrelated PR #{pr4}: {dangling:?}"
+    );
+
+    let budget = radar["budget_alerts"]
+        .as_array()
+        .expect("budget_alerts array");
+    for expected_kind in [
+        "hotspot_contention",
+        "cumulative_touched_paths",
+        "cumulative_deletions",
+        "core_blast_spread",
+    ] {
+        assert!(
+            budget.iter().any(|b| b["kind"] == expected_kind),
+            "missing budget alert kind {expected_kind}: {budget:?}"
+        );
+    }
+    let del_alert = budget
+        .iter()
+        .find(|b| b["kind"] == "cumulative_deletions")
+        .unwrap();
+    assert_eq!(del_alert["current"], 2);
+    assert_eq!(del_alert["threshold"], 1);
+    assert_eq!(del_alert["changes"], json!([pr1]));
+
+    let core_alert = budget
+        .iter()
+        .find(|b| b["kind"] == "core_blast_spread")
+        .unwrap();
+    assert_eq!(core_alert["current"], 2);
+    assert_eq!(core_alert["threshold"], 1);
+    assert_eq!(core_alert["changes"], json!([pr1, pr2]));
+}
