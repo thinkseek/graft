@@ -3440,7 +3440,7 @@ fn handle_list_changes(
     q: &HashMap<String, String>,
 ) {
     let state = q.get("state").map(String::as_str).unwrap_or("");
-    let state_filter = if state.is_empty() {
+    let state_filter = if state.is_empty() || state.eq_ignore_ascii_case("all") {
         None
     } else {
         match parse_change_state(state) {
@@ -4954,7 +4954,8 @@ fn handle_maintenance(
     let v = body_value(req);
     let max_age = v["artifact_max_age_seconds"].as_i64().unwrap_or(0);
     let refresh = v["refresh_bundle"].as_bool().unwrap_or(false);
-    match cp.maintain_repo(owner, repo, max_age, refresh) {
+    let retention = v["closed_change_retention_seconds"].as_u64();
+    match cp.maintain_repo_with_retention(owner, repo, max_age, refresh, retention) {
         Ok(r) => send_json(stream, 200, &r),
         Err(e) => send_store_error(stream, &e),
     }

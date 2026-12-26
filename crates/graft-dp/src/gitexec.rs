@@ -1810,10 +1810,64 @@ pub fn write_commit_graph(git_dir: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Geometric repack + midx + pack-refs + commit-graph.
-pub fn maintain_odb(git_dir: &str) -> Result<(i64, i64, bool), String> {
+/// Outcome of one non-destructive ODB + ref-table maintenance pass (#18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OdbMaintenanceStats {
+    pub packs_before: i64,
+    pub packs_after: i64,
+    pub ref_tables_before: i64,
+    pub ref_tables_after: i64,
+    pub commit_graph_written: bool,
+}
+
+fn count_loose_refs_recursive(dir: &Path) -> i64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut n = 0i64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            n += count_loose_refs_recursive(&path);
+        } else if ft.is_file() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Count reftable `.ref` stack slices (for reftable repos) or loose ref files
+/// (for files-backend repos) so callers can observe ref compaction (#18).
+#[must_use]
+pub fn count_ref_fragments(git_dir: &str) -> i64 {
+    let reftable_dir = Path::new(git_dir).join("reftable");
+    if reftable_dir.is_dir() {
+        let Ok(rd) = fs::read_dir(&reftable_dir) else {
+            return 0;
+        };
+        return rd
+            .flatten()
+            .filter(|e| {
+                e.file_type().is_ok_and(|ft| ft.is_file())
+                    && e.file_name().to_str().is_some_and(|n| n.ends_with(".ref"))
+            })
+            .count() as i64;
+    }
+    count_loose_refs_recursive(&Path::new(git_dir).join("refs"))
+}
+
+/// Geometric repack + midx + explicit pack-refs / reftable compaction + commit-graph (#18).
+///
+/// Never runs destructive prune on shallow repositories so shallow boundaries
+/// remain intact.
+pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     let packs_before = count_pack_files(git_dir);
+    let ref_tables_before = count_ref_fragments(git_dir);
     let is_shallow = Path::new(git_dir).join("shallow").exists();
+    let uses_reftable = Path::new(git_dir).join("reftable").is_dir();
 
     let mut repack = vec![
         "repack".to_string(),
@@ -1829,10 +1883,24 @@ pub fn maintain_odb(git_dir: &str) -> Result<(i64, i64, bool), String> {
         must_run(git_dir, &[], &["repack".into(), "-a".into(), "-d".into()])
             .map_err(|e| format!("repack failed (geometric and fallback): {e}"))?;
     }
+    // Step 1: auto-pack refs; Step 2: if reftable stack still has multiple
+    // slices (or loose refs remain), run explicit `git pack-refs --all` to
+    // compact reftable stacks down to a single table without altering shallow.
     let _ = run(git_dir, &[], &["pack-refs".into(), "--auto".into()]);
+    let after_auto = count_ref_fragments(git_dir);
+    if (uses_reftable && after_auto > 1) || (!uses_reftable && after_auto > 0) {
+        let _ = run(git_dir, &[], &["pack-refs".into(), "--all".into()]);
+    }
     let cg_ok = write_commit_graph(git_dir);
     let packs_after = count_pack_files(git_dir);
-    Ok((packs_before, packs_after, cg_ok))
+    let ref_tables_after = count_ref_fragments(git_dir);
+    Ok(OdbMaintenanceStats {
+        packs_before,
+        packs_after,
+        ref_tables_before,
+        ref_tables_after,
+        commit_graph_written: cg_ok,
+    })
 }
 
 /// Atomically create a bundle for `refs/heads/<branch>` at `out_path`.

@@ -1272,8 +1272,7 @@ impl DataPlaneClient for DataPlane {
             )));
         }
         let before = gitexec::dir_disk_bytes(&git_dir);
-        let (packs_before, packs_after, cg_ok) =
-            gitexec::maintain_odb(&git_dir).map_err(internal_err)?;
+        let stats = gitexec::maintain_odb(&git_dir).map_err(internal_err)?;
         let after = gitexec::dir_disk_bytes(&git_dir);
 
         let mut bundle_bytes = 0i64;
@@ -1299,11 +1298,14 @@ impl DataPlaneClient for DataPlane {
         Ok(MaintainResponse {
             disk_bytes_before: before,
             disk_bytes_after: after,
-            packs_before,
-            packs_after,
+            packs_before: stats.packs_before,
+            packs_after: stats.packs_after,
+            ref_tables_before: stats.ref_tables_before,
+            ref_tables_after: stats.ref_tables_after,
+            closed_changes_pruned: 0,
             artifacts_swept: swept,
             artifacts_bytes_swept: swept_bytes,
-            commit_graph_written: cg_ok,
+            commit_graph_written: stats.commit_graph_written,
             bundle_bytes,
             bundle_uri,
             duration_ms: start.elapsed().as_millis() as i64,

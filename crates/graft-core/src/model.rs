@@ -1433,6 +1433,11 @@ pub struct RepoConfig {
     /// the CP global override / `GRAFT_GITHUB_API_BASE` / `gh`/api.github.com.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub github_api_base: String,
+    /// Closed/merged change retention window in seconds (#15). `0` retains
+    /// archived changes indefinitely; positive values prune archived changes
+    /// older than `now - window` during load, WAL compaction, and maintenance.
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub closed_change_retention_seconds: u64,
     pub created_at: Timestamp,
 }
 
@@ -1529,6 +1534,7 @@ impl RepoConfig {
             required_checks: Vec::new(),
             github_repo: String::new(),
             github_api_base: String::new(),
+            closed_change_retention_seconds: 0,
             created_at: Timestamp::default(),
         }
     }
@@ -1566,6 +1572,8 @@ pub struct RepoPatch {
     pub lease_enforcement: Option<LeaseEnforcement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_plane_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_change_retention_seconds: Option<u64>,
 }
 
 impl RepoPatch {
@@ -1584,6 +1592,7 @@ impl RepoPatch {
             && self.reject_ai_trailer.is_none()
             && self.lease_enforcement.is_none()
             && self.data_plane_node_id.is_none()
+            && self.closed_change_retention_seconds.is_none()
     }
 }
 

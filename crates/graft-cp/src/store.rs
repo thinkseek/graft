@@ -889,6 +889,8 @@ impl Store {
                     .clone()
             };
             let (saved, _, event_kind) = apply_change_upsert_locked(&mut candidate, c);
+            let now_unix = timex::now().unix_seconds();
+            let _ = prune_expired_closed_changes(&mut candidate, now_unix, None);
             let payload = serde_json::to_value(&saved)?;
             let snap = take_state_snapshot(&mut candidate);
             self.write_state_file(&snap)?;
@@ -935,6 +937,25 @@ impl Store {
             .expect("journal_counts poisoned")
             .insert(key, pending_wal + 1);
         Ok(prepared)
+    }
+
+    /// Prune expired `Closed`/`Merged` changes according to either
+    /// `override_window_secs` or `RepoConfig::closed_change_retention_seconds`
+    /// (#15), atomically compacting the state snapshot and clearing WAL when
+    /// any records are removed. Never prunes `Open`/`Queued` changes and never
+    /// decrements `next_change_number`.
+    pub fn compact_closed_changes(
+        &self,
+        owner: &str,
+        name: &str,
+        override_window_secs: Option<u64>,
+    ) -> CpResult<usize> {
+        let key = repo_key(owner, name);
+        let now_unix = timex::now().unix_seconds();
+        self.commit_repo_mutation(&key, |st| {
+            let pruned = prune_expired_closed_changes(st, now_unix, override_window_secs);
+            Ok((pruned, pruned > 0, Vec::new()))
+        })
     }
 
     /// Batch-upsert open shadow PRs and close disappeared `gh-pr-*` changes in
@@ -2230,11 +2251,51 @@ fn prune_approvals(approvals: &mut Vec<ProtectedApproval>) {
     bound_tail(approvals, MAX_APPROVALS_PER_REPO);
 }
 
+/// Prune `Closed`/`Merged` changes whose `updated_at` is strictly older than
+/// `now_unix - window_secs` (#15). Active (`Open`/`Queued`) changes and zero
+/// timestamps are never pruned; `next_change_number` stays strictly monotonic.
+fn prune_expired_closed_changes(
+    st: &mut RepoState,
+    now_unix: i64,
+    override_window_secs: Option<u64>,
+) -> usize {
+    let window_secs = override_window_secs
+        .filter(|&w| w > 0)
+        .unwrap_or(st.config.closed_change_retention_seconds);
+    if window_secs == 0 {
+        return 0;
+    }
+    let cutoff = now_unix.saturating_sub(i64::try_from(window_secs).unwrap_or(i64::MAX));
+    let mut pruned_numbers: HashSet<i64> = HashSet::new();
+    st.changes.retain(|c| {
+        let is_archived = matches!(c.state, ChangeStateKind::Closed | ChangeStateKind::Merged);
+        let expired =
+            is_archived && !c.updated_at.is_zero() && c.updated_at.unix_seconds() < cutoff;
+        if expired {
+            pruned_numbers.insert(c.number);
+            false
+        } else {
+            true
+        }
+    });
+    if !pruned_numbers.is_empty() {
+        st.alerted_pr_notes
+            .retain(|num, _| !pruned_numbers.contains(num));
+        st.reviews
+            .retain(|r| !pruned_numbers.contains(&r.change_number));
+        st.comments
+            .retain(|c| !pruned_numbers.contains(&c.change_number));
+    }
+    pruned_numbers.len()
+}
+
 /// Compact legacy bloated state in place during `Store::open`.
 fn compact_repo_state(st: &mut RepoState) {
     for c in &mut st.changes {
         compact_archived_change(c);
     }
+    let now_unix = timex::now().unix_seconds();
+    let _ = prune_expired_closed_changes(st, now_unix, None);
     for rec in &mut st.drift_ledger {
         bound_alerts(&mut rec.previous_alerts);
     }
@@ -2438,6 +2499,9 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
     }
     if let Some(node) = &patch.data_plane_node_id {
         candidate.data_plane_node_id = node.trim().to_owned();
+    }
+    if let Some(retention) = patch.closed_change_retention_seconds {
+        candidate.closed_change_retention_seconds = retention;
     }
     Ok(())
 }
@@ -3261,6 +3325,118 @@ mod tests {
                 "renewed lease TTL must be clamped to MAX_LEASE_TTL_SECS"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_change_time_retention_window_prunes_expired_and_preserves_open_and_recent() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let mut cfg = RepoConfig::new("o", "ret", None);
+        cfg.closed_change_retention_seconds = 3600;
+        store.create_repo(cfg).unwrap();
+
+        let old_ts = graft_core::model::Timestamp::parse("2020-01-01T00:00:00Z").unwrap();
+        let recent_ts = timex::now();
+        let mk = |title: &str, state: ChangeStateKind, ts: graft_core::model::Timestamp| Change {
+            number: 0,
+            change_id: String::new(),
+            title: title.into(),
+            source_ref: format!("refs/heads/{title}"),
+            target_branch: "main".into(),
+            base_oid: String::new(),
+            head_oid: String::new(),
+            state,
+            draft: false,
+            author: Principal {
+                kind: graft_core::model::PrincipalKind::Human,
+                login: "alice".into(),
+                agent_id: String::new(),
+                machine_id: String::new(),
+                session_id: String::new(),
+                role: None,
+            },
+            claim_issue: String::new(),
+            touched_paths: Vec::new(),
+            deleted_paths: Vec::new(),
+            blast_modules: Vec::new(),
+            core_paths: Vec::new(),
+            hotspot_hits: Vec::new(),
+            protected_hits: Vec::new(),
+            mergeability: graft_core::model::Mergeability {
+                kind: graft_core::model::MergeabilityKind::Unchecked,
+                base_oid: String::new(),
+                head_oid: String::new(),
+                result_tree_oid: String::new(),
+                conflict_paths: Vec::new(),
+                mechanical_only: false,
+                reason: String::new(),
+            },
+            train_position: 0,
+            speculative_tree_oid: String::new(),
+            speculative_commit_oid: String::new(),
+            train_evicted_head_oid: String::new(),
+            merged_commit_oid: String::new(),
+            upstream_url: String::new(),
+            upstream_pr_number: 0,
+            updated_at: ts,
+        };
+
+        let c1 = store
+            .upsert_change(
+                "o",
+                "ret",
+                mk("old-closed", ChangeStateKind::Closed, old_ts.clone()),
+            )
+            .unwrap();
+        let c2 = store
+            .upsert_change(
+                "o",
+                "ret",
+                mk("old-merged", ChangeStateKind::Merged, old_ts.clone()),
+            )
+            .unwrap();
+        let c3 = store
+            .upsert_change("o", "ret", mk("old-open", ChangeStateKind::Open, old_ts))
+            .unwrap();
+        let c4 = store
+            .upsert_change(
+                "o",
+                "ret",
+                mk("recent-closed", ChangeStateKind::Closed, recent_ts),
+            )
+            .unwrap();
+        assert_eq!((c1.number, c2.number, c3.number, c4.number), (1, 2, 3, 4));
+
+        let pruned = store.compact_closed_changes("o", "ret", None).unwrap();
+        assert_eq!(pruned, 2);
+        let remaining: Vec<i64> = store
+            .list_changes("o", "ret", None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.number)
+            .collect();
+        assert_eq!(remaining, vec![3, 4]);
+
+        // Reopen store from disk: pruned records stay gone and numbering stays monotonic.
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        let remaining2: Vec<i64> = reopened
+            .list_changes("o", "ret", None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.number)
+            .collect();
+        assert_eq!(remaining2, vec![3, 4]);
+        let c5 = reopened
+            .upsert_change(
+                "o",
+                "ret",
+                mk("new-open", ChangeStateKind::Open, timex::now()),
+            )
+            .unwrap();
+        assert_eq!(c5.number, 5);
 
         let _ = fs::remove_dir_all(&dir);
     }
