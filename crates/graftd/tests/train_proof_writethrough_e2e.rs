@@ -2508,4 +2508,69 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
     assert_eq!(s3_code, 200);
     assert_eq!(s3["state"], "success");
     assert_eq!(s3["total_count"], 3);
+
+    // 6) POST /commits/{ref}/check-runs resolves branch ref & lowercases uppercase hex; missing ref -> 404.
+    let (bad_post_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/no-such-ref/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "ghost", "verdict": "pass"})),
+    );
+    assert_eq!(bad_post_code, 404);
+
+    let upper_sha = main_sha.to_ascii_uppercase();
+    let (up_code, up_resp) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/{upper_sha}/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "sec", "verdict": "pass"})),
+    );
+    assert_eq!(up_code, 201, "POST uppercase sha: {up_resp}");
+    assert_eq!(up_resp["head_oid"], main_sha);
+
+    // Older passing run vs newer failing run for check `unit`: patching older run must NOT resurrect it.
+    let (u_old_code, u_old) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "unit", "verdict": "pass", "summary": "v1 pass"})),
+    );
+    assert_eq!(u_old_code, 201, "POST branch ref: {u_old}");
+    assert_eq!(u_old["head_oid"], main_sha);
+    let old_unit_id = u_old["id"].as_str().unwrap().to_string();
+
+    std::thread::sleep(Duration::from_millis(5));
+    let (u_new_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "unit", "verdict": "fail", "summary": "v2 fail"})),
+    );
+    assert_eq!(u_new_code, 201);
+
+    // Patching historical passing run must keep newer failing run authoritative.
+    let (hist_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/nwverse/{repo}/check-runs/{old_unit_id}"),
+        Some(&tokens.writer),
+        Some(&json!({"summary": "edited historical note"})),
+    );
+    assert_eq!(hist_code, 200);
+    let (s4_code, s4) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/main/status"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(s4_code, 200);
+    assert_eq!(
+        s4["state"], "failure",
+        "patching older passing run must not override newer fail: {s4}"
+    );
 }

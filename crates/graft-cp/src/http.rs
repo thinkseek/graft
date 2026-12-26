@@ -3680,9 +3680,13 @@ fn handle_list_check_runs(
     let base = q.get("base_oid").cloned().unwrap_or_default();
     let filter_check = q
         .get("check_name")
-        .or_else(|| q.get("check_id"))
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            q.get("check_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        });
     match cp.store.list_attestations(owner, repo, &sha, &base) {
         Ok(mut atts) => {
             if let Some(name) = filter_check {
@@ -3807,6 +3811,15 @@ fn handle_patch_check_run(
         },
         None => None,
     };
+    let resolved_head = match expected_head_oid {
+        Some(rev) => Some(
+            match resolve_commit_ref_for_status(cp, stream, owner, repo, rev) {
+                Some(sha) => sha,
+                None => return,
+            },
+        ),
+        None => None,
+    };
     if let Some(ref ph) = body.policy_hash {
         if ph.trim().is_empty() {
             send_error(stream, 400, "policy_hash cannot be empty");
@@ -3822,15 +3835,6 @@ fn handle_patch_check_run(
         duration_ms: body.duration_ms,
         artifact_digest: body.artifact_digest,
         policy_hash: body.policy_hash,
-    };
-    let resolved_head = match expected_head_oid {
-        Some(rev) => Some(
-            match resolve_commit_ref_for_status(cp, stream, owner, repo, rev) {
-                Some(sha) => sha,
-                None => return,
-            },
-        ),
-        None => None,
     };
     match cp
         .store
@@ -3939,8 +3943,11 @@ fn handle_create_check_run(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
-    sha: &str,
+    rev: &str,
 ) {
+    let Some(sha) = resolve_commit_ref_for_status(cp, stream, owner, repo, rev) else {
+        return;
+    };
     let mut att = match attestation_from_value(body_value(req)) {
         Ok(a) => a,
         Err(e) => {
@@ -3948,7 +3955,7 @@ fn handle_create_check_run(
             return;
         }
     };
-    att.head_oid = sha.to_string();
+    att.head_oid = sha;
     if !enforce_live_policy_hash(cp, stream, owner, repo, &att.policy_hash) {
         return;
     }

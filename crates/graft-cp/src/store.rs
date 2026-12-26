@@ -1446,7 +1446,8 @@ impl Store {
             if let Some(policy_hash) = patch.policy_hash {
                 att.policy_hash = policy_hash;
             }
-            att.recorded_at = timex::now();
+            // Preserve `recorded_at` so patching a historical check-run never
+            // leapfrogs a newer failing run in `list_attestations` or the #32 gate.
             let updated = att.clone();
             let payload = serde_json::to_value(&updated)?;
             Ok((updated, true, vec![("attestation.updated", payload)]))
