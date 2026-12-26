@@ -315,7 +315,7 @@ fn apply_home_file(
     tls_cert: &mut Option<String>,
     tls_key: &mut Option<String>,
     trust_proxy: &mut Option<ProxyTrust>,
-) -> Result<(), String> {
+) -> Result<Vec<home::DeclarativeRepoSpec>, String> {
     if let Some(r) = file.role {
         *role_raw = r;
     }
@@ -375,11 +375,7 @@ fn apply_home_file(
             ProxyTrust::Untrusted {}
         });
     }
-    if !file.repos.is_empty() {
-        let mut parsed = home::validate_declarative_repos(&file.repos)?;
-        cfg.declarative_repos.append(&mut parsed);
-    }
-    Ok(())
+    Ok(file.repos)
 }
 
 fn parse_args_with(
@@ -394,6 +390,7 @@ fn parse_args_with(
     let mut tls_key: Option<String> = None;
     let mut trust_proxy: Option<ProxyTrust> = None;
     let mut home_dir: Option<PathBuf> = None;
+    let mut raw_repo_specs: Vec<home::DeclarativeRepoSpec> = Vec::new();
     let mut cfg = DaemonConfig {
         role: NodeRole::AllInOne,
         listen: "127.0.0.1:8420".to_string(),
@@ -427,7 +424,7 @@ fn parse_args_with(
             cfg.tokens_file = Some(default_tokens.display().to_string());
         }
         if let Some(file_cfg) = home::load_home_config(&home)? {
-            apply_home_file(
+            raw_repo_specs.extend(apply_home_file(
                 &home,
                 file_cfg,
                 &mut role_raw,
@@ -435,13 +432,11 @@ fn parse_args_with(
                 &mut tls_cert,
                 &mut tls_key,
                 &mut trust_proxy,
-            )?;
+            )?);
         }
         let default_repos = home.join("config").join("repos.json");
         if default_repos.is_file() {
-            let specs = home::load_repos_file(&default_repos)?;
-            let mut parsed = home::validate_declarative_repos(&specs)?;
-            cfg.declarative_repos.append(&mut parsed);
+            raw_repo_specs.extend(home::load_repos_file(&default_repos)?);
         }
     }
 
@@ -451,9 +446,10 @@ fn parse_args_with(
         } else {
             PathBuf::from(&rf)
         };
-        let specs = home::load_repos_file(&path)?;
-        let mut parsed = home::validate_declarative_repos(&specs)?;
-        cfg.declarative_repos.append(&mut parsed);
+        raw_repo_specs.extend(home::load_repos_file(&path)?);
+    }
+    if !raw_repo_specs.is_empty() {
+        cfg.declarative_repos = home::validate_declarative_repos(&raw_repo_specs)?;
     }
 
     if let Some(tok) = env_nonempty("GRAFT_INTERNAL_TOKEN") {
@@ -870,7 +866,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             };
 
             let self_url = if tls_config.is_none() && !cfg.listen.ends_with(":0") {
-                let u = format!("http://{}", cfg.listen);
+                let u = home::loopback_client_url(&cfg.listen);
                 dp.set_public_origin(u.clone());
                 dp.set_base_url(u.clone());
                 Some(u)
@@ -902,7 +898,11 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             } else {
                 "http"
             };
-            let self_url = format!("{scheme}://{}", srv.addr);
+            let self_url = if tls_config.is_some() {
+                format!("{scheme}://{}", srv.addr)
+            } else {
+                home::loopback_client_url(&srv.addr.to_string())
+            };
             dp.set_public_origin(self_url.clone());
             if tls_config.is_none() {
                 dp.set_base_url(self_url.clone());

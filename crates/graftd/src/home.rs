@@ -423,12 +423,14 @@ fn init_home_dir(home: &Path, listen: &str, mode: InitMode) -> Result<(), String
     Ok(())
 }
 
-fn loopback_client_url(listen: &str) -> String {
+pub(crate) fn loopback_client_url(listen: &str) -> String {
     let trimmed = listen.trim();
     if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
         format!("http://127.0.0.1:{port}")
     } else if let Some(port) = trimmed.strip_prefix("[::]:") {
         format!("http://[::1]:{port}")
+    } else if let Some(port) = trimmed.strip_prefix(':') {
+        format!("http://127.0.0.1:{port}")
     } else {
         format!("http://{trimmed}")
     }
