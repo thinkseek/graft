@@ -1769,15 +1769,13 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
-    // POST .../changes/{n}/land and the `/pulls` alias (what `graft land`
-    // calls) -> Maintainer.
+    // POST .../changes/{n}/land, PUT .../pulls/{n}/merge and aliases -> Maintainer.
     if segs.len() == 8
         && segs[0] == "api"
         && segs[1] == "v1"
         && segs[2] == "repos"
         && matches!(segs[5].as_str(), "changes" | "pulls")
-        && segs[7] == "land"
-        && method == "POST"
+        && ((segs[7] == "land" && method == "POST") || (segs[7] == "merge" && method == "PUT"))
     {
         return Some(Role::Maintainer);
     }
@@ -2017,19 +2015,37 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
 
-    // changes/{number} and land
+    // changes/{number}, PATCH, /land, /merge, /files, /commits (#20, #27)
     if tail.len() >= 2 && (tail[0] == "changes" || tail[0] == "pulls") {
         let number = &tail[1];
         if tail.len() == 2 && m == "GET" {
             handle_get_change(cp, stream, owner, repo, number);
             return DispatchOutcome::Handled {};
         }
-        if tail.len() == 3 && tail[2] == "land" && m == "POST" {
+        if tail.len() == 2 && m == "PATCH" {
+            handle_patch_change(cp, stream, req, owner, repo, number);
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 3 && tail[2] == "files" && m == "GET" {
+            handle_change_files(cp, stream, owner, repo, number);
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 3 && tail[2] == "commits" && m == "GET" {
+            handle_change_commits(cp, stream, owner, repo, number, q);
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 3
+            && ((tail[2] == "land" && m == "POST") || (tail[2] == "merge" && m == "PUT"))
+        {
             let actor = token_principal
                 .as_ref()
                 .map(|p| p.login.clone())
                 .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
-            handle_land(cp, stream, req, owner, repo, number, &actor);
+            if tail[2] == "merge" {
+                handle_merge_change(cp, stream, req, owner, repo, number, &actor);
+            } else {
+                handle_land(cp, stream, req, owner, repo, number, &actor);
+            }
             return DispatchOutcome::Handled {};
         }
     }
@@ -2626,6 +2642,7 @@ fn handle_browse_commits(
         owner: owner.to_string(),
         name: repo.to_string(),
         rev,
+        exclude: String::new(),
         path,
         limit,
         skip,
@@ -2996,6 +3013,330 @@ fn handle_get_change(
         200,
         serde_json::json!({"change": c, "attestations": atts, "approvals": approvals}),
     );
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchChangeBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
+    claim_issue: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    target_branch: Option<String>,
+    #[serde(default)]
+    base: Option<String>,
+}
+
+fn handle_patch_change(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    number: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let patch: PatchChangeBody = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid patch body: {e}"));
+            return;
+        }
+    };
+    let mut c = match cp.store.get_change(owner, repo, num) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    if let Some(title) = patch.title {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            send_error(stream, 400, "title cannot be empty");
+            return;
+        }
+        c.title = trimmed.to_string();
+    }
+    if let Some(draft) = patch.draft {
+        c.draft = draft;
+    }
+    if let Some(claim) = patch.claim_issue {
+        c.claim_issue = claim.trim().to_string();
+    }
+    if let Some(state_raw) = patch.state {
+        if c.state == graft_core::model::ChangeStateKind::Merged {
+            send_error(
+                stream,
+                409,
+                "cannot change state of an already merged change",
+            );
+            return;
+        }
+        match state_raw.trim().to_ascii_lowercase().as_str() {
+            "open" => c.state = graft_core::model::ChangeStateKind::Open,
+            "closed" => c.state = graft_core::model::ChangeStateKind::Closed,
+            other => {
+                send_error(
+                    stream,
+                    400,
+                    &format!("invalid state {other:?}; expected open or closed"),
+                );
+                return;
+            }
+        }
+    }
+    let mut retargeted = false;
+    if let Some(target) = patch.target_branch.or(patch.base) {
+        if c.state == graft_core::model::ChangeStateKind::Merged {
+            send_error(stream, 409, "cannot retarget an already merged change");
+            return;
+        }
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            send_error(stream, 400, "target_branch cannot be empty");
+            return;
+        }
+        let resolved = match cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: format!("refs/heads/{trimmed}"),
+            git_env: Vec::new(),
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                send_rpc_error(stream, e);
+                return;
+            }
+        };
+        if !resolved.found || resolved.oid.is_empty() {
+            send_error(stream, 400, &format!("target branch {trimmed:?} not found"));
+            return;
+        }
+        c.target_branch = trimmed.to_string();
+        retargeted = true;
+    }
+    let mut c = if retargeted {
+        match cp.evaluate_change(owner, repo, &[], c) {
+            Ok((evaluated, _)) => evaluated,
+            Err(e) => {
+                send_store_error(stream, &e);
+                return;
+            }
+        }
+    } else {
+        c
+    };
+    c.updated_at = crate::timex::now();
+    match cp.store.upsert_change(owner, repo, c) {
+        Ok(saved) => {
+            if saved.state == graft_core::model::ChangeStateKind::Closed {
+                let _ = cp.store.auto_release_for_change(owner, repo, &saved);
+            }
+            send_json(stream, 200, &saved)
+        }
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_change_files(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let c = match cp.store.get_change(owner, repo, num) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let diff = match cp.dp.diff(graft_core::wire::DiffRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        base: c.base_oid.clone(),
+        head: c.head_oid.clone(),
+        git_env: Vec::new(),
+        mode: graft_core::wire::DiffMode::RequireMergeBase {},
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            send_rpc_error(stream, e);
+            return;
+        }
+    };
+    let mut files = Vec::with_capacity(diff.added.len() + diff.modified.len() + diff.deleted.len());
+    for f in diff.added {
+        files.push(serde_json::json!({"filename": f, "status": "added"}));
+    }
+    for f in diff.modified {
+        files.push(serde_json::json!({"filename": f, "status": "modified"}));
+    }
+    for f in diff.deleted {
+        files.push(serde_json::json!({"filename": f, "status": "removed"}));
+    }
+    send_json(
+        stream,
+        200,
+        &serde_json::json!({
+            "number": c.number,
+            "base_oid": c.base_oid,
+            "head_oid": c.head_oid,
+            "merge_base": diff.merge_base,
+            "files": files,
+        }),
+    );
+}
+
+fn handle_change_commits(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    query: &HashMap<String, String>,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let c = match cp.store.get_change(owner, repo, num) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let limit = query
+        .get("per_page")
+        .or_else(|| query.get("limit"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    let skip = query
+        .get("skip")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let exclude = if c.base_oid.is_empty() {
+        String::new()
+    } else {
+        cp.dp
+            .diff(graft_core::wire::DiffRequest {
+                owner: owner.to_string(),
+                name: repo.to_string(),
+                base: c.base_oid.clone(),
+                head: c.head_oid.clone(),
+                git_env: Vec::new(),
+                mode: graft_core::wire::DiffMode::MergeBaseOnly {},
+            })
+            .ok()
+            .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
+            .map_or_else(|| c.base_oid.clone(), |d| d.merge_base)
+    };
+    match cp.dp.list_commits(graft_core::wire::ListCommitsRequest {
+        owner: owner.to_string(),
+        name: repo.to_string(),
+        rev: c.head_oid.clone(),
+        exclude,
+        path: String::new(),
+        limit,
+        skip,
+    }) {
+        Ok(resp) => send_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "number": c.number,
+                "base_oid": c.base_oid,
+                "head_oid": c.head_oid,
+                "commits": resp.commits,
+                "next_skip": resp.next_skip,
+            }),
+        ),
+        Err(e) => send_rpc_error(stream, e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergePullBody {
+    #[serde(default)]
+    merge_method: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    commit_title: Option<String>,
+    #[serde(default)]
+    commit_message: Option<String>,
+}
+
+fn handle_merge_change(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+    number: &str,
+    actor: &str,
+) {
+    let Ok(num) = number.parse::<i64>() else {
+        send_error(stream, 400, "invalid change number");
+        return;
+    };
+    let raw_mode = if req.body.is_empty() || req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        String::new()
+    } else {
+        match serde_json::from_slice::<MergePullBody>(&req.body) {
+            Ok(b) => {
+                let _ = (b.commit_title, b.commit_message);
+                if !b.merge_method.trim().is_empty() {
+                    b.merge_method
+                } else {
+                    b.mode
+                }
+            }
+            Err(e) => {
+                send_error(stream, 400, &format!("invalid merge body: {e}"));
+                return;
+            }
+        }
+    };
+    let mode = match graft_core::wire::LandMode::parse_str(&raw_mode) {
+        Ok(m) => m,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    match cp.land_change_with_mode(owner, repo, num, actor, mode) {
+        Ok(merged) => send_json(
+            stream,
+            200,
+            &serde_json::json!({
+                "sha": merged.merged_commit_oid,
+                "merged": true,
+                "message": "Pull Request successfully merged",
+                "change": merged,
+            }),
+        ),
+        Err(e @ CpError::PreconditionFailed(_)) => send_cp_error(stream, &e),
+        Err(e @ CpError::Invalid(_)) => send_error(stream, 400, &e.to_string()),
+        Err(e) => send_error(stream, 409, &e.to_string()),
+    }
 }
 
 #[derive(serde::Deserialize)]
