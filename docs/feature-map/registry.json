@@ -1,0 +1,459 @@
+{
+  "schema_version": 1,
+  "initiative_id": "graft-v1",
+  "boundary": {
+    "project_name": "Graft",
+    "description": "AI-native decentralized Git-compatible code platform (PeerReconcile, Merge Train, Conflict Radar, Issue Leases, Git LFS).",
+    "included_categories": [
+      "tracked-source",
+      "tests",
+      "docs",
+      "config",
+      "scripts"
+    ],
+    "exclusions": [
+      {
+        "id": "vcs-metadata",
+        "pattern": ".git/**",
+        "category": "vcs",
+        "reason": "Git internal object store."
+      },
+      {
+        "id": "rust-build-output",
+        "pattern": "**/target/**",
+        "category": "build-cache",
+        "reason": "Cargo build outputs."
+      },
+      {
+        "id": "cargo-lock",
+        "pattern": "**/Cargo.lock",
+        "category": "build-cache",
+        "reason": "Generated lockfile."
+      },
+      {
+        "id": "node-modules",
+        "pattern": "**/node_modules/**",
+        "category": "dependency-cache",
+        "reason": "Third-party packages."
+      },
+      {
+        "id": "python-cache",
+        "pattern": "**/__pycache__/**",
+        "category": "build-cache",
+        "reason": "Python bytecode cache."
+      },
+      {
+        "id": "spawn-state",
+        "pattern": "**/.spawn/**",
+        "category": "runtime-state",
+        "reason": "Ephemeral Spawn agent state."
+      },
+      {
+        "id": "secrets-env",
+        "pattern": "**/*.env",
+        "category": "secrets",
+        "reason": "Environment secrets excluded."
+      },
+      {
+        "id": "secrets-key",
+        "pattern": "**/*.key",
+        "category": "secrets",
+        "reason": "Private keys excluded."
+      },
+      {
+        "id": "transient-logs",
+        "pattern": "**/*.log",
+        "category": "transient",
+        "reason": "Runtime log files."
+      }
+    ]
+  },
+  "intent": [
+    {
+      "id": "intent-decentralized-git",
+      "statement": "Standard Git + LFS clients push/fetch losslessly across peer nodes and GitHub without single-point bottlenecks."
+    },
+    {
+      "id": "intent-ai-merge-safety",
+      "statement": "Concurrent AI agents converge cleanly via Conflict Radar, Speculative Merge Train, Issue Leases, and fail-closed guardrails."
+    }
+  ],
+  "features": [
+    {
+      "id": "domain-graft-platform",
+      "title": "Graft AI-Native Code Platform",
+      "kind": "domain",
+      "summary": "Decentralized Git data plane, control plane, peer reconciliation, merge train, CLI, and web console.",
+      "files": [],
+      "relations": [
+        {
+          "kind": "contains",
+          "target": "cap-graft-core-protocol"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-graft-dataplane"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-graft-controlplane"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-graft-daemon-and-cli"
+        },
+        {
+          "kind": "contains",
+          "target": "cap-graft-gates-and-docs"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      }
+    },
+    {
+      "id": "cap-graft-core-protocol",
+      "title": "Graft Wire Protocol & Closed ADT Domain",
+      "kind": "capability",
+      "parent": "domain-graft-platform",
+      "summary": "Shared wire contracts, framed HTTP body bounds, and closed ADT state models.",
+      "chain_tier": "main",
+      "tags": [
+        "cross-repo",
+        "wire-protocol"
+      ],
+      "files": [
+        "crates/graft-core/Cargo.toml",
+        "crates/graft-core/build.rs",
+        "crates/graft-core/examples/cross_dump.rs",
+        "crates/graft-core/src/federation.rs",
+        "crates/graft-core/src/http_body.rs",
+        "crates/graft-core/src/lib.rs",
+        "crates/graft-core/src/mechanical.rs",
+        "crates/graft-core/src/model.rs",
+        "crates/graft-core/src/pattern.rs",
+        "crates/graft-core/src/policy.rs",
+        "crates/graft-core/src/tls.rs",
+        "crates/graft-core/src/traits.rs",
+        "crates/graft-core/src/wire.rs",
+        "crates/graft-core/tests/mechanical_conflict.rs"
+      ],
+      "relations": [],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p graft-core"
+        }
+      },
+      "derives_from": [
+        "intent-decentralized-git"
+      ],
+      "effect_probe": {
+        "kind": "cross_repo_consumer",
+        "consumers": [
+          "thinkseek/spawn",
+          "n252:graftd",
+          "desktop:graftd"
+        ]
+      }
+    },
+    {
+      "id": "cap-graft-dataplane",
+      "title": "Graft Git Smart-HTTP, LFS & Pack Data Plane",
+      "kind": "capability",
+      "parent": "domain-graft-platform",
+      "summary": "Zero-corruption bare Git execution, Git LFS v1 Batch API, and diff/merge-base isolation.",
+      "chain_tier": "main",
+      "tags": [
+        "git",
+        "lfs"
+      ],
+      "files": [
+        "crates/graft-dp/Cargo.toml",
+        "crates/graft-dp/examples/httpd_compat.rs",
+        "crates/graft-dp/src/dataplane.rs",
+        "crates/graft-dp/src/gitexec.rs",
+        "crates/graft-dp/src/hooks.rs",
+        "crates/graft-dp/src/httpc.rs",
+        "crates/graft-dp/src/httpdcompat.rs",
+        "crates/graft-dp/src/httpdcompat/cgi.rs",
+        "crates/graft-dp/src/httpdcompat/dav.rs",
+        "crates/graft-dp/src/httpdcompat/dispatch.rs",
+        "crates/graft-dp/src/httpdcompat/h2.rs",
+        "crates/graft-dp/src/httpdcompat/hpack.rs",
+        "crates/graft-dp/src/httpdcompat/huffman_table.rs",
+        "crates/graft-dp/src/httpdcompat/server.rs",
+        "crates/graft-dp/src/httpdcompat/smart.rs",
+        "crates/graft-dp/src/httpdcompat/state.rs",
+        "crates/graft-dp/src/httpdcompat/staticfile.rs",
+        "crates/graft-dp/src/httpmod.rs",
+        "crates/graft-dp/src/lfs.rs",
+        "crates/graft-dp/src/lib.rs",
+        "crates/graft-dp/src/reply.rs",
+        "crates/graft-dp/src/rpc.rs",
+        "crates/graft-dp/src/ssh.rs",
+        "crates/graft-dp/tests/dp_e2e.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-graft-core-protocol"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p graft-dp"
+        }
+      },
+      "derives_from": [
+        "intent-decentralized-git"
+      ],
+      "effect_probe": {
+        "kind": "http_health",
+        "url": "https://graft.chenllm.com/healthz",
+        "expect_status": 200
+      }
+    },
+    {
+      "id": "cap-graft-controlplane",
+      "title": "Graft Control Plane, PeerReconcile & Merge Train",
+      "kind": "capability",
+      "parent": "domain-graft-platform",
+      "summary": "Lossless 4-state PeerReconcile, Conflict Radar, Speculative Merge Train, Issue Leases, and protected-branch staging.",
+      "chain_tier": "main",
+      "tags": [
+        "cross-repo",
+        "merge-train"
+      ],
+      "files": [
+        "crates/graft-cp/Cargo.toml",
+        "crates/graft-cp/src/auth.rs",
+        "crates/graft-cp/src/compat.rs",
+        "crates/graft-cp/src/controlplane.rs",
+        "crates/graft-cp/src/error.rs",
+        "crates/graft-cp/src/federation.rs",
+        "crates/graft-cp/src/github.rs",
+        "crates/graft-cp/src/http.rs",
+        "crates/graft-cp/src/lib.rs",
+        "crates/graft-cp/src/nodes.rs",
+        "crates/graft-cp/src/store.rs",
+        "crates/graft-cp/src/timex.rs",
+        "crates/graft-cp/src/web_ui.html",
+        "crates/graft-cp/tests/common/mod.rs",
+        "crates/graft-cp/tests/federation_cob.rs",
+        "crates/graft-cp/tests/github_http.rs",
+        "crates/graft-cp/tests/http_e2e.rs",
+        "crates/graft-cp/tests/live_state.rs",
+        "crates/graft-cp/tests/loops.rs"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-graft-core-protocol"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-graft-dataplane"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p graft-cp"
+        }
+      },
+      "derives_from": [
+        "intent-decentralized-git",
+        "intent-ai-merge-safety"
+      ],
+      "effect_probe": {
+        "kind": "service_active",
+        "host": "desktop",
+        "unit": "graftd.service"
+      }
+    },
+    {
+      "id": "cap-graft-daemon-and-cli",
+      "title": "Graft Daemon, Web Console & CLI Wrappers",
+      "kind": "capability",
+      "parent": "domain-graft-platform",
+      "summary": "All-in-one graftd binary, embedded web console, native rustls graft CLI, and graft-git wrapper.",
+      "chain_tier": "main",
+      "tags": [
+        "cli",
+        "web"
+      ],
+      "files": [
+        "crates/graft-git/Cargo.toml",
+        "crates/graft-git/src/main.rs",
+        "crates/graft/Cargo.toml",
+        "crates/graft/src/args.rs",
+        "crates/graft/src/commands.rs",
+        "crates/graft/src/httpclient.rs",
+        "crates/graft/src/main.rs",
+        "crates/graft/src/render.rs",
+        "crates/graft/src/test_support.rs",
+        "crates/graftd/Cargo.toml",
+        "crates/graftd/src/home.rs",
+        "crates/graftd/src/main.rs",
+        "crates/graftd/src/sshserve.rs",
+        "crates/graftd/tests/git_lfs_e2e.rs",
+        "crates/graftd/tests/git_protocol_link1_e2e.rs",
+        "crates/graftd/tests/git_protocol_link2_e2e.rs",
+        "crates/graftd/tests/home_init_e2e.rs",
+        "crates/graftd/tests/megarepo_chaos_sim.rs",
+        "crates/graftd/tests/metrics_and_obs_e2e.rs",
+        "crates/graftd/tests/ops_ci_link4_e2e.rs",
+        "crates/graftd/tests/peer_reconcile_e2e.rs",
+        "crates/graftd/tests/scale_hardening_e2e.rs",
+        "crates/graftd/tests/security_gates_e2e.rs",
+        "crates/graftd/tests/security_hardening_e2e.rs",
+        "crates/graftd/tests/tls_and_ai_dropin_e2e.rs",
+        "crates/graftd/tests/train_proof_writethrough_e2e.rs",
+        "crates/graftd/tests/v2_e2e.rs",
+        "crates/graftd/tests/web_ui_and_browse_e2e.rs",
+        "deploy/systemd/graftd.service"
+      ],
+      "relations": [
+        {
+          "kind": "depends_on",
+          "target": "cap-graft-controlplane"
+        }
+      ],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "cargo test -p graftd -p graft"
+        }
+      },
+      "derives_from": [
+        "intent-decentralized-git",
+        "intent-ai-merge-safety"
+      ],
+      "effect_probe": {
+        "kind": "service_active",
+        "host": "n252",
+        "unit": "graftd.service"
+      }
+    },
+    {
+      "id": "cap-graft-gates-and-docs",
+      "title": "Graft Verification Suite, Watchdog & Architecture Docs",
+      "kind": "capability",
+      "parent": "domain-graft-platform",
+      "summary": "V0/V1/V2 verification scripts, Git upstream test harness, watchdog self-healer, and RFC/backlog docs.",
+      "chain_tier": "core",
+      "tags": [
+        "verification"
+      ],
+      "files": [
+        ".github/ISSUE_TEMPLATE/sub-issue.md",
+        ".gitignore",
+        "AGENTS.md",
+        "Cargo.toml",
+        "README.md",
+        "README.zh-CN.md",
+        "docs/BACKLOG.tree.md",
+        "docs/BENCHMARK.tree.md",
+        "docs/CHAIN-SPEC.tree.md",
+        "docs/CONTROL-DATA-PLANE.tree.md",
+        "docs/GIT-CONFORMANCE.tree.md",
+        "docs/ITERATION.tree.md",
+        "docs/RELEASE.md",
+        "docs/RUST-AB-BENCHMARK.tree.md",
+        "docs/SPINE.tree.md",
+        "docs/VERIFICATION.tree.md",
+        "docs/chain-ledger.json",
+        "docs/feature-map/registry.json",
+        "docs/rfcs/RFC-001-decentralized-graft.md",
+        "docs/rfcs/RFC-002-decentralized-spawn-core.md",
+        "ref/git-testsuite/UPSTREAM.lock",
+        "ref/git-testsuite/graft-httpd",
+        "ref/git-testsuite/run.sh",
+        "scripts/bench-vs-github.sh",
+        "scripts/check-adt.py",
+        "scripts/check.sh",
+        "scripts/graft-watchdog.py",
+        "scripts/install-git-shim.sh",
+        "scripts/release.sh",
+        "scripts/run-git-suite.sh",
+        "scripts/test_graft_watchdog.py",
+        "scripts/upgrade-systemd.sh",
+        "scripts/verify-and-tag.sh"
+      ],
+      "relations": [],
+      "provenance": {
+        "objectives": [],
+        "tasks": [],
+        "agents": [],
+        "commits": [],
+        "tests": [],
+        "deploys": [],
+        "artifacts": [],
+        "discussions": []
+      },
+      "verification": {
+        "check": {
+          "kind": "test",
+          "command": "scripts/check.sh"
+        }
+      },
+      "derives_from": [
+        "intent-ai-merge-safety"
+      ],
+      "effect_probe": {
+        "kind": "external_outcome",
+        "metric": "graft_lands_ok",
+        "target": ">= 100 lossless lands with 0 unhealthy peers"
+      }
+    }
+  ]
+}
