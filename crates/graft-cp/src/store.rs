@@ -109,6 +109,16 @@ const MAX_ARTIFACTS_PER_REPO: usize = 1_000;
 const MAX_ACTIVE_LEASES_PER_REPO: usize = 1_000;
 const MAX_LEASE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Partial mutation applied to an existing attestation / check-run (#23).
+#[derive(Debug, Default, Clone)]
+pub struct AttestationPatch {
+    pub verdict: Option<graft_core::model::AttestationVerdictKind>,
+    pub summary: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub artifact_digest: Option<String>,
+    pub policy_hash: Option<String>,
+}
+
 /// Closed authorization context for [`Store::release_lease_with_auth`].
 pub enum LeaseReleaseAuth<'a> {
     /// Internal / dev-open caller bypassing holder ownership check.
@@ -1381,6 +1391,65 @@ impl Store {
             bound_tail(&mut st.attestations, MAX_ATTESTATIONS_PER_REPO);
             let payload = serde_json::to_value(&att)?;
             Ok((att, true, vec![("attestation.recorded", payload)]))
+        })
+    }
+
+    /// Partially update an existing attestation / check-run by ID (#23).
+    pub fn update_attestation(
+        &self,
+        owner: &str,
+        name: &str,
+        id: &str,
+        expected_head_oid: Option<&str>,
+        patch: AttestationPatch,
+    ) -> CpResult<Attestation> {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() {
+            return Err(CpError::invalid("attestation id is required"));
+        }
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            let idx = st
+                .attestations
+                .iter()
+                .rposition(|a| {
+                    a.id == trimmed_id && expected_head_oid.is_none_or(|head| a.head_oid == head)
+                })
+                .ok_or_else(|| CpError::NotFound(format!("check-run {trimmed_id}")))?;
+            let (base_oid, head_oid, check_id) = {
+                let cur = &st.attestations[idx];
+                (
+                    cur.base_oid.clone(),
+                    cur.head_oid.clone(),
+                    cur.check_id.clone(),
+                )
+            };
+            let base_failed = !base_oid.is_empty()
+                && base_oid != head_oid
+                && latest_attestation_locked(&st.attestations, &base_oid, &check_id)
+                    .is_some_and(|b| b.verdict == graft_core::model::AttestationVerdictKind::Fail);
+            let att = &mut st.attestations[idx];
+            if let Some(verdict) = patch.verdict {
+                att.verdict = verdict;
+                att.base_also_failed =
+                    verdict == graft_core::model::AttestationVerdictKind::Fail && base_failed;
+            }
+            if let Some(summary) = patch.summary {
+                att.summary = summary;
+            }
+            if let Some(duration_ms) = patch.duration_ms {
+                att.duration_ms = duration_ms;
+            }
+            if let Some(artifact_digest) = patch.artifact_digest {
+                att.artifact_digest = artifact_digest;
+            }
+            if let Some(policy_hash) = patch.policy_hash {
+                att.policy_hash = policy_hash;
+            }
+            att.recorded_at = timex::now();
+            let updated = att.clone();
+            let payload = serde_json::to_value(&updated)?;
+            Ok((updated, true, vec![("attestation.updated", payload)]))
         })
     }
 

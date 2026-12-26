@@ -61,7 +61,8 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   ├── #21 ✅ PATCH /repos/{owner}/{repo} 动态配置 + RepoMode 状态机
 │   │        证据: test_issue21_repo_config_update_and_mode_transition
 │   ├── #22 🟡 SSE 顺序回放（?since=）已交付；缺 Last-Event-ID 头、事件类型过滤、HMAC-SHA256 Webhook 投递
-│   ├── #23 🟡 Check-Runs 创建/列表与 attestation 已交付；缺 PATCH 更新、分页参数与独立 Combined Status 端点
+│   ├── #23 ✅ Check-Runs 创建/列表（分页+ref解析）/PATCH更新 与 Combined Commit Status（GET /commits/{ref}/status）已交付
+│   │        证据: graft-cp/src/{store,http}.rs；test_issue23_check_runs_patch_pagination_and_combined_status
 ├── #4 AI-Native 投机列车与冲突/预算
 │   ├── #24 ✅ 批量 merge-tree RPC 支撑 Simulate/Radar，TrainPosition/SpeculativeTreeOID 持久化
 │   │        证据: wire::BatchMergeTreeRequest；controlplane::simulate_train/build_radar；model::Change 字段；store WAL
