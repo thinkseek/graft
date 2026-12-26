@@ -255,6 +255,12 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     ) -> Result<ReadBlobPreviewResponse, RpcError> {
         self.post("/internal/dp/git/blob-preview", &req)
     }
+    fn read_git_blob(
+        &self,
+        req: graft_core::wire::ReadGitBlobRequest,
+    ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
+        self.post("/internal/dp/git/blob-raw", &req)
+    }
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
         self.post("/internal/dp/git/commits", &req)
     }
@@ -952,6 +958,9 @@ impl DataPlane {
             ("POST", "/internal/dp/git/tree") => self.rpc_json(req, DataPlaneClient::list_tree),
             ("POST", "/internal/dp/git/blob-preview") => {
                 self.rpc_json(req, DataPlaneClient::read_blob_preview)
+            }
+            ("POST", "/internal/dp/git/blob-raw") => {
+                self.rpc_json(req, DataPlaneClient::read_git_blob)
             }
             ("POST", "/internal/dp/git/commits") => {
                 self.rpc_json(req, DataPlaneClient::list_commits)

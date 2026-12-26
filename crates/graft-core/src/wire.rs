@@ -149,6 +149,14 @@ pub fn strict_lease_enabled(raw_options: &[String]) -> bool {
 // base64 adapter for Go `[]byte` JSON semantics
 // ---------------------------------------------------------------------------
 
+/// Encode raw bytes using standard RFC 4648 base64 (zero extra crate dep for
+/// callers outside `graft-core`, #19).
+#[must_use]
+pub fn encode_base64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
 mod base64_bytes {
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -343,6 +351,9 @@ pub struct ListTreeRequest {
     pub rev: String,
     #[serde(default)]
     pub path: String,
+    /// When true, traverse subtrees recursively (`git ls-tree -r -t -l -z`, #19).
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub recursive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +395,35 @@ pub struct ReadBlobPreviewResponse {
     pub path: String,
     pub size: u64,
     pub payload: BlobPayload,
+}
+
+/// Target selector for [`ReadGitBlobRequest`] (#19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BlobLookup {
+    /// Read a blob directly by its 40-hex Git object SHA.
+    Oid { oid: String },
+    /// Read a blob by revision and repository-relative file path.
+    Path { rev: String, path: String },
+}
+
+/// Size-bounded raw blob read returning standard base64 payload (#19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadGitBlobRequest {
+    pub owner: String,
+    pub name: String,
+    pub lookup: BlobLookup,
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadGitBlobResponse {
+    pub oid: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content_base64: String,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub truncated: bool,
 }
 
 /// A single commit row for the browsing log.

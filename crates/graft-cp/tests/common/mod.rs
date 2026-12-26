@@ -138,6 +138,19 @@ impl DataPlaneClient for MockDp {
         })
     }
 
+    fn read_git_blob(
+        &self,
+        _req: graft_core::wire::ReadGitBlobRequest,
+    ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
+        self.record("read_git_blob");
+        Ok(graft_core::wire::ReadGitBlobResponse {
+            oid: "b".repeat(40),
+            size: 0,
+            content_base64: String::new(),
+            truncated: false,
+        })
+    }
+
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
         self.record("list_commits");
         Ok(ListCommitsResponse {

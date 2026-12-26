@@ -457,21 +457,39 @@ pub fn resolve_ref(
     Ok((out.stdout_lossy().trim().to_string(), true))
 }
 
-/// Atomic-ish ref update with optional expected old OID.
+/// Atomic-ish ref update (or delete when `new_oid` is the 40-zero OID) with
+/// optional expected old OID (#19).
 pub fn update_ref(
     git_dir: &str,
     ref_name: &str,
     new_oid: &str,
     old_oid: &str,
 ) -> Result<(), String> {
-    let mut args = vec![
-        "update-ref".to_string(),
-        ref_name.to_string(),
-        new_oid.to_string(),
-    ];
-    if !old_oid.is_empty() {
-        args.push(old_oid.to_string());
+    if !ref_name.starts_with("refs/") || ref_name.contains('\0') {
+        return Err(format!("invalid ref name: {ref_name:?}"));
     }
+    let zero_oid = "0000000000000000000000000000000000000000";
+    let args = if new_oid == zero_oid {
+        let mut a = vec![
+            "update-ref".to_string(),
+            "-d".to_string(),
+            ref_name.to_string(),
+        ];
+        if !old_oid.is_empty() {
+            a.push(old_oid.to_string());
+        }
+        a
+    } else {
+        let mut a = vec![
+            "update-ref".to_string(),
+            ref_name.to_string(),
+            new_oid.to_string(),
+        ];
+        if !old_oid.is_empty() {
+            a.push(old_oid.to_string());
+        }
+        a
+    };
     must_run(git_dir, &[], &args).map(|_| ())
 }
 
@@ -2339,6 +2357,32 @@ fn resolve_commit_oid(
     Ok(oid)
 }
 
+/// Resolve a revision to its peeled tree OID (accepts tree SHAs, commits, or
+/// tags pointing to a commit/tree, #19).
+fn resolve_tree_oid(git_dir: &str, extra_env: &[String], rev: &str) -> Result<String, BrowseError> {
+    validate_rev(rev)?;
+    let spec = format!("{rev}^{{tree}}");
+    let out = run(
+        git_dir,
+        extra_env,
+        &[
+            "rev-parse".into(),
+            "--verify".into(),
+            "--quiet".into(),
+            spec,
+        ],
+    )
+    .map_err(BrowseError::internal)?;
+    if out.code != 0 {
+        return Err(BrowseError::not_found(format!("unknown tree {rev:?}")));
+    }
+    let oid = out.stdout_lossy().trim().to_string();
+    if oid.is_empty() {
+        return Err(BrowseError::not_found(format!("unknown tree {rev:?}")));
+    }
+    Ok(oid)
+}
+
 /// Read at most `cap` bytes from a spawned git child, killing it as soon as
 /// the cap is exceeded. `truncated` is true when more than `cap` bytes were
 /// available.
@@ -2414,6 +2458,7 @@ fn cat_file_type(git_dir: &str, extra_env: &[String], spec: &str) -> Result<Stri
 /// size, and up to `cap` raw bytes in one subprocess (replacing 3 separate
 /// `cat-file -t` / `-s` / `blob` forks).
 struct BatchBlob {
+    oid: String,
     size: u64,
     data: Vec<u8>,
     truncated: bool,
@@ -2463,6 +2508,7 @@ fn cat_file_batch_blob(
         kill_wait(child);
         return Err(BrowseError::not_found(format!("object {spec:?} not found")));
     }
+    let obj_oid = parts[0].to_string();
     let obj_type = parts[1];
     if obj_type != "blob" {
         kill_wait(child);
@@ -2486,20 +2532,25 @@ fn cat_file_batch_blob(
         let _ = child.wait();
     }
     Ok(BatchBlob {
+        oid: obj_oid,
         size,
         data,
         truncated,
     })
 }
 
-/// List one tree with `ls-tree -l -z`, NUL-delimited and raw-path safe.
+/// List one tree with `ls-tree -l -z` (or `-r -t -l -z` when `req.recursive`),
+/// NUL-delimited and raw-path safe. Accepts commit revisions or raw tree OIDs.
 pub fn list_tree(
     git_dir: &str,
     extra_env: &[String],
     req: &ListTreeRequest,
 ) -> Result<ListTreeResponse, BrowseError> {
     let path = validate_rel_path(&req.path, true)?;
-    let oid = resolve_commit_oid(git_dir, extra_env, &req.rev)?;
+    let oid = match resolve_commit_oid(git_dir, extra_env, &req.rev) {
+        Ok(commit_oid) => commit_oid,
+        Err(_) => resolve_tree_oid(git_dir, extra_env, &req.rev)?,
+    };
     let tree_spec = if path.is_empty() {
         oid.clone()
     } else {
@@ -2513,12 +2564,16 @@ pub fn list_tree(
         spec
     };
 
-    let out = run(
-        git_dir,
-        extra_env,
-        &["ls-tree".into(), "-l".into(), "-z".into(), tree_spec],
-    )
-    .map_err(BrowseError::internal)?;
+    let mut args = vec!["ls-tree".to_string()];
+    if req.recursive {
+        args.push("-r".to_string());
+        args.push("-t".to_string());
+    }
+    args.push("-l".to_string());
+    args.push("-z".to_string());
+    args.push(tree_spec);
+
+    let out = run(git_dir, extra_env, &args).map_err(BrowseError::internal)?;
     if out.code != 0 {
         return Err(BrowseError::internal(out.stderr_lossy()));
     }
@@ -2574,20 +2629,24 @@ pub fn list_tree(
         });
     }
 
-    // Directories first, then case-sensitive alphabetical by name.
-    entries.sort_by(|a, b| {
-        let a_tree = matches!(a.kind, TreeEntryKind::Tree {});
-        let b_tree = matches!(b.kind, TreeEntryKind::Tree {});
-        b_tree.cmp(&a_tree).then_with(|| a.name.cmp(&b.name))
-    });
+    // Non-recursive: directories first, then name. Recursive: full path order.
+    if req.recursive {
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+    } else {
+        entries.sort_by(|a, b| {
+            let a_tree = matches!(a.kind, TreeEntryKind::Tree {});
+            let b_tree = matches!(b.kind, TreeEntryKind::Tree {});
+            b_tree.cmp(&a_tree).then_with(|| a.name.cmp(&b.name))
+        });
+    }
 
-    const MAX_ENTRIES: usize = 2000;
-    let truncated_at = if entries.len() > MAX_ENTRIES {
-        Some(MAX_ENTRIES)
+    let max_entries: usize = if req.recursive { 10_000 } else { 2000 };
+    let truncated_at = if entries.len() > max_entries {
+        Some(max_entries)
     } else {
         None
     };
-    entries.truncate(MAX_ENTRIES);
+    entries.truncate(max_entries);
 
     Ok(ListTreeResponse {
         rev: req.rev.clone(),
@@ -2656,6 +2715,42 @@ pub fn read_blob_preview(
         path,
         size,
         payload: BlobPayload::Text { text, truncated_at },
+    })
+}
+
+/// Read a size-bounded raw Git blob as standard base64 by OID or `(rev, path)` (#19).
+pub fn read_git_blob(
+    git_dir: &str,
+    extra_env: &[String],
+    req: &graft_core::wire::ReadGitBlobRequest,
+) -> Result<graft_core::wire::ReadGitBlobResponse, BrowseError> {
+    let cap = req.max_bytes.clamp(1, 4 * 1024 * 1024);
+    let batch = match &req.lookup {
+        graft_core::wire::BlobLookup::Oid { oid } => {
+            if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(BrowseError::bad_request(
+                    "invalid blob sha: expected 40 hex chars",
+                ));
+            }
+            cat_file_batch_blob(git_dir, extra_env, oid, oid, cap)?
+        }
+        graft_core::wire::BlobLookup::Path { rev, path } => {
+            let clean = validate_rel_path(path, false)?;
+            let commit_oid = resolve_commit_oid(git_dir, extra_env, rev)?;
+            let spec = format!("{commit_oid}:{clean}");
+            cat_file_batch_blob(git_dir, extra_env, &spec, &clean, cap)?
+        }
+    };
+    let content_base64 = if batch.truncated {
+        String::new()
+    } else {
+        graft_core::wire::encode_base64(&batch.data)
+    };
+    Ok(graft_core::wire::ReadGitBlobResponse {
+        oid: batch.oid,
+        size: batch.size,
+        content_base64,
+        truncated: batch.truncated,
     })
 }
 

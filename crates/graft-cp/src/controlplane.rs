@@ -140,6 +140,97 @@ struct Candidate {
     pair: OverlapPair,
 }
 
+/// Request payload for `PATCH /api/v1/repos/{owner}/{repo}/git/refs/{ref}` (#19).
+#[derive(Debug, Clone)]
+pub struct GitRefUpdate {
+    pub ref_name: String,
+    pub new_oid: String,
+    pub expected_old_oid: String,
+    pub force: bool,
+}
+
+/// Normalize and strictly validate a Git Data API ref path (`heads/foo` or
+/// `refs/heads/foo`, `tags/v1` or `refs/tags/v1`). Rejects hidden/internal
+/// namespaces (`refs/graft/*`, `refs/pull/*`, `refs/changes/*`) and unsafe
+/// Git ref syntax (#19).
+pub fn normalize_public_git_ref(raw: &str) -> CpResult<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let full = if trimmed.starts_with("refs/") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("heads/") || trimmed.starts_with("tags/") {
+        format!("refs/{trimmed}")
+    } else {
+        return Err(CpError::Forbidden(format!(
+            "ref {raw:?} must target refs/heads/* or refs/tags/*"
+        )));
+    };
+    let rest = full
+        .strip_prefix("refs/heads/")
+        .or_else(|| full.strip_prefix("refs/tags/"))
+        .ok_or_else(|| {
+            CpError::Forbidden(format!(
+                "ref {full:?} must target refs/heads/* or refs/tags/*"
+            ))
+        })?;
+    if rest.is_empty()
+        || rest.ends_with('/')
+        || rest.ends_with('.')
+        || rest.ends_with(".lock")
+        || rest.contains("..")
+        || rest.contains("//")
+        || rest.contains("@{")
+        || rest.contains('\\')
+        || rest
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'['))
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"))
+    {
+        return Err(CpError::invalid(format!("invalid git ref name: {full:?}")));
+    }
+    Ok(full)
+}
+
+fn is_valid_hex_oid(oid: &str) -> bool {
+    oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn ensure_git_ref_writable(
+    cfg: &RepoConfig,
+    full_ref: &str,
+    caller_role: Role,
+    is_delete: bool,
+    force: bool,
+) -> CpResult<()> {
+    if cfg.mode == graft_core::model::RepoModeKind::ShadowReadOnly {
+        return Err(CpError::Forbidden(
+            "repository is shadow_read_only; ref writes are disabled".to_string(),
+        ));
+    }
+    if cfg
+        .hide_ref_prefixes
+        .iter()
+        .any(|p| !p.is_empty() && full_ref.starts_with(p))
+    {
+        return Err(CpError::Forbidden(format!(
+            "ref {full_ref:?} is under a hidden/protected prefix"
+        )));
+    }
+    let default_ref = format!("refs/heads/{}", cfg.default_branch);
+    if full_ref == default_ref && is_delete {
+        return Err(CpError::Forbidden(format!(
+            "cannot delete default branch {default_ref:?} via Git Data API"
+        )));
+    }
+    if (full_ref == default_ref || force) && caller_role < Role::Maintainer {
+        return Err(CpError::Forbidden(
+            "updating default branch or force-updating a ref requires maintainer role".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fields binding a one-time protected-path approval to one exact push update.
 #[derive(Debug, Clone)]
 pub struct ApprovalSpec<'a> {
@@ -4527,6 +4618,205 @@ impl ControlPlane {
         Ok(resp)
     }
 
+    /// Git Data API: resolve a single ref respecting `refs/graft/` and
+    /// `hide_ref_prefixes` (#19).
+    pub fn get_git_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        raw_ref: &str,
+        show_all: bool,
+    ) -> CpResult<(String, String)> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let trimmed = raw_ref.trim().trim_start_matches('/');
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains("@{")
+            || trimmed
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'\\'))
+        {
+            return Err(CpError::invalid(format!("invalid ref name: {raw_ref:?}")));
+        }
+        let full_ref = if trimmed.starts_with("refs/") {
+            trimmed.to_string()
+        } else {
+            format!("refs/{trimmed}")
+        };
+        if !show_all && is_hidden_ref(&full_ref, &cfg.hide_ref_prefixes) {
+            return Err(CpError::not_found(format!("ref {full_ref} not found")));
+        }
+        let resolved = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: full_ref.clone(),
+            git_env: Vec::new(),
+        })?;
+        if !resolved.found || resolved.oid.is_empty() {
+            return Err(CpError::not_found(format!("ref {full_ref} not found")));
+        }
+        Ok((full_ref, resolved.oid))
+    }
+
+    /// Git Data API: atomically create a new ref under `FencingEpoch` (#19).
+    pub fn create_git_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        raw_ref: &str,
+        sha: &str,
+        caller_role: Role,
+    ) -> CpResult<(String, String, u64)> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let full_ref = normalize_public_git_ref(raw_ref)?;
+        if !is_valid_hex_oid(sha) {
+            return Err(CpError::invalid("sha must be a 40-character hex OID"));
+        }
+        ensure_git_ref_writable(&cfg, &full_ref, caller_role, false, false)?;
+        let target = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: sha.to_string(),
+            git_env: Vec::new(),
+        })?;
+        if !target.found || target.oid.is_empty() {
+            return Err(CpError::invalid(format!("target object {sha} not found")));
+        }
+        let lock = self.repo_epoch_lock(&cfg.full_name());
+        let _guard = lock.lock().expect("epoch lock poisoned");
+        let epoch = self.store.next_ref_epoch(owner, name)?;
+        self.dp.update_ref(UpdateRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            r#ref: full_ref.clone(),
+            new_oid: target.oid.clone(),
+            expected_old_oid: ZERO_OID.to_string(),
+            fencing_epoch: epoch,
+        })?;
+        Ok((full_ref, target.oid, epoch))
+    }
+
+    /// Git Data API: atomically update an existing ref with CAS + `FencingEpoch` (#19).
+    pub fn update_git_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        req: GitRefUpdate,
+        caller_role: Role,
+    ) -> CpResult<(String, String, u64)> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let full_ref = normalize_public_git_ref(&req.ref_name)?;
+        if !is_valid_hex_oid(&req.new_oid) {
+            return Err(CpError::invalid("sha must be a 40-character hex OID"));
+        }
+        if !req.expected_old_oid.is_empty() && !is_valid_hex_oid(&req.expected_old_oid) {
+            return Err(CpError::invalid(
+                "expected_old_sha must be a 40-character hex OID",
+            ));
+        }
+        ensure_git_ref_writable(&cfg, &full_ref, caller_role, false, req.force)?;
+        let current = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: full_ref.clone(),
+            git_env: Vec::new(),
+        })?;
+        if !current.found || current.oid.is_empty() {
+            return Err(CpError::not_found(format!("ref {full_ref} not found")));
+        }
+        if !req.expected_old_oid.is_empty() && current.oid != req.expected_old_oid {
+            return Err(CpError::Rpc(RpcError::Conflict(format!(
+                "ref {full_ref} is at {}, expected {}",
+                current.oid, req.expected_old_oid
+            ))));
+        }
+        let target = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: req.new_oid.clone(),
+            git_env: Vec::new(),
+        })?;
+        if !target.found || target.oid.is_empty() {
+            return Err(CpError::invalid(format!(
+                "target object {} not found",
+                req.new_oid
+            )));
+        }
+        if !req.force && current.oid != target.oid {
+            let diff = self.dp.diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: current.oid.clone(),
+                head: target.oid.clone(),
+                git_env: Vec::new(),
+                mode: DiffMode::MergeBaseOnly {},
+            })?;
+            if !diff.has_merge_base || diff.merge_base != current.oid {
+                return Err(CpError::Rpc(RpcError::Conflict(
+                    "update is not a fast-forward; set force=true with maintainer role".to_string(),
+                )));
+            }
+        }
+        let lock = self.repo_epoch_lock(&cfg.full_name());
+        let _guard = lock.lock().expect("epoch lock poisoned");
+        let epoch = self.store.next_ref_epoch(owner, name)?;
+        self.dp.update_ref(UpdateRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            r#ref: full_ref.clone(),
+            new_oid: target.oid.clone(),
+            expected_old_oid: current.oid,
+            fencing_epoch: epoch,
+        })?;
+        Ok((full_ref, target.oid, epoch))
+    }
+
+    /// Git Data API: atomically delete an existing ref with CAS + `FencingEpoch` (#19).
+    pub fn delete_git_ref(
+        &self,
+        owner: &str,
+        name: &str,
+        raw_ref: &str,
+        expected_old_oid: &str,
+        caller_role: Role,
+    ) -> CpResult<(String, u64)> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let full_ref = normalize_public_git_ref(raw_ref)?;
+        if !expected_old_oid.is_empty() && !is_valid_hex_oid(expected_old_oid) {
+            return Err(CpError::invalid(
+                "expected_old_sha must be a 40-character hex OID",
+            ));
+        }
+        ensure_git_ref_writable(&cfg, &full_ref, caller_role, true, false)?;
+        let current = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: full_ref.clone(),
+            git_env: Vec::new(),
+        })?;
+        if !current.found || current.oid.is_empty() {
+            return Err(CpError::not_found(format!("ref {full_ref} not found")));
+        }
+        if !expected_old_oid.is_empty() && current.oid != expected_old_oid {
+            return Err(CpError::Rpc(RpcError::Conflict(format!(
+                "ref {full_ref} is at {}, expected {}",
+                current.oid, expected_old_oid
+            ))));
+        }
+        let lock = self.repo_epoch_lock(&cfg.full_name());
+        let _guard = lock.lock().expect("epoch lock poisoned");
+        let epoch = self.store.next_ref_epoch(owner, name)?;
+        self.dp.update_ref(UpdateRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            r#ref: full_ref.clone(),
+            new_oid: ZERO_OID.to_string(),
+            expected_old_oid: current.oid,
+            fencing_epoch: epoch,
+        })?;
+        Ok((full_ref, epoch))
+    }
+
     /// Spawn the periodic shadow-sync loop (method form on an `Arc`).
     #[must_use]
     pub fn start_shadow_loop(
@@ -5555,21 +5845,42 @@ pub fn fallback_shadow_status(cfg: &RepoConfig) -> ShadowStatus {
     }
 }
 
+/// True when `full_ref` belongs to the internal `refs/graft/` namespace or
+/// matches any configured `hide_ref_prefixes` entry (#19).
+#[must_use]
+pub fn is_hidden_ref(full_ref: &str, hide_prefixes: &[String]) -> bool {
+    full_ref.starts_with("refs/graft/")
+        || hide_prefixes
+            .iter()
+            .any(|p| !p.is_empty() && full_ref.starts_with(p))
+}
+
+/// True when a user-supplied revision expression (such as `refs/graft/x`,
+/// `graft/x`, `refs/heads/artifacts/x`, `artifacts/x`, or `...~1` / `...^{tree}`)
+/// names a ref hidden in the default view (#19).
+#[must_use]
+pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
+    let trimmed = rev.trim().trim_start_matches('/');
+    let base = trimmed
+        .split(['^', '~', ':', '@'])
+        .next()
+        .unwrap_or(trimmed);
+    if base.is_empty() {
+        return false;
+    }
+    if base.starts_with("refs/") {
+        return is_hidden_ref(base, hide_prefixes);
+    }
+    is_hidden_ref(&format!("refs/{base}"), hide_prefixes)
+        || is_hidden_ref(&format!("refs/heads/{base}"), hide_prefixes)
+        || is_hidden_ref(&format!("refs/tags/{base}"), hide_prefixes)
+}
+
 /// Reference list helper used by the HTTP refs endpoint.
 #[must_use]
 pub fn filter_refs(refs: Vec<Ref>, hide_prefixes: &[String], show_all: bool) -> Vec<Ref> {
     refs.into_iter()
-        .filter(|r| {
-            if show_all {
-                return true;
-            }
-            if r.name.starts_with("refs/graft/") {
-                return false;
-            }
-            !hide_prefixes
-                .iter()
-                .any(|p| !p.is_empty() && r.name.starts_with(p))
-        })
+        .filter(|r| show_all || !is_hidden_ref(&r.name, hide_prefixes))
         .collect()
 }
 
@@ -5660,6 +5971,12 @@ mod wave1_tests {
             &self,
             _req: graft_core::wire::ReadBlobPreviewRequest,
         ) -> Result<graft_core::wire::ReadBlobPreviewResponse, RpcError> {
+            Err(RpcError::Internal("unused".into()))
+        }
+        fn read_git_blob(
+            &self,
+            _req: graft_core::wire::ReadGitBlobRequest,
+        ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
             Err(RpcError::Internal("unused".into()))
         }
         fn list_tree(
@@ -5947,5 +6264,68 @@ mod wave1_tests {
         // Generic stems like index/mod must not match arbitrary words.
         let generic = deleted_path_needles("src/mod.rs");
         assert!(!generic.contains(&"mod".to_string()));
+    }
+
+    #[test]
+    fn normalize_public_git_ref_accepts_heads_tags_and_rejects_internal_or_traversal() {
+        assert_eq!(
+            normalize_public_git_ref("heads/feat/issue-19").unwrap(),
+            "refs/heads/feat/issue-19"
+        );
+        assert_eq!(
+            normalize_public_git_ref("refs/tags/v1.0.0").unwrap(),
+            "refs/tags/v1.0.0"
+        );
+        for bad in [
+            "refs/graft/cob/1",
+            "refs/pull/1/head",
+            "refs/changes/1/head",
+            "HEAD",
+            "heads/../tags/x",
+            "heads/bad..ref",
+            "heads/foo.lock",
+            "heads/a b",
+            "heads/",
+        ] {
+            assert!(
+                normalize_public_git_ref(bad).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_revision_blocks_graft_and_configured_prefixes_across_shorthands() {
+        let hide = vec![
+            "refs/heads/artifacts/".to_string(),
+            "refs/pull/".to_string(),
+        ];
+        for hidden in [
+            "refs/graft/audit-secret",
+            "graft/audit-secret",
+            "refs/graft/audit-secret~1",
+            "refs/heads/artifacts/hidden",
+            "heads/artifacts/hidden",
+            "artifacts/hidden",
+            "refs/heads/artifacts/hidden^{tree}",
+            "refs/pull/12/head",
+            "pull/12/head",
+        ] {
+            assert!(
+                is_hidden_revision(hidden, &hide),
+                "must treat {hidden:?} as hidden"
+            );
+        }
+        for public in [
+            "main",
+            "refs/heads/main",
+            "feat/api-ref",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert!(
+                !is_hidden_revision(public, &hide),
+                "must allow public revision {public:?}"
+            );
+        }
     }
 }
