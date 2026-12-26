@@ -78,6 +78,9 @@ pub struct RepoState {
     /// between snapshot rename and WAL deletion can never replay stale entries.
     #[serde(default)]
     pub journal_gen: u64,
+    /// Repository webhooks delivered asynchronously with HMAC-SHA256 signatures (#22).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<crate::webhook::WebhookConfig>,
 }
 
 /// Number of O(1) Change WAL appends before automatically compacting into the
@@ -201,6 +204,7 @@ pub struct Store {
     journal_counts: Mutex<HashMap<String, usize>>,
     tmp_counter: atomic::AtomicU64,
     sse_dropped_events: atomic::AtomicU64,
+    webhooks: crate::webhook::WebhookDispatcher,
 }
 
 impl Store {
@@ -224,6 +228,7 @@ impl Store {
             journal_counts: Mutex::new(journal_counts),
             tmp_counter: atomic::AtomicU64::new(0),
             sse_dropped_events: atomic::AtomicU64::new(0),
+            webhooks: crate::webhook::WebhookDispatcher::new(),
         })
     }
 
@@ -402,6 +407,7 @@ impl Store {
             spawn_quorum_term: 0,
             spawn_task_epochs: std::collections::BTreeMap::new(),
             journal_gen: 0,
+            webhooks: Vec::new(),
         };
         {
             let inner = self.inner.read().expect("store lock poisoned");
@@ -1881,7 +1887,96 @@ impl Store {
                 }
             }
         }
+        if let Some(st) = inner.repos.get(repo_key)
+            && !st.webhooks.is_empty()
+        {
+            self.webhooks.enqueue(&st.webhooks, &ev);
+        }
         ev
+    }
+
+    /// List configured webhooks for a repository (secrets are redacted).
+    pub fn list_webhooks(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> CpResult<Vec<crate::webhook::WebhookView>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        Ok(st
+            .webhooks
+            .iter()
+            .map(crate::webhook::WebhookView::from)
+            .collect())
+    }
+
+    /// Register a repository webhook (validated URL, bounded count, redacted response).
+    pub fn add_webhook(
+        &self,
+        owner: &str,
+        name: &str,
+        url: &str,
+        events: Vec<String>,
+        secret: String,
+        state: crate::webhook::WebhookState,
+    ) -> CpResult<crate::webhook::WebhookView> {
+        let parsed = crate::webhook::validate_webhook_url(url)?;
+        let clean_events: Vec<String> = events
+            .into_iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            if st.webhooks.len() >= crate::webhook::MAX_WEBHOOKS_PER_REPO {
+                return Err(CpError::invalid(format!(
+                    "maximum {} webhooks per repository reached",
+                    crate::webhook::MAX_WEBHOOKS_PER_REPO
+                )));
+            }
+            let now = timex::now();
+            let preimage = format!(
+                "{}|{}|{}|{}",
+                key,
+                parsed.raw,
+                now.to_rfc3339_nano_utc(),
+                st.webhooks.len()
+            );
+            let digest = Sha256::digest(preimage.as_bytes());
+            let id = format!("wh-{}", hex_encode(&digest.as_slice()[..8]));
+            let cfg = crate::webhook::WebhookConfig {
+                id,
+                url: parsed.raw.clone(),
+                events: clean_events,
+                secret,
+                state,
+                created_at: now,
+            };
+            let view = crate::webhook::WebhookView::from(&cfg);
+            st.webhooks.push(cfg);
+            Ok((view, true, Vec::new()))
+        })
+    }
+
+    /// Delete a repository webhook by ID.
+    pub fn delete_webhook(&self, owner: &str, name: &str, id: &str) -> CpResult<()> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(CpError::invalid("webhook id is required"));
+        }
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            let before = st.webhooks.len();
+            st.webhooks.retain(|w| w.id != trimmed);
+            if st.webhooks.len() == before {
+                return Err(CpError::NotFound(format!("webhook {trimmed}")));
+            }
+            Ok(((), true, Vec::new()))
+        })
     }
 }
 

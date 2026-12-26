@@ -18,6 +18,7 @@ pub mod http;
 pub mod nodes;
 pub mod store;
 pub mod timex;
+pub mod webhook;
 
 pub use auth::{
     DEV_OPEN_ROLE, HttpAuth, TokenRegistry, constant_time_eq_digest, generate_raw_token,

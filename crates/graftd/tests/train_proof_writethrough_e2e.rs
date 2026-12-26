@@ -2574,3 +2574,228 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         "patching older passing run must not override newer fail: {s4}"
     );
 }
+
+#[test]
+fn test_issue22_sse_last_event_id_filter_and_hmac_webhook_delivery() {
+    let scratch = ScratchDir::new("i22");
+    let tokens = TokenSet {
+        reader: "w2-i22-reader-0001".into(),
+        writer: "w2-i22-writer-0002".into(),
+        maintainer: "w2-i22-maint-0003".into(),
+        admin: "w2-i22-admin-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+    let repo = "ev22";
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        repo,
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+
+    // Local loopback HTTP webhook receiver capturing headers + raw body.
+    let hook_ln = TcpListener::bind("127.0.0.1:0").expect("bind webhook receiver");
+    let hook_addr = hook_ln.local_addr().unwrap();
+    type CapturedDelivery = (HashMap<String, String>, Vec<u8>);
+    let received: Arc<Mutex<Vec<CapturedDelivery>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_bg = Arc::clone(&received);
+    let _rx_thread = std::thread::spawn(move || {
+        for stream in hook_ln.incoming().flatten() {
+            let mut reader = std::io::BufReader::new(stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).is_err() {
+                continue;
+            }
+            let mut hdrs = HashMap::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let lk = k.trim().to_ascii_lowercase();
+                    let lv = v.trim().to_string();
+                    if lk == "content-length" {
+                        content_len = lv.parse().unwrap_or(0);
+                    }
+                    hdrs.insert(lk, lv);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let mut s = reader.into_inner();
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = s.flush();
+            received_bg.lock().unwrap().push((hdrs, body));
+        }
+    });
+
+    // 1) RBAC: Writer POST /webhooks -> 403, Reader GET /webhooks -> 403.
+    let hook_secret = "whsec-issue22-secret";
+    let hook_body = json!({
+        "url": format!("http://{hook_addr}/hook"),
+        "events": ["attestation.recorded"],
+        "secret": hook_secret,
+    });
+    let (w_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/webhooks"),
+        Some(&tokens.writer),
+        Some(&hook_body),
+    );
+    assert_eq!(w_code, 403, "Writer must not create webhook");
+    let (r_code, _) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/webhooks"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(r_code, 403, "Reader must not list webhooks");
+
+    // 2) Maintainer creates webhook -> 201, secret redacted.
+    let (c_code, created) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/webhooks"),
+        Some(&tokens.maintainer),
+        Some(&hook_body),
+    );
+    assert_eq!(c_code, 201, "create webhook: {created}");
+    assert_eq!(created["has_secret"], true);
+    assert!(!created.to_string().contains(hook_secret));
+    let hook_id = created["id"].as_str().unwrap().to_string();
+
+    let (l_code, listed) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/nwverse/{repo}/hooks"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(l_code, 200);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert!(!listed.to_string().contains(hook_secret));
+
+    // 3) Emit a non-matching event (lease.acquired) + matching event (attestation.recorded).
+    let (lc, lbody) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/leases"),
+        Some(&tokens.writer),
+        Some(&json!({"scope_kind": "path_prefix", "scope_value": "src/", "ttl_seconds": 60})),
+    );
+    assert_eq!(lc, 201, "acquire lease: {lbody}");
+
+    let sha = "a".repeat(40);
+    let (ac1, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/{sha}/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "ci-1", "verdict": "pass", "summary": "first"})),
+    );
+    assert_eq!(ac1, 201);
+
+    // Wait up to 3s for async HMAC webhook delivery.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && received.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let deliveries = received.lock().unwrap().clone();
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "only matching attestation.recorded must be delivered: {deliveries:?}"
+    );
+    let (ref hdrs, ref raw_body) = deliveries[0];
+    assert_eq!(
+        hdrs.get("x-graft-event").map(String::as_str),
+        Some("attestation.recorded")
+    );
+    assert!(hdrs.contains_key("x-graft-delivery"));
+    let expected_sig = format!(
+        "sha256={}",
+        graft_cp::webhook::hmac_sha256_hex(hook_secret.as_bytes(), raw_body)
+    );
+    assert_eq!(
+        hdrs.get("x-hub-signature-256").map(String::as_str),
+        Some(expected_sig.as_str())
+    );
+    assert_eq!(
+        hdrs.get("x-graft-signature-256").map(String::as_str),
+        Some(expected_sig.as_str())
+    );
+
+    // 4) SSE with Last-Event-ID: 0 and ?types=attestation.recorded skips lease.acquired.
+    let read_one_sse_event = |last_id: &str| -> (i64, String, Value) {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "GET /api/v1/repos/nwverse/{repo}/events?types=attestation.recorded HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nLast-Event-ID: {last_id}\r\nConnection: close\r\n\r\n",
+            tokens.reader
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut br = std::io::BufReader::new(s);
+        let mut id = 0i64;
+        let mut ev_name = String::new();
+        loop {
+            let mut line = String::new();
+            let n = br.read_line(&mut line).expect("read sse line");
+            assert!(n > 0, "unexpected EOF waiting for SSE event");
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("id:") {
+                id = v.trim().parse().unwrap();
+            } else if let Some(v) = t.strip_prefix("event:") {
+                ev_name = v.trim().to_string();
+            } else if let Some(v) = t.strip_prefix("data:") {
+                let payload: Value = serde_json::from_str(v.trim()).unwrap();
+                return (id, ev_name, payload);
+            }
+        }
+    };
+
+    let (seq1, ev1, payload1) = read_one_sse_event("0");
+    assert_eq!(ev1, "attestation.recorded");
+    assert!(seq1 > 0);
+    assert_eq!(payload1["data"]["check_id"], "ci-1");
+
+    // 5) Second attestation + reconnect with Last-Event-ID: seq1 yields ONLY the new event.
+    let (ac2, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/nwverse/{repo}/commits/{sha}/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "ci-2", "verdict": "pass", "summary": "second"})),
+    );
+    assert_eq!(ac2, 201);
+    let (seq2, ev2, payload2) = read_one_sse_event(&seq1.to_string());
+    assert_eq!(ev2, "attestation.recorded");
+    assert!(seq2 > seq1);
+    assert_eq!(payload2["data"]["check_id"], "ci-2");
+
+    // 6) Delete webhook -> 200; deleting again -> 404.
+    let (d1, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/nwverse/{repo}/webhooks/{hook_id}"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(d1, 200);
+    let (d2, _) = api_json(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/nwverse/{repo}/webhooks/{hook_id}"),
+        Some(&tokens.maintainer),
+        None,
+    );
+    assert_eq!(d2, 404);
+}

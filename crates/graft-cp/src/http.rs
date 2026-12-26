@@ -375,6 +375,7 @@ enum DispatchOutcome {
         owner: String,
         repo: String,
         since: Option<i64>,
+        event_types: Vec<String>,
     },
 }
 
@@ -466,7 +467,12 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
         });
         let outcome = dispatch(&ctx.cp, reader.get_mut(), &req);
         match outcome {
-            DispatchOutcome::UpgradeSse { owner, repo, since } => {
+            DispatchOutcome::UpgradeSse {
+                owner,
+                repo,
+                since,
+                event_types,
+            } => {
                 // Hand off long-lived SSE streams to a dedicated bounded pool
                 // so open subscribers never pin main HTTP/Git worker threads.
                 let Some(sse_permit) = try_acquire_overflow(&ctx.sse_active, max_sse_conns())
@@ -481,7 +487,7 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
                     .stack_size(1024 * 1024)
                     .spawn(move || {
                         let _permit = sse_permit;
-                        run_events_sse(&cp_sse, transport, &owner, &repo, since);
+                        run_events_sse(&cp_sse, transport, &owner, &repo, since, &event_types);
                     });
                 set_conn_ctx(ConnCtx::default());
                 return Ok(());
@@ -1790,6 +1796,15 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
+    // Webhooks (/webhooks and /hooks) require Maintainer across all methods (#22).
+    if segs.len() >= 6
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && matches!(segs[5].as_str(), "webhooks" | "hooks")
+    {
+        return Some(Role::Maintainer);
+    }
     let write = matches!(method, "POST" | "PUT" | "PATCH" | "DELETE");
     if segs.first().is_some_and(|s| s == "api" || s == "persona") {
         if write {
@@ -2270,17 +2285,59 @@ fn dispatch_repo(
     }
 
     // events SSE: verify repo exists then upgrade onto dedicated SSE pool.
+    // Supports `?since=<n>` (or `Last-Event-ID` header) and `?types=a,b` filter (#22).
     if tail.len() == 1 && tail[0] == "events" && m == "GET" {
         if cp.store.get_repo(owner, repo).is_err() {
             send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
             return DispatchOutcome::Handled {};
         }
-        let since = q.get("since").map(|v| v.parse::<i64>().unwrap_or(0));
+        let since = q
+            .get("since")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .or_else(|| header(req, "last-event-id").and_then(|v| v.trim().parse::<i64>().ok()))
+            .map(|n| n.max(0));
+        let event_types: Vec<String> = q
+            .get("types")
+            .or_else(|| q.get("type"))
+            .or_else(|| q.get("event"))
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         return DispatchOutcome::UpgradeSse {
             owner: owner.to_string(),
             repo: repo.to_string(),
             since,
+            event_types,
         };
+    }
+
+    // webhooks CRUD (/webhooks and GitHub-compat /hooks alias) (#22)
+    if matches!(tail[0].as_str(), "webhooks" | "hooks") {
+        if tail.len() == 1 {
+            match m {
+                "GET" => match cp.store.list_webhooks(owner, repo) {
+                    Ok(hooks) => send_json(stream, 200, &hooks),
+                    Err(e) => send_store_error(stream, &e),
+                },
+                "POST" => handle_create_webhook(cp, stream, req, owner, repo),
+                _ => send_error(stream, 405, "method not allowed"),
+            }
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 2 && m == "DELETE" {
+            let id = &tail[1];
+            match cp.store.delete_webhook(owner, repo, id) {
+                Ok(()) => send_json_value(stream, 200, serde_json::json!({"deleted": id})),
+                Err(e) => send_store_error(stream, &e),
+            }
+            return DispatchOutcome::Handled {};
+        }
+        send_error(stream, 405, "method not allowed");
+        return DispatchOutcome::Handled {};
     }
 
     DispatchOutcome::Unhandled {}
@@ -4329,12 +4386,52 @@ fn persona_status(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateWebhookBody {
+    url: String,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    secret: String,
+    #[serde(default)]
+    active: Option<bool>,
+}
+
+fn handle_create_webhook(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let body: CreateWebhookBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid webhook body: {e}"));
+            return;
+        }
+    };
+    let state = match body.active {
+        Some(false) => crate::webhook::WebhookState::Disabled {},
+        _ => crate::webhook::WebhookState::Active {},
+    };
+    match cp
+        .store
+        .add_webhook(owner, repo, &body.url, body.events, body.secret, state)
+    {
+        Ok(view) => send_json(stream, 201, &view),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
 fn run_events_sse(
     cp: &ControlPlane,
     mut stream: TransportStream,
     owner: &str,
     repo: &str,
     explicit_since: Option<i64>,
+    event_types: &[String],
 ) {
     // Bound blocking writes on stalled SSE subscribers so disconnected clients
     // reap cleanly instead of pinning a thread indefinitely.
@@ -4363,6 +4460,9 @@ fn run_events_sse(
         let replay = cp.store.events_since(owner, repo, since);
         for ev in &replay {
             last_seq = last_seq.max(ev.seq);
+            if !crate::webhook::event_matches_filter(&ev.kind, event_types) {
+                continue;
+            }
             if write_sse_event(&mut stream, ev).is_err() {
                 cp.store.unsubscribe(owner, repo, sub_id);
                 return;
@@ -4377,6 +4477,9 @@ fn run_events_sse(
                     continue;
                 }
                 last_seq = ev.seq;
+                if !crate::webhook::event_matches_filter(&ev.kind, event_types) {
+                    continue;
+                }
                 if write_sse_event(&mut stream, &ev).is_err() {
                     break;
                 }
