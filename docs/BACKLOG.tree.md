@@ -11,7 +11,7 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**35 ✅ / 2 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**36 ✅ / 1 🟡 / 0 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
@@ -20,7 +20,7 @@
 | [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 5 ✅ · 0 🟡 | `graft-cp/{http,github,webhook,compat}.rs` |
 | [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 5 ✅ · 0 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
 | [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
-| [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 4 ✅ · 1 🟡 | `graft-cp/{controlplane,github,http,store}.rs`、`graftd/{home,main}.rs` |
+| [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 5 ✅ · 0 🟡 | `graft-cp/{controlplane,github,http,store}.rs`、`graftd/{home,main}.rs` |
 | [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 4 ✅ · 0 🟡 | `crates/graft`、`graft-cp/{http,timex}.rs`、`web_ui.html` |
 | [#8](https://github.com/thinkseek/graft/issues/8) | CI、混沌、发布与 systemd 升级 | 2 ✅ · 1 🟡 | `scripts/{check,release,verify-and-tag}.sh`、`deploy/systemd/` |
 
@@ -29,7 +29,7 @@
 ## 1. 完整交付状态树（含 Rust 证据）
 
 ```text
-thinkseek/graft :: BACKLOG_VERIFIED [35✅ · 2🟡 · 0⬜]
+thinkseek/graft :: BACKLOG_VERIFIED [36✅ · 1🟡 · 0⬜]
 ├── #1 Git 协议与传输层
 │   ├── #9  ✅ upload-archive 与 /all 路由一致性
 │   │        证据: graftd/tests/git_protocol_link1_e2e.rs::test_issue9_upload_archive_and_all_route_parity
@@ -92,7 +92,8 @@ thinkseek/graft :: BACKLOG_VERIFIED [35✅ · 2🟡 · 0⬜]
 │   │        证据: test_issue34_shadow_write_through_upstream_push_and_pr_sync
 │   ├── #35 ✅ 影子同步 >100 PR Link 分页、ETag 条件请求、闭 PR ref 回收、错误上报
 │   │        证据: controlplane 分页/ETag；github_http.rs::paginates_beyond_100_and_honors_etag_304
-│   ├── #36 🟡 仅有只读 `/api/v1/persona/repos/.../pulls` 与 gate；缺完整 repositorywire/code_host.go 写适配器
+│   ├── #36 ✅ Persona Code-Host 适配器完整契约（结构化 `merge_proof` + 封闭 ADT `delivery_gate` + 确定性 `mergeable` + `GET/POST /pulls`、`PUT|POST /pulls/{n}/merge`、`GET/POST /pulls/{n}/comments`、`GET /events` SSE + repo-scope RBAC 与 `RepoMode` 护栏）已交付
+│   │        证据: graft-core/src/wire.rs::{DeliveryGateState,MergeProof,PersonaPRStatus}、graft-cp/src/http.rs::dispatch_persona；test_issue36_persona_code_host_adapter_full_contract
 │   ├── #37 ✅ 影子时间序列快照、封闭 ADT `DriftOutcome` 精准对账账本与 Phase 0 主干回归预测命中率指标（`predicted_hits`/`false_positives`/`prediction_hit_rate`/`early_interception_rate`）及 `graft shadow report` 紧凑展示已交付
 │   │        证据: graft-core/src/model.rs::{DriftOutcome,DriftHitRecord,ShadowReport}、graft-cp/src/store.rs::{classify_reconciled_drift,get_shadow_report}、crates/graft/src/render.rs::render_shadow_report；test_issue37_shadow_telemetry_and_drift_prediction_ledger
 │   └── #38 ✅ 启动期声明式多仓加载（`graftd.json` `repos` / `--repos-file` / `config/repos.json` / `spawn-graft.json` map）与组织枚举/批量接入（`GET /orgs/{org}/repos`、`POST /orgs/{org}/repos/bulk`）已交付
