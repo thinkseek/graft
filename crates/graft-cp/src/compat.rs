@@ -86,6 +86,7 @@ fn normalize_node(value: &mut Value) {
 const MAP_KEYS: &[&str] = &[
     "hidden_prefix_counts",
     "alerted_pr_notes",
+    "alerted_pr_heads",
     "cumulative_hotspots",
 ];
 

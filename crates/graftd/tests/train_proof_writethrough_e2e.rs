@@ -4903,3 +4903,281 @@ fn test_issue40_streaming_cas_artifacts_range_and_migrator() {
         assert_eq!(dl_bytes.len() as u64, entry["size_bytes"].as_u64().unwrap());
     }
 }
+
+#[test]
+fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
+    let scratch = ScratchDir::new("i37");
+    let tokens = TokenSet {
+        reader: "w6-i37-reader-0001".into(),
+        writer: "w6-i37-writer-0002".into(),
+        maintainer: "w6-i37-maint-0003".into(),
+        admin: "w6-i37-admin-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    // Local bare upstream repo with main + 5 real branches exercising all 5 DriftOutcome states.
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(
+        scratch.path(),
+        &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+    );
+
+    let work = init_work(&scratch.path().join("work"));
+    git_ok(&work, &["remote", "add", "up", upstream.to_str().unwrap()]);
+    fs::write(work.join("shared.txt"), "base\n").unwrap();
+    fs::write(work.join("pair_a.txt"), "a base\n").unwrap();
+    fs::write(work.join("pair_b.txt"), "b base\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "base"]);
+    let base_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+
+    // Advance main so branches off base_sha touching shared.txt conflict with main.
+    fs::write(work.join("shared.txt"), "main v2\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "main v2"]);
+    let main_v2 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "main"]);
+
+    // Branch 1: feat/fix-merge conflicts with main on shared.txt (will be fixed + merged -> MergedAfterFix).
+    git_ok(&work, &["checkout", "-b", "feat/fix-merge", &base_sha]);
+    fs::write(work.join("shared.txt"), "fix-merge conflict\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat fix-merge v1"]);
+    git_ok(&work, &["push", "up", "feat/fix-merge"]);
+
+    // Pair A (off main_v2): feat/fp-merge & feat/fp-peer both edit pair_a.txt -> pairwise conflict.
+    git_ok(&work, &["checkout", "-b", "feat/fp-merge", &main_v2]);
+    fs::write(work.join("pair_a.txt"), "fp-merge line\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat fp-merge"]);
+    git_ok(&work, &["push", "up", "feat/fp-merge"]);
+
+    git_ok(&work, &["checkout", "-b", "feat/fp-peer", &main_v2]);
+    fs::write(work.join("pair_a.txt"), "fp-peer line\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat fp-peer"]);
+    git_ok(&work, &["push", "up", "feat/fp-peer"]);
+
+    // Pair B (off main_v2): feat/reg-merge & feat/close both edit pair_b.txt -> pairwise conflict.
+    git_ok(&work, &["checkout", "-b", "feat/reg-merge", &main_v2]);
+    fs::write(work.join("pair_b.txt"), "reg-merge line\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat reg-merge"]);
+    git_ok(&work, &["push", "up", "feat/reg-merge"]);
+
+    git_ok(&work, &["checkout", "-b", "feat/close", &main_v2]);
+    fs::write(work.join("pair_b.txt"), "close line\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat close"]);
+    git_ok(&work, &["push", "up", "feat/close"]);
+
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "i37",
+        json!({
+            "mode": "primary",
+            "default_branch": "main",
+            "upstream_url": upstream.to_str().unwrap(),
+        }),
+    );
+
+    // Tick 1: real shadow sync ingests all 5 branches and alerts all 5 PRs.
+    let (s1_code, s1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i37/shadow/sync",
+        Some(&tokens.writer),
+        Some(&json!({"fetch_all_kept": true})),
+    );
+    assert_eq!(s1_code, 200, "tick 1 sync failed: {s1}");
+    assert!(
+        s1["drift_alerts"].as_array().unwrap().len() >= 3,
+        "expected conflict + pairwise alerts: {s1}"
+    );
+
+    let (p_code, pulls) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i37/pulls?state=open",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(p_code, 200);
+    let mut pr_by_ref: HashMap<String, (i64, String)> = HashMap::new();
+    for pr in pulls.as_array().unwrap() {
+        pr_by_ref.insert(
+            pr["source_ref"].as_str().unwrap().to_string(),
+            (
+                pr["number"].as_i64().unwrap(),
+                pr["head_oid"].as_str().unwrap().to_string(),
+            ),
+        );
+    }
+    assert_eq!(pr_by_ref.len(), 5, "all 5 branches tracked as PRs");
+
+    let (n_fix, _) = pr_by_ref["refs/heads/feat/fix-merge"].clone();
+    let (n_fp, _) = pr_by_ref["refs/heads/feat/fp-merge"].clone();
+    let (n_peer, _) = pr_by_ref["refs/heads/feat/fp-peer"].clone();
+    let (n_reg, reg_head) = pr_by_ref["refs/heads/feat/reg-merge"].clone();
+    let (n_close, _) = pr_by_ref["refs/heads/feat/close"].clone();
+
+    let graft_url = auth_url(addr, "acme", "i37", &tokens.writer);
+    git_ok(&work, &["remote", "add", "graft", &graft_url]);
+
+    // 1) feat/close -> closed without merge (ClosedWithoutMerge: hit + early interception).
+    let (cl_code, _) = api_json(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/acme/i37/pulls/{n_close}"),
+        Some(&tokens.writer),
+        Some(&json!({"state": "closed"})),
+    );
+    assert_eq!(cl_code, 200);
+    git_ok(&work, &["push", "up", ":refs/heads/feat/close"]);
+
+    // 2) feat/fp-merge -> merged UNCHANGED with no failed check (MergedUnchanged: false positive).
+    let (m_fp_code, m_fp) = api_json(
+        addr,
+        "PUT",
+        &format!("/api/v1/repos/acme/i37/pulls/{n_fp}/merge"),
+        Some(&tokens.maintainer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert_eq!(m_fp_code, 200, "merge fp-merge: {m_fp}");
+    git_ok(&work, &["push", "up", ":refs/heads/feat/fp-merge"]);
+
+    // 3) feat/reg-merge -> failing check recorded on head, then merged (MainRegressionConfirmed: hit).
+    let (att_code, _) = api_json(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/acme/i37/commits/{reg_head}/check-runs"),
+        Some(&tokens.writer),
+        Some(&json!({"check_id": "unit", "verdict": "fail", "summary": "regression on pair_b"})),
+    );
+    assert_eq!(att_code, 201);
+    let (m_reg_code, m_reg) = api_json(
+        addr,
+        "PUT",
+        &format!("/api/v1/repos/acme/i37/pulls/{n_reg}/merge"),
+        Some(&tokens.maintainer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert_eq!(m_reg_code, 200, "merge reg-merge: {m_reg}");
+    git_ok(&work, &["push", "up", ":refs/heads/feat/reg-merge"]);
+
+    // 4) feat/fix-merge -> rebased cleanly onto latest graft main, pushed (updates head_oid), then merged (MergedAfterFix: hit).
+    git_ok(&work, &["fetch", "graft", "main"]);
+    let latest_main = git_ok(&work, &["rev-parse", "FETCH_HEAD"]);
+    git_ok(&work, &["checkout", "-B", "feat/fix-merge", &latest_main]);
+    fs::write(work.join("shared.txt"), "main v2\nresolved cleanly\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat fix-merge v2 clean"]);
+    git_ok(&work, &["push", "--force", "graft", "feat/fix-merge"]);
+    let (m_fix_code, m_fix) = api_json(
+        addr,
+        "PUT",
+        &format!("/api/v1/repos/acme/i37/pulls/{n_fix}/merge"),
+        Some(&tokens.maintainer),
+        Some(&json!({"merge_method": "squash"})),
+    );
+    assert_eq!(m_fix_code, 200, "merge fix-merge: {m_fix}");
+    git_ok(&work, &["push", "up", ":refs/heads/feat/fix-merge"]);
+
+    // 5) feat/fp-peer -> rebased cleanly onto latest graft main and stays OPEN (ConflictResolved: hit + early interception).
+    git_ok(&work, &["fetch", "graft", "main"]);
+    let post_land_main = git_ok(&work, &["rev-parse", "FETCH_HEAD"]);
+    git_ok(
+        &work,
+        &[
+            "push",
+            "--force",
+            "up",
+            &format!("{post_land_main}:refs/heads/main"),
+        ],
+    );
+    git_ok(&work, &["checkout", "-B", "feat/fp-peer", &post_land_main]);
+    fs::write(work.join("pair_a.txt"), "fp-merge line\nfp-peer clean\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "feat fp-peer resolved"]);
+    git_ok(&work, &["push", "--force", "up", "feat/fp-peer"]);
+
+    // Tick 2: real shadow sync reconciles all 5 previously alerted PRs.
+    let (s2_code, s2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/i37/shadow/sync",
+        Some(&tokens.writer),
+        Some(&json!({"fetch_all_kept": true})),
+    );
+    assert_eq!(s2_code, 200, "tick 2 sync failed: {s2}");
+    assert_eq!(s2["drift_alerts"].as_array().map_or(0, Vec::len), 0);
+
+    // Fetch ShadowReport and verify exact Phase 0 prediction hit-rate ledger math.
+    let (r_code, rep) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/i37/shadow/report",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(r_code, 200, "shadow report: {rep}");
+    assert_eq!(rep["samples_count"], 2);
+    assert_eq!(rep["total_alerted_prs"], 5);
+    assert_eq!(rep["confirmed_followups"], 5);
+    assert_eq!(rep["resolved_before_merge_count"], 1);
+    assert_eq!(rep["closed_without_merge_count"], 1);
+    assert_eq!(rep["main_regression_confirmed_count"], 1);
+    assert_eq!(rep["merged_after_fix_count"], 1);
+    assert_eq!(rep["merged_unchanged_count"], 1);
+    assert_eq!(rep["legacy_followup_count"], 0);
+    assert_eq!(rep["predicted_hits"], 4);
+    assert_eq!(rep["false_positives"], 1);
+    assert!((rep["prediction_hit_rate"].as_f64().unwrap() - 0.8).abs() < 1e-9);
+    assert_eq!(rep["early_interception_count"], 2);
+    assert!((rep["early_interception_rate"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+
+    let ledger = rep["drift_ledger"].as_array().unwrap();
+    let outcome_of = |num: i64| -> String {
+        ledger.iter().find(|r| r["pr_number"] == num).unwrap()["outcome_kind"]["kind"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(outcome_of(n_peer), "conflict_resolved");
+    assert_eq!(outcome_of(n_close), "closed_without_merge");
+    assert_eq!(outcome_of(n_reg), "main_regression_confirmed");
+    assert_eq!(outcome_of(n_fix), "merged_after_fix");
+    assert_eq!(outcome_of(n_fp), "merged_unchanged");
+
+    // Verify `graft shadow report` CLI compact human output renders the new metrics.
+    let graft_cli = graftd_bin().with_file_name("graft");
+    let cli_out = Command::new(&graft_cli)
+        .args([
+            "shadow",
+            "report",
+            "acme/i37",
+            "--server",
+            &format!("http://{addr}"),
+            "--token",
+            &tokens.reader,
+        ])
+        .output()
+        .expect("run graft shadow report");
+    assert!(
+        cli_out.status.success(),
+        "graft shadow report failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(
+        stdout.contains("prediction hit rate: 80.0% (hits=4 false_positives=1)"),
+        "CLI output missing hit rate: {stdout}"
+    );
+    assert!(
+        stdout.contains("early interception: 40.0% (2/5)"),
+        "CLI output missing early interception: {stdout}"
+    );
+}
