@@ -138,7 +138,15 @@ impl Api {
                     "/api/v1/repos/{}/{}/pulls/{}/land",
                     args.repo.owner, args.repo.name, args.number
                 );
-                let body = self.send("POST", &path, None)?;
+                let payload = if args.mode.is_default() {
+                    None
+                } else {
+                    Some(
+                        serde_json::to_vec(&serde_json::json!({ "mode": args.mode.as_str() }))
+                            .unwrap_or_default(),
+                    )
+                };
+                let body = self.send("POST", &path, payload.as_deref())?;
                 Ok(Outcome::text(render::render(command, &body, global.json)))
             }
             Command::LeaseClaim(args) => self.lease_claim(args, global, command),

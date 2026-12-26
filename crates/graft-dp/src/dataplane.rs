@@ -869,6 +869,42 @@ impl DataPlaneClient for DataPlane {
     fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
         self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        if matches!(req.mode, graft_core::wire::LandMode::FfOnly {}) {
+            let (tree_oid, tree_found) =
+                gitexec::resolve_ref(&git_dir, &[], &format!("{}^{{tree}}", req.head_oid))
+                    .map_err(internal_err)?;
+            if !tree_found {
+                return Err(RpcError::BadRequest(format!(
+                    "ff_only head commit {} not found",
+                    req.head_oid
+                )));
+            }
+            let can_ff = gitexec::is_ancestor(&git_dir, &req.expected_base, &req.head_oid)
+                .map_err(internal_err)?;
+            if !can_ff {
+                return Err(RpcError::Conflict(format!(
+                    "ff_only rejected: target base {} is not an ancestor of head {}",
+                    &req.expected_base[..req.expected_base.len().min(12)],
+                    &req.head_oid[..req.head_oid.len().min(12)],
+                )));
+            }
+            if let Err(e) = gitexec::update_ref(
+                &git_dir,
+                &format!("refs/heads/{}", req.target_branch),
+                &req.head_oid,
+                &req.expected_base,
+            ) {
+                return Err(RpcError::Conflict(format!(
+                    "target branch moved during ff_only land: {e}"
+                )));
+            }
+            return Ok(LandResponse {
+                clean: true,
+                commit_oid: req.head_oid,
+                tree_oid,
+                conflict_paths: Vec::new(),
+            });
+        }
         let jobs = [MergeTreeJob {
             merge_base: String::new(),
             tree_a: req.expected_base.clone(),
@@ -893,11 +929,21 @@ impl DataPlaneClient for DataPlane {
         } else {
             req.actor.clone()
         };
+        let second_parent_oid = if !req.second_parent_oid.is_empty() {
+            req.second_parent_oid.as_str()
+        } else if matches!(req.mode, graft_core::wire::LandMode::Merge {})
+            && !req.head_oid.is_empty()
+            && req.head_oid != req.expected_base
+        {
+            req.head_oid.as_str()
+        } else {
+            ""
+        };
         let commit_oid = gitexec::commit_tree_with_parents(&gitexec::CommitTreeParams {
             git_dir: &git_dir,
             tree_oid: &mr.tree_oid,
             parent_oid: &req.expected_base,
-            second_parent_oid: &req.second_parent_oid,
+            second_parent_oid,
             author_name: &actor,
             author_email: &format!("{actor}@nwverse.local"),
             message: &req.commit_message,

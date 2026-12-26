@@ -169,6 +169,8 @@ pub struct LandArgs {
     pub repo: RepoRef,
     /// Change number.
     pub number: u64,
+    /// Land strategy (`squash` default, `merge`, or `ff_only`).
+    pub mode: graft_core::wire::LandMode,
 }
 
 /// `lease claim` arguments (the Go reference calls this `lease acquire`).
@@ -1227,11 +1229,17 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
             repo: resolve_repo(&bag, rest, &env)?,
             number: resolve_number(&bag, rest, "change")?,
         }),
-        "land" => Command::Land(LandArgs {
-            global,
-            repo: resolve_repo(&bag, rest, &env)?,
-            number: resolve_number(&bag, rest, "land")?,
-        }),
+        "land" => {
+            let mode =
+                graft_core::wire::LandMode::parse_str(&bag.string("mode").unwrap_or_default())
+                    .map_err(ParseError::new)?;
+            Command::Land(LandArgs {
+                global,
+                repo: resolve_repo(&bag, rest, &env)?,
+                number: resolve_number(&bag, rest, "land")?,
+                mode,
+            })
+        }
         "maintain" => Command::Maintain(MaintainArgs {
             global,
             repo: resolve_repo(&bag, rest, &env)?,
@@ -1403,9 +1411,31 @@ mod tests {
     fn parses_land_number_after_flags() {
         let cmd = parse_str(&["land", "--repo", "o/r", "7"]).unwrap();
         match cmd {
-            Command::Land(a) => assert_eq!(a.number, 7),
+            Command::Land(a) => {
+                assert_eq!(a.number, 7);
+                assert_eq!(a.mode, graft_core::wire::LandMode::Squash {});
+            }
             other => panic!("expected Land, got {other:?}"),
         }
+        let m = parse_str(&["land", "9", "--repo", "o/r", "--mode", "merge"]).unwrap();
+        assert!(matches!(
+            m,
+            Command::Land(LandArgs {
+                number: 9,
+                mode: graft_core::wire::LandMode::Merge {},
+                ..
+            })
+        ));
+        let ff = parse_str(&["land", "9", "--repo", "o/r", "--mode", "ff-only"]).unwrap();
+        assert!(matches!(
+            ff,
+            Command::Land(LandArgs {
+                number: 9,
+                mode: graft_core::wire::LandMode::FfOnly {},
+                ..
+            })
+        ));
+        assert!(parse_str(&["land", "9", "--repo", "o/r", "--mode", "bogus"]).is_err());
     }
 
     #[test]

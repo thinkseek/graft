@@ -11,14 +11,14 @@
 - 🟡 **Partial**：部分子能力已在 Rust 落地；Issue 验收边界仍有明确缺口（见条目说明）。
 - ⬜ **Not delivered**：`origin/main` 无对应实现（仅有基础邻接能力或仅在旧 Go 设计中）。
 
-核验结果：**20 ✅ / 15 🟡 / 2 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
+核验结果：**22 ✅ / 14 🟡 / 1 ⬜ = 37 Sub-Issues**；8 个 Epic 见下。
 
 | Epic | 主题 | 核验计数 | Rust 主锚点 |
 | :--- | :--- | :--- | :--- |
 | [#1](https://github.com/thinkseek/graft/issues/1) | Git 协议与传输层（Archive/SSH/Bundle-URI/HTTP2） | 4 ✅ · 1 🟡 | `graft-dp/{httpdcompat,ssh,lfs,gitexec}.rs` |
 | [#2](https://github.com/thinkseek/graft/issues/2) | CP/DP 契约、持久化、鉴权、多 DP、ODB 维护 | 3 ✅ · 2 🟡 | `graft-cp/{store,nodes,auth}.rs`、`graft-dp/{dataplane,gitexec}.rs` |
 | [#3](https://github.com/thinkseek/graft/issues/3) | GitHub 对齐 REST / Git Data / PR / SSE / CheckRuns | 1 ✅ · 4 🟡 | `graft-cp/{http,github,compat}.rs` |
-| [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 2 ✅ · 2 🟡 · 1 ⬜ | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical}.rs` |
+| [#4](https://github.com/thinkseek/graft/issues/4) | 投机列车、机械冲突解、Land 模式、预算预警 | 4 ✅ · 1 🟡 | `graft-cp/controlplane.rs`、`graft-core/{policy,mechanical,wire}.rs` |
 | [#5](https://github.com/thinkseek/graft/issues/5) | 可信策略、隔离扫描、租约、证明门禁、Globstar | 4 ✅ · 1 🟡 | `graft-cp/{controlplane,http}.rs`、`graft-core/{policy,pattern}.rs` |
 | [#6](https://github.com/thinkseek/graft/issues/6) | persona 影子同步、透写、适配、遥测、多仓 | 2 ✅ · 2 🟡 · 1 ⬜ | `graft-cp/{controlplane,github,http,store}.rs` |
 | [#7](https://github.com/thinkseek/graft/issues/7) | CLI、CAS、可观测性、Web 看板 | 2 ✅ · 2 🟡 | `crates/graft`、`graft-cp/http.rs`、`web_ui.html` |
@@ -68,11 +68,10 @@ thinkseek/graft :: BACKLOG_VERIFIED @ fee2a76 [20✅ · 15🟡 · 2⬜]
 │   ├── #25 ✅ 物化投机树 → 精确证明门禁 → 原子批量落地/遇红剔除 → 再物化
 │   │        证据: controlplane::{materialize_train,execute_train}；
 │   │        train_proof_writethrough_e2e.rs::test_issue25_speculative_merge_train_execution_controller
-│   ├── #26 🟡 main 仅交付可信策略分类 `is_mechanical_only`/`mechanical_only`；
-│   │        “sorted-lines-union 自动解算 + hash-object/temp-index 重建并校验精确树”在
-│   │        `feat/mechanical-conflict-resolver` 分支/伴生 PR（合入后本项转 ✅）。
-│   ├── #27 ⬜ 无 squash/merge/ff-only LandChange 模式，也无落地后重算在途 PR Mergeability
-│   │        （仅有单一 merge-tree 落地；wire::LandRequest 无 mode 字段）
+│   ├── #26 ✅ 可信策略分类 `is_mechanical_only` + sorted-lines-union 自动解算 + generated 策略 + 精确树重建
+│   │        证据: graft-core/src/mechanical.rs；test_issue26_mechanical_conflict_auto_resolution、test_issue26_generated_conflict_policy_resolution（PR #74 `8b99b29`）
+│   ├── #27 ✅ 封闭 ADT `wire::LandMode`（`squash`/`merge`/`ff_only`）+ `graft land --mode` + 落地后全量在途 Open PR 批量重算 Mergeability
+│   │        证据: graft-core/src/wire.rs::LandMode；graft-dp/src/dataplane.rs::land；graft-cp/src/controlplane.rs::{land_change_with_mode,recompute_open_mergeability}；test_issue27_land_modes_and_post_land_mergeability_recomputation
 │   └── #28 🟡 已采集 deleted_paths 并做热点聚合/雷达提示；缺删除路径悬空引用扫描与累计预算阈值告警
 ├── #5 可信策略 / 扫描 / 租约 / 证明
 │   ├── #29 ✅ 修复 allow-protected 自声明绕过，改为 RBAC + 一次性审批 token

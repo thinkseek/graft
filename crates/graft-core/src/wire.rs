@@ -592,6 +592,57 @@ pub struct UpstreamPushResponse {
     pub message: String,
 }
 
+/// Strategy used by [`crate::traits::DataPlaneClient::land`] to advance the
+/// target branch (#27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandMode {
+    /// Squash via `git merge-tree` into a single new commit on `expected_base`
+    /// (legacy default).
+    Squash {},
+    /// Create a genuine two-parent merge commit (`expected_base` + `head_oid`)
+    /// using the `git merge-tree` result tree, preserving full branch history.
+    Merge {},
+    /// Strict fast-forward only: requires `expected_base` to be an ancestor of
+    /// `head_oid` and atomically advances `refs/heads/<target>` to `head_oid`
+    /// without minting a new commit.
+    FfOnly {},
+}
+
+impl Default for LandMode {
+    fn default() -> Self {
+        Self::Squash {}
+    }
+}
+
+impl LandMode {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Squash {})
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Squash {} => "squash",
+            Self::Merge {} => "merge",
+            Self::FfOnly {} => "ff_only",
+        }
+    }
+
+    /// Parse a user/HTTP mode token (empty string defaults to `Squash {}`).
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "squash" => Ok(Self::Squash {}),
+            "merge" | "merge_commit" | "merge-commit" => Ok(Self::Merge {}),
+            "ff" | "ff_only" | "ff-only" | "fast-forward" | "fast_forward" => Ok(Self::FfOnly {}),
+            other => Err(format!(
+                "invalid land mode {other:?}; expected one of: squash, merge, ff_only"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandRequest {
     pub owner: String,
@@ -606,6 +657,9 @@ pub struct LandRequest {
     /// diverged convergence). Empty preserves the exact single-parent land.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub second_parent_oid: String,
+    /// Land strategy (`squash` default, `merge`, or `ff_only`).
+    #[serde(default, skip_serializing_if = "LandMode::is_default")]
+    pub mode: LandMode,
 }
 
 /// Probe the relationship between the local default branch and a peer's ref.

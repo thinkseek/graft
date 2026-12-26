@@ -2029,7 +2029,7 @@ fn dispatch_repo(
                 .as_ref()
                 .map(|p| p.login.clone())
                 .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
-            handle_land(cp, stream, owner, repo, number, &actor);
+            handle_land(cp, stream, req, owner, repo, number, &actor);
             return DispatchOutcome::Handled {};
         }
     }
@@ -2998,9 +2998,17 @@ fn handle_get_change(
     );
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LandRequestBody {
+    #[serde(default)]
+    mode: String,
+}
+
 fn handle_land(
     cp: &ControlPlane,
     stream: &mut TransportStream,
+    req: &RawHttpRequest,
     owner: &str,
     repo: &str,
     number: &str,
@@ -3010,7 +3018,29 @@ fn handle_land(
         send_error(stream, 400, "invalid change number");
         return;
     };
-    match cp.land_change(owner, repo, num, actor) {
+    let raw_mode = if req.body.is_empty() || req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        req.target
+            .split_once('?')
+            .and_then(|(_, q)| q.split('&').find_map(|pair| pair.strip_prefix("mode=")))
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        match serde_json::from_slice::<LandRequestBody>(&req.body) {
+            Ok(b) => b.mode,
+            Err(e) => {
+                send_error(stream, 400, &format!("invalid land body: {e}"));
+                return;
+            }
+        }
+    };
+    let mode = match graft_core::wire::LandMode::parse_str(&raw_mode) {
+        Ok(m) => m,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    match cp.land_change_with_mode(owner, repo, num, actor, mode) {
         Ok(merged) => send_json(stream, 200, &merged),
         Err(e @ CpError::PreconditionFailed(_)) => send_cp_error(stream, &e),
         // Invalid covers mode guards (shadow_read_only / shadow_write_through)
