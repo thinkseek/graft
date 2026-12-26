@@ -2936,6 +2936,8 @@ fn test_issue20_pr_reviews_and_comments() {
         json!({"body": "x", "path": "app.rs", "line": 0}),
         json!({"body": "x", "line": 1}),
         json!({"body": "x", "path": "../etc/passwd", "line": 1}),
+        json!({"body": "x", "path": "\\etc\\passwd", "line": 1}),
+        json!({"body": "x", "path": "a/b\\c", "line": 1}),
     ] {
         let (code, _) = api_json(
             addr,

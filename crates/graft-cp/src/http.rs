@@ -3417,6 +3417,19 @@ struct CreateCommentBody {
     commit_id: Option<String>,
 }
 
+fn is_valid_repo_rel_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 fn handle_create_comment(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -3449,11 +3462,7 @@ fn handle_create_comment(
         .path
         .map(|p| p.trim().to_string())
         .unwrap_or_default();
-    if !path.is_empty()
-        && (path.starts_with('/')
-            || path.contains("..")
-            || path.bytes().any(|b| b < 0x20 || b == 0x7f))
-    {
+    if !path.is_empty() && !is_valid_repo_rel_path(&path) {
         send_error(stream, 400, "invalid comment path");
         return;
     }
