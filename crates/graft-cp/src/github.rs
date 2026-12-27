@@ -35,6 +35,10 @@ pub struct GithubPR {
     pub head: GithubRef,
     #[serde(default)]
     pub base: GithubRef,
+    #[serde(default)]
+    pub merged_at: Option<String>,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

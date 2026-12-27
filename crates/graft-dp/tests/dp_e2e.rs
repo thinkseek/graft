@@ -588,6 +588,63 @@ fn maintain_runs_repack_commit_graph_and_bundle() {
 }
 
 #[test]
+fn maintain_heals_stale_bundle_lock_and_tmp_pack() {
+    let root = temp_root("maintain-heal");
+    let dp = DataPlane::new(
+        &root,
+        "http://127.0.0.1:1".into(),
+        "t".into(),
+        None,
+        Some(PathBuf::from("/bin/true")),
+    )
+    .unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "h".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+    let bare = dp.git_dir("o", "h");
+    let work = seed_work_repo(&root);
+    std::fs::write(work.join("data.txt"), "y".repeat(256)).unwrap();
+    git(&work, &["add", "data.txt"]);
+    git(&work, &["commit", "-m", "data"]);
+    git(&work, &["push", &bare.display().to_string(), "main"]);
+
+    let bdir = dp.bundles_dir("o", "h");
+    std::fs::create_dir_all(&bdir).unwrap();
+    let stale_lock = bdir.join("base.bundle.tmp.lock");
+    std::fs::write(&stale_lock, b"leftover").unwrap();
+    let stale_pack = bare.join("objects").join("pack").join("tmp_pack_stale");
+    std::fs::create_dir_all(stale_pack.parent().unwrap()).unwrap();
+    std::fs::write(&stale_pack, b"partial").unwrap();
+    let status = Command::new("touch")
+        .args(["-d", "2 hours ago", &stale_pack.display().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "touch stale tmp_pack failed");
+
+    let resp = dp
+        .maintain(graft_core::wire::MaintainRequest {
+            owner: "o".into(),
+            name: "h".into(),
+            default_branch: "main".into(),
+            artifact_max_age_seconds: 0,
+            refresh_bundle: true,
+        })
+        .unwrap();
+    assert!(resp.bundle_bytes > 0, "bundle must regenerate after lock");
+    assert!(!stale_lock.exists(), "stale .tmp.lock must be removed");
+    assert!(!stale_pack.exists(), "stale tmp_pack_* must be removed");
+    assert!(bdir.join("base.bundle").is_file());
+    assert!(bdir.join("manifest.json").is_file());
+    assert!(bdir.join("list").is_file());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn signed_cob_write_and_list_round_trip() {
     use graft_core::federation::{COBKind, KeyPair, SignedCOB};
     let root = temp_root("cob");

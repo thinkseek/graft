@@ -1877,29 +1877,110 @@ pub fn count_ref_fragments(git_dir: &str) -> i64 {
     count_loose_refs_recursive(&Path::new(git_dir).join("refs"))
 }
 
-/// Geometric repack + midx + explicit pack-refs / reftable compaction + commit-graph (#18).
+fn odb_cruft_threshold_bytes() -> u64 {
+    std::env::var("GRAFT_ODB_CRUFT_THRESHOLD_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mib| mib.saturating_mul(1024 * 1024))
+        .unwrap_or(256 * 1024 * 1024)
+}
+
+fn odb_cruft_expiration() -> String {
+    std::env::var("GRAFT_ODB_CRUFT_EXPIRATION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "2.hours.ago".to_string())
+}
+
+fn pack_dir_bytes(git_dir: &str) -> u64 {
+    let Ok(rd) = fs::read_dir(Path::new(git_dir).join("objects").join("pack")) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// Remove orphaned `objects/pack/tmp_pack_*` temp files older than `max_age`.
+pub fn clean_stale_tmp_packs(git_dir: &str, max_age: std::time::Duration) -> usize {
+    let Ok(rd) = fs::read_dir(Path::new(git_dir).join("objects").join("pack")) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("tmp_pack_") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Geometric repack + cruft expiration + midx + explicit pack-refs / reftable
+/// compaction + commit-graph (#18).
 ///
-/// Never runs destructive prune on shallow repositories so shallow boundaries
-/// remain intact.
+/// Prunes dangling shallow boundaries after repacking so shallow repositories
+/// stay consistent.
 pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
+    let _ = clean_stale_tmp_packs(git_dir, std::time::Duration::from_secs(3600));
     let packs_before = count_pack_files(git_dir);
     let ref_tables_before = count_ref_fragments(git_dir);
     let is_shallow = Path::new(git_dir).join("shallow").exists();
     let uses_reftable = Path::new(git_dir).join("reftable").is_dir();
 
-    let mut repack = vec![
+    let mut geometric = vec![
         "repack".to_string(),
         "--geometric=2".to_string(),
         "-d".to_string(),
         "--write-midx".to_string(),
     ];
     if !is_shallow {
-        repack.push("--write-bitmap-index".to_string());
+        geometric.push("--write-bitmap-index".to_string());
     }
-    if must_run(git_dir, &[], &repack).is_err() {
+    let repacked = if pack_dir_bytes(git_dir) >= odb_cruft_threshold_bytes() {
+        let mut cruft = vec![
+            "repack".to_string(),
+            "-a".to_string(),
+            "-d".to_string(),
+            "--cruft".to_string(),
+            format!("--cruft-expiration={}", odb_cruft_expiration()),
+            "--write-midx".to_string(),
+        ];
+        if !is_shallow {
+            cruft.push("--write-bitmap-index".to_string());
+        }
+        must_run(git_dir, &[], &cruft).is_ok() || must_run(git_dir, &[], &geometric).is_ok()
+    } else {
+        must_run(git_dir, &[], &geometric).is_ok()
+    };
+    if !repacked {
         // Older git / single-pack shallow repos may reject --write-midx.
         must_run(git_dir, &[], &["repack".into(), "-a".into(), "-d".into()])
-            .map_err(|e| format!("repack failed (geometric and fallback): {e}"))?;
+            .map_err(|e| format!("repack failed (cruft/geometric and fallback): {e}"))?;
+    }
+    if is_shallow {
+        let _ = prune_dangling_shallow_entries(git_dir);
     }
     // Step 1: auto-pack refs; Step 2: if reftable stack still has multiple
     // slices (or loose refs remain), run explicit `git pack-refs --all` to
@@ -1954,7 +2035,9 @@ fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result
         fs::create_dir_all(parent).map_err(|e| format!("bundle mkdir: {e}"))?;
     }
     let tmp = format!("{out_path}.tmp");
+    let lock = format!("{tmp}.lock");
     let _ = fs::remove_file(&tmp);
+    let _ = fs::remove_file(&lock);
     if let Err(e) = must_run(
         git_dir,
         &[],
@@ -1966,6 +2049,7 @@ fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result
         ],
     ) {
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&lock);
         return Err(e);
     }
     fs::rename(&tmp, out).map_err(|e| {

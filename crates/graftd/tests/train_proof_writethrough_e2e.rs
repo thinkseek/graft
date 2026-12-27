@@ -18,7 +18,9 @@ use std::io::{BufRead, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -5613,5 +5615,495 @@ fn test_issue36_persona_code_host_adapter_full_contract() {
             && sse_txt.contains("event: comment.created")
             && sse_txt.contains("event: attestation.recorded"),
         "persona SSE missing connected/replay events: {sse_txt}"
+    );
+}
+
+struct ShadowMockState {
+    open_prs: Mutex<Vec<Value>>,
+    pr_details: Mutex<HashMap<i64, Value>>,
+}
+
+struct ShadowMockServer {
+    addr: SocketAddr,
+    state: Arc<ShadowMockState>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ShadowMockServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(ShadowMockState {
+            open_prs: Mutex::new(Vec::new()),
+            pr_details: Mutex::new(HashMap::new()),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_t = state.clone();
+        let stop_t = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_t.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let path = target.split('?').next().unwrap_or(target);
+                        let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+                        let resp = if segs == ["repos", "acme", "s1", "pulls"] {
+                            let body = serde_json::to_vec(&*st_t.open_prs.lock().unwrap()).unwrap();
+                            http_response(200, &body)
+                        } else if segs.len() == 5
+                            && segs[0..4] == ["repos", "acme", "s1", "pulls"]
+                            && let Ok(num) = segs[4].parse::<i64>()
+                            && let Some(detail) = st_t.pr_details.lock().unwrap().get(&num)
+                        {
+                            http_response(200, &serde_json::to_vec(detail).unwrap())
+                        } else {
+                            http_response(404, b"{\"message\":\"not found\"}")
+                        };
+                        let _ = stream.write_all(&resp);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for ShadowMockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn mock_gh_pr_json(
+    num: i64,
+    branch: &str,
+    sha: &str,
+    merged_at: Option<&str>,
+    merge_sha: Option<&str>,
+) -> Value {
+    json!({
+        "number": num,
+        "title": format!("PR {num}"),
+        "draft": false,
+        "html_url": format!("http://example.test/acme/s1/pull/{num}"),
+        "updated_at": "2026-12-27T12:00:00Z",
+        "user": {"login": "bot"},
+        "head": {"ref": branch, "sha": sha},
+        "base": {"ref": "main", "sha": ""},
+        "merged_at": merged_at,
+        "merge_commit_sha": merge_sha,
+    })
+}
+
+fn push_shadow_pr_branch(
+    work: &Path,
+    base: &str,
+    branch: &str,
+    file: &str,
+    body: &str,
+    pr_num: Option<i64>,
+) -> String {
+    git_ok(work, &["checkout", "-B", branch, base]);
+    fs::write(work.join(file), body).unwrap();
+    git_ok(work, &["add", file]);
+    git_ok(work, &["commit", "-m", branch]);
+    let sha = git_ok(work, &["rev-parse", "HEAD"]);
+    git_ok(work, &["push", "up", &format!("HEAD:refs/heads/{branch}")]);
+    if let Some(n) = pr_num {
+        git_ok(work, &["push", "up", &format!("HEAD:refs/pull/{n}/head")]);
+    }
+    sha
+}
+
+#[test]
+fn test_shadow_reconcile_merged_vs_closed_and_budget_alert_isolation() {
+    let scratch = ScratchDir::new("shadow-truth");
+    let tokens = TokenSet {
+        reader: "st-reader-0001".into(),
+        writer: "st-writer-0002".into(),
+        maintainer: "st-maint-0003".into(),
+        admin: "st-admin-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+    let mock = ShadowMockServer::start();
+
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(
+        scratch.path(),
+        &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+    );
+    let work = init_work(&scratch.path().join("work"));
+    git_ok(&work, &["remote", "add", "up", upstream.to_str().unwrap()]);
+    fs::write(work.join("shared.txt"), "base\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "base"]);
+    let base_sha = git_ok(&work, &["rev-parse", "HEAD"]);
+    fs::write(work.join("shared.txt"), "main v2\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "main v2"]);
+    let main_v2 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "main"]);
+
+    let sha10 = push_shadow_pr_branch(
+        &work,
+        &base_sha,
+        "feat/p10",
+        "shared.txt",
+        "p10\n",
+        Some(10),
+    );
+    let sha11 = push_shadow_pr_branch(
+        &work,
+        &base_sha,
+        "feat/p11",
+        "shared.txt",
+        "p11\n",
+        Some(11),
+    );
+    let sha12 = push_shadow_pr_branch(
+        &work,
+        &base_sha,
+        "feat/p12",
+        "shared.txt",
+        "p12\n",
+        Some(12),
+    );
+    let sha11_fixed = push_shadow_pr_branch(
+        &work,
+        &main_v2,
+        "feat/p11-fix",
+        "shared.txt",
+        "fixed\n",
+        None,
+    );
+
+    git_ok(&work, &["checkout", "-B", "feat/p13-budget", &main_v2]);
+    for i in 0..52 {
+        fs::write(work.join(format!("b_{i:02}.txt")), "ok\n").unwrap();
+    }
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "budget clean"]);
+    let sha13 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "HEAD:refs/heads/feat/p13-budget"]);
+    git_ok(&work, &["push", "up", "HEAD:refs/pull/13/head"]);
+
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "s1",
+        json!({
+            "mode": "shadow_read_only",
+            "default_branch": "main",
+            "upstream_url": upstream.to_str().unwrap(),
+            "github_repo": "acme/s1",
+            "github_api_base": mock.url(),
+        }),
+    );
+    let pr13 = mock_gh_pr_json(13, "feat/p13-budget", &sha13, None, None);
+    *mock.state.open_prs.lock().unwrap() = vec![
+        mock_gh_pr_json(10, "feat/p10", &sha10, None, None),
+        mock_gh_pr_json(11, "feat/p11", &sha11, None, None),
+        mock_gh_pr_json(12, "feat/p12", &sha12, None, None),
+        pr13.clone(),
+    ];
+    let (s1_code, s1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/s1/shadow/sync",
+        Some(&tokens.writer),
+        Some(&json!({"github_repo": "acme/s1"})),
+    );
+    assert_eq!(s1_code, 200, "tick 1 failed: {s1}");
+    let alerts_s1 = s1["drift_alerts"].as_array().unwrap();
+    assert!(
+        alerts_s1
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("Budget alert:")),
+        "repo budget alert must remain in status.drift_alerts: {s1}"
+    );
+
+    let mut details = mock.state.pr_details.lock().unwrap();
+    details.insert(
+        10,
+        mock_gh_pr_json(
+            10,
+            "feat/p10",
+            &sha10,
+            Some("2026-12-27T12:01:00Z"),
+            Some(&main_v2),
+        ),
+    );
+    details.insert(
+        11,
+        mock_gh_pr_json(
+            11,
+            "feat/p11",
+            &sha11_fixed,
+            Some("2026-12-27T12:01:00Z"),
+            Some(&main_v2),
+        ),
+    );
+    details.insert(12, mock_gh_pr_json(12, "feat/p12", &sha12, None, None));
+    drop(details);
+    *mock.state.open_prs.lock().unwrap() = vec![pr13];
+
+    let (s2_code, s2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/s1/shadow/sync",
+        Some(&tokens.writer),
+        Some(&json!({"github_repo": "acme/s1"})),
+    );
+    assert_eq!(s2_code, 200, "tick 2 failed: {s2}");
+    let (_, p10) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/s1/pulls/10",
+        Some(&tokens.reader),
+        None,
+    );
+    let (_, p11) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/s1/pulls/11",
+        Some(&tokens.reader),
+        None,
+    );
+    let (_, p12) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/s1/pulls/12",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(p10["change"]["state"], "merged", "p10: {p10}");
+    assert_eq!(p11["change"]["state"], "merged", "p11: {p11}");
+    assert_eq!(p12["change"]["state"], "closed", "p12: {p12}");
+
+    let (r_code, rep) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/s1/shadow/report",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(r_code, 200, "shadow report: {rep}");
+    assert_eq!(
+        rep["total_alerted_prs"], 3,
+        "clean budget PR must not enter alerted_prs: {rep}"
+    );
+    assert_eq!(rep["merged_unchanged_count"], 1, "report: {rep}");
+    assert_eq!(rep["merged_after_fix_count"], 1, "report: {rep}");
+    assert_eq!(rep["closed_without_merge_count"], 1, "report: {rep}");
+    assert_eq!(rep["predicted_hits"], 2, "report: {rep}");
+    assert_eq!(rep["false_positives"], 1, "report: {rep}");
+    assert!(
+        (rep["prediction_hit_rate"].as_f64().unwrap() - (2.0 / 3.0)).abs() < 1e-9,
+        "hit rate: {rep}"
+    );
+}
+
+#[test]
+fn test_maintain_prunes_shallow_cruft_and_heals_bundle_lock() {
+    let scratch = ScratchDir::new("shallow-cruft");
+    let tokens = TokenSet {
+        reader: "sc-reader-0001".into(),
+        writer: "sc-writer-0002".into(),
+        maintainer: "sc-maint-0003".into(),
+        admin: "sc-admin-0004".into(),
+    };
+    let addr = free_addr();
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let tokens_file = tokens.write_tokens_file(scratch.path());
+    let log = scratch.path().join("graftd.log");
+    let log_file = fs::File::create(&log).unwrap();
+    let child = Command::new(graftd_bin())
+        .args([
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_file.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ])
+        .env_remove("GRAFT_AUTH_MODE")
+        .env("GRAFT_ODB_CRUFT_THRESHOLD_MIB", "0")
+        .env("GRAFT_ODB_CRUFT_EXPIRATION", "now")
+        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .unwrap();
+    let mut guard = DaemonGuard { child };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
+            break;
+        }
+        assert!(
+            guard.child.try_wait().unwrap().is_none(),
+            "graftd exited early"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(
+        scratch.path(),
+        &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+    );
+    let work = init_work(&scratch.path().join("work"));
+    git_ok(&work, &["remote", "add", "up", upstream.to_str().unwrap()]);
+    fs::write(work.join("a.txt"), "1\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "c1"]);
+    fs::write(work.join("a.txt"), "2\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "c2"]);
+    git_ok(&work, &["push", "up", "main"]);
+
+    // Seed a 2 MiB pseudo-random (incompressible) blob on a temporary PR branch.
+    let mut blob = vec![0u8; 2 * 1024 * 1024];
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    for b in &mut blob {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (seed >> 33) as u8;
+    }
+    git_ok(&work, &["checkout", "-b", "tmpb"]);
+    fs::write(work.join("big.bin"), &blob).unwrap();
+    git_ok(&work, &["add", "big.bin"]);
+    git_ok(&work, &["commit", "-m", "big"]);
+    git_ok(&work, &["push", "up", "tmpb"]);
+
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "cruft",
+        json!({
+            "mode": "shadow_read_only",
+            "default_branch": "main",
+            "upstream_url": upstream.to_str().unwrap(),
+        }),
+    );
+    let bare = bare_repo(&data_dir, "acme", "cruft");
+    let up_url = format!("file://{}", upstream.display());
+    bare_ok(
+        &bare,
+        &[
+            "fetch",
+            "--depth=1",
+            &up_url,
+            "+refs/heads/main:refs/heads/main",
+        ],
+    );
+    bare_ok(
+        &bare,
+        &[
+            "fetch",
+            "--depth=1",
+            &up_url,
+            "+refs/heads/tmpb:refs/graft/upstream-pr/99",
+        ],
+    );
+    bare_ok(&bare, &["repack", "-a", "-d"]);
+    bare_ok(&bare, &["update-ref", "-d", "refs/graft/upstream-pr/99"]);
+    let before_sz: u64 = bare_ok(&bare, &["count-objects", "-v"])
+        .lines()
+        .find_map(|l| l.strip_prefix("size-pack: ").and_then(|v| v.parse().ok()))
+        .unwrap_or(0);
+    assert!(
+        before_sz >= 1024,
+        "expected >=1 MiB packed before cruft expire, got {before_sz}"
+    );
+
+    let bdir = data_dir.join("dp-repos/acme/cruft/bundles");
+    fs::create_dir_all(&bdir).unwrap();
+    let stale_lock = bdir.join("base.bundle.tmp.lock");
+    fs::write(&stale_lock, b"stale").unwrap();
+
+    let (m_code, m_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/cruft/maintenance",
+        Some(&tokens.maintainer),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(m_code, 200, "maintain failed: {m_body}");
+    assert!(
+        !stale_lock.exists(),
+        "stale base.bundle.tmp.lock must be cleared"
+    );
+    assert!(
+        m_body["bundle_bytes"].as_i64().unwrap_or(0) > 0,
+        "bundle_bytes: {m_body}"
+    );
+    let after_sz: u64 = bare_ok(&bare, &["count-objects", "-v"])
+        .lines()
+        .find_map(|l| l.strip_prefix("size-pack: ").and_then(|v| v.parse().ok()))
+        .unwrap_or(u64::MAX);
+    assert!(
+        after_sz < 256,
+        "expected shallow pack to shrink <256 KiB, got {after_sz}"
+    );
+    assert!(
+        bare_git(&bare, &["fsck", "--connectivity-only"])
+            .status
+            .success()
+    );
+
+    git_ok(&work, &["checkout", "main"]);
+    fs::write(work.join("a.txt"), "3\n").unwrap();
+    git_ok(&work, &["add", "a.txt"]);
+    git_ok(&work, &["commit", "-m", "c3"]);
+    git_ok(&work, &["push", "up", "main"]);
+    assert!(
+        bare_git(
+            &bare,
+            &[
+                "fetch",
+                "--depth=1",
+                &up_url,
+                "+refs/heads/main:refs/heads/main"
+            ]
+        )
+        .status
+        .success(),
+        "subsequent shallow fetch must succeed"
     );
 }
