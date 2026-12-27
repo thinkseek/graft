@@ -965,13 +965,16 @@ impl Store {
 
     /// Batch-upsert open shadow PRs and close disappeared `gh-pr-*` changes in
     /// one atomic persist-before-commit state write. Leases belonging to newly
-    /// closed PRs are released atomically before the closed changes are compacted.
+    /// closed or window-evicted PRs are released atomically before closed
+    /// changes are compacted. Window-evicted open PRs are dropped without
+    /// emitting a fake `Closed` state transition.
     pub fn sync_changes_batch(
         &self,
         owner: &str,
         name: &str,
         upserts: Vec<Change>,
         open_gh_pr_nums: Option<&HashSet<i64>>,
+        evicted_gh_pr_nums: Option<&HashSet<i64>>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
@@ -1002,17 +1005,27 @@ impl Store {
             }
             if let Some(open_nums) = open_gh_pr_nums {
                 let mut closed_full: Vec<Change> = Vec::new();
-                for existing in &mut st.changes {
+                let mut evicted_indices: Vec<usize> = Vec::new();
+                for (idx, existing) in st.changes.iter_mut().enumerate() {
                     if existing.state == ChangeStateKind::Open
                         && existing.change_id.starts_with("gh-pr-")
                         && !open_nums.contains(&existing.number)
                     {
-                        existing.state = ChangeStateKind::Closed;
-                        existing.updated_at = now.clone();
-                        closed_full.push(existing.clone());
-                        compact_archived_change(existing);
-                        dirty = true;
+                        if evicted_gh_pr_nums.is_some_and(|s| s.contains(&existing.number)) {
+                            archived_for_leases.push(existing.clone());
+                            evicted_indices.push(idx);
+                            dirty = true;
+                        } else {
+                            existing.state = ChangeStateKind::Closed;
+                            existing.updated_at = now.clone();
+                            closed_full.push(existing.clone());
+                            compact_archived_change(existing);
+                            dirty = true;
+                        }
                     }
+                }
+                for idx in evicted_indices.into_iter().rev() {
+                    st.changes.remove(idx);
                 }
                 for closed in &closed_full {
                     events.push(("change.updated", serde_json::to_value(closed)?));
@@ -1782,6 +1795,7 @@ impl Store {
         status: ShadowStatus,
         snap: ShadowSnapshot,
         active_alerts: &BTreeMap<i64, Vec<String>>,
+        evicted_open_prs: &HashSet<i64>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
@@ -1796,7 +1810,7 @@ impl Store {
                 .clone()
         };
         candidate.shadow = Some(status);
-        apply_shadow_snapshot_locked(&mut candidate, snap, active_alerts);
+        apply_shadow_snapshot_locked(&mut candidate, snap, active_alerts, evicted_open_prs);
         candidate.metrics.shadow_sync_ok += 1;
         let sidecar = RuntimeSidecar::from_state(&candidate);
         let snapshot = take_state_snapshot(&mut candidate);
@@ -1826,7 +1840,7 @@ impl Store {
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
-            apply_shadow_snapshot_locked(st, snap, active_alerts);
+            apply_shadow_snapshot_locked(st, snap, active_alerts, &HashSet::new());
             Ok(((), true, Vec::new()))
         })
     }
@@ -2625,6 +2639,7 @@ fn apply_shadow_snapshot_locked(
     st: &mut RepoState,
     snap: ShadowSnapshot,
     active_alerts: &BTreeMap<i64, Vec<String>>,
+    evicted_open_prs: &HashSet<i64>,
 ) {
     let changes_by_num: HashMap<i64, Change> =
         st.changes.iter().map(|c| (c.number, c.clone())).collect();
@@ -2632,6 +2647,11 @@ fn apply_shadow_snapshot_locked(
     let prev_keys: Vec<i64> = st.alerted_pr_notes.keys().copied().collect();
     for pr_num in prev_keys {
         if active_alerts.contains_key(&pr_num) {
+            continue;
+        }
+        if evicted_open_prs.contains(&pr_num) {
+            st.alerted_pr_notes.remove(&pr_num);
+            st.alerted_pr_heads.remove(&pr_num);
             continue;
         }
         let mut prev_alerts = st.alerted_pr_notes.remove(&pr_num).unwrap_or_default();
@@ -3475,7 +3495,14 @@ mod tests {
                 alerted_prs: Vec::new(),
             };
             store
-                .finalize_shadow_sync("o", "bound", status, snap.clone(), &BTreeMap::new())
+                .finalize_shadow_sync(
+                    "o",
+                    "bound",
+                    status,
+                    snap.clone(),
+                    &BTreeMap::new(),
+                    &HashSet::new(),
+                )
                 .unwrap();
             // Subsequent mutation must preserve the finalized shadow + counter.
             store

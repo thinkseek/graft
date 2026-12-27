@@ -478,6 +478,7 @@ impl DataPlane {
                 .iter()
                 .all(|inc| bdir.join(&inc.file).is_file())
         {
+            prune_unreferenced_bundles(&bdir, m);
             return Ok((m.total_bytes(), self.default_bundle_uri(owner, name)));
         }
 
@@ -1992,6 +1993,49 @@ mod tests {
         assert!(!fb.has_merge_base);
         assert!(!fb.all.is_empty());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_static_bundle_fast_path_cleans_stale_tmp_lock() {
+        let root = std::env::temp_dir().join(format!("graft-dp-lock-heal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dp = DataPlane::new(
+            root.join("data"),
+            "http://127.0.0.1:0".into(),
+            "tok".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        dp.ensure_repo(EnsureRepoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            default_branch: "main".into(),
+            bundle_uri: String::new(),
+        })
+        .unwrap();
+        let bare = dp.git_dir("o", "r");
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-b", "main"]);
+        fs::write(work.join("a.txt"), "hello\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "c1"]);
+        run_git(
+            &bare,
+            &["fetch", work.to_str().unwrap(), "main:refs/heads/main"],
+        );
+
+        // First call builds base.bundle + manifest.json.
+        let (b1, _) = dp.refresh_static_bundle("o", "r", "main").unwrap();
+        assert!(b1 > 0);
+        let stale_lock = dp.bundles_dir("o", "r").join("base.bundle.tmp.lock");
+        fs::write(&stale_lock, b"stale").unwrap();
+        // Second call hits unchanged-tip fast path and must still remove stale lock.
+        let (b2, _) = dp.refresh_static_bundle("o", "r", "main").unwrap();
+        assert_eq!(b1, b2);
+        assert!(!stale_lock.exists(), "fast path must prune stale .tmp.lock");
         let _ = fs::remove_dir_all(&root);
     }
 }

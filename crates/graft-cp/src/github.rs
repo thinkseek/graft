@@ -24,6 +24,8 @@ pub struct GithubPR {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub state: String,
+    #[serde(default)]
     pub draft: bool,
     #[serde(default, rename = "html_url")]
     pub html_url: String,
