@@ -19,7 +19,7 @@
   --mono:"JetBrains Mono",ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono","PingFang SC","Noto Sans SC","Microsoft YaHei",monospace;
   --sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Noto Sans SC","Microsoft YaHei",Roboto,Helvetica,Arial,sans-serif;
   --serif:"Source Serif 4",Georgia,"Noto Serif SC","Source Han Serif SC","Songti SC","Hiragino Mincho ProN",serif;
-  --literary:"LXGW WenKai","Kaiti SC","STKaiti","Noto Serif SC",serif;
+  --literary:"LXGW WenKai","Kaiti SC","STKaiti","Source Serif 4","Noto Serif SC",Georgia,serif;
   --code-bg:#0e1211; --code-border:#202826;
 }
 html[data-theme="light"]{
@@ -135,10 +135,11 @@ main{padding:26px 0 70px}
 .section-title{font-size:13px; font-weight:750; text-transform:uppercase; letter-spacing:.07em; color:var(--muted); margin:0 0 12px}
 
 /* status bar */
-.statusbar{display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:13px 18px; margin-bottom:22px}
-.statusbar .sv{font-size:13px; color:var(--muted); display:inline-flex; gap:7px; align-items:center; min-width:0}
+.statusbar{display:flex; align-items:center; gap:10px 16px; flex-wrap:wrap; padding:12px 18px; margin-bottom:20px}
+.statusbar .sv{font-size:13px; color:var(--muted); display:inline-flex; gap:6px; align-items:center; min-width:0; padding:3px 10px; border-radius:999px; background:var(--surface-2); border:1px solid var(--border)}
 .statusbar .sv b{color:var(--ink); font-weight:650; font-variant-numeric:tabular-nums}
-.status-sep{width:1px;height:18px;background:var(--border)}
+.status-sep{display:none}
+.kbd-hint{display:inline-flex; align-items:center; gap:6px}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:650;padding:3px 10px;border-radius:999px;white-space:nowrap;
   border:1px solid var(--border); background:var(--surface-2); color:var(--muted)}
 .pill .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
@@ -200,9 +201,11 @@ main{padding:26px 0 70px}
 .tree-head{display:grid; grid-template-columns:minmax(0,1fr) 110px 150px; gap:12px; padding:9px 18px;
   font-size:11px; text-transform:uppercase; letter-spacing:.07em; color:var(--faint); font-weight:700;
   border-bottom:1px solid var(--border); background:var(--surface-2)}
-.tree-name{display:flex; align-items:center; gap:11px; min-width:0; font-size:14px}
-.tree-name .ico{flex:none; width:20px; text-align:center; font-size:15px}
-.tree-name a{color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.tree-name{display:flex; align-items:center; gap:10px; min-width:0; font-size:14px}
+.tree-name .ico{flex:none; width:16px; height:16px; display:inline-flex; align-items:center; justify-content:center}
+.tree-name a{display:flex; align-items:center; flex:1; min-width:0; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.tree-name .sub-label{display:flex; align-items:center; gap:6px; flex:1; min-width:0}
+.tree-name .sub-name{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0}
 .tree-row.is-dir .tree-name a{font-weight:650}
 .tree-size,.tree-oid{font-size:12.5px; color:var(--muted); text-align:right; font-variant-numeric:tabular-nums}
 .tree-oid .mono{color:var(--faint); font-size:12px}
@@ -268,7 +271,7 @@ html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{c
 .md pre{background:var(--code-bg); border:1px solid var(--code-border); border-radius:11px; padding:15px 17px; overflow:auto}
 .md pre code{background:none;border:0;padding:0;font-size:13px;display:inline;max-width:none;line-height:inherit;overflow-wrap:normal}
 .md blockquote{margin:.9em 0; padding:.35em 1em; border-left:3px solid var(--accent); font-family:var(--serif); line-height:1.82; color:var(--muted); background:var(--surface-2); border-radius:0 8px 8px 0}
-.md .prose-poetry{max-width:65ch; margin:.9em 0; padding:14px 18px; border-radius:10px; border:1px solid var(--border); background:var(--surface-2); font-family:var(--literary); font-weight:400; font-size:16px; letter-spacing:.12em; line-height:2.15; hanging-punctuation:allow-end; font-feature-settings:"halt" 1}
+.md .prose-poetry{max-width:65ch; margin:.9em 0; padding:16px 22px; border-radius:10px; border:1px solid var(--border); border-left:3px solid var(--accent); background:var(--surface-2); font-family:var(--literary); font-weight:400; font-size:16px; letter-spacing:.12em; line-height:2.15; hanging-punctuation:allow-end; font-feature-settings:"halt" 1}
 .md .prose-poetry .punc{color:var(--faint)}
 .md .prose-poetry-vertical{writing-mode:vertical-rl; text-orientation:upright; max-height:280px; overflow-x:auto}
 .md table{border-collapse:collapse; width:100%; margin:1em 0; display:block; overflow-x:auto}
@@ -419,9 +422,12 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .grid-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .page-title{font-size:21px}
   .tree-head{display:none}
-  .tree-row{grid-template-columns:minmax(0,1fr) auto; gap:8px; padding:4px 14px}
+  .tree-row{grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:10px; padding:2px 14px}
   .tree-size{display:none}
-  .tree-oid{grid-column:1 / -1; text-align:left; padding-bottom:6px}
+  .tree-oid{text-align:right; font-size:11.5px; white-space:nowrap}
+  .clone-bar{gap:6px; margin-bottom:12px}
+  .page-head{margin-bottom:12px}
+  .tabs{margin:4px 0 12px}
   .repo-card{padding:15px}
   .repo-stats{gap:14px}
   .repo-actions{width:100%}
@@ -436,6 +442,9 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .login-card{padding:30px 24px 26px}
   .clone-box{flex:1 1 100%}
   .clone-box code{font-size:12px}
+}
+@media (max-width:720px), (hover:none){
+  .kbd-hint{display:none}
 }
 @media (max-width:420px){
   .grid-stats{grid-template-columns:1fr 1fr}
@@ -1081,11 +1090,12 @@ function renderError(view,err,retry){
 async function renderOverview(view, gen){
   var canCreate = atLeast(state.me && state.me.role, "write");
   view.innerHTML =
+    '<div class="page-head" style="margin-bottom:14px"><div><h1 class="page-title">Repositories</h1></div></div>'+
     '<div class="statusbar card" id="statusbar"><div class="spinner" style="width:16px;height:16px"></div></div>'+
     '<div class="search-row"><div class="search-wrap"><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg></span>'+
     '<input class="search-input" id="repoSearch" type="search" placeholder="Search repositories, owner, mode…" aria-label="Search repositories"></div>'+
     (canCreate ? '<button class="btn btn-primary" id="newRepoBtn" data-act="new-repo" type="button" title="Create a new repository">+ New repository</button>' : "")+
-    '<span class="kbd">/</span><span class="faint" style="font-size:12.5px">focus search</span></div>'+
+    '<span class="kbd-hint"><span class="kbd">/</span><span class="faint" style="font-size:12.5px">focus search</span></span></div>'+
     '<div class="repo-list" id="repoList"><div class="loading"><div class="spinner"></div></div></div>';
 
   var search=$("#repoSearch");
@@ -1134,16 +1144,17 @@ function paintStatusBar(m, repos){
     ? '<span class="pill bad"><span class="dot"></span>' + unhealthy.length + " unhealthy peer" + (unhealthy.length > 1 ? "s" : "") + "</span>"
     : '<span class="pill ok"><span class="dot"></span>peers healthy</span>';
   bar.innerHTML =
-    '<span class="sv"><b class="mono">' + esc(version) + '</b><span class="mono">' + esc(String(commit).slice(0, 8)) + '</span></span><span class="status-sep"></span>' +
-    '<span class="sv">uptime <b>' + esc(fmtUptime(m && m.uptime_secs)) + '</b></span><span class="status-sep"></span>' +
-    '<span class="sv">repos <b>' + repoCount + '</b></span><span class="status-sep"></span>' +
-    '<span class="sv">lands <b style="color:var(--accent)">' + landsOk + ' ok</b> / <b style="color:' + landsColor + '">' + landsFail + ' failed</b></span><span class="status-sep"></span>' +
-    '<span class="sv">peer pushes <b>' + pushes + '</b></span><span class="status-sep"></span>' +
+    '<span class="sv"><b class="mono">' + esc(version) + '</b><span class="mono">' + esc(String(commit).slice(0, 8)) + '</span></span>' +
+    '<span class="sv">uptime <b>' + esc(fmtUptime(m && m.uptime_secs)) + '</b></span>' +
+    '<span class="sv">repos <b>' + repoCount + '</b></span>' +
+    '<span class="sv">lands <b style="color:var(--accent)">' + landsOk + ' ok</b> / <b style="color:' + landsColor + '">' + landsFail + ' failed</b></span>' +
+    '<span class="sv">peer pushes <b>' + pushes + '</b></span>' +
     healthPill;
 }
 
-function peerPill(p){
-  if(!p) return {cls:"", text:"—"};
+function peerPill(p, cfg){
+  var hasUpstream=Boolean((cfg && cfg.upstream_url) || (p && p.peer_url));
+  if(!p) return {cls:"", text:hasUpstream?"unknown":"local"};
   var rel=kindOf(p.relation), st=kindOf(p.state);
   if(st==="failed") return {cls:"bad", text:"failed"};
   if(rel==="diverged"||st==="diverged") return {cls:"bad", text:"diverged"};
@@ -1151,8 +1162,8 @@ function peerPill(p){
   if(rel==="local_ahead") return {cls:"warn", text:"local_ahead"};
   if(rel==="peer_ahead") return {cls:"info", text:"peer_ahead"};
   if(st==="pending_push") return {cls:"warn", text:"pending"};
-  if(st==="idle") return {cls:"", text:"—"};
-  return {cls:"", text:st||rel||"—"};
+  if(st==="idle") return {cls:"", text:hasUpstream?"unknown":"local"};
+  return {cls:"", text:st||rel||"unknown"};
 }
 
 function paintRepos(){
@@ -1179,7 +1190,7 @@ function paintRepos(){
     var snap=metricByKey[key]||{};
     var counters=snap.counters||{};
     var peer=state.peers[key]||snap.peer||null;
-    var pill=peerPill(peer);
+    var pill=peerPill(peer, c);
     var localOid=peer&&peer.local_oid?peer.local_oid:"";
     var ref=c.default_branch||"main";
     var codeHref=repoHref(c.owner,c.name);
@@ -1198,7 +1209,7 @@ function paintRepos(){
       '<div class="repo-stats">'+
         '<div class="repo-stat"><div class="n">'+(counters.lands_ok||0)+"</div><div class=\"l\">lands ok</div></div>"+
         '<div class="repo-stat"><div class="n" style="color:'+((counters.lands_failed||0)?"var(--red)":"inherit")+'">'+(counters.lands_failed||0)+"</div><div class=\"l\">failed</div></div>"+
-        '<div class="repo-stat"><div class="n">'+(counters.peer_pushes||0)+"</div><div class=\"l\">psync</div></div>"+
+        '<div class="repo-stat"><div class="n">'+(counters.peer_pushes||0)+"</div><div class=\"l\">peer sync</div></div>"+
       '</div>'+
       '<div class="repo-actions">'+
         '<a class="btn btn-sm" href="'+codeHref+'">Code</a>'+
@@ -1361,19 +1372,24 @@ function paintTree(o,r,cfg,ref,path,data){
         var k=kindOf(e.kind);
         var isDir=k==="tree";
         var isSub=k==="submodule";
-        var ico = isDir?'<span class="kind-dir">▸</span>': k==="symlink"?'<span class="kind-sym">↗</span>':
-                  isSub?'<span class="kind-sub">⬡</span>':'<span class="kind-file">•</span>';
+        var ico = isDir
+          ? '<span class="ico kind-dir" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>'
+          : k==="symlink"
+            ? '<span class="ico kind-sym" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></span>'
+            : isSub
+              ? '<span class="ico kind-sub" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9z"/></svg></span>'
+              : '<span class="ico kind-file" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg></span>';
         var size = isDir||isSub ? "—" : fmtBytes(e.size);
         if(isSub){
           return '<div class="tree-row" style="cursor:default">'+
-            '<div class="tree-name">'+ico+'<span>'+esc(e.name)+' <span class="mode-badge">submodule</span></span></div>'+
+            '<div class="tree-name">'+ico+'<span class="sub-label"><span class="sub-name" title="'+esc(e.name)+'">'+esc(e.name)+'</span><span class="mode-badge" style="flex:none">submodule</span></span></div>'+
             '<div class="tree-size">—</div>'+
             '<div class="tree-oid"><button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(e.oid)+'" title="Copy submodule commit OID">'+esc(shortOid(e.oid))+"</button></div>"+
           "</div>";
         }
         var href = isDir ? treeHref(o,r,ref,e.path) : blobHref(o,r,ref,e.path);
         return '<div class="tree-row'+(isDir?" is-dir":"")+'" data-href="'+esc(href)+'">'+
-          '<div class="tree-name">'+ico+'<a href="'+esc(href)+'">'+esc(e.name)+"</a></div>"+
+          '<div class="tree-name">'+ico+'<a href="'+esc(href)+'" title="'+esc(e.name)+'">'+esc(e.name)+"</a></div>"+
           '<div class="tree-size">'+esc(size)+"</div>"+
           '<div class="tree-oid"><span class="mono" title="'+esc(e.oid)+'">'+esc(shortOid(e.oid))+"</span></div>"+
         "</div>";
@@ -1921,7 +1937,7 @@ async function loadChangesPage(reset){
 function paintChanges(pg){
   var body=$("#changesBody"); if(!body) return;
   if(!pg.items.length){
-    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(pg.st)+" changes.</div></div>";
+    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(pg.st)+' changes.<div class="faint" style="margin-top:6px;font-size:13px">Push a branch to <code class="mono">refs/for/&lt;branch&gt;</code> or switch filter above.</div></div></div>';
     return;
   }
   var html='<div class="card">'+pg.items.map(function(c){
@@ -2098,7 +2114,7 @@ async function loadPeer(o,r,gen){
     var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/peer");
     if(gen!==undefined && gen!==state.routeGen) return;
     state.peers[o+"/"+r]=p;
-    var pill=peerPill(p);
+    var pill=peerPill(p, state.configs[o+"/"+r]);
     var canWrite=atLeast(state.me&&state.me.role,"write");
     var divRow = (p.diverged_change_number>0)
       ? kv("Diverged PR", '<a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+p.diverged_change_number+'">#'+p.diverged_change_number+"</a>"+(p.diverged_archive_ref?' <span class="mono faint">'+esc(p.diverged_archive_ref)+"</span>":""))
