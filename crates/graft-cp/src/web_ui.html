@@ -204,6 +204,8 @@ main{padding:26px 0 70px}
 .tree-name{display:flex; align-items:center; gap:10px; min-width:0; font-size:14px}
 .tree-name .ico{flex:none; width:16px; height:16px; display:inline-flex; align-items:center; justify-content:center}
 .tree-name a{display:flex; align-items:center; flex:1; min-width:0; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.tree-name .sub-label{display:flex; align-items:center; gap:6px; flex:1; min-width:0}
+.tree-name .sub-name{overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0}
 .tree-row.is-dir .tree-name a{font-weight:650}
 .tree-size,.tree-oid{font-size:12.5px; color:var(--muted); text-align:right; font-variant-numeric:tabular-nums}
 .tree-oid .mono{color:var(--faint); font-size:12px}
@@ -1150,8 +1152,8 @@ function paintStatusBar(m, repos){
     healthPill;
 }
 
-function peerPill(p){
-  if(!p) return {cls:"", text:"local"};
+function peerPill(p, cfg){
+  if(!p) return cfg && cfg.upstream_url ? {cls:"", text:"unknown"} : {cls:"", text:"local"};
   var rel=kindOf(p.relation), st=kindOf(p.state);
   if(st==="failed") return {cls:"bad", text:"failed"};
   if(rel==="diverged"||st==="diverged") return {cls:"bad", text:"diverged"};
@@ -1159,8 +1161,8 @@ function peerPill(p){
   if(rel==="local_ahead") return {cls:"warn", text:"local_ahead"};
   if(rel==="peer_ahead") return {cls:"info", text:"peer_ahead"};
   if(st==="pending_push") return {cls:"warn", text:"pending"};
-  if(st==="idle") return {cls:"", text:"local"};
-  return {cls:"", text:st||rel||"local"};
+  if(st==="idle") return cfg && cfg.upstream_url ? {cls:"", text:"unknown"} : {cls:"", text:"local"};
+  return {cls:"", text:st||rel||"unknown"};
 }
 
 function paintRepos(){
@@ -1187,7 +1189,7 @@ function paintRepos(){
     var snap=metricByKey[key]||{};
     var counters=snap.counters||{};
     var peer=state.peers[key]||snap.peer||null;
-    var pill=peerPill(peer);
+    var pill=peerPill(peer, c);
     var localOid=peer&&peer.local_oid?peer.local_oid:"";
     var ref=c.default_branch||"main";
     var codeHref=repoHref(c.owner,c.name);
@@ -1206,7 +1208,7 @@ function paintRepos(){
       '<div class="repo-stats">'+
         '<div class="repo-stat"><div class="n">'+(counters.lands_ok||0)+"</div><div class=\"l\">lands ok</div></div>"+
         '<div class="repo-stat"><div class="n" style="color:'+((counters.lands_failed||0)?"var(--red)":"inherit")+'">'+(counters.lands_failed||0)+"</div><div class=\"l\">failed</div></div>"+
-        '<div class="repo-stat"><div class="n">'+(counters.peer_pushes||0)+"</div><div class=\"l\">psync</div></div>"+
+        '<div class="repo-stat"><div class="n">'+(counters.peer_pushes||0)+"</div><div class=\"l\">peer sync</div></div>"+
       '</div>'+
       '<div class="repo-actions">'+
         '<a class="btn btn-sm" href="'+codeHref+'">Code</a>'+
@@ -1379,14 +1381,14 @@ function paintTree(o,r,cfg,ref,path,data){
         var size = isDir||isSub ? "—" : fmtBytes(e.size);
         if(isSub){
           return '<div class="tree-row" style="cursor:default">'+
-            '<div class="tree-name">'+ico+'<span>'+esc(e.name)+' <span class="mode-badge">submodule</span></span></div>'+
+            '<div class="tree-name">'+ico+'<span class="sub-label"><span class="sub-name" title="'+esc(e.name)+'">'+esc(e.name)+'</span><span class="mode-badge" style="flex:none">submodule</span></span></div>'+
             '<div class="tree-size">—</div>'+
             '<div class="tree-oid"><button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(e.oid)+'" title="Copy submodule commit OID">'+esc(shortOid(e.oid))+"</button></div>"+
           "</div>";
         }
         var href = isDir ? treeHref(o,r,ref,e.path) : blobHref(o,r,ref,e.path);
         return '<div class="tree-row'+(isDir?" is-dir":"")+'" data-href="'+esc(href)+'">'+
-          '<div class="tree-name">'+ico+'<a href="'+esc(href)+'">'+esc(e.name)+"</a></div>"+
+          '<div class="tree-name">'+ico+'<a href="'+esc(href)+'" title="'+esc(e.name)+'">'+esc(e.name)+"</a></div>"+
           '<div class="tree-size">'+esc(size)+"</div>"+
           '<div class="tree-oid"><span class="mono" title="'+esc(e.oid)+'">'+esc(shortOid(e.oid))+"</span></div>"+
         "</div>";
@@ -1934,7 +1936,7 @@ async function loadChangesPage(reset){
 function paintChanges(pg){
   var body=$("#changesBody"); if(!body) return;
   if(!pg.items.length){
-    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(pg.st)+' changes.<div class="faint" style="margin-top:6px;font-size:13px">Submit a change via <code class="mono">graft change create</code> or switch filter above.</div></div></div>';
+    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(pg.st)+' changes.<div class="faint" style="margin-top:6px;font-size:13px">Push a branch to <code class="mono">refs/for/&lt;branch&gt;</code> or switch filter above.</div></div></div>';
     return;
   }
   var html='<div class="card">'+pg.items.map(function(c){
