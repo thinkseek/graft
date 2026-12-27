@@ -59,6 +59,26 @@ echo "==> [G3] workspace unit + V2 E2E tests + native release build"
 # found" even though every source is correct.
 cargo build --workspace
 cargo test --workspace
+
+echo "==> [G3b] Web UI Chromium L1 browser gate"
+if [ "${GRAFT_SKIP_UI_L1:-0}" != "1" ]; then
+  NODE_WS_FLAG=""
+  if command -v node >/dev/null 2>&1 && ! node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+    NODE_WS_FLAG="--experimental-websocket"
+  fi
+  if command -v node >/dev/null 2>&1 && (
+    [ -n "${CHROMIUM_BIN:-}" ] || [ -x "$HOME/.local/bin/chromium" ] ||
+    command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1
+  ); then
+    GRAFTD_BIN="$CARGO_TARGET_DIR/debug/graftd" node ${NODE_WS_FLAG:+$NODE_WS_FLAG} scripts/ui-l1-check.mjs
+  elif [ "${CI:-}" = "true" ]; then
+    echo "UI L1 GATE ERROR: node or Chromium/Chrome binary missing in CI" >&2
+    exit 1
+  else
+    echo "WARN: skipping UI L1 browser gate locally (node or Chromium not found)"
+  fi
+fi
+
 cargo build --release --workspace
 
 echo "==> [G4] hygiene & zero-trailer guard"
