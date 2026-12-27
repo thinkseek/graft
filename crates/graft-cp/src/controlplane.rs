@@ -4171,7 +4171,12 @@ impl ControlPlane {
         let mut pr_nums: Vec<i64> = Vec::new();
         let mut etag_hit = false;
         if is_github && opts.github_api == GitHubApiMode::Enabled {
-            match self.fetch_github_open_prs(&gh_owner, &gh_repo, opts.max_prs) {
+            match self.fetch_github_open_prs(
+                &gh_owner,
+                &gh_repo,
+                opts.max_prs,
+                &cfg.github_api_base,
+            ) {
                 Ok((fetched, hit)) => {
                     prs = fetched;
                     etag_hit = hit;
@@ -4392,6 +4397,14 @@ impl ControlPlane {
                 }
             }
 
+            self.reconcile_disappeared_prs(
+                &gh_owner,
+                &gh_repo,
+                &cfg.github_api_base,
+                &existing_by_num,
+                &open_nums,
+                &mut upserts,
+            );
             let _ = self
                 .store
                 .sync_changes_batch(owner, name, upserts, Some(&open_nums));
@@ -4549,11 +4562,9 @@ impl ControlPlane {
             alerted_map.entry(dd.referenced_by).or_default().push(msg);
         }
         for ba in &radar.budget_alerts {
-            let msg = format!("Budget alert: {}", ba.summary);
-            alerts.push(msg.clone());
-            for pr in &ba.changes {
-                alerted_map.entry(*pr).or_default().push(msg.clone());
-            }
+            // Keep repo-wide cumulative budget alerts in repo status without
+            // attributing them to individual PR drift ledgers.
+            alerts.push(format!("Budget alert: {}", ba.summary));
         }
         alerts.sort();
         let alerted_prs: Vec<i64> = alerted_map.keys().copied().collect();
@@ -4911,11 +4922,109 @@ impl ControlPlane {
 
     // -- GitHub fetch + pagination -----------------------------------------
 
+    fn github_transport(&self, repo_api_base: &str) -> (bool, String) {
+        let base_url = if !repo_api_base.is_empty() {
+            repo_api_base.trim_end_matches('/').to_string()
+        } else if !self.github_api_base.is_empty() {
+            self.github_api_base.trim_end_matches('/').to_string()
+        } else {
+            std::env::var("GRAFT_GITHUB_API_BASE")
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_string()
+        };
+        if base_url.is_empty() {
+            if gh_available() {
+                (true, base_url)
+            } else {
+                (false, "https://api.github.com".to_string())
+            }
+        } else {
+            (false, base_url)
+        }
+    }
+
+    fn fetch_github_pr(
+        &self,
+        owner: &str,
+        repo: &str,
+        number: i64,
+        repo_api_base: &str,
+    ) -> CpResult<GithubPR> {
+        let (use_gh, base_url) = self.github_transport(repo_api_base);
+        let path = format!("repos/{owner}/{repo}/pulls/{number}");
+        let resp = if use_gh {
+            github::fetch_via_gh(&path, "")?
+        } else {
+            let url = format!("{base_url}/{path}");
+            github::fetch_via_http(&url, "", &github::github_token())?
+        };
+        if resp.status != 200 {
+            return Err(CpError::Upstream(format!(
+                "github api HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body).trim()
+            )));
+        }
+        serde_json::from_slice::<GithubPR>(&resp.body)
+            .map_err(|e| CpError::Upstream(format!("decode github pull #{number}: {e}")))
+    }
+
+    fn reconcile_disappeared_prs(
+        &self,
+        gh_owner: &str,
+        gh_repo: &str,
+        repo_api_base: &str,
+        existing_by_num: &HashMap<i64, Change>,
+        open_nums: &HashSet<i64>,
+        upserts: &mut Vec<Change>,
+    ) {
+        const MAX_DISAPPEARED_PR_LOOKUPS: usize = 20;
+        let mut disappeared: Vec<i64> = existing_by_num
+            .iter()
+            .filter(|(num, c)| c.change_id.starts_with("gh-pr-") && !open_nums.contains(num))
+            .map(|(num, _)| *num)
+            .collect();
+        disappeared.sort_unstable_by(|a, b| b.cmp(a));
+        disappeared.truncate(MAX_DISAPPEARED_PR_LOOKUPS);
+
+        for pr_num in disappeared {
+            let Some(prev) = existing_by_num.get(&pr_num) else {
+                continue;
+            };
+            let Ok(gh_pr) = self.fetch_github_pr(gh_owner, gh_repo, pr_num, repo_api_base) else {
+                // Leave omitted so sync_changes_batch falls back to Closed cleanly.
+                continue;
+            };
+            let mut next = prev.clone();
+            if !gh_pr.head.sha.is_empty() {
+                next.head_oid = gh_pr.head.sha;
+            }
+            next.updated_at = if gh_pr.updated_at.is_zero() {
+                timex::now()
+            } else {
+                gh_pr.updated_at
+            };
+            let is_merged = gh_pr
+                .merged_at
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if is_merged {
+                next.state = ChangeStateKind::Merged;
+                next.merged_commit_oid = gh_pr.merge_commit_sha.unwrap_or_default();
+            } else {
+                next.state = ChangeStateKind::Closed;
+            }
+            upserts.push(next);
+        }
+    }
+
     fn fetch_github_open_prs(
         &self,
         owner: &str,
         repo: &str,
         limit: i64,
+        repo_api_base: &str,
     ) -> CpResult<(Vec<GithubPR>, bool)> {
         let limit = if limit <= 0 { 25 } else { limit };
         let cache_key = format!("{owner}/{repo}");
@@ -4927,14 +5036,7 @@ impl ControlPlane {
             .cloned();
 
         let per_page = limit.min(100);
-        let base_url = self.github_api_base.trim_end_matches('/').to_string();
-        let mut use_gh = base_url.is_empty();
-        let base_url = if use_gh && !gh_available() {
-            use_gh = false;
-            "https://api.github.com".to_string()
-        } else {
-            base_url
-        };
+        let (use_gh, base_url) = self.github_transport(repo_api_base);
 
         let mut next_path = format!(
             "repos/{owner}/{repo}/pulls?state=open&sort=updated&direction=desc&per_page={per_page}"

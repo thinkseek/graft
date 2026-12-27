@@ -975,17 +975,32 @@ impl Store {
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
+            let now = timex::now();
             let mut events: Vec<(&'static str, serde_json::Value)> = Vec::new();
+            let mut archived_for_leases: Vec<Change> = Vec::new();
             let mut dirty = false;
             for c in upserts {
+                let was_active = find_matching_change_idx(&st.changes, &c).is_some_and(|i| {
+                    matches!(
+                        st.changes[i].state,
+                        ChangeStateKind::Open | ChangeStateKind::Queued
+                    )
+                });
                 let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c)?;
                 if changed {
                     dirty = true;
                     events.push((event_kind, serde_json::to_value(&saved)?));
+                    if was_active
+                        && matches!(
+                            saved.state,
+                            ChangeStateKind::Closed | ChangeStateKind::Merged
+                        )
+                    {
+                        archived_for_leases.push(saved);
+                    }
                 }
             }
             if let Some(open_nums) = open_gh_pr_nums {
-                let now = timex::now();
                 let mut closed_full: Vec<Change> = Vec::new();
                 for existing in &mut st.changes {
                     if existing.state == ChangeStateKind::Open
@@ -1001,18 +1016,21 @@ impl Store {
                 }
                 for closed in &closed_full {
                     events.push(("change.updated", serde_json::to_value(closed)?));
-                    let matching: Vec<Lease> = st
-                        .leases
-                        .iter()
-                        .filter(|l| lease_matches_change(l, closed, &now))
-                        .cloned()
-                        .collect();
-                    if !matching.is_empty() {
-                        let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
-                        st.leases.retain(|l| !ids.contains(l.id.as_str()));
-                        for lease in &matching {
-                            events.push(("lease.released", serde_json::to_value(lease)?));
-                        }
+                    archived_for_leases.push(closed.clone());
+                }
+            }
+            for archived in &archived_for_leases {
+                let matching: Vec<Lease> = st
+                    .leases
+                    .iter()
+                    .filter(|l| lease_matches_change(l, archived, &now))
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
+                    st.leases.retain(|l| !ids.contains(l.id.as_str()));
+                    for lease in &matching {
+                        events.push(("lease.released", serde_json::to_value(lease)?));
                     }
                 }
             }

@@ -623,7 +623,8 @@ fn prune_unreferenced_bundles(bdir: &Path, m: &BundleManifest) {
             continue;
         };
         let is_old_bundle = name.ends_with(".bundle") && !keep.contains(name);
-        let is_stale_tmp = name.ends_with(".tmp") || name == "base.oid";
+        let is_stale_tmp =
+            name.ends_with(".tmp") || name.ends_with(".tmp.lock") || name == "base.oid";
         if is_old_bundle || is_stale_tmp {
             let _ = fs::remove_file(entry.path());
         }
@@ -1426,12 +1427,19 @@ impl DataPlaneClient for DataPlane {
 
         let mut bundle_bytes = 0i64;
         let mut bundle_uri = String::new();
-        if req.refresh_bundle
-            && let Ok((size, uri)) =
-                self.refresh_static_bundle(&req.owner, &req.name, &req.default_branch)
-        {
-            bundle_bytes = size;
-            bundle_uri = uri;
+        if req.refresh_bundle {
+            match self.refresh_static_bundle(&req.owner, &req.name, &req.default_branch) {
+                Ok((size, uri)) => {
+                    bundle_bytes = size;
+                    bundle_uri = uri;
+                }
+                Err(e) => {
+                    log_runtime(&format!(
+                        "graft-dp: refresh_static_bundle {}/{} failed: {e}",
+                        req.owner, req.name
+                    ));
+                }
+            }
         }
 
         let mut swept = 0i64;
