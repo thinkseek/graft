@@ -1153,7 +1153,8 @@ function paintStatusBar(m, repos){
 }
 
 function peerPill(p, cfg){
-  if(!p) return cfg && cfg.upstream_url ? {cls:"", text:"unknown"} : {cls:"", text:"local"};
+  var hasUpstream=Boolean((cfg && cfg.upstream_url) || (p && p.peer_url));
+  if(!p) return {cls:"", text:hasUpstream?"unknown":"local"};
   var rel=kindOf(p.relation), st=kindOf(p.state);
   if(st==="failed") return {cls:"bad", text:"failed"};
   if(rel==="diverged"||st==="diverged") return {cls:"bad", text:"diverged"};
@@ -1161,7 +1162,7 @@ function peerPill(p, cfg){
   if(rel==="local_ahead") return {cls:"warn", text:"local_ahead"};
   if(rel==="peer_ahead") return {cls:"info", text:"peer_ahead"};
   if(st==="pending_push") return {cls:"warn", text:"pending"};
-  if(st==="idle") return cfg && cfg.upstream_url ? {cls:"", text:"unknown"} : {cls:"", text:"local"};
+  if(st==="idle") return {cls:"", text:hasUpstream?"unknown":"local"};
   return {cls:"", text:st||rel||"unknown"};
 }
 
@@ -2113,7 +2114,7 @@ async function loadPeer(o,r,gen){
     var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/peer");
     if(gen!==undefined && gen!==state.routeGen) return;
     state.peers[o+"/"+r]=p;
-    var pill=peerPill(p);
+    var pill=peerPill(p, state.configs[o+"/"+r]);
     var canWrite=atLeast(state.me&&state.me.role,"write");
     var divRow = (p.diverged_change_number>0)
       ? kv("Diverged PR", '<a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+p.diverged_change_number+'">#'+p.diverged_change_number+"</a>"+(p.diverged_archive_ref?' <span class="mono faint">'+esc(p.diverged_archive_ref)+"</span>":""))
