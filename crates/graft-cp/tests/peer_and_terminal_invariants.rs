@@ -240,7 +240,7 @@ fn terminal_changes_reject_state_transitions() {
     let mut batch_resurrect = closed.clone();
     batch_resurrect.state = ChangeStateKind::Merged;
     let batch_err = store
-        .sync_changes_batch("o", "r", vec![batch_resurrect], None)
+        .sync_changes_batch("o", "r", vec![batch_resurrect], None, None)
         .expect_err("batch sync must reject Closed -> Merged");
     assert!(
         matches!(batch_err, CpError::Invalid(_)),

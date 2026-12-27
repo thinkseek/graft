@@ -5795,6 +5795,14 @@ fn test_shadow_reconcile_merged_vs_closed_and_budget_alert_isolation() {
         "p12\n",
         Some(12),
     );
+    let sha14 = push_shadow_pr_branch(
+        &work,
+        &base_sha,
+        "feat/p14-evicted",
+        "shared.txt",
+        "p14\n",
+        Some(14),
+    );
     let sha11_fixed = push_shadow_pr_branch(
         &work,
         &main_v2,
@@ -5832,6 +5840,7 @@ fn test_shadow_reconcile_merged_vs_closed_and_budget_alert_isolation() {
         mock_gh_pr_json(10, "feat/p10", &sha10, None, None),
         mock_gh_pr_json(11, "feat/p11", &sha11, None, None),
         mock_gh_pr_json(12, "feat/p12", &sha12, None, None),
+        mock_gh_pr_json(14, "feat/p14-evicted", &sha14, None, None),
         pr13.clone(),
     ];
     let (s1_code, s1) = api_json(
@@ -5872,6 +5881,9 @@ fn test_shadow_reconcile_merged_vs_closed_and_budget_alert_isolation() {
         ),
     );
     details.insert(12, mock_gh_pr_json(12, "feat/p12", &sha12, None, None));
+    let mut pr14_detail = mock_gh_pr_json(14, "feat/p14-evicted", &sha14, None, None);
+    pr14_detail["state"] = json!("open");
+    details.insert(14, pr14_detail);
     drop(details);
     *mock.state.open_prs.lock().unwrap() = vec![pr13];
 
@@ -5907,6 +5919,21 @@ fn test_shadow_reconcile_merged_vs_closed_and_budget_alert_isolation() {
     assert_eq!(p10["change"]["state"], "merged", "p10: {p10}");
     assert_eq!(p11["change"]["state"], "merged", "p11: {p11}");
     assert_eq!(p12["change"]["state"], "closed", "p12: {p12}");
+    let (p14_code, p14) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/s1/pulls/14",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_ne!(
+        p14["change"]["state"], "closed",
+        "window-evicted open PR must never be marked closed (code={p14_code}): {p14}"
+    );
+    assert_eq!(
+        p14_code, 404,
+        "evicted open PR should be dropped cleanly: {p14}"
+    );
 
     let (r_code, rep) = api_json(
         addr,
@@ -5917,8 +5944,20 @@ fn test_shadow_reconcile_merged_vs_closed_and_budget_alert_isolation() {
     );
     assert_eq!(r_code, 200, "shadow report: {rep}");
     assert_eq!(
-        rep["total_alerted_prs"], 3,
-        "clean budget PR must not enter alerted_prs: {rep}"
+        rep["total_alerted_prs"], 4,
+        "tick 1 alerted [10,11,12,14]; clean budget PR #13 must not enter alerted_prs: {rep}"
+    );
+    assert_eq!(
+        rep["confirmed_followups"], 3,
+        "window-evicted open PR #14 must not enter drift_ledger: {rep}"
+    );
+    assert!(
+        !rep["drift_ledger"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["pr_number"] == 14),
+        "window-evicted open PR #14 must not emit drift record: {rep}"
     );
     assert_eq!(rep["merged_unchanged_count"], 1, "report: {rep}");
     assert_eq!(rep["merged_after_fix_count"], 1, "report: {rep}");

@@ -1368,7 +1368,7 @@ impl ControlPlane {
                 )
             })
             .collect();
-        let needle_sets: Vec<(&str, i64, Vec<String>)> = deletions
+        let needle_sets: Vec<(&str, i64, DanglingNeedles)> = deletions
             .iter()
             .map(|(path, num)| (*path, *num, deleted_path_needles(path)))
             .collect();
@@ -1452,7 +1452,18 @@ impl ControlPlane {
                     if *ref_path == *del_path {
                         continue;
                     }
-                    if needles.iter().any(|n| blob_references_needle(content, n)) {
+                    let path_hit = needles
+                        .path_needles
+                        .iter()
+                        .any(|n| blob_references_needle(content, n));
+                    let local_hit = !needles.local_needles.is_empty()
+                        && same_module_scope(del_path, ref_path)
+                        && compatible_stem_lang(del_path, ref_path)
+                        && needles
+                            .local_needles
+                            .iter()
+                            .any(|n| blob_references_needle(content, n));
+                    if path_hit || local_hit {
                         alerts.push(DanglingDeletionAlert {
                             deleted_path: (*del_path).to_string(),
                             deleted_by: *del_by,
@@ -4206,6 +4217,7 @@ impl ControlPlane {
             Err(e) => return Err(self.record_shadow_err(owner, name, &cfg, CpError::Rpc(e))),
         };
 
+        let mut evicted_open_prs_out: HashSet<i64> = HashSet::new();
         if is_github && opts.github_api == GitHubApiMode::Enabled {
             let open_nums: HashSet<i64> = prs.iter().map(|p| p.number).collect();
             let existing_by_num: HashMap<i64, Change> = self
@@ -4397,7 +4409,7 @@ impl ControlPlane {
                 }
             }
 
-            self.reconcile_disappeared_prs(
+            let evicted_open_prs = self.reconcile_disappeared_prs(
                 &gh_owner,
                 &gh_repo,
                 &cfg.github_api_base,
@@ -4405,9 +4417,14 @@ impl ControlPlane {
                 &open_nums,
                 &mut upserts,
             );
-            let _ = self
-                .store
-                .sync_changes_batch(owner, name, upserts, Some(&open_nums));
+            let _ = self.store.sync_changes_batch(
+                owner,
+                name,
+                upserts,
+                Some(&open_nums),
+                Some(&evicted_open_prs),
+            );
+            evicted_open_prs_out = evicted_open_prs;
         } else if opts.fetch_all_kept == FetchAllKept::On {
             let mut upserts: Vec<Change> = Vec::new();
             for r in &fetched.kept_refs {
@@ -4453,7 +4470,9 @@ impl ControlPlane {
                 };
                 upserts.push(evaluated);
             }
-            let _ = self.store.sync_changes_batch(owner, name, upserts, None);
+            let _ = self
+                .store
+                .sync_changes_batch(owner, name, upserts, None, None);
         }
 
         let open_changes = self
@@ -4616,9 +4635,14 @@ impl ControlPlane {
             sync_duration_ms: dur_ms,
             alerted_prs,
         };
-        let _ =
-            self.store
-                .finalize_shadow_sync(owner, name, status.clone(), snapshot, &alerted_map);
+        let _ = self.store.finalize_shadow_sync(
+            owner,
+            name,
+            status.clone(),
+            snapshot,
+            &alerted_map,
+            &evicted_open_prs_out,
+        );
         Ok(status)
     }
 
@@ -4978,8 +5002,9 @@ impl ControlPlane {
         existing_by_num: &HashMap<i64, Change>,
         open_nums: &HashSet<i64>,
         upserts: &mut Vec<Change>,
-    ) {
+    ) -> HashSet<i64> {
         const MAX_DISAPPEARED_PR_LOOKUPS: usize = 20;
+        let mut evicted_open_prs: HashSet<i64> = HashSet::new();
         let mut disappeared: Vec<i64> = existing_by_num
             .iter()
             .filter(|(num, c)| c.change_id.starts_with("gh-pr-") && !open_nums.contains(num))
@@ -4996,6 +5021,16 @@ impl ControlPlane {
                 // Leave omitted so sync_changes_batch falls back to Closed cleanly.
                 continue;
             };
+            let is_merged = gh_pr
+                .merged_at
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !is_merged && gh_pr.state.eq_ignore_ascii_case("open") {
+                // Still open on GitHub (evicted from the bounded open-PR page);
+                // drop from the active snapshot without fabricating a close.
+                evicted_open_prs.insert(pr_num);
+                continue;
+            }
             let mut next = prev.clone();
             if !gh_pr.head.sha.is_empty() {
                 next.head_oid = gh_pr.head.sha;
@@ -5005,10 +5040,6 @@ impl ControlPlane {
             } else {
                 gh_pr.updated_at
             };
-            let is_merged = gh_pr
-                .merged_at
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
             if is_merged {
                 next.state = ChangeStateKind::Merged;
                 next.merged_commit_oid = gh_pr.merge_commit_sha.unwrap_or_default();
@@ -5017,6 +5048,7 @@ impl ControlPlane {
             }
             upserts.push(next);
         }
+        evicted_open_prs
     }
 
     fn fetch_github_open_prs(
@@ -5557,55 +5589,145 @@ const MAX_DANGLING_ALERTS: usize = 64;
 const MAX_DANGLING_BLOBS_PER_CHANGE: usize = 16;
 const MAX_DANGLING_BLOB_BYTES: usize = 64 * 1024;
 const MIN_DANGLING_NEEDLE_LEN: usize = 5;
+const MIN_DANGLING_TAIL_LEN: usize = 8;
 
 const GENERIC_DANGLING_STEMS: &[&str] = &[
     "index", "mod", "lib", "main", "init", "__init__", "utils", "util", "common", "types",
-    "config", "tests", "test", "readme", "license", "error", "errors", "model", "models",
+    "config", "tests", "test", "readme", "license", "error", "errors", "model", "models", "client",
+    "server", "content", "handler", "handlers", "service", "services", "helper", "helpers",
+    "manager", "store", "state", "schema", "router", "routes", "context", "options", "request",
+    "response", "message", "messages", "session", "sessions", "event", "events", "metrics",
+    "status", "health", "logger", "logging", "cache", "queue", "worker", "driver", "engine",
+    "runtime", "core", "base", "shared", "public", "private", "internal", "default", "build",
+    "setup", "render", "parser", "format", "output", "input", "action", "actions", "api", "db",
+    "auth", "http", "json", "yaml", "xml",
 ];
+
+const GENERIC_DANGLING_DIRS: &[&str] = &[
+    "src", "lib", "pkg", "internal", "app", "cmd", "core", "utils", "common", "test", "tests",
+    "spec", "docs", "scripts", "config", "types", "models",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StemLang {
+    Rust,
+    Python,
+    JsTs,
+    Cpp,
+    Swift,
+    Jvm,
+}
+
+fn stem_lang(path: &str) -> Option<StemLang> {
+    let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some(StemLang::Rust),
+        "py" => Some(StemLang::Python),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(StemLang::JsTs),
+        "c" | "cc" | "cpp" | "h" | "hpp" => Some(StemLang::Cpp),
+        "swift" => Some(StemLang::Swift),
+        "kt" | "java" => Some(StemLang::Jvm),
+        // Go compiles per package directory; individual .go stems are never imported.
+        _ => None,
+    }
+}
+
+fn compatible_stem_lang(del_path: &str, ref_path: &str) -> bool {
+    matches!(
+        (stem_lang(del_path), stem_lang(ref_path)),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
+fn parent_dir(path: &str) -> &str {
+    path.trim_start_matches("./")
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir)
+}
+
+fn same_module_scope(del_path: &str, ref_path: &str) -> bool {
+    let dp = parent_dir(del_path);
+    let rp = parent_dir(ref_path);
+    if dp == rp {
+        return true;
+    }
+    if dp.is_empty() || rp.is_empty() {
+        return false;
+    }
+    parent_dir(dp) == rp || parent_dir(rp) == dp
+}
+
+struct DanglingNeedles {
+    /// Directory-qualified needles (or non-generic root files with extension)
+    /// safe to match across the whole repository.
+    path_needles: Vec<String>,
+    /// Bare source stems matched only inside the same module scope and language.
+    local_needles: Vec<String>,
+}
 
 fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-fn deleted_path_needles(deleted_path: &str) -> Vec<String> {
-    let norm = deleted_path.trim_start_matches("./");
-    let mut out: Vec<String> = Vec::new();
-    let mut push_unique = |s: &str| {
-        if !s.is_empty() && !out.iter().any(|x| x == s) {
-            out.push(s.to_string());
-        }
-    };
+fn push_unique(out: &mut Vec<String>, s: &str) {
+    if !s.is_empty() && !out.iter().any(|x| x == s) {
+        out.push(s.to_string());
+    }
+}
 
-    push_unique(norm);
+fn deleted_path_needles(deleted_path: &str) -> DanglingNeedles {
+    let norm = deleted_path.trim_start_matches("./");
+    let mut path_needles: Vec<String> = Vec::new();
+    let mut local_needles: Vec<String> = Vec::new();
 
     let no_ext = match norm.rsplit_once('.') {
         Some((prefix, ext)) if !ext.contains('/') && !prefix.is_empty() => prefix,
         _ => norm,
     };
-    if no_ext.len() >= MIN_DANGLING_NEEDLE_LEN {
-        push_unique(no_ext);
-    }
-    if let Some((_, sub)) = no_ext.split_once('/')
-        && sub.contains('/')
-        && sub.len() >= MIN_DANGLING_NEEDLE_LEN
-    {
-        push_unique(sub);
-    }
-
     let file_name = norm.rsplit('/').next().unwrap_or(norm);
-    if file_name.len() >= MIN_DANGLING_NEEDLE_LEN {
-        push_unique(file_name);
-    }
     let stem = file_name
         .rsplit_once('.')
         .map_or(file_name, |(prefix, _)| prefix);
     let stem_lower = stem.to_ascii_lowercase();
-    if stem.len() >= MIN_DANGLING_NEEDLE_LEN
-        && !GENERIC_DANGLING_STEMS.contains(&stem_lower.as_str())
-    {
-        push_unique(stem);
+    let stem_is_generic = GENERIC_DANGLING_STEMS.contains(&stem_lower.as_str());
+
+    if norm.contains('/') {
+        push_unique(&mut path_needles, norm);
+        if no_ext.contains('/') && no_ext.len() >= MIN_DANGLING_NEEDLE_LEN {
+            push_unique(&mut path_needles, no_ext);
+        }
+        if let Some((_, sub)) = no_ext.split_once('/')
+            && sub.contains('/')
+            && sub.len() >= MIN_DANGLING_NEEDLE_LEN
+        {
+            push_unique(&mut path_needles, sub);
+        }
+        if let Some((dir_path, _)) = norm.rsplit_once('/') {
+            let parent = dir_path.rsplit('/').next().unwrap_or(dir_path);
+            let parent_lower = parent.to_ascii_lowercase();
+            let parent_is_generic = GENERIC_DANGLING_DIRS.contains(&parent_lower.as_str());
+            if !parent_is_generic || !stem_is_generic {
+                let tail_file = format!("{parent}/{file_name}");
+                if tail_file.len() >= MIN_DANGLING_TAIL_LEN {
+                    push_unique(&mut path_needles, &tail_file);
+                }
+                let tail_stem = format!("{parent}/{stem}");
+                if tail_stem.len() >= MIN_DANGLING_TAIL_LEN {
+                    push_unique(&mut path_needles, &tail_stem);
+                }
+            }
+        }
+    } else if norm.contains('.') && !stem_is_generic && norm.len() >= MIN_DANGLING_NEEDLE_LEN {
+        push_unique(&mut path_needles, norm);
     }
-    out
+
+    if stem_lang(norm).is_some() && stem.len() >= MIN_DANGLING_NEEDLE_LEN && !stem_is_generic {
+        push_unique(&mut local_needles, stem);
+    }
+    DanglingNeedles {
+        path_needles,
+        local_needles,
+    }
 }
 
 fn blob_references_needle(content: &str, needle: &str) -> bool {
@@ -6433,8 +6555,17 @@ mod wave1_tests {
     #[test]
     fn dangling_needle_matching_respects_identifier_boundaries_and_utf8() {
         let needles = deleted_path_needles("src/legacy_token.rs");
-        assert!(needles.contains(&"src/legacy_token.rs".to_string()));
-        assert!(needles.contains(&"legacy_token".to_string()));
+        assert!(
+            needles
+                .path_needles
+                .contains(&"src/legacy_token.rs".to_string())
+        );
+        assert!(
+            needles
+                .path_needles
+                .contains(&"src/legacy_token".to_string())
+        );
+        assert!(needles.local_needles.contains(&"legacy_token".to_string()));
         assert!(blob_references_needle(
             "// 中文注释\nuse crate::legacy_token::verify;\n",
             "legacy_token"
@@ -6443,9 +6574,90 @@ mod wave1_tests {
             "let legacy_token_v2 = true;\n",
             "legacy_token"
         ));
+        assert!(same_module_scope("src/legacy_token.rs", "src/consumer.rs"));
+        assert!(compatible_stem_lang(
+            "src/legacy_token.rs",
+            "src/consumer.rs"
+        ));
+        assert!(!same_module_scope("src/legacy_token.rs", "notes.md"));
+        assert!(!compatible_stem_lang("src/legacy_token.rs", "notes.md"));
+
         // Generic stems like index/mod must not match arbitrary words.
         let generic = deleted_path_needles("src/mod.rs");
-        assert!(!generic.contains(&"mod".to_string()));
+        assert!(generic.local_needles.is_empty());
+        assert!(!generic.path_needles.contains(&"mod".to_string()));
+
+        // Go package files emit no bare local stems and never cross-match other languages.
+        for del_path in [
+            "server/internal/modules/lark/larksync/client.go",
+            "server/internal/modules/lark/larksync/content.go",
+        ] {
+            let n = deleted_path_needles(del_path);
+            assert!(
+                n.local_needles.is_empty(),
+                "{del_path} must emit no local needles"
+            );
+            assert!(
+                !n.path_needles
+                    .iter()
+                    .any(|x| x == "client" || x == "client.go")
+            );
+            assert!(
+                !n.path_needles
+                    .iter()
+                    .any(|x| x == "content" || x == "content.go")
+            );
+            for (ref_path, body) in [
+                (
+                    "apple/PersonaTests/ChatTimelineU7Tests.swift",
+                    "let client = MockClient(); let content = \"hi\"",
+                ),
+                (
+                    "extensions/freshrss/actions.go",
+                    "func fetch(client *http.Client, content string) {}",
+                ),
+                (
+                    "extensions/youtrack/json_strict.go",
+                    "var content = decode(client)",
+                ),
+                (
+                    "scripts/extensions/test-index.py",
+                    "def test_client_content(client, content): pass",
+                ),
+            ] {
+                let path_hit = n
+                    .path_needles
+                    .iter()
+                    .any(|s| blob_references_needle(body, s));
+                let local_hit = !n.local_needles.is_empty()
+                    && same_module_scope(del_path, ref_path)
+                    && compatible_stem_lang(del_path, ref_path)
+                    && n.local_needles
+                        .iter()
+                        .any(|s| blob_references_needle(body, s));
+                assert!(
+                    !path_hit && !local_hit,
+                    "false positive {del_path} -> {ref_path}"
+                );
+            }
+        }
+
+        // Full relative paths match across directories (e.g. CI scripts).
+        let script_n = deleted_path_needles("scripts/helper/deploy_v1.sh");
+        assert!(
+            script_n.path_needles.iter().any(|s| blob_references_needle(
+                "run: bash scripts/helper/deploy_v1.sh --prod\n",
+                s
+            ))
+        );
+
+        // Non-generic tail matches relative TS imports cleanly.
+        let ts_n = deleted_path_needles("web/src/lib/legacyAuth.ts");
+        assert!(
+            ts_n.path_needles
+                .iter()
+                .any(|s| blob_references_needle("import { check } from '../lib/legacyAuth';\n", s))
+        );
     }
 
     #[test]

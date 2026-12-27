@@ -1893,6 +1893,58 @@ fn odb_cruft_expiration() -> String {
         .unwrap_or_else(|| "2.hours.ago".to_string())
 }
 
+fn odb_cruft_interval() -> std::time::Duration {
+    let secs = std::env::var("GRAFT_ODB_CRUFT_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(21_600);
+    std::time::Duration::from_secs(secs)
+}
+
+fn odb_cruft_pack_trigger() -> i64 {
+    std::env::var("GRAFT_ODB_CRUFT_PACK_TRIGGER")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(8)
+}
+
+const CRUFT_REPACK_STAMP: &str = "graft-cruft-repack.stamp";
+
+fn cruft_repack_due_with(
+    git_dir: &str,
+    packs_before: i64,
+    threshold_bytes: u64,
+    interval: std::time::Duration,
+    pack_trigger: i64,
+) -> bool {
+    if pack_dir_bytes(git_dir) < threshold_bytes {
+        return false;
+    }
+    if packs_before >= pack_trigger {
+        return true;
+    }
+    let stamp = Path::new(git_dir).join(CRUFT_REPACK_STAMP);
+    let Ok(meta) = fs::metadata(&stamp) else {
+        return true;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return true;
+    };
+    SystemTime::now()
+        .duration_since(mtime)
+        .map_or(true, |age| age >= interval)
+}
+
+fn cruft_repack_due(git_dir: &str, packs_before: i64) -> bool {
+    cruft_repack_due_with(
+        git_dir,
+        packs_before,
+        odb_cruft_threshold_bytes(),
+        odb_cruft_interval(),
+        odb_cruft_pack_trigger(),
+    )
+}
+
 fn pack_dir_bytes(git_dir: &str) -> u64 {
     let Ok(rd) = fs::read_dir(Path::new(git_dir).join("objects").join("pack")) else {
         return 0;
@@ -1958,7 +2010,7 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     if !is_shallow {
         geometric.push("--write-bitmap-index".to_string());
     }
-    let repacked = if pack_dir_bytes(git_dir) >= odb_cruft_threshold_bytes() {
+    let repacked = if cruft_repack_due(git_dir, packs_before) {
         let mut cruft = vec![
             "repack".to_string(),
             "-a".to_string(),
@@ -1970,7 +2022,12 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
         if !is_shallow {
             cruft.push("--write-bitmap-index".to_string());
         }
-        must_run(git_dir, &[], &cruft).is_ok() || must_run(git_dir, &[], &geometric).is_ok()
+        if must_run(git_dir, &[], &cruft).is_ok() {
+            let _ = fs::write(Path::new(git_dir).join(CRUFT_REPACK_STAMP), b"");
+            true
+        } else {
+            must_run(git_dir, &[], &geometric).is_ok()
+        }
     } else {
         must_run(git_dir, &[], &geometric).is_ok()
     };
@@ -3266,6 +3323,52 @@ mod tests {
         let (oid2, found2) = resolve_ref(bare.to_str().unwrap(), &[], "refs/heads/other").unwrap();
         assert!(found2);
         assert_eq!(oid2, second);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cruft_repack_cooldown_honors_stamp_and_pack_trigger() {
+        let dir = mk_tmp("cruft-cooldown");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let tree = write_blob_tree(bare.to_str().unwrap());
+        let commit = commit_tree(
+            bare.to_str().unwrap(),
+            &tree,
+            "",
+            "t",
+            "t@example.com",
+            "c1",
+            &[],
+        )
+        .unwrap();
+        update_ref(bare.to_str().unwrap(), "refs/heads/main", &commit, "").unwrap();
+        must_run(
+            bare.to_str().unwrap(),
+            &[],
+            &["repack".into(), "-a".into(), "-d".into()],
+        )
+        .unwrap();
+        let bdir = bare.to_str().unwrap();
+        let six_h = std::time::Duration::from_secs(21_600);
+
+        // Over threshold, no stamp -> due.
+        assert!(cruft_repack_due_with(bdir, 1, 0, six_h, 8));
+        // Below threshold -> not due even without stamp.
+        assert!(!cruft_repack_due_with(bdir, 1, u64::MAX, six_h, 8));
+        // Stamp freshly written -> not due within cooldown when packs < trigger.
+        fs::write(bare.join(CRUFT_REPACK_STAMP), b"").unwrap();
+        assert!(!cruft_repack_due_with(bdir, 2, 0, six_h, 8));
+        // Pack count reaching trigger overrides cooldown.
+        assert!(cruft_repack_due_with(bdir, 8, 0, six_h, 8));
+        // Zero interval overrides cooldown immediately.
+        assert!(cruft_repack_due_with(
+            bdir,
+            2,
+            0,
+            std::time::Duration::ZERO,
+            8
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 
