@@ -782,12 +782,110 @@ pub fn scan_content(
     }
 
     let mut cur_file = String::new();
+    let mut in_hunk = false;
+    let mut in_diff_header = false;
+    let mut saw_minus_hdr = false;
+    let mut hunk_old: Option<usize> = None;
+    let mut hunk_new: Option<usize> = None;
     for line in unified_diff.split('\n') {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            cur_file = rest.to_string();
+        if in_hunk {
+            if let Some(rest) = line.strip_prefix('+') {
+                if let Some(n) = hunk_new.as_mut() {
+                    *n = n.saturating_sub(1);
+                }
+                if hunk_old == Some(0) && hunk_new == Some(0) {
+                    in_hunk = false;
+                    hunk_old = None;
+                    hunk_new = None;
+                }
+                if let Some(rule_id) = match_secret(rest, privacy_literals) {
+                    return ContentFinding {
+                        allowed: false,
+                        code: "privacy_violation".to_string(),
+                        rule_id: rule_id.to_string(),
+                        summary: format!(
+                            "added content matched secret/privacy rule {rule_id} in {cur_file}"
+                        ),
+                        paths: vec![cur_file],
+                    };
+                }
+                continue;
+            }
+            if line.starts_with('-') {
+                if let Some(o) = hunk_old.as_mut() {
+                    *o = o.saturating_sub(1);
+                }
+            } else if line.starts_with(' ') {
+                if let Some(o) = hunk_old.as_mut() {
+                    *o = o.saturating_sub(1);
+                }
+                if let Some(n) = hunk_new.as_mut() {
+                    *n = n.saturating_sub(1);
+                }
+            } else if line.starts_with('\\') {
+                continue;
+            } else if hunk_old.is_some() {
+                in_hunk = false;
+                hunk_old = None;
+                hunk_new = None;
+            }
+            if hunk_old == Some(0) && hunk_new == Some(0) {
+                in_hunk = false;
+                hunk_old = None;
+                hunk_new = None;
+            }
+            if in_hunk {
+                continue;
+            }
+        }
+        if line.starts_with("diff --git ") {
+            in_diff_header = true;
+            saw_minus_hdr = false;
             continue;
         }
-        if !line.starts_with('+') || line.starts_with("+++") {
+        if line.starts_with("@@ ") {
+            let counts = parse_hunk_counts(line);
+            hunk_old = counts.map(|(o, _)| o);
+            hunk_new = counts.map(|(_, n)| n);
+            in_hunk = true;
+            in_diff_header = false;
+            saw_minus_hdr = false;
+            continue;
+        }
+        if line.starts_with("--- ") {
+            saw_minus_hdr = true;
+            continue;
+        }
+        if line.starts_with("+++ ") {
+            if in_diff_header || saw_minus_hdr {
+                if let Some(rest) = line.strip_prefix("+++ b/") {
+                    cur_file = rest.to_string();
+                }
+                in_diff_header = false;
+                saw_minus_hdr = false;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("+++ b/")
+                && match_secret(&line[1..], privacy_literals).is_none()
+            {
+                cur_file = rest.to_string();
+                continue;
+            }
+        }
+        if !line.starts_with("index ")
+            && !line.starts_with("new file mode ")
+            && !line.starts_with("deleted file mode ")
+            && !line.starts_with("old mode ")
+            && !line.starts_with("new mode ")
+            && !line.starts_with("rename ")
+            && !line.starts_with("similarity ")
+            && !line.starts_with("dissimilarity ")
+            && !line.starts_with("copy ")
+        {
+            in_diff_header = false;
+            saw_minus_hdr = false;
+        }
+        if !line.starts_with('+') {
             continue;
         }
         let added = &line[1..];
@@ -804,6 +902,18 @@ pub fn scan_content(
         }
     }
     ContentFinding::allow()
+}
+
+fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let body = header.strip_prefix("@@ ")?.split(" @@").next()?;
+    let mut parts = body.split_whitespace();
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let parse_cnt = |spec: &str| {
+        spec.split_once(',')
+            .map_or(Some(1), |(_, c)| c.parse::<usize>().ok())
+    };
+    Some((parse_cnt(old)?, parse_cnt(new)?))
 }
 
 fn match_secret(text: &str, literals: &[String]) -> Option<&'static str> {
@@ -1338,5 +1448,42 @@ mod tests {
             parse_policy_file_strict(r#"{"custom_rules":[{"id":"bad","pattern":"[unclosed"}]}"#)
                 .unwrap_err();
         assert!(err_regex.to_string().contains("bad"));
+    }
+
+    #[test]
+    fn scan_content_scans_added_lines_starting_with_plus_prefix() {
+        let fake_tok = format!("ghp_{}", "A".repeat(36));
+        let lits = vec!["PRIVATE_SENTINEL".to_string()];
+
+        // Header outside a hunk is ignored even when filename contains a literal.
+        let header_only = "diff --git a/PRIVATE_SENTINEL.txt b/PRIVATE_SENTINEL.txt\n--- a/PRIVATE_SENTINEL.txt\n+++ b/PRIVATE_SENTINEL.txt\n@@ -0,0 +1,1 @@\n+clean line\n";
+        assert!(scan_content("", header_only, &lits, false).allowed);
+
+        // Added line starting with "+++" inside a hunk (raw diff "++++...") must be scanned.
+        let plus_tok =
+            format!("diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n++++{fake_tok}\n");
+        assert!(!scan_content("", &plus_tok, &lits, false).allowed);
+
+        let plus_lit =
+            "diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n++++PRIVATE_SENTINEL\n";
+        assert!(!scan_content("", plus_lit, &lits, false).allowed);
+
+        // Bare fragment without "@@" starting with "++++" is still scanned.
+        let bare_plus = format!("++++{fake_tok}\n");
+        assert!(!scan_content("", &bare_plus, &lits, false).allowed);
+
+        // Added line inside a hunk starting with "++ b/..." (raw diff "+++ b/...") must NOT spoof a header.
+        let spoof_header = format!(
+            "diff --git a/a.txt b/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+++ b/foo {fake_tok}\n"
+        );
+        assert!(!scan_content("", &spoof_header, &lits, false).allowed);
+
+        // Plain multi-file unified diff without "diff --git" ends hunk via counts so next file header is ignored.
+        let plain_multi = "--- a/a.txt\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+clean\n--- a/PRIVATE_SENTINEL.txt\n+++ b/PRIVATE_SENTINEL.txt\n@@ -0,0 +1,1 @@\n+clean2\n";
+        assert!(scan_content("", plain_multi, &lits, false).allowed);
+
+        // Headerless fragment starting with "+++ " (not preceded by "--- " or "diff --git") is scanned.
+        let headerless = format!("+++ b/foo {fake_tok}\n");
+        assert!(!scan_content("", &headerless, &lits, false).allowed);
     }
 }

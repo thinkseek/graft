@@ -412,6 +412,11 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
                 send_error(reader.get_mut(), 431, "request header fields too large");
                 break;
             }
+            Err(HeadReadErr::BadRequest {}) => {
+                set_conn_ctx(ConnCtx::default());
+                send_error(reader.get_mut(), 400, "malformed request framing");
+                break;
+            }
             Err(HeadReadErr::Io {}) => break,
         };
         let (path, _) = split_target(&head.target);
@@ -828,9 +833,19 @@ enum BufferedBodyErr {
     Io {},
 }
 
+#[derive(Debug)]
 enum HeadReadErr {
     HeadersTooLarge {},
+    BadRequest {},
     Io {},
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
 fn read_request_head(
@@ -852,6 +867,7 @@ fn read_request_head(
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut content_length: Option<u64> = None;
+    let mut has_transfer_encoding = false;
     let mut chunked = false;
     let mut expect = ExpectContinue::None {};
     loop {
@@ -871,22 +887,61 @@ fn read_request_head(
         if headers.len() >= MAX_HTTP_HEADERS {
             return Err(HeadReadErr::HeadersTooLarge {});
         }
-        let trimmed = hline.trim_end_matches(['\r', '\n']);
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            match key.to_ascii_lowercase().as_str() {
-                "content-length" => content_length = val.parse::<u64>().ok(),
-                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
-                    chunked = true;
-                }
-                "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
-                    expect = ExpectContinue::Requested {};
-                }
-                _ => {}
-            }
-            headers.push((key, val));
+        let trimmed = hline
+            .strip_suffix("\r\n")
+            .or_else(|| hline.strip_suffix('\n'))
+            .unwrap_or(&hline);
+        if trimmed.contains('\r') {
+            return Err(HeadReadErr::BadRequest {});
         }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(HeadReadErr::BadRequest {});
+        };
+        if k.is_empty() || !k.bytes().all(is_http_token_byte) {
+            return Err(HeadReadErr::BadRequest {});
+        }
+        let key = k.to_string();
+        let lower = k.to_ascii_lowercase();
+        let is_framing = matches!(lower.as_str(), "content-length" | "transfer-encoding");
+        let val = if is_framing {
+            trim_http_ows(v).to_string()
+        } else {
+            v.trim().to_string()
+        };
+        match lower.as_str() {
+            "content-length" => {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(HeadReadErr::BadRequest {});
+                }
+                let parsed = val.parse::<u64>().map_err(|_| HeadReadErr::BadRequest {})?;
+                if content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(HeadReadErr::BadRequest {});
+                }
+                content_length = Some(parsed);
+            }
+            "transfer-encoding" => {
+                has_transfer_encoding = true;
+                for coding in val.split(',').map(trim_http_ows) {
+                    if coding.is_empty() {
+                        return Err(HeadReadErr::BadRequest {});
+                    }
+                    if coding.eq_ignore_ascii_case("chunked") && !chunked {
+                        chunked = true;
+                    } else {
+                        return Err(HeadReadErr::BadRequest {});
+                    }
+                }
+            }
+            "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
+                expect = ExpectContinue::Requested {};
+            }
+            _ => {}
+        }
+        headers.push((key, val));
+    }
+
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(HeadReadErr::BadRequest {});
     }
 
     let framing = if chunked {
@@ -6566,5 +6621,71 @@ mod link1_route_tests {
         assert!(wants_prometheus_accept(Some("text/plain; version=0.0.4")));
         assert!(!wants_prometheus_accept(Some("application/json")));
         assert!(!wants_prometheus_accept(Some("*/*")));
+    }
+
+    #[test]
+    fn read_request_head_rejects_ambiguous_or_invalid_framing() {
+        use std::io::{BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let parse = |raw: &[u8]| {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let mut client = TcpStream::connect(addr).expect("connect");
+            let (server, _) = listener.accept().expect("accept");
+            client.write_all(raw).expect("write");
+            drop(client);
+            let mut reader = BufReader::new(super::TransportStream::Plain(server));
+            super::read_request_head(&mut reader)
+        };
+
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\r\n\r\nhello"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        assert!(matches!(
+            parse(b"POST /x HTTP/1.1\r\nX-A: 1\r\n continuation\r\n\r\n"),
+            Err(super::HeadReadErr::BadRequest {})
+        ));
+        let (dup_same, _) =
+            parse(b"POST /x HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+                .expect("identical content-length allowed");
+        assert_eq!(dup_same.framing, super::BodyFraming::ContentLength(2));
+        let (chunked, _) =
+            parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .expect("chunked allowed");
+        assert_eq!(chunked.framing, super::BodyFraming::Chunked {});
     }
 }

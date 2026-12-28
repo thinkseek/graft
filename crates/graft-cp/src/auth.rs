@@ -120,7 +120,10 @@ pub fn repo_scope_allows(repos: &[String], owner: &str, name: &str) -> bool {
     let full = format!("{owner}/{name}");
     for scope in repos {
         let s = scope.trim();
-        if s.is_empty() || s == "*" {
+        if s.is_empty() {
+            continue;
+        }
+        if s == "*" {
             return true;
         }
         if let Some(prefix) = s.strip_suffix("/*") {
@@ -426,6 +429,23 @@ pub const DEV_OPEN_ROLE: Role = Role::Write;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_scope_blank_entry_never_grants_wildcard_access() {
+        assert!(!repo_scope_allows(
+            &["owner/a".to_string(), "".to_string()],
+            "victim",
+            "secret"
+        ));
+        assert!(!repo_scope_allows(&["".to_string()], "victim", "secret"));
+        assert!(!repo_scope_allows(&["   ".to_string()], "victim", "secret"));
+        assert!(repo_scope_allows(
+            &["owner/a".to_string(), "".to_string()],
+            "owner",
+            "a"
+        ));
+        assert!(repo_scope_allows(&[], "victim", "secret"));
+    }
 
     #[test]
     fn repo_scope_bare_name_never_matches_other_owner() {
