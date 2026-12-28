@@ -336,14 +336,15 @@ impl ControlPlane {
         // The DP boundary still needs a monotonic fencing watermark for the
         // ref mutation, but it must be the CP ref-mutation sequence (same
         // source as every other DP update_ref), not Spawn's per-job epoch.
-        let dp_epoch = self.store.next_ref_epoch(owner, name)?;
-        let dp_res = self.dp.ingest_bundle(SpawnBundleIngestDPRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            target_ref,
-            bundle_sha256: req.bundle_sha256.clone(),
-            bundle_bytes: raw_bundle,
-            fencing_epoch: dp_epoch,
+        let dp_res = self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.ingest_bundle(SpawnBundleIngestDPRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                target_ref: target_ref.clone(),
+                bundle_sha256: req.bundle_sha256.clone(),
+                bundle_bytes: raw_bundle.clone(),
+                fencing_epoch: epoch,
+            })
         })?;
         let _ =
             self.store

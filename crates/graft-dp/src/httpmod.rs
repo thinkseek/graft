@@ -4,6 +4,7 @@
 //! proven Go reference byte-for-byte.
 
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A parsed HTTP request.
@@ -146,6 +147,52 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// True when a decoded path contains NUL, a backslash, or `.`/`..` segments.
+#[must_use]
+pub fn has_unsafe_path_segments(path: &str) -> bool {
+    path.contains('\0')
+        || path.contains('\\')
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// Safe relative path for `resolve_under_dir`: no traversal, NUL, backslash,
+/// or absolute prefix.
+#[must_use]
+pub fn is_safe_rel_path(path: &str) -> bool {
+    !path.contains('\0')
+        && !path.contains('\\')
+        && !path.starts_with('/')
+        && !path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// Resolve `rel` under `root`, rejecting traversal segments, NUL/backslash,
+/// and symlink escapes so the canonical target stays inside `root`.
+#[must_use]
+pub fn resolve_under_dir(root: &Path, rel: &str) -> Option<PathBuf> {
+    if has_unsafe_path_segments(rel) {
+        return None;
+    }
+    let root_canon = std::fs::canonicalize(root).ok()?;
+    let joined = root_canon.join(rel.trim_start_matches('/'));
+    let mut probe = joined.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if probe.exists() {
+            let mut resolved = std::fs::canonicalize(probe).ok()?;
+            for seg in tail.iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved.starts_with(&root_canon).then_some(resolved);
+        }
+        let parent = probe.parent()?;
+        if parent == probe {
+            return None;
+        }
+        tail.push(probe.file_name()?.to_os_string());
+        probe = parent;
     }
 }
 

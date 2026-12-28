@@ -144,11 +144,32 @@ pub fn repo_scope_allows(repos: &[String], owner: &str, name: &str) -> bool {
             if prefix == owner {
                 return true;
             }
-        } else if s == full || s == name {
+        } else if s == full {
             return true;
         }
     }
     false
+}
+
+/// Validate token repo scopes at creation: each entry must be `*`, `owner/*`,
+/// or an exact `owner/name` pair. Bare repo names are ambiguous across owners
+/// and are rejected rather than silently matching any owner.
+pub fn validate_repo_scopes(repos: &[String]) -> Result<(), String> {
+    for scope in repos {
+        let s = scope.trim();
+        if s == "*" {
+            continue;
+        }
+        let valid = s.split_once('/').is_some_and(|(owner, name)| {
+            !owner.is_empty() && !name.is_empty() && !name.contains('/')
+        });
+        if !valid {
+            return Err(format!(
+                "invalid repo scope {scope:?}: expected owner/name, owner/*, or *"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// In-memory token registry with optional atomic persistence to `tokens.json`.
@@ -249,6 +270,7 @@ impl TokenRegistry {
         role: Role,
         repos: Vec<String>,
     ) -> Result<TokenRecord, String> {
+        validate_repo_scopes(&repos)?;
         let record = TokenRecord {
             id: id.into(),
             token_sha256: hash_token(raw_token),
@@ -462,3 +484,50 @@ impl HttpAuth {
 
 /// Default developer role in [`AuthMode::DevOpen`].
 pub const DEV_OPEN_ROLE: Role = Role::Write;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_scope_bare_name_never_matches_other_owner() {
+        assert!(!repo_scope_allows(
+            &["secret".to_string()],
+            "victim",
+            "secret"
+        ));
+        assert!(repo_scope_allows(
+            &["victim/secret".to_string()],
+            "victim",
+            "secret"
+        ));
+        assert!(!repo_scope_allows(
+            &["victim/secret".to_string()],
+            "other",
+            "secret"
+        ));
+        assert!(repo_scope_allows(
+            &["victim/*".to_string()],
+            "victim",
+            "secret"
+        ));
+        assert!(!repo_scope_allows(
+            &["other/*".to_string()],
+            "victim",
+            "secret"
+        ));
+        assert!(repo_scope_allows(&["*".to_string()], "victim", "secret"));
+        assert!(repo_scope_allows(&[], "victim", "secret"));
+    }
+
+    #[test]
+    fn validate_repo_scopes_rejects_bare_names() {
+        assert!(validate_repo_scopes(&["secret".to_string()]).is_err());
+        assert!(validate_repo_scopes(&["".to_string()]).is_err());
+        assert!(validate_repo_scopes(&["owner/".to_string()]).is_err());
+        assert!(validate_repo_scopes(&["/name".to_string()]).is_err());
+        assert!(validate_repo_scopes(&["*".to_string()]).is_ok());
+        assert!(validate_repo_scopes(&["owner/*".to_string()]).is_ok());
+        assert!(validate_repo_scopes(&["owner/name".to_string()]).is_ok());
+    }
+}

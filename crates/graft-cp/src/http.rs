@@ -2432,7 +2432,7 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
     if tail.len() == 2 && tail[0] == "compare" && m == "GET" {
-        handle_compare(cp, stream, owner, repo, &tail[1]);
+        handle_compare(cp, stream, owner, repo, &tail[1], q);
         return DispatchOutcome::Handled {};
     }
 
@@ -2450,7 +2450,7 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 3 && tail[0] == "commits" && tail[2] == "diff" {
-        handle_commit_diff(cp, stream, owner, repo, &tail[1]);
+        handle_commit_diff(cp, stream, owner, repo, &tail[1], q);
         return DispatchOutcome::Handled {};
     }
     if m == "GET"
@@ -3444,7 +3444,7 @@ fn dispatch_git_data(
         return true;
     }
     if tail.len() == 3 && tail[1] == "commits" && m == "GET" {
-        handle_git_commit(cp, stream, owner, repo, &tail[2]);
+        handle_git_commit(cp, stream, owner, repo, &tail[2], q);
         return true;
     }
     if tail.len() == 3 && tail[1] == "trees" && m == "GET" {
@@ -3452,7 +3452,7 @@ fn dispatch_git_data(
         return true;
     }
     if tail.len() == 3 && tail[1] == "blobs" && m == "GET" {
-        handle_git_blob(cp, stream, owner, repo, &tail[2]);
+        handle_git_blob(cp, stream, owner, repo, &tail[2], q);
         return true;
     }
     false
@@ -3541,9 +3541,18 @@ fn handle_git_blob(
     owner: &str,
     repo: &str,
     sha: &str,
+    q: &HashMap<String, String>,
 ) {
-    if let Err(e) = cp.store.get_repo(owner, repo) {
-        send_store_error(stream, &e);
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
         return;
     }
     let max_bytes = 1_048_576usize;
@@ -3866,6 +3875,11 @@ fn handle_browse_tree(
         }
     };
     let rev = browse_ref(q, &cfg.default_branch);
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
+        return;
+    }
     let path = q.get("path").cloned().unwrap_or_default();
     let immutable = is_full_hex_oid(&rev);
     let req = graft_core::wire::ListTreeRequest {
@@ -3912,6 +3926,11 @@ fn handle_browse_blob(
         }
     };
     let rev = browse_ref(q, &cfg.default_branch);
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
+        return;
+    }
     // Optional small cap for callers/tests; the DP clamps to 1..=1 MiB.
     let max_bytes = match q.get("max_bytes") {
         Some(raw) => match raw.parse::<usize>() {
@@ -3961,6 +3980,11 @@ fn handle_browse_commits(
         }
     };
     let rev = browse_ref(q, &cfg.default_branch);
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
+        return;
+    }
     let path = q.get("path").cloned().unwrap_or_default();
     let limit = match q.get("limit") {
         Some(raw) => match raw.parse::<usize>() {
@@ -4004,9 +4028,18 @@ fn handle_commit_diff(
     owner: &str,
     repo: &str,
     sha: &str,
+    q: &HashMap<String, String>,
 ) {
-    if cp.store.get_repo(owner, repo).is_err() {
-        send_error(stream, 404, "repository not found");
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(_) => {
+            send_error(stream, 404, "repository not found");
+            return;
+        }
+    };
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
         return;
     }
     let meta = match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
@@ -4080,9 +4113,18 @@ fn handle_git_commit(
     owner: &str,
     repo: &str,
     sha: &str,
+    q: &HashMap<String, String>,
 ) {
-    if cp.store.get_repo(owner, repo).is_err() {
-        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(_) => {
+            send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
+            return;
+        }
+    };
+    let show_all = q.get("view").map(String::as_str) == Some("all");
+    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+        send_error(stream, 404, "not found");
         return;
     }
     match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
@@ -4102,6 +4144,7 @@ fn handle_compare(
     owner: &str,
     repo: &str,
     spec: &str,
+    q: &HashMap<String, String>,
 ) {
     let cfg = match cp.store.get_repo(owner, repo) {
         Ok(c) => c,
@@ -4110,6 +4153,7 @@ fn handle_compare(
             return;
         }
     };
+    let show_all = q.get("view").map(String::as_str) == Some("all");
     let (base_s, head_s) = if let Some((b, h)) = spec.split_once("...") {
         (b, h)
     } else if let Some((b, h)) = spec.split_once("..") {
@@ -4120,6 +4164,13 @@ fn handle_compare(
     };
     if base_s.is_empty() || head_s.is_empty() {
         send_error(stream, 400, "compare spec must be base...head");
+        return;
+    }
+    if !show_all
+        && (crate::controlplane::is_hidden_revision(base_s, &cfg.hide_ref_prefixes)
+            || crate::controlplane::is_hidden_revision(head_s, &cfg.hide_ref_prefixes))
+    {
+        send_error(stream, 404, "not found");
         return;
     }
     let base = cp
@@ -4283,13 +4334,52 @@ fn handle_create_change(
     repo: &str,
     token_principal: Option<&Principal>,
 ) {
-    let mut c = match change_from_value(body_value(req)) {
+    let raw_body = body_value(req);
+    if let Some(state) = raw_body.get("state").and_then(serde_json::Value::as_str) {
+        let norm = state.trim().to_ascii_lowercase();
+        if !norm.is_empty() && norm != "open" {
+            send_error(
+                stream,
+                400,
+                "state is server-managed; new changes always start open",
+            );
+            return;
+        }
+    }
+    if raw_body
+        .get("number")
+        .and_then(serde_json::Value::as_i64)
+        .is_some_and(|n| n > 0)
+    {
+        send_error(stream, 400, "change number is server-assigned");
+        return;
+    }
+    if let Some(cid) = raw_body
+        .get("change_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        let cid = cid.trim();
+        if !cid.is_empty()
+            && cp
+                .store
+                .get_change_by_change_id(owner, repo, cid)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            send_error(stream, 409, "change already exists");
+            return;
+        }
+    }
+    let mut c = match change_from_value(raw_body) {
         Ok(c) => c,
         Err(e) => {
             send_cp_error(stream, &e);
             return;
         }
     };
+    c.number = 0;
+    c.state = graft_core::model::ChangeStateKind::Open;
     // Server-bound identity wins over any body/X-Graft-Actor spoofing.
     if let Some(p) = token_principal {
         c.author = p.clone();

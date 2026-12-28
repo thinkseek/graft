@@ -4273,6 +4273,24 @@ fn test_issue19_github_aligned_git_data_rest_api() {
         "/api/v1/repos/acme/i19/contents/README.md?ref=artifacts/hidden",
         "/api/v1/repos/acme/i19/git/trees/refs%2Fgraft%2Faudit-secret",
         "/api/v1/repos/acme/i19/git/trees/refs%2Fheads%2Fartifacts%2Fhidden",
+        "/api/v1/repos/acme/i19/git/commits/refs%2Fgraft%2Faudit-secret",
+        "/api/v1/repos/acme/i19/git/commits/graft%2Faudit-secret",
+        "/api/v1/repos/acme/i19/git/commits/refs%2Fheads%2Fartifacts%2Fhidden",
+        "/api/v1/repos/acme/i19/git/blobs/refs%2Fgraft%2Faudit-secret",
+        "/api/v1/repos/acme/i19/git/blobs/graft%2Faudit-secret",
+        "/api/v1/repos/acme/i19/tree?ref=refs/graft/audit-secret",
+        "/api/v1/repos/acme/i19/tree?ref=graft/audit-secret",
+        "/api/v1/repos/acme/i19/tree?ref=refs/heads/artifacts/hidden",
+        "/api/v1/repos/acme/i19/blob?ref=refs/graft/audit-secret&path=README.md",
+        "/api/v1/repos/acme/i19/blob?ref=artifacts/hidden&path=README.md",
+        "/api/v1/repos/acme/i19/commits?ref=refs/graft/audit-secret",
+        "/api/v1/repos/acme/i19/commits?ref=artifacts/hidden",
+        "/api/v1/repos/acme/i19/commits/graft%2Faudit-secret/diff",
+        "/api/v1/repos/acme/i19/commits/refs%2Fgraft%2Faudit-secret/diff",
+        "/api/v1/repos/acme/i19/commits/refs%2Fheads%2Fartifacts%2Fhidden/diff",
+        "/api/v1/repos/acme/i19/compare/graft%2Faudit-secret...main",
+        "/api/v1/repos/acme/i19/compare/main...refs%2Fgraft%2Faudit-secret",
+        "/api/v1/repos/acme/i19/compare/main...artifacts%2Fhidden",
     ] {
         let (code, body) = api_json(addr, "GET", hidden_path, Some(&tokens.reader), None);
         assert_eq!(
@@ -4289,6 +4307,17 @@ fn test_issue19_github_aligned_git_data_rest_api() {
     );
     assert_eq!(all_code, 200);
     assert_eq!(all_ref["object"]["sha"], c1_sha);
+    for allowed_path in [
+        "/api/v1/repos/acme/i19/tree?ref=refs/graft/audit-secret&view=all",
+        "/api/v1/repos/acme/i19/commits?ref=refs/graft/audit-secret&view=all",
+        "/api/v1/repos/acme/i19/git/commits/refs%2Fgraft%2Faudit-secret?view=all",
+    ] {
+        let (code, body) = api_json(addr, "GET", allowed_path, Some(&tokens.reader), None);
+        assert_eq!(
+            code, 200,
+            "view=all should allow hidden revision {allowed_path}, got {body}"
+        );
+    }
 }
 
 #[test]

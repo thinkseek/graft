@@ -45,6 +45,30 @@ use crate::timex;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 
+fn change_target_branch<'a>(c: &'a Change, cfg: &'a RepoConfig) -> &'a str {
+    if c.target_branch.is_empty() {
+        &cfg.default_branch
+    } else {
+        &c.target_branch
+    }
+}
+
+fn cp_error_to_rpc(err: CpError) -> RpcError {
+    match err {
+        CpError::Rpc(rpc) => rpc,
+        other => RpcError::Internal(other.to_string()),
+    }
+}
+
+/// Extract the DP watermark from a `StaleEpoch` message such as
+/// `got 4 < current 9 for owner/repo`.
+fn parse_stale_epoch_current(msg: &str) -> Option<u64> {
+    let idx = msg.find("current ")?;
+    let rest = &msg[idx + "current ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 /// Options for one shadow synchronization pass.
 #[derive(Debug, Clone)]
 pub struct ShadowSyncOptions {
@@ -485,6 +509,51 @@ impl ControlPlane {
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Execute one DP mutation under the per-repo epoch lock: assign the next
+    /// monotonic fencing epoch, invoke `apply`, and on a DP `StaleEpoch`
+    /// rejection advance the local watermark to the DP's reported epoch and
+    /// retry once. Serializes epoch assignment with its DP apply so concurrent
+    /// mutations cannot invert and trip the stale-epoch fence.
+    pub(crate) fn run_fenced_epoch<T>(
+        &self,
+        owner: &str,
+        name: &str,
+        apply: impl FnMut(u64) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        self.run_fenced_epoch_with_id(owner, name, apply)
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) fn run_fenced_epoch_with_id<T>(
+        &self,
+        owner: &str,
+        name: &str,
+        mut apply: impl FnMut(u64) -> Result<T, RpcError>,
+    ) -> Result<(T, u64), RpcError> {
+        let lock = self.repo_epoch_lock(&format!("{owner}/{name}"));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = self
+            .store
+            .next_ref_epoch(owner, name)
+            .map_err(cp_error_to_rpc)?;
+        match apply(epoch) {
+            Ok(value) => Ok((value, epoch)),
+            Err(RpcError::StaleEpoch(msg)) => {
+                let Some(current) = parse_stale_epoch_current(&msg) else {
+                    return Err(RpcError::StaleEpoch(msg));
+                };
+                let advanced = self
+                    .store
+                    .advance_ref_epoch(owner, name, current)
+                    .and_then(|_| self.store.next_ref_epoch(owner, name))
+                    .map_err(cp_error_to_rpc)?;
+                let value = apply(advanced)?;
+                Ok((value, advanced))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     // -- repos -------------------------------------------------------------
@@ -951,6 +1020,7 @@ impl ControlPlane {
         repos: Vec<String>,
         kind: PrincipalKind,
     ) -> CpResult<(String, TokenRecord)> {
+        crate::auth::validate_repo_scopes(&repos).map_err(CpError::invalid)?;
         let raw = generate_raw_token();
         let id = format!("tok-{}", timex::unix_nanos());
         let record = self
@@ -1024,8 +1094,9 @@ impl ControlPlane {
                 c.protected_hits = blast.protected_paths;
             }
             c.mergeability = Mergeability {
-                kind: MergeabilityKind::Clean,
+                kind: MergeabilityKind::Unchecked,
                 head_oid: c.head_oid.clone(),
+                reason: format!("target branch {target} does not exist"),
                 ..zero_mergeability()
             };
             return Ok((c, tp));
@@ -1554,7 +1625,11 @@ impl ControlPlane {
             return Ok(report);
         }
         let tp = self.load_trusted_policy(&cfg, &base_res.oid, &[]);
-        let mut changes = self.active_changes(owner, name)?;
+        let mut changes: Vec<Change> = self
+            .active_changes(owner, name)?
+            .into_iter()
+            .filter(|c| change_target_branch(c, &cfg) == cfg.default_branch.as_str())
+            .collect();
         changes.sort_by(|a, b| {
             let qa = a.state == ChangeStateKind::Queued;
             let qb = b.state == ChangeStateKind::Queued;
@@ -1871,7 +1946,11 @@ impl ControlPlane {
         };
         let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
 
-        let mut changes = self.active_changes(owner, name)?;
+        let mut changes: Vec<Change> = self
+            .active_changes(owner, name)?
+            .into_iter()
+            .filter(|c| change_target_branch(c, &cfg) == cfg.default_branch.as_str())
+            .collect();
         changes.sort_by(|a, b| {
             let qa = a.state == ChangeStateKind::Queued;
             let qb = b.state == ChangeStateKind::Queued;
@@ -2018,25 +2097,58 @@ impl ControlPlane {
             let slot_ref = format!("{train_prefix}{pos}");
             let spec_commit =
                 self.reuse_or_mint_commit(owner, name, c, &new_tree, &prev_commit, author)?;
-            let epoch = self.store.next_ref_epoch(owner, name)?;
-            self.dp.update_ref(UpdateRefRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                r#ref: slot_ref.clone(),
-                new_oid: spec_commit.clone(),
-                expected_old_oid: existing_positions.get(&pos).cloned().unwrap_or_default(),
-                fencing_epoch: epoch,
+            let expected_old = existing_positions.get(&pos).cloned().unwrap_or_default();
+            self.run_fenced_epoch(owner, name, |epoch| {
+                self.dp.update_ref(UpdateRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    r#ref: slot_ref.clone(),
+                    new_oid: spec_commit.clone(),
+                    expected_old_oid: expected_old.clone(),
+                    fencing_epoch: epoch,
+                })
             })?;
             existing_positions.insert(pos, spec_commit.clone());
 
-            let mut updated = c.clone();
-            updated.train_position = pos;
-            updated.speculative_tree_oid = new_tree.clone();
-            updated.speculative_commit_oid = spec_commit.clone();
-            // A new head invalidates any prior eviction marker.
-            updated.train_evicted_head_oid.clear();
-            updated.updated_at = timex::now();
-            self.store.upsert_change(owner, name, updated)?;
+            // Atomic guard: never resurrect a change that was concurrently
+            // Closed/Merged (or whose head moved) from the stale snapshot.
+            let snapshot_head = c.head_oid.clone();
+            let updated = self.store.update_change_if(
+                owner,
+                name,
+                c.number,
+                |latest| {
+                    matches!(
+                        latest.state,
+                        ChangeStateKind::Open | ChangeStateKind::Queued
+                    ) && latest.head_oid == snapshot_head
+                },
+                |latest| {
+                    latest.train_position = pos;
+                    latest.speculative_tree_oid = new_tree.clone();
+                    latest.speculative_commit_oid = spec_commit.clone();
+                    // A new head invalidates any prior eviction marker.
+                    latest.train_evicted_head_oid.clear();
+                    latest.updated_at = timex::now();
+                },
+            )?;
+            if updated.is_none() {
+                // Change was closed/merged concurrently; drop the just-minted
+                // slot ref so it cannot be landed from this stale pass.
+                let _ = self.run_fenced_epoch(owner, name, |epoch| {
+                    self.dp.update_ref(UpdateRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        r#ref: slot_ref.clone(),
+                        new_oid: ZERO_OID.to_string(),
+                        expected_old_oid: spec_commit.clone(),
+                        fencing_epoch: epoch,
+                    })
+                });
+                existing_positions.remove(&pos);
+                pos -= 1;
+                continue;
+            }
 
             cur_tree = new_tree;
             prev_commit = spec_commit.clone();
@@ -2078,17 +2190,19 @@ impl ControlPlane {
             .collect();
         for stale_pos in stale {
             let ref_name = format!("{train_prefix}{stale_pos}");
-            let epoch = self.store.next_ref_epoch(owner, name)?;
-            self.dp.update_ref(UpdateRefRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                r#ref: ref_name,
-                new_oid: ZERO_OID.to_string(),
-                expected_old_oid: existing_positions
-                    .get(&stale_pos)
-                    .cloned()
-                    .unwrap_or_default(),
-                fencing_epoch: epoch,
+            let expected_old = existing_positions
+                .get(&stale_pos)
+                .cloned()
+                .unwrap_or_default();
+            self.run_fenced_epoch(owner, name, |epoch| {
+                self.dp.update_ref(UpdateRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    r#ref: ref_name.clone(),
+                    new_oid: ZERO_OID.to_string(),
+                    expected_old_oid: expected_old.clone(),
+                    fencing_epoch: epoch,
+                })
             })?;
         }
 
@@ -2178,6 +2292,12 @@ impl ControlPlane {
             .entries
             .iter()
             .filter(|e| e.status == TrainEntryStatus::Clean && e.position > 0)
+            .filter(|e| {
+                self.store
+                    .get_change(owner, name, e.change_number)
+                    .ok()
+                    .is_some_and(|c| change_target_branch(&c, &cfg) == cfg.default_branch.as_str())
+            })
             .collect();
         slots.sort_by_key(|e| e.position);
 
@@ -2201,20 +2321,34 @@ impl ControlPlane {
             }
         }
         if let Some((number, check)) = evict {
-            let mut c = self.store.get_change(owner, name, number)?;
-            c.train_evicted_head_oid = c.head_oid.clone();
-            c.train_position = 0;
-            c.speculative_tree_oid.clear();
-            c.speculative_commit_oid.clear();
-            c.mergeability.reason = format!("evicted from speculative train: {check} failed");
-            c.updated_at = timex::now();
-            self.store.upsert_change(owner, name, c)?;
-            evicted_numbers.push(number);
-            self.store.emit(
-                &key,
-                "train.evicted",
-                serde_json::json!({"number": number, "check": check, "actor": actor}),
-            );
+            let reason = format!("evicted from speculative train: {check} failed");
+            let updated = self.store.update_change_if(
+                owner,
+                name,
+                number,
+                |latest| {
+                    matches!(
+                        latest.state,
+                        ChangeStateKind::Open | ChangeStateKind::Queued
+                    )
+                },
+                |c| {
+                    c.train_evicted_head_oid = c.head_oid.clone();
+                    c.train_position = 0;
+                    c.speculative_tree_oid.clear();
+                    c.speculative_commit_oid.clear();
+                    c.mergeability.reason = reason;
+                    c.updated_at = timex::now();
+                },
+            )?;
+            if updated.is_some() {
+                evicted_numbers.push(number);
+                self.store.emit(
+                    &key,
+                    "train.evicted",
+                    serde_json::json!({"number": number, "check": check, "actor": actor}),
+                );
+            }
         }
 
         // 2) Longest contiguous passing prefix.
@@ -2240,25 +2374,41 @@ impl ControlPlane {
                 .expect("non-empty prefix")
                 .speculative_commit_oid
                 .clone();
-            let epoch = self.store.next_ref_epoch(owner, name)?;
-            self.dp.update_ref(UpdateRefRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                r#ref: format!("refs/heads/{}", cfg.default_branch),
-                new_oid: tip.clone(),
-                expected_old_oid: base_oid.clone(),
-                fencing_epoch: epoch,
+            self.run_fenced_epoch(owner, name, |epoch| {
+                self.dp.update_ref(UpdateRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    r#ref: format!("refs/heads/{}", cfg.default_branch),
+                    new_oid: tip.clone(),
+                    expected_old_oid: base_oid.clone(),
+                    fencing_epoch: epoch,
+                })
             })?;
             for e in &passing {
-                let mut c = self.store.get_change(owner, name, e.change_number)?;
-                c.state = ChangeStateKind::Merged;
-                c.base_oid = base_oid.clone();
-                c.merged_commit_oid = e.speculative_commit_oid.clone();
-                c.train_position = 0;
-                c.speculative_tree_oid.clear();
-                c.speculative_commit_oid.clear();
-                c.updated_at = timex::now();
-                let saved = self.store.upsert_change(owner, name, c)?;
+                let merged_oid = e.speculative_commit_oid.clone();
+                let saved = self.store.update_change_if(
+                    owner,
+                    name,
+                    e.change_number,
+                    |latest| {
+                        matches!(
+                            latest.state,
+                            ChangeStateKind::Open | ChangeStateKind::Queued
+                        )
+                    },
+                    |c| {
+                        c.state = ChangeStateKind::Merged;
+                        c.base_oid = base_oid.clone();
+                        c.merged_commit_oid = merged_oid.clone();
+                        c.train_position = 0;
+                        c.speculative_tree_oid.clear();
+                        c.speculative_commit_oid.clear();
+                        c.updated_at = timex::now();
+                    },
+                )?;
+                let Some(saved) = saved else {
+                    continue;
+                };
                 // #31: train land is also a Merged transition; release the
                 // author's matching leases and broadcast lease.released.
                 let _ = self.store.auto_release_for_change(owner, name, &saved)?;
@@ -2276,11 +2426,13 @@ impl ControlPlane {
                     }),
                 );
             }
-            // #27: recompute mergeability for all remaining open changes on the
-            // advanced default branch so in-flight PRs reflect the new tip.
-            self.recompute_open_mergeability(&cfg, &cfg.default_branch, &tip);
-            // Durable async peer push trigger after the branch advanced.
-            self.queue_peer_push(&cfg, &tip);
+            if !landed_numbers.is_empty() {
+                // #27: recompute mergeability for all remaining open changes on
+                // the advanced default branch so in-flight PRs reflect the new tip.
+                self.recompute_open_mergeability(&cfg, &cfg.default_branch, &tip);
+                // Durable async peer push trigger after the branch advanced.
+                self.queue_peer_push(&cfg, &tip);
+            }
         }
 
         // 3) Re-materialize after any land/eviction onto the new base.
@@ -2436,7 +2588,16 @@ impl ControlPlane {
                 )));
             }
         }
-        let epoch = self.store.next_ref_epoch(owner, name)?;
+        let fresh = self.store.get_change(owner, name, number)?;
+        if fresh.state == ChangeStateKind::Merged {
+            return Ok(fresh);
+        }
+        if fresh.state == ChangeStateKind::Closed {
+            return Err(CpError::invalid(format!(
+                "change #{} is closed and cannot be landed",
+                fresh.number
+            )));
+        }
         let msg = self.build_land_commit_message(owner, name, &c);
         // A PeerReconcile divergence change carries the peer tip as its head;
         // landing it creates a genuine two-parent merge (local tip + peer tip)
@@ -2447,17 +2608,19 @@ impl ControlPlane {
             } else {
                 String::new()
             };
-        let land_res = self.dp.land(LandRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            target_branch: target.clone(),
-            expected_base: base_res.oid.clone(),
-            head_oid: c.head_oid.clone(),
-            actor: actor.to_string(),
-            commit_message: msg,
-            fencing_epoch: epoch,
-            second_parent_oid,
-            mode,
+        let land_res = self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.land(LandRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                target_branch: target.clone(),
+                expected_base: base_res.oid.clone(),
+                head_oid: c.head_oid.clone(),
+                actor: actor.to_string(),
+                commit_message: msg.clone(),
+                fencing_epoch: epoch,
+                second_parent_oid: second_parent_oid.clone(),
+                mode,
+            })
         })?;
         if !land_res.clean {
             return Err(CpError::invalid(format!(
@@ -2466,12 +2629,37 @@ impl ControlPlane {
             )));
         }
         let new_tip = land_res.commit_oid.clone();
-        let mut updated = c;
-        updated.state = ChangeStateKind::Merged;
-        updated.base_oid = base_res.oid;
-        updated.merged_commit_oid = land_res.commit_oid;
-        updated.updated_at = timex::now();
-        let saved = self.store.upsert_change(owner, name, updated)?;
+        let merged_oid = land_res.commit_oid;
+        let base_oid = base_res.oid;
+        let saved = match self.store.update_change_if(
+            owner,
+            name,
+            number,
+            |latest| {
+                matches!(
+                    latest.state,
+                    ChangeStateKind::Open | ChangeStateKind::Queued
+                )
+            },
+            |updated| {
+                updated.state = ChangeStateKind::Merged;
+                updated.base_oid = base_oid;
+                updated.merged_commit_oid = merged_oid;
+                updated.updated_at = timex::now();
+            },
+        )? {
+            Some(saved) => saved,
+            None => {
+                let current = self.store.get_change(owner, name, number)?;
+                if current.state == ChangeStateKind::Merged {
+                    return Ok(current);
+                }
+                return Err(CpError::invalid(format!(
+                    "change #{} was closed concurrently and cannot be landed",
+                    current.number
+                )));
+            }
+        };
         // #31: landing auto-releases the author's matching issue/path leases;
         // the store broadcasts `lease.released` for each one.
         let _released = self.store.auto_release_for_change(owner, name, &saved)?;
@@ -2529,13 +2717,17 @@ impl ControlPlane {
         };
         let tp = self.load_trusted_policy(cfg, new_tip, &[]);
         let now = timex::now();
-        for (mut change, res) in candidates.into_iter().zip(batch.results) {
-            change.base_oid = new_tip.to_string();
-            change.mergeability = if !res.error.is_empty() {
+        let default_branch = cfg.default_branch.as_str();
+        for (change, res) in candidates.into_iter().zip(batch.results) {
+            if change_target_branch(&change, cfg) != default_branch {
+                continue;
+            }
+            let head_oid = change.head_oid.clone();
+            let mergeability = if !res.error.is_empty() {
                 Mergeability {
                     kind: MergeabilityKind::Unchecked,
                     base_oid: new_tip.to_string(),
-                    head_oid: change.head_oid.clone(),
+                    head_oid: head_oid.clone(),
                     reason: res.error,
                     ..zero_mergeability()
                 }
@@ -2543,7 +2735,7 @@ impl ControlPlane {
                 Mergeability {
                     kind: MergeabilityKind::Clean,
                     base_oid: new_tip.to_string(),
-                    head_oid: change.head_oid.clone(),
+                    head_oid: head_oid.clone(),
                     result_tree_oid: res.tree_oid,
                     ..zero_mergeability()
                 }
@@ -2552,15 +2744,30 @@ impl ControlPlane {
                 Mergeability {
                     kind: MergeabilityKind::Conflict,
                     base_oid: new_tip.to_string(),
-                    head_oid: change.head_oid.clone(),
+                    head_oid: head_oid.clone(),
                     result_tree_oid: res.tree_oid,
                     conflict_paths: res.conflict_paths,
                     mechanical_only: mechanical,
                     reason: String::new(),
                 }
             };
-            change.updated_at = now.clone();
-            let _ = self.store.upsert_change(&cfg.owner, &cfg.name, change);
+            let snapshot_head = head_oid;
+            let _ = self.store.update_change_if(
+                &cfg.owner,
+                &cfg.name,
+                change.number,
+                |latest| {
+                    matches!(
+                        latest.state,
+                        ChangeStateKind::Open | ChangeStateKind::Queued
+                    ) && latest.head_oid == snapshot_head
+                },
+                |latest| {
+                    latest.base_oid = new_tip.to_string();
+                    latest.mergeability = mergeability;
+                    latest.updated_at = now.clone();
+                },
+            );
         }
     }
 
@@ -2783,7 +2990,6 @@ impl ControlPlane {
                 Ok(st)
             }
             PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
-                let epoch = self.store.next_ref_epoch(owner, name)?;
                 // Always CAS against the observed local OID. For `PeerOnly`
                 // the observed state is "ref absent", encoded by git as the
                 // all-zero old OID; never omit it or a concurrent local commit
@@ -2793,13 +2999,15 @@ impl ControlPlane {
                 } else {
                     probe.local_oid.clone()
                 };
-                let cas = self.dp.update_ref(UpdateRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    r#ref: format!("refs/heads/{branch}"),
-                    new_oid: probe.peer_oid.clone(),
-                    expected_old_oid,
-                    fencing_epoch: epoch,
+                let cas = self.run_fenced_epoch(owner, name, |epoch| {
+                    self.dp.update_ref(UpdateRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        r#ref: format!("refs/heads/{branch}"),
+                        new_oid: probe.peer_oid.clone(),
+                        expected_old_oid: expected_old_oid.clone(),
+                        fencing_epoch: epoch,
+                    })
                 });
                 if let Err(e) = cas {
                     if allow_retry {
@@ -2952,14 +3160,15 @@ impl ControlPlane {
                 let short8 = &probe.peer_oid[..short_len];
                 let unix_secs = timex::now().unix_seconds();
                 let archive_ref = format!("refs/graft/peer-diverged/{branch}/{unix_secs}-{short8}");
-                let epoch = self.store.next_ref_epoch(owner, name)?;
-                self.dp.update_ref(UpdateRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    r#ref: archive_ref.clone(),
-                    new_oid: probe.peer_oid.clone(),
-                    expected_old_oid: String::new(),
-                    fencing_epoch: epoch,
+                self.run_fenced_epoch(owner, name, |epoch| {
+                    self.dp.update_ref(UpdateRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        r#ref: archive_ref.clone(),
+                        new_oid: probe.peer_oid.clone(),
+                        expected_old_oid: String::new(),
+                        fencing_epoch: epoch,
+                    })
                 })?;
 
                 let id_len = 12.min(probe.peer_oid.len());
@@ -3840,10 +4049,7 @@ impl ControlPlane {
             // Serialize epoch assignment + DP apply per repo so concurrent
             // pushes cannot apply monotonic epochs out of order and trip the
             // DP stale-epoch fence (#44 24-way storm).
-            let apply_result: Result<(), RpcError> = {
-                let epoch_lock = self.repo_epoch_lock(&format!("{owner}/{name}"));
-                let _epoch_guard = epoch_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let epoch = self.store.next_ref_epoch(owner, name).unwrap_or(0);
+            let apply_result: Result<(), RpcError> = self.run_fenced_epoch(owner, name, |epoch| {
                 self.dp.update_ref(UpdateRefRequest {
                     owner: owner.to_string(),
                     name: name.to_string(),
@@ -3852,7 +4058,7 @@ impl ControlPlane {
                     expected_old_oid: String::new(),
                     fencing_epoch: epoch,
                 })
-            };
+            });
             if let Err(e) = apply_result {
                 // Never leave an orphan `Queued` change behind when the
                 // virtual ref could not be applied: restore the prior record
@@ -4201,17 +4407,18 @@ impl ControlPlane {
             }
         }
 
-        let epoch = self.store.next_ref_epoch(owner, name).unwrap_or(0);
-        let fetched = match self.dp.shadow_fetch(ShadowFetchRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            upstream_url: cfg.upstream_url.clone(),
-            default_branch: cfg.default_branch.clone(),
-            hide_ref_prefixes: cfg.hide_ref_prefixes.clone(),
-            shallow_depth: opts.shallow_depth,
-            fetch_all_kept: opts.fetch_all_kept == FetchAllKept::On,
-            pr_numbers: pr_nums,
-            fencing_epoch: epoch,
+        let fetched = match self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.shadow_fetch(ShadowFetchRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                upstream_url: cfg.upstream_url.clone(),
+                default_branch: cfg.default_branch.clone(),
+                hide_ref_prefixes: cfg.hide_ref_prefixes.clone(),
+                shallow_depth: opts.shallow_depth,
+                fetch_all_kept: opts.fetch_all_kept == FetchAllKept::On,
+                pr_numbers: pr_nums.clone(),
+                fencing_epoch: epoch,
+            })
         }) {
             Ok(f) => f,
             Err(e) => return Err(self.record_shadow_err(owner, name, &cfg, CpError::Rpc(e))),
@@ -4788,16 +4995,15 @@ impl ControlPlane {
         if !target.found || target.oid.is_empty() {
             return Err(CpError::invalid(format!("target object {sha} not found")));
         }
-        let lock = self.repo_epoch_lock(&cfg.full_name());
-        let _guard = lock.lock().expect("epoch lock poisoned");
-        let epoch = self.store.next_ref_epoch(owner, name)?;
-        self.dp.update_ref(UpdateRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            r#ref: full_ref.clone(),
-            new_oid: target.oid.clone(),
-            expected_old_oid: ZERO_OID.to_string(),
-            fencing_epoch: epoch,
+        let ((), epoch) = self.run_fenced_epoch_with_id(owner, name, |epoch| {
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: full_ref.clone(),
+                new_oid: target.oid.clone(),
+                expected_old_oid: ZERO_OID.to_string(),
+                fencing_epoch: epoch,
+            })
         })?;
         Ok((full_ref, target.oid, epoch))
     }
@@ -4863,16 +5069,15 @@ impl ControlPlane {
                 )));
             }
         }
-        let lock = self.repo_epoch_lock(&cfg.full_name());
-        let _guard = lock.lock().expect("epoch lock poisoned");
-        let epoch = self.store.next_ref_epoch(owner, name)?;
-        self.dp.update_ref(UpdateRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            r#ref: full_ref.clone(),
-            new_oid: target.oid.clone(),
-            expected_old_oid: current.oid,
-            fencing_epoch: epoch,
+        let ((), epoch) = self.run_fenced_epoch_with_id(owner, name, |epoch| {
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: full_ref.clone(),
+                new_oid: target.oid.clone(),
+                expected_old_oid: current.oid.clone(),
+                fencing_epoch: epoch,
+            })
         })?;
         Ok((full_ref, target.oid, epoch))
     }
@@ -4909,16 +5114,15 @@ impl ControlPlane {
                 current.oid, expected_old_oid
             ))));
         }
-        let lock = self.repo_epoch_lock(&cfg.full_name());
-        let _guard = lock.lock().expect("epoch lock poisoned");
-        let epoch = self.store.next_ref_epoch(owner, name)?;
-        self.dp.update_ref(UpdateRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            r#ref: full_ref.clone(),
-            new_oid: ZERO_OID.to_string(),
-            expected_old_oid: current.oid,
-            fencing_epoch: epoch,
+        let ((), epoch) = self.run_fenced_epoch_with_id(owner, name, |epoch| {
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: full_ref.clone(),
+                new_oid: ZERO_OID.to_string(),
+                expected_old_oid: current.oid.clone(),
+                fencing_epoch: epoch,
+            })
         })?;
         Ok((full_ref, epoch))
     }
@@ -6721,5 +6925,23 @@ mod wave1_tests {
                 "must allow public revision {public:?}"
             );
         }
+    }
+    #[test]
+    fn evaluate_change_missing_target_branch_is_not_clean() {
+        let (dir, cp) = temp_cp("ghost-branch");
+        cp.create_repo(RepoConfig::new("o", "ghost", None)).unwrap();
+        let mut c = zero_change();
+        c.title = "ghost".into();
+        c.source_ref = "refs/heads/feat".into();
+        c.target_branch = "ghost-branch".into();
+        c.head_oid = "h".repeat(40);
+        let (evaluated, _) = cp.evaluate_change("o", "ghost", &[], c).unwrap();
+        assert_eq!(evaluated.mergeability.kind, MergeabilityKind::Unchecked);
+        assert!(
+            evaluated.mergeability.reason.contains("ghost-branch"),
+            "reason should name missing target branch: {}",
+            evaluated.mergeability.reason
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
