@@ -375,10 +375,10 @@ pub struct ControlPlane {
     train_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Global bound on simultaneous cross-repo radar/train Git recomputations.
     analysis_gate: ConcurrencyGate,
-    shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    shadow_locks: Vec<Arc<Mutex<()>>>,
     /// Serializes (epoch assignment + DP apply) per repo so monotonic fencing
     /// epochs reach the DP in order even under concurrent pushes (#44).
-    epoch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    epoch_locks: Vec<Arc<Mutex<()>>>,
     /// Durable async peer-reconcile wake channel. The counter increments on
     /// every local land/train advance for a Primary+upstream repo; the unified
     /// background loop waits on the condvar for sub-second convergence.
@@ -387,6 +387,26 @@ pub struct ControlPlane {
     started_at: Instant,
     /// Shared live HTTP/SSE runtime gauges & error counters.
     pub telemetry: RuntimeTelemetry,
+}
+
+/// Fixed number of lock stripes; per-key locks are hashed into this many
+/// buckets so distinct task ids/repos can never grow lock-table memory.
+const LOCK_STRIPES: usize = 256;
+
+fn new_striped_locks() -> Vec<Arc<Mutex<()>>> {
+    (0..LOCK_STRIPES)
+        .map(|_| Arc::new(Mutex::new(())))
+        .collect()
+}
+
+fn striped_lock(stripes: &[Arc<Mutex<()>>], key: &str) -> Arc<Mutex<()>> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let idx = (hash as usize) % stripes.len().max(1);
+    Arc::clone(&stripes[idx])
 }
 
 impl ControlPlane {
@@ -416,8 +436,8 @@ impl ControlPlane {
             radar_locks: Mutex::new(HashMap::new()),
             train_locks: Mutex::new(HashMap::new()),
             analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
-            shadow_locks: Mutex::new(HashMap::new()),
-            epoch_locks: Mutex::new(HashMap::new()),
+            shadow_locks: new_striped_locks(),
+            epoch_locks: new_striped_locks(),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
             started_at: Instant::now(),
             telemetry: RuntimeTelemetry::default(),
@@ -505,20 +525,12 @@ impl ControlPlane {
     }
 
     pub(crate) fn repo_shadow_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.shadow_locks.lock().expect("shadow lock poisoned");
-        locks
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        striped_lock(&self.shadow_locks, key)
     }
 
     /// Per-repo lock ordering fencing-epoch assignment with its DP apply.
     fn repo_epoch_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.epoch_locks.lock().expect("epoch lock map poisoned");
-        locks
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        striped_lock(&self.epoch_locks, key)
     }
 
     /// Execute one DP mutation under the per-repo epoch lock: assign the next
@@ -577,12 +589,17 @@ impl ControlPlane {
             self.nodes.check_creatable(&cfg.data_plane_node_id)?;
         }
         let created = self.store.create_repo(cfg)?;
-        self.dp.ensure_repo(EnsureRepoRequest {
+        if let Err(err) = self.dp.ensure_repo(EnsureRepoRequest {
             owner: created.owner.clone(),
             name: created.name.clone(),
             default_branch: created.default_branch.clone(),
             bundle_uri: created.bundle_uri.clone(),
-        })?;
+        }) {
+            // Roll back CP state so a failed Data Plane ensure_repo never
+            // leaves a half-created repository that 409s every retry.
+            let _ = self.store.delete_repo(&created.owner, &created.name);
+            return Err(err.into());
+        }
         Ok(created)
     }
 
@@ -3598,22 +3615,79 @@ impl ControlPlane {
         }
 
         let mut msgs: Vec<String> = Vec::new();
+        let default_ref = format!("refs/heads/{}", cfg.default_branch);
         for u in &req.updates {
-            for pref in &cfg.hide_ref_prefixes {
-                if !pref.is_empty() && u.ref_name.starts_with(pref) {
+            // Reserved/internal namespaces are never client-pushable (covers
+            // deletes too, before the zero-OID skip below).
+            if is_hidden_ref(&u.ref_name, &cfg.hide_ref_prefixes)
+                || u.ref_name.starts_with("refs/changes/")
+                || u.ref_name.starts_with("refs/pull/")
+            {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec![format!(
+                        "[graft] REJECT {}: reserved or hidden namespace is not client-pushable",
+                        u.ref_name
+                    )],
+                    results: Vec::new(),
+                };
+            }
+            // Ordinary pushes may only create/update branches, tags, or the
+            // proc-receive-managed refs/for/* virtual namespace.
+            if !(u.ref_name.starts_with("refs/heads/")
+                || u.ref_name.starts_with("refs/tags/")
+                || u.ref_name.starts_with("refs/for/"))
+            {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec![format!(
+                        "[graft] REJECT {}: pushes are restricted to refs/heads/*, refs/tags/*, or refs/for/*",
+                        u.ref_name
+                    )],
+                    results: Vec::new(),
+                };
+            }
+            if u.ref_name == default_ref {
+                if u.new_oid == ZERO_OID && principal_role < Role::Maintainer {
                     return HookResponse {
                         allowed: false,
                         messages: vec![format!(
-                            "[graft] REJECT {}: binary/artifact branches are blocked; upload via POST /api/v1/repos/{}/artifacts instead",
-                            u.ref_name,
-                            cfg.full_name()
+                            "[graft] REJECT {}: deleting the default branch requires maintainer role",
+                            u.ref_name
                         )],
                         results: Vec::new(),
                     };
                 }
+                if u.new_oid != ZERO_OID
+                    && !u.old_oid.is_empty()
+                    && u.old_oid != ZERO_OID
+                    && principal_role < Role::Maintainer
+                {
+                    let is_fast_forward = self
+                        .dp
+                        .diff(DiffRequest {
+                            owner: owner.to_string(),
+                            name: name.to_string(),
+                            base: u.old_oid.clone(),
+                            head: u.new_oid.clone(),
+                            git_env: req.git_env.clone(),
+                            mode: DiffMode::MergeBaseOnly {},
+                        })
+                        .is_ok_and(|d| d.has_merge_base && d.merge_base == u.old_oid);
+                    if !is_fast_forward {
+                        return HookResponse {
+                            allowed: false,
+                            messages: vec![format!(
+                                "[graft] REJECT {}: force-updating the default branch requires maintainer role",
+                                u.ref_name
+                            )],
+                            results: Vec::new(),
+                        };
+                    }
+                }
             }
             if cfg.mode == graft_core::model::RepoModeKind::ShadowReadOnly
-                && u.ref_name == format!("refs/heads/{}", cfg.default_branch)
+                && u.ref_name == default_ref
             {
                 return HookResponse {
                     allowed: false,
@@ -3629,7 +3703,7 @@ impl ControlPlane {
             // checks below still gate every feature branch before any upstream
             // push happens in post-receive.
             if cfg.mode == graft_core::model::RepoModeKind::ShadowWriteThrough
-                && u.ref_name == format!("refs/heads/{}", cfg.default_branch)
+                && u.ref_name == default_ref
             {
                 return HookResponse {
                     allowed: false,
@@ -6985,6 +7059,32 @@ mod wave1_tests {
             "reason should name missing target branch: {}",
             evaluated.mergeability.reason
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn striped_locks_bound_distinct_task_keys_to_fixed_buckets() {
+        let locks = new_striped_locks();
+        assert_eq!(locks.len(), LOCK_STRIPES);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..5000 {
+            let key = format!("spawn-bundle:o/r:task-{i}");
+            let a = striped_lock(&locks, &key);
+            let b = striped_lock(&locks, &key);
+            assert!(Arc::ptr_eq(&a, &b), "same key must reuse the same stripe");
+            seen.insert(Arc::as_ptr(&a) as usize);
+        }
+        assert!(
+            seen.len() <= LOCK_STRIPES,
+            "distinct keys must map into bounded stripes"
+        );
+        let (dir, cp) = temp_cp("striped-locks");
+        let mut cp_seen = std::collections::HashSet::new();
+        for i in 0..2000 {
+            let lock = cp.repo_shadow_lock(&format!("task-{i}"));
+            cp_seen.insert(Arc::as_ptr(&lock) as usize);
+        }
+        assert!(cp_seen.len() <= LOCK_STRIPES);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

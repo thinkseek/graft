@@ -16,7 +16,8 @@ use graft_cp::timex;
 use graft_cp::{ControlPlane, Store};
 
 use graft_core::model::{
-    ChangeStateKind, PeerRelation, PeerStatus, PeerSyncState, RepoConfig, RepoModeKind,
+    ChangeStateKind, PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind, RepoConfig,
+    RepoModeKind, Role,
 };
 use graft_core::wire::{HookRefUpdate, HookRequest, PeerProbeResponse};
 
@@ -398,4 +399,131 @@ fn proc_receive_cannot_implicitly_resurrect_closed_change() {
     let after = h.cp.store.get_change("o", "r", saved.number).unwrap();
     assert_eq!(after.state, ChangeStateKind::Closed);
     assert_eq!(after.head_oid, "5".repeat(40));
+}
+
+fn hook_principal(login: &str, role: Role) -> Principal {
+    Principal {
+        kind: PrincipalKind::Human,
+        login: login.to_string(),
+        role: Some(role),
+        ..graft_cp::controlplane::zero_principal()
+    }
+}
+
+fn pre_receive_req(updates: Vec<HookRefUpdate>, principal: Principal) -> HookRequest {
+    HookRequest {
+        kind: "pre-receive".into(),
+        repo: "o/r".into(),
+        actor: principal.login.clone(),
+        updates,
+        push_options: Vec::new(),
+        git_env: Vec::new(),
+        principal: Some(principal),
+    }
+}
+
+#[test]
+fn pre_receive_rejects_reserved_namespaces_and_default_branch_destruction_for_write() {
+    let h = Harness::new("pre-receive-reserved");
+    h.create_repo("r", false);
+    let writer = hook_principal("writer", Role::Write);
+    let maint = hook_principal("maint", Role::Maintainer);
+
+    // Reserved/internal namespaces are rejected for create and delete alike.
+    for reserved in [
+        "refs/graft/cob/quorum_cert/term-1",
+        "refs/changes/1/head",
+        "refs/pull/1/head",
+        "refs/notes/commits",
+    ] {
+        for (old_oid, new_oid) in [
+            (ZERO_OID.to_string(), "a".repeat(40)),
+            ("a".repeat(40), ZERO_OID.to_string()),
+        ] {
+            let resp =
+                h.cp.handle_hook(pre_receive_req(
+                    vec![HookRefUpdate {
+                        old_oid: old_oid.clone(),
+                        new_oid,
+                        ref_name: reserved.to_string(),
+                    }],
+                    writer.clone(),
+                ))
+                .unwrap();
+            assert!(
+                !resp.allowed,
+                "reserved ref {reserved} must reject: {resp:?}"
+            );
+            assert!(
+                resp.messages.iter().any(|m| m.contains("REJECT")),
+                "missing REJECT message for {reserved}: {resp:?}"
+            );
+        }
+    }
+
+    // Write cannot delete the default branch.
+    let del =
+        h.cp.handle_hook(pre_receive_req(
+            vec![HookRefUpdate {
+                old_oid: "b".repeat(40),
+                new_oid: ZERO_OID.into(),
+                ref_name: "refs/heads/main".into(),
+            }],
+            writer.clone(),
+        ))
+        .unwrap();
+    assert!(!del.allowed, "Write delete main must be rejected: {del:?}");
+    assert!(
+        del.messages.iter().any(|m| m.contains("maintainer")),
+        "delete main message must mention maintainer: {del:?}"
+    );
+
+    // Write cannot force-update the default branch (non-ancestor old OID).
+    let forced =
+        h.cp.handle_hook(pre_receive_req(
+            vec![HookRefUpdate {
+                old_oid: "c".repeat(40),
+                new_oid: "d".repeat(40),
+                ref_name: "refs/heads/main".into(),
+            }],
+            writer.clone(),
+        ))
+        .unwrap();
+    assert!(
+        !forced.allowed,
+        "Write force-update main must be rejected: {forced:?}"
+    );
+    assert!(
+        forced.messages.iter().any(|m| m.contains("force-updating")),
+        "force message missing: {forced:?}"
+    );
+
+    // Fast-forward update to main by Write remains allowed (MockDp base is b*40).
+    let ff =
+        h.cp.handle_hook(pre_receive_req(
+            vec![HookRefUpdate {
+                old_oid: "b".repeat(40),
+                new_oid: "d".repeat(40),
+                ref_name: "refs/heads/main".into(),
+            }],
+            writer,
+        ))
+        .unwrap();
+    assert!(
+        ff.allowed,
+        "Write fast-forward of main must stay allowed: {ff:?}"
+    );
+
+    // Maintainer+ may delete the default branch (role gate satisfies policy).
+    let maint_del =
+        h.cp.handle_hook(pre_receive_req(
+            vec![HookRefUpdate {
+                old_oid: "b".repeat(40),
+                new_oid: ZERO_OID.into(),
+                ref_name: "refs/heads/main".into(),
+            }],
+            maint,
+        ))
+        .unwrap();
+    assert!(maint_del.allowed, "Maintainer delete main: {maint_del:?}");
 }

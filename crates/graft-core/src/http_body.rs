@@ -144,6 +144,22 @@ pub const MAX_HTTP_HEADERS: usize = 128;
 /// Maximum cumulative bytes accepted across the request line + all headers.
 pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
 
+/// Extract one raw query-string value without percent-decoding (first match
+/// wins; a bare key without `=` yields `""`). Shared by CP and DP HTTP routes.
+#[must_use]
+pub fn query_value<'a>(raw_query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        } else if pair == key {
+            return Some("");
+        }
+    }
+    None
+}
+
 /// Error returned by [`read_bounded_line`].
 #[derive(Debug)]
 pub enum BoundedLineErr {

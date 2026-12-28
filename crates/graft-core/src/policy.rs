@@ -909,19 +909,31 @@ impl UnifiedDiffScanner {
             self.header_context = HeaderContext::MinusHeader;
             return None;
         }
-        if line.starts_with("+++ ") {
-            if self.header_context != HeaderContext::None {
-                if let Some(rest) = line.strip_prefix("+++ b/") {
-                    self.cur_file = rest.to_string();
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let in_header = self.header_context != HeaderContext::None;
+            match parse_plus_header(rest) {
+                Some(path) => {
+                    if path == "/dev/null" {
+                        self.cur_file.clear();
+                    } else {
+                        let stripped = path.strip_prefix("b/").unwrap_or(path.as_str());
+                        if stripped.is_empty() {
+                            self.cur_file.clear();
+                        } else {
+                            self.cur_file = stripped.to_string();
+                        }
+                    }
                 }
+                // Fail closed: an unparseable `+++ ` header must never retain
+                // a previous excluded path in `cur_file`.
+                None => self.cur_file.clear(),
+            }
+            if in_header {
                 self.header_context = HeaderContext::None;
                 return None;
             }
             // Headerless fragment: record the file hint but keep scanning the
             // line as added content so embedded secrets are never skipped.
-            if let Some(rest) = line.strip_prefix("+++ b/") {
-                self.cur_file = rest.to_string();
-            }
         }
         if !line.starts_with("index ")
             && !line.starts_with("new file mode ")
@@ -937,6 +949,79 @@ impl UnifiedDiffScanner {
         }
         line.strip_prefix('+')
     }
+}
+
+/// Parse the path portion of a `+++ ` diff header, supporting Git's C-style
+/// quoted paths (`+++ "b/escaped\"name"`), unquoted `b/<path>`, and
+/// `/dev/null`. Returns `None` when the header is malformed.
+fn parse_plus_header(rest: &str) -> Option<String> {
+    let rest = rest.strip_suffix('\r').unwrap_or(rest);
+    if rest.starts_with('"') {
+        return unquote_git_path(rest);
+    }
+    let path = rest.split('\t').next().unwrap_or(rest);
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+/// Decode a Git C-quoted path string. Supports `\\`, `\"`, `\t`, `\n`, `\r`,
+/// `\b`, `\f`, `\v`, `\a`, and `\NNN` octal byte escapes (UTF-8 bytes).
+/// Fails closed on malformed escapes, trailing garbage, or invalid UTF-8.
+fn unquote_git_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let suffix = &raw[i + 1..];
+                if !suffix.is_empty() && !suffix.starts_with('\t') {
+                    return None;
+                }
+                return String::from_utf8(out).ok();
+            }
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b't' => out.push(b'\t'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'v' => out.push(0x0b),
+                    b'a' => out.push(0x07),
+                    b'0'..=b'7' => {
+                        let d1 = *bytes.get(i + 1)?;
+                        let d2 = *bytes.get(i + 2)?;
+                        if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                            return None;
+                        }
+                        let val = (u16::from(esc - b'0') << 6)
+                            | (u16::from(d1 - b'0') << 3)
+                            | u16::from(d2 - b'0');
+                        if val > 0xff {
+                            return None;
+                        }
+                        out.push(val as u8);
+                        i += 2;
+                    }
+                    _ => return None,
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
@@ -1568,5 +1653,42 @@ mod tests {
         // Headerless fragment starting with "+++ " (not preceded by "--- " or "diff --git") is scanned.
         let headerless = format!("+++ b/foo {fake_tok}\n");
         assert!(!scan_content("", &headerless, &lits, false).allowed);
+    }
+
+    #[test]
+    fn unified_diff_scanner_unquotes_c_quoted_headers_and_fails_closed() {
+        let mut sc = UnifiedDiffScanner::new();
+        sc.feed("diff --git a/vendor/ok.txt b/vendor/ok.txt");
+        sc.feed("--- a/vendor/ok.txt");
+        sc.feed("+++ b/vendor/ok.txt");
+        assert_eq!(sc.current_file(), "vendor/ok.txt");
+
+        // Git C-quotes paths containing a double quote even with quotePath=false.
+        sc.feed("diff --git \"a/zz\\\"evil.txt\" \"b/zz\\\"evil.txt\"");
+        sc.feed("--- \"a/zz\\\"evil.txt\"");
+        sc.feed("+++ \"b/zz\\\"evil.txt\"");
+        assert_eq!(sc.current_file(), "zz\"evil.txt");
+
+        // Octal UTF-8 byte escapes decode to the real path.
+        sc.feed("diff --git \"a/caf\\303\\251.txt\" \"b/caf\\303\\251.txt\"");
+        sc.feed("--- \"a/caf\\303\\251.txt\"");
+        sc.feed("+++ \"b/caf\\303\\251.txt\"");
+        assert_eq!(sc.current_file(), "café.txt");
+
+        // Deletion header clears the current file instead of retaining the old one.
+        sc.feed("diff --git a/gone.txt b/gone.txt");
+        sc.feed("--- a/gone.txt");
+        sc.feed("+++ /dev/null");
+        assert_eq!(sc.current_file(), "");
+
+        // An unparseable quoted header fails closed (clears cur_file).
+        sc.feed("diff --git a/vendor/ok.txt b/vendor/ok.txt");
+        sc.feed("--- a/vendor/ok.txt");
+        sc.feed("+++ b/vendor/ok.txt");
+        assert_eq!(sc.current_file(), "vendor/ok.txt");
+        sc.feed("diff --git \"a/broken b/broken");
+        sc.feed("--- \"a/broken");
+        sc.feed("+++ \"b/unterminated");
+        assert_eq!(sc.current_file(), "");
     }
 }

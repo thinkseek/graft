@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use graft_core::http_body::{
-    BodyFraming, ExpectContinue, FramedBodyReader, finish_chunked, max_git_body_bytes, write_chunk,
+    BodyFraming, ExpectContinue, FramedBodyReader, finish_chunked, max_git_body_bytes, query_value,
+    write_chunk,
 };
 
 use crate::httpmod::{Request, http_date, write_response};
@@ -291,19 +292,6 @@ fn smart_reply(content_type: &str, body: &[u8], opts: &SmartGitOptions) -> Reply
     let mut headers = no_cache_headers();
     headers.push(h("Content-Type", content_type));
     Reply::buf(200, headers, body.to_vec())
-}
-
-fn query_value<'a>(raw_query: &'a str, key: &str) -> Option<&'a str> {
-    for pair in raw_query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
-        } else if pair == key {
-            return Some("");
-        }
-    }
-    None
 }
 
 fn http_error(message: &str) -> Reply {
@@ -1062,6 +1050,11 @@ pub(crate) fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
     let h = header.trim();
     let spec = h.strip_prefix("bytes=")?;
     let (a, b) = spec.split_once('-')?;
+    // An empty resource has no satisfiable byte range; guard before any
+    // `len - 1` arithmetic so `bytes=0-` never underflows in debug builds.
+    if len == 0 {
+        return None;
+    }
     if a.is_empty() {
         // suffix range -N
         let n: u64 = b.parse().ok()?;
@@ -1107,7 +1100,18 @@ pub fn resolve_git_dir(www_dir: &Path, repo_rel: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_http_date;
+    use super::{parse_http_date, parse_range};
+
+    #[test]
+    fn parse_range_empty_file_returns_none_without_underflow() {
+        assert_eq!(parse_range("bytes=0-", 0), None);
+        assert_eq!(parse_range("bytes=0-0", 0), None);
+        assert_eq!(parse_range("bytes=-5", 0), None);
+        assert_eq!(parse_range("bytes=0-", 10), Some((0, 9)));
+        assert_eq!(parse_range("bytes=-4", 10), Some((6, 9)));
+        assert_eq!(parse_range("bytes=5-100", 10), Some((5, 9)));
+        assert_eq!(parse_range("bytes=10-", 10), None);
+    }
 
     #[test]
     fn parse_http_date_rejects_panics_and_huge_years() {

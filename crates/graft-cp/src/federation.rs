@@ -8,15 +8,18 @@ use sha2::{Digest, Sha256};
 
 use graft_core::federation::{
     COBKind, DelegatesConfig, FedError, FencingVerdict, QuorumCert, SignedCOB, fingerprint_hex,
-    parse_delegates_config, state_digest, verify_cob, verify_cob_authorized, verify_quorum_cert,
+    parse_delegates_config, state_digest, valid_cob_id, verify_cob, verify_cob_authorized,
+    verify_quorum_cert,
 };
 use graft_core::model::{
     Attestation, Change, ChangeStateKind, Principal, PrincipalKind, RepoConfig,
 };
 use graft_core::text::{base64_decode, hex_encode};
+use graft_core::traits::RpcError;
 use graft_core::wire::{
-    COBListRequest, COBWriteRequest, FailoverRequest, PeerSyncRequest, SpawnBundleIngestDPRequest,
-    SpawnBundleIngestRequest, SpawnBundleIngestResponse,
+    BlobLookup, COBListRequest, COBWriteRequest, FailoverRequest, PeerSyncRequest,
+    ReadGitBlobRequest, RepoKey, SpawnBundleIngestDPRequest, SpawnBundleIngestRequest,
+    SpawnBundleIngestResponse,
 };
 
 use crate::controlplane::ControlPlane;
@@ -27,6 +30,12 @@ fn authorize_projected_cob(
     has_delegates: bool,
     cob: &SignedCOB,
 ) -> CpResult<()> {
+    if !valid_cob_id(&cob.id) {
+        return Err(CpError::Federation(FedError::InvalidSignature(format!(
+            "invalid COB id {:?}: must be a single safe ref segment",
+            cob.id
+        ))));
+    }
     match cob.kind {
         COBKind::Change => {
             if !has_delegates {
@@ -40,9 +49,26 @@ fn authorize_projected_cob(
             verify_cob_authorized(dcfg, cob, "attester")?;
         }
         COBKind::Attestation => {}
-        _ => {}
+        COBKind::Review | COBKind::QuorumCert => {
+            return Err(CpError::Federation(FedError::InvalidSignature(format!(
+                "unsupported COB kind {} for projection",
+                cob.kind.as_str()
+            ))));
+        }
     }
     Ok(())
+}
+
+/// Parse the DP's higher persisted failover term from a `StaleEpoch` message
+/// of the form `failover term N <= current persisted M`.
+fn parse_failover_persisted_term(msg: &str) -> Option<u64> {
+    let marker = "current persisted ";
+    let idx = msg.find(marker)?;
+    msg[idx + marker.len()..]
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()
 }
 
 impl ControlPlane {
@@ -185,14 +211,14 @@ impl ControlPlane {
                     incoming.speculative_tree_oid.clear();
                     incoming.speculative_commit_oid.clear();
                     incoming.train_evicted_head_oid.clear();
-                    if incoming.author.login.is_empty() {
-                        incoming.author = Principal {
-                            kind: PrincipalKind::Agent,
-                            login: fingerprint_hex(&cob.author_pub_key),
-                            agent_id: cob.author_id.clone(),
-                            ..crate::controlplane::zero_principal()
-                        };
-                    }
+                    // Author identity is always derived from the verified COB
+                    // signature key / author_id, never from the payload.
+                    incoming.author = Principal {
+                        kind: PrincipalKind::Agent,
+                        login: fingerprint_hex(&cob.author_pub_key),
+                        agent_id: cob.author_id.clone(),
+                        ..crate::controlplane::zero_principal()
+                    };
                     incoming
                 };
                 let (evaluated, _) = self.evaluate_change(&cfg.owner, &cfg.name, &[], c)?;
@@ -234,12 +260,77 @@ impl ControlPlane {
             }
             Err(e) => return Err(e),
         };
+        let (dcfg, _base_oid, has_delegates) = self.load_trusted_delegates(&cfg)?;
+        let archived_term = self.restore_quorum_term_from_archive(&cfg, &dcfg, has_delegates)?;
+        if archived_term > 0 {
+            self.store
+                .advance_spawn_quorum_term(owner, name, archived_term)?;
+            self.store.advance_ref_epoch(owner, name, archived_term)?;
+        }
         let listed = self.dp.list_cobs(COBListRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             prefix: String::new(),
         })?;
         self.project_verified_cobs(&cfg, "", &listed.cobs)
+    }
+
+    /// Scan archived `refs/graft/cob/quorum_cert/term-*` blobs, verify each
+    /// certificate against the trusted delegates, and return the highest valid
+    /// term so CP fencing state can be restored after zero-JSON DR.
+    fn restore_quorum_term_from_archive(
+        &self,
+        cfg: &RepoConfig,
+        dcfg: &DelegatesConfig,
+        has_delegates: bool,
+    ) -> CpResult<u64> {
+        if !has_delegates {
+            return Ok(0);
+        }
+        let refs = self
+            .dp
+            .list_refs(RepoKey {
+                owner: cfg.owner.clone(),
+                name: cfg.name.clone(),
+            })
+            .unwrap_or_default();
+        let mut max_term = 0u64;
+        for r in refs {
+            let Some(term_raw) = r.name.strip_prefix("refs/graft/cob/quorum_cert/term-") else {
+                continue;
+            };
+            let Ok(term) = term_raw.parse::<u64>() else {
+                continue;
+            };
+            if term == 0 || term <= max_term {
+                continue;
+            }
+            let Ok(blob) = self.dp.read_git_blob(ReadGitBlobRequest {
+                owner: cfg.owner.clone(),
+                name: cfg.name.clone(),
+                lookup: BlobLookup::Oid { oid: r.oid.clone() },
+                max_bytes: 1024 * 1024,
+            }) else {
+                continue;
+            };
+            if blob.truncated {
+                continue;
+            }
+            let Some(raw) = base64_decode(&blob.content_base64) else {
+                continue;
+            };
+            let Ok(cert) = serde_json::from_slice::<QuorumCert>(&raw) else {
+                continue;
+            };
+            if cert.term != term || cert.repo != cfg.full_name() {
+                continue;
+            }
+            if verify_quorum_cert(dcfg, &cert).is_err() {
+                continue;
+            }
+            max_term = term;
+        }
+        Ok(max_term)
     }
 
     /// Fetch from a peer and converge verified COBs.
@@ -349,11 +440,24 @@ impl ControlPlane {
         // with an old CP fencing floor.
         self.store
             .advance_spawn_quorum_term(owner, name, cert.term)?;
-        let res = self.dp.apply_failover(FailoverRequest {
+        let res = match self.dp.apply_failover(FailoverRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             cert: cert.clone(),
-        })?;
+        }) {
+            Ok(res) => res,
+            Err(RpcError::StaleEpoch(msg)) => {
+                // The DP's persisted term is authoritative. Never leave CP
+                // spawn quorum fencing below it after a rejected failover.
+                if let Some(persisted) = parse_failover_persisted_term(&msg) {
+                    self.store
+                        .advance_spawn_quorum_term(owner, name, persisted)?;
+                    self.store.advance_ref_epoch(owner, name, persisted)?;
+                }
+                return Err(CpError::Rpc(RpcError::StaleEpoch(msg)));
+            }
+            Err(err) => return Err(CpError::Rpc(err)),
+        };
         self.store
             .advance_ref_epoch(owner, name, res.persisted_term)?;
         let rebuilt = self.reconstruct_from_cobs(owner, name)?;

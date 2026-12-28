@@ -85,6 +85,7 @@ impl DaemonGuard {
             // Explicit test-harness opt-in for the loopback webhook receiver
             // used by the issue #22 E2E test; production defaults to false.
             .env("GRAFT_ALLOW_LOOPBACK_WEBHOOKS", "1")
+            .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
             .stdout(Stdio::from(log_file.try_clone().unwrap()))
             .stderr(Stdio::from(log_file))
             .spawn()
@@ -6031,6 +6032,7 @@ fn test_maintain_prunes_shallow_cruft_and_heals_bundle_lock() {
             "0",
         ])
         .env_remove("GRAFT_AUTH_MODE")
+        .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
         .env("GRAFT_ODB_CRUFT_THRESHOLD_MIB", "0")
         .env("GRAFT_ODB_CRUFT_EXPIRATION", "now")
         .stdout(Stdio::from(log_file.try_clone().unwrap()))

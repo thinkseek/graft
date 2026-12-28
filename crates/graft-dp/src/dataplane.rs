@@ -1484,12 +1484,18 @@ impl DataPlaneClient for DataPlane {
         verify_cob(&req.cob).map_err(|e| RpcError::Forbidden(e.to_string()))?;
         let raw = serde_json::to_vec(&req.cob).map_err(internal_err)?;
         let ref_name = req.cob.ref_name();
-        let blob_oid = gitexec::write_blob_ref(
+        let blob_oid = gitexec::write_blob_ref_create_only(
             &self.git_dir(&req.owner, &req.name).display().to_string(),
             &ref_name,
             &raw,
         )
-        .map_err(internal_err)?;
+        .map_err(|e| {
+            if e.contains("already exists") || e.contains("cannot lock ref") {
+                RpcError::Conflict(format!("COB ref {ref_name} already exists"))
+            } else {
+                internal_err(e)
+            }
+        })?;
         Ok(COBWriteResponse { ref_name, blob_oid })
     }
 
@@ -1573,7 +1579,7 @@ impl DataPlaneClient for DataPlane {
         };
         let raw_cert = serde_json::to_vec(&req.cert).map_err(internal_err)?;
         // Best-effort cert archival; retries re-attempt this idempotently.
-        let _ = gitexec::write_blob_ref(
+        let _ = gitexec::write_blob_ref_create_only(
             &self.git_dir(&req.owner, &req.name).display().to_string(),
             &format!("refs/graft/cob/quorum_cert/term-{}", req.cert.term),
             &raw_cert,

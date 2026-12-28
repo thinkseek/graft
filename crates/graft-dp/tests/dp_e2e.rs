@@ -12,10 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use graft_core::federation::QuorumCert;
+use graft_core::federation::{COBKind, KeyPair, QuorumCert, SignedCOB};
 use graft_core::model::Timestamp;
 use graft_core::traits::{DataPlaneClient, RpcError};
-use graft_core::wire::{EnsureRepoRequest, FailoverRequest, RepoKey, UpdateRefRequest};
+use graft_core::wire::{
+    COBWriteRequest, EnsureRepoRequest, FailoverRequest, RepoKey, UpdateRefRequest,
+};
 use graft_dp::dataplane::DataPlane;
 use graft_dp::gitexec;
 use graft_dp::httpc;
@@ -851,5 +853,84 @@ fn hook_cli_pre_receive_posts_to_bridge_and_allows() {
     assert_eq!(recorded[0].kind, "pre-receive");
     assert_eq!(recorded[0].updates.len(), 1);
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_cob_is_create_only_and_archived_quorum_cert_is_not_clobbered() {
+    let root = temp_root("cob-cas");
+    let dp = DataPlane::new(&root, "http://127.0.0.1:1".into(), "tok".into(), None, None).unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+    let git_dir = dp.git_dir("o", "r").display().to_string();
+    let kp = KeyPair::from_seed([71u8; 32]).unwrap();
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Attestation,
+        repo: "o/r".to_string(),
+        id: "att-cas-1".to_string(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "agent".to_string(),
+        timestamp: Timestamp::now_utc(),
+        payload: serde_json::json!({"id": "att-cas-1", "verdict": "pass"}),
+        signature: String::new(),
+    };
+    cob.sign(&kp).unwrap();
+    let first = dp
+        .write_cob(COBWriteRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cob: cob.clone(),
+        })
+        .unwrap();
+    assert_eq!(first.ref_name, "refs/graft/cob/attestation/att-cas-1");
+
+    let mut clobber = cob.clone();
+    clobber.seq = 2;
+    clobber.payload = serde_json::json!({"id": "att-cas-1", "verdict": "fail"});
+    clobber.sign(&kp).unwrap();
+    let err = dp
+        .write_cob(COBWriteRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cob: clobber,
+        })
+        .expect_err("existing COB ref must not be overwritten");
+    assert!(
+        matches!(err, RpcError::Conflict(_)),
+        "unexpected error: {err:?}"
+    );
+    let kept = gitexec::read_blob_by_oid(&git_dir, &first.blob_oid).unwrap();
+    let original: SignedCOB = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(original.payload, cob.payload);
+
+    // Pre-existing archived quorum cert ref is create-only and preserved even
+    // when apply_failover archives the same term.
+    let sentinel = gitexec::write_blob_ref_create_only(
+        &git_dir,
+        "refs/graft/cob/quorum_cert/term-7",
+        b"sentinel-cert",
+    )
+    .unwrap();
+    let res = dp
+        .apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: cert(7),
+        })
+        .unwrap();
+    assert_eq!(res.persisted_term, 7);
+    let after = gitexec::read_blob_by_oid(&git_dir, &sentinel).unwrap();
+    assert_eq!(after, b"sentinel-cert");
+    let (oid, found) =
+        gitexec::resolve_ref(&git_dir, &[], "refs/graft/cob/quorum_cert/term-7").unwrap();
+    assert!(found);
+    assert_eq!(oid, sentinel);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -111,6 +111,7 @@ impl DaemonGuard {
                 interval,
             ])
             .env_remove("GRAFT_AUTH_MODE")
+            .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
             .stdout(Stdio::from(log_file.try_clone().unwrap()))
             .stderr(Stdio::from(log_file))
             .spawn()
