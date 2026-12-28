@@ -2437,6 +2437,9 @@ fn privileged_repo_create_field(
     if cfg.mode != RepoModeKind::Primary {
         return Some("mode");
     }
+    if !cfg.data_plane_node_id.is_empty() || raw_body_field_supplied(raw, "data_plane_node_id") {
+        return Some("data_plane_node_id");
+    }
     for (key, label) in [
         ("protected_paths", "protected_paths"),
         ("scan_exclude_globs", "scan_exclude_globs"),
@@ -2460,6 +2463,31 @@ fn privileged_repo_create_field(
     None
 }
 
+/// First privileged repository field changed by a PATCH body. In DevOpen
+/// mode with tokens configured, Write callers may not mutate fields that
+/// redirect Git/HTTP traffic or pin a repository to another Data Plane node.
+fn privileged_repo_patch_field(
+    raw: &serde_json::Value,
+    patch: &graft_core::model::RepoPatch,
+) -> Option<&'static str> {
+    if patch.upstream_url.is_some() || raw_body_field_supplied(raw, "upstream_url") {
+        return Some("upstream_url");
+    }
+    if patch.mode.is_some() || raw_body_field_supplied(raw, "mode") {
+        return Some("mode");
+    }
+    if patch.bundle_uri.is_some() || raw_body_field_supplied(raw, "bundle_uri") {
+        return Some("bundle_uri");
+    }
+    if patch.github_repo.is_some() || raw_body_field_supplied(raw, "github_repo") {
+        return Some("github_repo");
+    }
+    if patch.data_plane_node_id.is_some() || raw_body_field_supplied(raw, "data_plane_node_id") {
+        return Some("data_plane_node_id");
+    }
+    None
+}
+
 fn is_valid_repo_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -2468,6 +2496,14 @@ fn is_valid_repo_slug(s: &str) -> bool {
         && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Strict GitHub `owner/repo` slug validation for shadow-sync overrides.
+fn is_valid_github_repo_slug(s: &str) -> bool {
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    !s.contains("..") && is_valid_repo_slug(owner) && is_valid_repo_slug(repo)
 }
 
 fn handle_org_bulk_repos(
@@ -2734,6 +2770,7 @@ fn dispatch_repo(
                 Err(e) => send_store_error(stream, &e),
             },
             "PATCH" => {
+                let raw_body = body_value(req);
                 let patch: graft_core::model::RepoPatch = match serde_json::from_slice(&req.body) {
                     Ok(p) => p,
                     Err(e) => {
@@ -2741,6 +2778,24 @@ fn dispatch_repo(
                         return DispatchOutcome::Handled {};
                     }
                 };
+                if let Some(field) = privileged_repo_patch_field(&raw_body, &patch) {
+                    if cp.auth_mode.is_strict() {
+                        if caller_role(auth) < Role::Maintainer {
+                            send_error(
+                                stream,
+                                403,
+                                &format!(
+                                    "repository update configuring {field} requires maintainer role"
+                                ),
+                            );
+                            return DispatchOutcome::Handled {};
+                        }
+                    } else if cp.has_any_token()
+                        && enforce_dev_open_token_rbac(cp, stream, auth, Role::Maintainer)
+                    {
+                        return DispatchOutcome::Handled {};
+                    }
+                }
                 match cp.update_repo(owner, repo, &patch) {
                     Ok(cfg) => send_json(stream, 200, &cfg),
                     Err(CpError::NotFound(_)) => send_error(stream, 404, "repository not found"),
@@ -3048,7 +3103,7 @@ fn dispatch_repo(
     // shadow
     if tail[0] == "shadow" && tail.len() == 2 {
         match tail[1].as_str() {
-            "sync" if m == "POST" => handle_shadow_sync(cp, stream, req, owner, repo),
+            "sync" if m == "POST" => handle_shadow_sync(cp, stream, req, owner, repo, auth),
             "status" if m == "GET" => match cp.store.stored_shadow(owner, repo) {
                 Ok(Some(s)) => send_json(stream, 200, &s),
                 Ok(None) => send_error(stream, 404, "no shadow status for repository"),
@@ -6461,8 +6516,43 @@ fn handle_shadow_sync(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
+    auth: &HttpAuth,
 ) {
     let v = body_value(req);
+    let requested_github_repo = match v.get("github_repo") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => {
+            send_error(stream, 400, "github_repo must be a string");
+            return;
+        }
+    };
+    if !requested_github_repo.is_empty() && !is_valid_github_repo_slug(requested_github_repo) {
+        send_error(
+            stream,
+            400,
+            "github_repo must be a valid owner/repo slug ([A-Za-z0-9._-] segments, no '..')",
+        );
+        return;
+    }
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    if !requested_github_repo.is_empty()
+        && requested_github_repo != cfg.github_repo
+        && caller_role(auth) < Role::Maintainer
+    {
+        send_error(
+            stream,
+            403,
+            "shadow sync configuring github_repo differing from repository config requires maintainer role",
+        );
+        return;
+    }
     let opts = ShadowSyncOptions {
         shallow_depth: v["shallow_depth"].as_i64().unwrap_or(0),
         max_prs: v["max_prs"].as_i64().unwrap_or(0),
@@ -6476,7 +6566,7 @@ fn handle_shadow_sync(
         } else {
             crate::controlplane::GitHubApiMode::Enabled
         },
-        github_repo: v["github_repo"].as_str().unwrap_or("").to_string(),
+        github_repo: requested_github_repo.to_string(),
     };
     match cp.shadow_sync(owner, repo, opts) {
         Ok(st) => send_json(stream, 200, &st),

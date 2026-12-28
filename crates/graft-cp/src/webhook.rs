@@ -151,9 +151,8 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
             let is_6to4 = segs[0] == 0x2002;
             let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
             // IPv4-compatible ::a.b.c.d (deprecated but still routable on some stacks).
-            let is_compat_v4 = segs[0..6] == [0, 0, 0, 0, 0, 0]
-                && !segs[6..8].iter().all(|s| *s == 0)
-                && segs[7] != 1;
+            let is_compat_v4 =
+                segs[0..6] == [0, 0, 0, 0, 0, 0] && !segs[6..8].iter().all(|s| *s == 0);
             is_unspecified
                 || is_loopback
                 || is_unique_local
@@ -653,6 +652,10 @@ mod tests {
             "http://127.1.2.3/hook",
             "http://[::1]:9000/hook",
             "http://[::ffff:127.0.0.1]/hook",
+            "http://[::127.0.0.1]/hook",
+            "http://[::10.0.0.1]/hook",
+            "http://[::192.168.0.1]/hook",
+            "http://[::169.254.0.1]/hook",
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/hook",
             "http://172.16.0.1/hook",
@@ -685,6 +688,13 @@ mod tests {
             "::ffff:169.254.169.254".parse().unwrap()
         ));
         assert!(is_forbidden_webhook_ip("::1".parse().unwrap()));
+        // IPv4-compatible ::a.b.c.d forms with a trailing `.0.1` / low word 1
+        // must stay blocked (loopback, private, and metadata addresses).
+        assert!(is_forbidden_webhook_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("::10.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("::192.168.0.1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("::169.254.0.1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("::0.0.0.1".parse().unwrap()));
         assert!(is_forbidden_webhook_ip("fe80::1".parse().unwrap()));
         assert!(is_forbidden_webhook_ip("fc00::1".parse().unwrap()));
         // Transition / deprecated IPv6 ranges that can encode or tunnel

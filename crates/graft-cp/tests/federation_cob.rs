@@ -705,3 +705,59 @@ fn failover_stale_epoch_syncs_cp_spawn_term_to_dp_persisted_term() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn failover_stale_epoch_parses_split_http_wrapped_409_json() {
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([71u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "sequencer", "attester"]);
+    let mut cert = QuorumCert {
+        repo: "o/r".to_string(),
+        term: 3,
+        node_id: "node-1".to_string(),
+        boot_id: "boot-1".to_string(),
+        leader_pub_key: kp.pub_key_hex(),
+        issued_at: graft_core::model::Timestamp::now_utc(),
+        signatures: std::collections::BTreeMap::new(),
+    };
+    cert.sign(&kp);
+    // Exact shape produced by RemoteDataPlaneClient before JSON unwrapping:
+    // `/path: HTTP 409: {"error":"stale fencing epoch: ... persisted 9"}`.
+    *dp.failover_stale.lock().unwrap() = Some(
+        "/internal/dp/federation/failover: HTTP 409: {\"error\":\"stale fencing epoch: failover term 3 <= current persisted 9\"}"
+            .to_string(),
+    );
+    let err = cp.failover_sequencer("o", "r", cert.clone()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CpError::Rpc(graft_core::traits::RpcError::StaleEpoch(_))
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        store.spawn_fencing_floor("o", "r", "fresh").unwrap(),
+        9,
+        "CP spawn_quorum_term must parse persisted term past JSON quotes/braces"
+    );
+    assert!(
+        store.current_ref_epoch("o", "r").unwrap() >= 9,
+        "CP ref_epoch must not trail DP persisted failover term"
+    );
+    // A clean (already-unwrapped) HTTP 409 error message parses identically.
+    *dp.failover_stale.lock().unwrap() = Some(
+        "/internal/dp/federation/failover: HTTP 409: stale fencing epoch: failover term 4 <= current persisted 11"
+            .to_string(),
+    );
+    let mut cert2 = cert;
+    cert2.term = 4;
+    cert2.sign(&kp);
+    let err = cp.failover_sequencer("o", "r", cert2).unwrap_err();
+    assert!(matches!(
+        err,
+        CpError::Rpc(graft_core::traits::RpcError::StaleEpoch(_))
+    ));
+    assert_eq!(store.spawn_fencing_floor("o", "r", "fresh").unwrap(), 11);
+    assert!(store.current_ref_epoch("o", "r").unwrap() >= 11);
+    let _ = std::fs::remove_dir_all(&dir);
+}

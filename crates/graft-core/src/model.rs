@@ -1758,6 +1758,8 @@ pub struct RepoPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_ref_prefixes: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hotspot_paths: Option<Vec<String>>,
@@ -1782,6 +1784,7 @@ impl RepoPatch {
             && self.mode.is_none()
             && self.upstream_url.is_none()
             && self.bundle_uri.is_none()
+            && self.github_repo.is_none()
             && self.hide_ref_prefixes.is_none()
             && self.hotspot_paths.is_none()
             && self.reject_ai_trailer.is_none()

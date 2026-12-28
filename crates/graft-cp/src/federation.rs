@@ -60,15 +60,15 @@ fn authorize_projected_cob(
 }
 
 /// Parse the DP's higher persisted failover term from a `StaleEpoch` message
-/// of the form `failover term N <= current persisted M`.
+/// of the form `failover term N <= current persisted M`. Split deployments
+/// deliver the message inside an HTTP 409 JSON error body, so stop at the
+/// first non-digit (`9"}`) instead of splitting on whitespace.
 fn parse_failover_persisted_term(msg: &str) -> Option<u64> {
     let marker = "current persisted ";
     let idx = msg.find(marker)?;
-    msg[idx + marker.len()..]
-        .split_whitespace()
-        .next()?
-        .parse::<u64>()
-        .ok()
+    let rest = &msg[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 impl ControlPlane {
@@ -500,7 +500,7 @@ impl ControlPlane {
                 "invalid bundle_sha256: got {bundle_hash} want {declared_sha:?} (must be 64 hex chars matching bundle bytes)"
             )));
         }
-        let lock = self.repo_shadow_lock(&format!("spawn-bundle:{owner}/{name}:{task_slug}"));
+        let lock = self.spawn_bundle_lock(&format!("spawn-bundle:{owner}/{name}:{task_slug}"));
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Spawn fencing is decoupled from the DP `ref_epoch` mutation
         // sequence: the floor is the controller failover term plus this

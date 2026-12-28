@@ -375,10 +375,18 @@ pub struct ControlPlane {
     train_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Global bound on simultaneous cross-repo radar/train Git recomputations.
     analysis_gate: ConcurrencyGate,
-    shadow_locks: Vec<Arc<Mutex<()>>>,
-    /// Serializes (epoch assignment + DP apply) per repo so monotonic fencing
-    /// epochs reach the DP in order even under concurrent pushes (#44).
-    epoch_locks: Vec<Arc<Mutex<()>>>,
+    /// Exact per-repository lock map for shadow sync / peer push / maintenance.
+    /// Keyed only by validated `owner/name` coordinates so distinct repos never
+    /// collide on a shared stripe.
+    shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Exact per-repository lock map serializing (epoch assignment + DP apply)
+    /// so monotonic fencing epochs reach the DP in order even under concurrent
+    /// pushes (#44).
+    epoch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Separate striped table for attacker-controlled spawn-bundle task ids;
+    /// isolated from repo shadow/peer-push locks so task slugs cannot cause
+    /// cross-repo lock contention.
+    spawn_bundle_locks: Vec<Arc<Mutex<()>>>,
     /// Durable async peer-reconcile wake channel. The counter increments on
     /// every local land/train advance for a Primary+upstream repo; the unified
     /// background loop waits on the condvar for sub-second convergence.
@@ -389,9 +397,11 @@ pub struct ControlPlane {
     pub telemetry: RuntimeTelemetry,
 }
 
-/// Fixed number of lock stripes; per-key locks are hashed into this many
-/// buckets so distinct task ids/repos can never grow lock-table memory.
-const LOCK_STRIPES: usize = 256;
+/// Fixed number of lock stripes for spawn-bundle task locks; per-key locks
+/// are hashed into this many buckets so distinct task ids can never grow
+/// lock-table memory. Repo shadow/peer-push and epoch locks use exact
+/// per-repo entries instead of sharing these stripes.
+const LOCK_STRIPES: usize = 1024;
 
 fn new_striped_locks() -> Vec<Arc<Mutex<()>>> {
     (0..LOCK_STRIPES)
@@ -436,8 +446,9 @@ impl ControlPlane {
             radar_locks: Mutex::new(HashMap::new()),
             train_locks: Mutex::new(HashMap::new()),
             analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
-            shadow_locks: new_striped_locks(),
-            epoch_locks: new_striped_locks(),
+            shadow_locks: Mutex::new(HashMap::new()),
+            epoch_locks: Mutex::new(HashMap::new()),
+            spawn_bundle_locks: new_striped_locks(),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
             started_at: Instant::now(),
             telemetry: RuntimeTelemetry::default(),
@@ -525,12 +536,18 @@ impl ControlPlane {
     }
 
     pub(crate) fn repo_shadow_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        striped_lock(&self.shadow_locks, key)
+        Self::per_repo_lock(&self.shadow_locks, key)
+    }
+
+    /// Per-task lock stripes for spawn-bundle ingest, isolated from repo
+    /// shadow/peer-push locks.
+    pub(crate) fn spawn_bundle_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        striped_lock(&self.spawn_bundle_locks, key)
     }
 
     /// Per-repo lock ordering fencing-epoch assignment with its DP apply.
     fn repo_epoch_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        striped_lock(&self.epoch_locks, key)
+        Self::per_repo_lock(&self.epoch_locks, key)
     }
 
     /// Execute one DP mutation under the per-repo epoch lock: assign the next
@@ -618,13 +635,20 @@ impl ControlPlane {
                 self.nodes.check_creatable(node_id)?;
             }
         }
+        let old = self.store.get_repo(owner, name)?;
+        let old_shadow = self.store.stored_shadow(owner, name).unwrap_or(None);
         let updated = self.store.update_repo(owner, name, patch)?;
-        self.dp.ensure_repo(EnsureRepoRequest {
+        if let Err(err) = self.dp.ensure_repo(EnsureRepoRequest {
             owner: updated.owner.clone(),
             name: updated.name.clone(),
             default_branch: updated.default_branch.clone(),
             bundle_uri: updated.bundle_uri.clone(),
-        })?;
+        }) {
+            // Roll back CP state so a failed Data Plane ensure_repo never
+            // leaves the patched config persisted without the DP applying it.
+            let _ = self.store.restore_repo_config(&old, old_shadow.as_ref());
+            return Err(err.into());
+        }
         Ok(updated)
     }
 
@@ -7091,6 +7115,15 @@ mod wave1_tests {
 
     #[test]
     fn striped_locks_bound_distinct_task_keys_to_fixed_buckets() {
+        fn legacy_stripe(key: &str, stripes: usize) -> usize {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in key.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            (hash as usize) % stripes.max(1)
+        }
+
         let locks = new_striped_locks();
         assert_eq!(locks.len(), LOCK_STRIPES);
         let mut seen = std::collections::HashSet::new();
@@ -7106,12 +7139,48 @@ mod wave1_tests {
             "distinct keys must map into bounded stripes"
         );
         let (dir, cp) = temp_cp("striped-locks");
+        // Repo shadow locks are exact per coordinate: distinct repos never
+        // share a mutex, and lookup is stable for the same repo.
         let mut cp_seen = std::collections::HashSet::new();
-        for i in 0..2000 {
-            let lock = cp.repo_shadow_lock(&format!("task-{i}"));
-            cp_seen.insert(Arc::as_ptr(&lock) as usize);
+        for i in 0..64 {
+            let key = format!("repo-{i}/name");
+            let a = cp.repo_shadow_lock(&key);
+            let b = cp.repo_shadow_lock(&key);
+            assert!(Arc::ptr_eq(&a, &b));
+            cp_seen.insert(Arc::as_ptr(&a) as usize);
         }
-        assert!(cp_seen.len() <= LOCK_STRIPES);
+        assert_eq!(cp_seen.len(), 64);
+
+        // An attacker-chosen spawn-bundle task slug whose legacy 256-stripe
+        // FNV hash collides with a victim repo must never share its lock.
+        let victim = "acme/shadow";
+        let legacy_victim = legacy_stripe(victim, 256);
+        let colliding_task = (0..200_000)
+            .map(|i| format!("spawn-bundle:attacker/repo:task-{i}"))
+            .find(|key| legacy_stripe(key, 256) == legacy_victim)
+            .expect("find colliding spawn task key");
+        let repo_lock = cp.repo_shadow_lock(victim);
+        let spawn_lock = cp.spawn_bundle_lock(&colliding_task);
+        assert!(
+            !Arc::ptr_eq(&repo_lock, &spawn_lock),
+            "spawn-bundle lock must be isolated from repo shadow locks"
+        );
+        let guard = spawn_lock.lock().unwrap();
+        assert!(
+            repo_lock.try_lock().is_ok(),
+            "holding a spawn-bundle lock must not block unrelated repo shadow work"
+        );
+        drop(guard);
+
+        // Cross-repo legacy stripe collisions are also eliminated.
+        let partner = (0..200_000)
+            .map(|i| format!("other-{i}/repo"))
+            .find(|key| legacy_stripe(key, 256) == legacy_victim)
+            .expect("find colliding repo coordinate");
+        assert!(!Arc::ptr_eq(
+            &cp.repo_shadow_lock(victim),
+            &cp.repo_shadow_lock(&partner)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
