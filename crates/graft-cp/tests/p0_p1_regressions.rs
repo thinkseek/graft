@@ -1100,6 +1100,10 @@ fn privileged_repo_create_fields_require_maintainer_and_local_upstreams_are_bloc
             serde_json::json!({"hide_ref_prefixes": ["refs/heads/secret/"]}),
         ),
         ("priv-github", serde_json::json!({"github_repo": "o/r"})),
+        (
+            "priv-node",
+            serde_json::json!({"data_plane_node_id": "dp-node-1"}),
+        ),
     ] {
         let mut body = serde_json::json!({"owner": "o", "name": name});
         for (k, v) in extra.as_object().unwrap() {
@@ -1666,4 +1670,269 @@ fn dev_open_with_tokens_enforces_rbac_on_admin_nodes_and_org_bulk() {
         Some(&priv_bulk),
     );
     assert_eq!(code, 200, "maintainer privileged bulk onboarding: {body}");
+}
+
+#[test]
+fn shadow_sync_github_repo_override_requires_maintainer_and_valid_slug() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    // Non-GitHub shadow mirror with an admin-configured GitHub slug.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "owner": "o",
+            "name": "mirror",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://gitlab.com/o/mirror.git",
+            "github_repo": "acme/mirror"
+        })),
+    );
+    assert_eq!(code, 201, "create mirror: {body}");
+
+    // Write token cannot point server GitHub credentials at another repo.
+    let calls_before = srv.dp.calls.lock().unwrap().len();
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/mirror/shadow/sync",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "github_repo": "victim/private",
+            "skip_github_api": true
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "Write must not override github_repo on shadow sync: {body}"
+    );
+    assert_eq!(
+        srv.dp.calls.lock().unwrap().len(),
+        calls_before,
+        "rejected shadow sync must not invoke the Data Plane"
+    );
+
+    // Strict slug validation rejects malformed/injected coordinates.
+    for bad in [
+        "victim",
+        "victim/",
+        "/private",
+        "victim//private",
+        "../victim",
+        "owner/..",
+        "owner/a b",
+        "owner/priv\u{0}ate",
+        "owner/repo/extra",
+        "owner/re po",
+    ] {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/repos/o/mirror/shadow/sync",
+            Some("admin-secret"),
+            Some(&serde_json::json!({
+                "github_repo": bad,
+                "skip_github_api": true
+            })),
+        );
+        assert_eq!(
+            code, 400,
+            "invalid github_repo {bad:?} must be rejected: {body}"
+        );
+    }
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/mirror/shadow/sync",
+        Some("admin-secret"),
+        Some(&serde_json::json!({"github_repo": 42})),
+    );
+    assert_eq!(code, 400, "non-string github_repo must be rejected: {body}");
+
+    // Same-value Write path (train_proof_writethrough_e2e) remains allowed.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/mirror/shadow/sync",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "github_repo": "acme/mirror",
+            "skip_github_api": true
+        })),
+    );
+    assert_eq!(
+        code, 200,
+        "same-value github_repo must stay writable by Write: {body}"
+    );
+
+    // Maintainer/Admin may override with a valid slug.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/mirror/shadow/sync",
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "github_repo": "victim/private",
+            "skip_github_api": true
+        })),
+    );
+    assert_eq!(code, 200, "maintainer valid override: {body}");
+}
+
+#[test]
+fn dev_open_with_tokens_enforces_rbac_on_privileged_repo_patch_and_bulk_node() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    srv.create_repo("o", "patchrbac");
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/admin/nodes",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "id": "dp-a",
+            "url": "http://127.0.0.1:9000",
+            "status": "active"
+        })),
+    );
+    assert_eq!(code, 201, "register node: {body}");
+
+    for (label, patch) in [
+        ("mode", serde_json::json!({"mode": "shadow_read_only"})),
+        (
+            "upstream_url",
+            serde_json::json!({"upstream_url": "https://github.com/o/r.git"}),
+        ),
+        (
+            "bundle_uri",
+            serde_json::json!({"bundle_uri": "file:///tmp/x.bundle"}),
+        ),
+        (
+            "github_repo",
+            serde_json::json!({"github_repo": "victim/private"}),
+        ),
+        (
+            "data_plane_node_id",
+            serde_json::json!({"data_plane_node_id": "dp-a"}),
+        ),
+    ] {
+        let (code, body) = srv.call(
+            "PATCH",
+            "/api/v1/repos/o/patchrbac",
+            Some("writer-secret"),
+            Some(&patch),
+        );
+        assert_eq!(
+            code, 403,
+            "Write token must not PATCH privileged field {label}: {body}"
+        );
+        let cfg = srv.store.get_repo("o", "patchrbac").unwrap();
+        assert_eq!(
+            cfg.github_repo, "",
+            "rejected PATCH must not mutate {label}"
+        );
+    }
+
+    let (code, body) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/patchrbac",
+        None,
+        Some(&serde_json::json!({"mode": "shadow_read_only"})),
+    );
+    assert_eq!(
+        code, 401,
+        "anonymous privileged PATCH must require auth when tokens exist: {body}"
+    );
+
+    // Non-privileged PATCH remains available to Write in DevOpen.
+    let (code, body) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/patchrbac",
+        Some("writer-secret"),
+        Some(&serde_json::json!({"default_branch": "develop"})),
+    );
+    assert_eq!(code, 200, "Write may PATCH default_branch: {body}");
+    assert_eq!(body["default_branch"], "develop");
+
+    // Maintainer can change privileged fields, including github_repo/node pin.
+    let (code, body) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/patchrbac",
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "github_repo": "o/r",
+            "data_plane_node_id": "dp-a"
+        })),
+    );
+    assert_eq!(code, 200, "maintainer privileged PATCH: {body}");
+    assert_eq!(body["github_repo"], "o/r");
+    assert_eq!(body["data_plane_node_id"], "dp-a");
+
+    // Bulk onboarding pinning data_plane_node_id requires Maintainer+ too.
+    let bulk = serde_json::json!({
+        "repos": [{"name": "bulknode", "data_plane_node_id": "dp-a"}]
+    });
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("writer-secret"),
+        Some(&bulk),
+    );
+    assert_eq!(
+        code, 403,
+        "Write bulk onboarding with data_plane_node_id must be 403: {body}"
+    );
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("maint-secret"),
+        Some(&bulk),
+    );
+    assert_eq!(code, 200, "maintainer bulk node pin: {body}");
+    assert_eq!(body["created"][0]["data_plane_node_id"], "dp-a");
+}
+
+#[test]
+fn update_repo_rolls_back_cp_state_when_dp_ensure_repo_fails() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "updrollback");
+    let before = srv.store.get_repo("o", "updrollback").unwrap();
+    assert_eq!(before.default_branch, "main");
+
+    *srv.dp.fail_ensure_repo.lock().unwrap() = true;
+    let (code, body) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/updrollback",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "default_branch": "develop",
+            "bundle_uri": "file:///tmp/rollback.bundle"
+        })),
+    );
+    assert_ne!(code, 200, "ensure_repo failure must fail PATCH: {body}");
+    let after = srv.store.get_repo("o", "updrollback").unwrap();
+    assert_eq!(
+        after, before,
+        "CP repo config must roll back after ensure_repo failure"
+    );
+
+    // Direct library path rolls back the same way.
+    let patch = graft_core::model::RepoPatch {
+        default_branch: Some("release".to_string()),
+        ..graft_core::model::RepoPatch::default()
+    };
+    let err = srv
+        .cp
+        .update_repo("o", "updrollback", &patch)
+        .expect_err("ensure_repo failure must fail update_repo");
+    assert!(
+        err.to_string().contains("ensure_repo"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(srv.store.get_repo("o", "updrollback").unwrap(), before);
+
+    // Recovery: after the DP comes back, the same patch applies and persists.
+    *srv.dp.fail_ensure_repo.lock().unwrap() = false;
+    let updated = srv.cp.update_repo("o", "updrollback", &patch).unwrap();
+    assert_eq!(updated.default_branch, "release");
+    assert_eq!(
+        srv.store
+            .get_repo("o", "updrollback")
+            .unwrap()
+            .default_branch,
+        "release"
+    );
 }

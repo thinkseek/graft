@@ -574,6 +574,25 @@ impl Store {
         })
     }
 
+    /// Restore a previously captured repository config after a downstream
+    /// Data Plane `ensure_repo` failure (rollback symmetry with
+    /// [`Store::create_repo`] / [`Store::delete_repo`]).
+    pub(crate) fn restore_repo_config(
+        &self,
+        cfg: &RepoConfig,
+        shadow: Option<&ShadowStatus>,
+    ) -> CpResult<()> {
+        let key = repo_key(&cfg.owner, &cfg.name);
+        self.commit_repo_mutation(&key, |st| {
+            st.config = cfg.clone();
+            if let Some(shadow) = shadow {
+                st.shadow = Some(shadow.clone());
+            }
+            let payload = serde_json::to_value(cfg)?;
+            Ok(((), true, vec![("repo.updated", payload)]))
+        })
+    }
+
     // -- metrics -----------------------------------------------------------
 
     /// Apply one or more counter increments to a repo and persist ONLY the tiny
@@ -2944,6 +2963,9 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
     }
     if let Some(bundle) = &patch.bundle_uri {
         candidate.bundle_uri = bundle.trim().to_owned();
+    }
+    if let Some(github_repo) = &patch.github_repo {
+        candidate.github_repo = github_repo.trim().to_owned();
     }
     if let Some(prefixes) = &patch.hide_ref_prefixes {
         candidate.hide_ref_prefixes = prefixes.clone();

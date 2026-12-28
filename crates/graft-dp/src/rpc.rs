@@ -101,7 +101,19 @@ pub fn rpc_status(e: &RpcError) -> u16 {
 }
 
 fn map_http_error(status: u16, body: &[u8], path: &str) -> RpcError {
-    let msg = String::from_utf8_lossy(body).trim().to_string();
+    let raw = String::from_utf8_lossy(body);
+    let trimmed = raw.trim();
+    // The split-deployment HTTP boundary returns `{"error": "..."}`; unwrap
+    // that field so semantic messages (e.g. StaleEpoch persisted terms) are
+    // not polluted by JSON quotes/braces.
+    let msg = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| trimmed.to_string());
     let detail = if msg.is_empty() {
         format!("{path}: HTTP {status}")
     } else {
@@ -1766,5 +1778,88 @@ mod route_tests {
                 .expect("chunked allowed")
                 .unwrap();
         assert_eq!(framing, BodyFraming::Chunked {});
+    }
+
+    #[test]
+    fn http_409_json_stale_epoch_unwraps_error_field() {
+        let err = map_http_error(
+            409,
+            br#"{"error":"stale fencing epoch: failover term 3 <= current persisted 9"}"#,
+            "/internal/dp/federation/failover",
+        );
+        match err {
+            RpcError::StaleEpoch(msg) => {
+                assert!(msg.contains("stale fencing epoch"), "{msg}");
+                assert!(msg.contains("current persisted 9"), "{msg}");
+                assert!(!msg.contains("\"error\""), "JSON must be unwrapped: {msg}");
+                assert!(!msg.contains("9\"}"), "persisted term must be clean: {msg}");
+            }
+            other => panic!("expected StaleEpoch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_client_http_409_json_maps_to_stale_epoch_end_to_end() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = [0u8; 8192];
+            let mut read_total = 0usize;
+            loop {
+                let n = stream.read(&mut buf[read_total..]).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                read_total += n;
+                let text = String::from_utf8_lossy(&buf[..read_total]);
+                if let Some(head_end) = text.find("\r\n\r\n")
+                    && let Some(cl_line) = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                    && read_total >= head_end + 4 + cl_line.trim().parse::<usize>().unwrap_or(0)
+                {
+                    break;
+                }
+            }
+            let body =
+                br#"{"error":"stale fencing epoch: failover term 3 <= current persisted 9"}"#;
+            let head = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        });
+        let client = RemoteDataPlaneClient::new(format!("http://{addr}"), "tok");
+        let req = FailoverRequest {
+            owner: "o".to_string(),
+            name: "r".to_string(),
+            cert: graft_core::federation::QuorumCert {
+                repo: "o/r".to_string(),
+                term: 3,
+                node_id: "node-1".to_string(),
+                boot_id: "boot-1".to_string(),
+                leader_pub_key: "pk".to_string(),
+                issued_at: graft_core::model::Timestamp::now_utc(),
+                signatures: std::collections::BTreeMap::new(),
+            },
+        };
+        let err = client
+            .apply_failover(req)
+            .expect_err("HTTP 409 must fail as StaleEpoch");
+        server.join().unwrap();
+        match err {
+            RpcError::StaleEpoch(msg) => {
+                assert!(msg.contains("stale fencing epoch"), "{msg}");
+                assert!(msg.contains("current persisted 9"), "{msg}");
+                assert!(!msg.contains("\"error\""), "JSON must be unwrapped: {msg}");
+            }
+            other => panic!("expected StaleEpoch, got {other:?}"),
+        }
     }
 }
