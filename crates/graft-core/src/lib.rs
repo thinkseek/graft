@@ -54,4 +54,7 @@ pub use policy::{
     parse_policy_file_strict, scan_content,
 };
 pub use traits::{ControlPlaneClient, DataPlaneClient, RpcError};
-pub use wire::{SpawnBundleIngestDPRequest, SpawnBundleIngestRequest, SpawnBundleIngestResponse};
+pub use wire::{
+    SpawnBundleIngestDPRequest, SpawnBundleIngestRequest, SpawnBundleIngestResponse,
+    SpawnQuarantinePolicy,
+};

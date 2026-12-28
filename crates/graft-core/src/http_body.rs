@@ -226,6 +226,143 @@ pub enum ExpectContinue {
     Requested {},
 }
 
+#[must_use]
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+#[must_use]
+fn trim_http_ows(s: &str) -> &str {
+    s.trim_matches(|c| c == ' ' || c == '\t')
+}
+
+/// Transfer-Encoding state for the strict header validator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferEncodingState {
+    Absent {},
+    Chunked {},
+}
+
+/// Validation failure for [`HttpHeaderValidator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpHeaderError {
+    /// Malformed, ambiguous, or unsafe HTTP/1.1 header framing.
+    Malformed {},
+}
+
+/// Strict incremental validator for HTTP/1.1 request header lines.
+///
+/// Rejects malformed lines, non-token header names, control characters in
+/// header values, invalid/conflicting `Content-Length`, malformed or duplicate
+/// `Transfer-Encoding`, and simultaneous `Transfer-Encoding` +
+/// `Content-Length` (request smuggling / framing ambiguity).
+#[derive(Debug)]
+pub struct HttpHeaderValidator {
+    content_length: Option<u64>,
+    transfer_encoding: TransferEncodingState,
+    expect: ExpectContinue,
+}
+
+impl Default for HttpHeaderValidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpHeaderValidator {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            content_length: None,
+            transfer_encoding: TransferEncodingState::Absent {},
+            expect: ExpectContinue::None {},
+        }
+    }
+
+    /// Validate and parse one header line (without trailing CRLF/LF).
+    ///
+    /// Returns the original header name (case preserved) and trimmed value.
+    pub fn parse_header_line(&mut self, line: &str) -> Result<(String, String), HttpHeaderError> {
+        let bad = || HttpHeaderError::Malformed {};
+        if line.contains('\r') || line.contains('\n') {
+            return Err(bad());
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(bad());
+        };
+        if k.is_empty() || !k.bytes().all(is_http_token_byte) {
+            return Err(bad());
+        }
+        let ows_value = trim_http_ows(v);
+        if ows_value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(bad());
+        }
+        let key = k.to_string();
+        let lower = key.to_ascii_lowercase();
+        let is_framing = matches!(lower.as_str(), "content-length" | "transfer-encoding");
+        let val = if is_framing {
+            ows_value.to_string()
+        } else {
+            v.trim().to_string()
+        };
+        match lower.as_str() {
+            "content-length" => {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let parsed = val.parse::<u64>().map_err(|_| bad())?;
+                if self.content_length.is_some_and(|prev| prev != parsed) {
+                    return Err(bad());
+                }
+                self.content_length = Some(parsed);
+            }
+            "transfer-encoding" => {
+                if self.transfer_encoding != (TransferEncodingState::Absent {}) {
+                    return Err(bad());
+                }
+                for coding in val.split(',').map(trim_http_ows) {
+                    if coding.is_empty() {
+                        return Err(bad());
+                    }
+                    if coding.eq_ignore_ascii_case("chunked")
+                        && self.transfer_encoding == (TransferEncodingState::Absent {})
+                    {
+                        self.transfer_encoding = TransferEncodingState::Chunked {};
+                    } else {
+                        return Err(bad());
+                    }
+                }
+            }
+            "expect" if val.eq_ignore_ascii_case("100-continue") => {
+                self.expect = ExpectContinue::Requested {};
+            }
+            _ => {}
+        }
+        Ok((key, val))
+    }
+
+    /// Finalize framing after the blank line terminator.
+    pub fn finish(self) -> Result<(BodyFraming, ExpectContinue), HttpHeaderError> {
+        if self.transfer_encoding != (TransferEncodingState::Absent {})
+            && self.content_length.is_some()
+        {
+            return Err(HttpHeaderError::Malformed {});
+        }
+        let framing = if self.transfer_encoding == (TransferEncodingState::Chunked {}) {
+            BodyFraming::Chunked {}
+        } else if let Some(len) = self.content_length {
+            if len == 0 {
+                BodyFraming::Empty {}
+            } else {
+                BodyFraming::ContentLength(len)
+            }
+        } else {
+            BodyFraming::Empty {}
+        };
+        Ok((framing, self.expect))
+    }
+}
+
 /// Closed internal chunked-reader state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkState {

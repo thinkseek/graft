@@ -904,7 +904,7 @@ fn test_observability_accuracy_quarantine_auth_checkrun_412_trailers_and_concurr
         addr,
         "POST",
         &format!("/api/v1/repos/{full}/commits/{good_oid}/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({
             "check_id": "spawn-gate",
             "verdict": "pass",

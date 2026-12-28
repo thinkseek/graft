@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use graft_core::http_body::{
-    BODY_BUDGET_EXHAUSTED_MSG, BufferedBodyReservation, try_acquire_buffered_body,
+    BODY_BUDGET_EXHAUSTED_MSG, BodyFraming, BufferedBodyReservation, HttpHeaderValidator,
+    try_acquire_buffered_body,
 };
 pub use graft_core::text::{base64_decode, percent_decode};
 
@@ -545,6 +546,7 @@ pub fn read_request<S: Read + Write>(
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut header_bytes = line.len();
+    let mut validator = HttpHeaderValidator::new();
     while let Some(hl) = reader.read_line()? {
         if hl.is_empty() {
             break;
@@ -557,66 +559,52 @@ pub fn read_request<S: Read + Write>(
             ));
         }
         let s = String::from_utf8_lossy(&hl);
-        if let Some((k, v)) = s.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
-        }
+        let (k, v) = validator
+            .parse_header_line(&s)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "malformed request header"))?;
+        headers.push((k, v));
     }
+    let (framing, expect_continue) = validator
+        .finish()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ambiguous request framing"))?;
 
     let (raw_path, raw_query) = split_target(&target);
     let decoded_path = percent_decode(&raw_path);
 
-    // Expect: 100-continue -> acknowledge before reading the body.
-    let expect_continue = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("expect") && v.trim().eq_ignore_ascii_case("100-continue")
-    });
-
     let mut body_budget: Option<BufferedBodyReservation<'static>> = None;
-    let body = if headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    }) {
-        if expect_continue {
-            let _ = reader
-                .stream_mut()
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+    let body = match framing {
+        BodyFraming::Chunked {} => {
+            if expect_continue == (graft_core::http_body::ExpectContinue::Requested {}) {
+                let _ = reader
+                    .stream_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            let mut budget = try_acquire_buffered_body(0)
+                .ok_or_else(|| io::Error::other(BODY_BUDGET_EXHAUSTED_MSG))?;
+            let body = reader.read_chunked_budgeted(Some(&mut budget))?;
+            body_budget = Some(budget);
+            body
         }
-        let mut budget = try_acquire_buffered_body(0)
-            .ok_or_else(|| io::Error::other(BODY_BUDGET_EXHAUSTED_MSG))?;
-        let body = reader.read_chunked_budgeted(Some(&mut budget))?;
-        body_budget = Some(budget);
-        body
-    } else if let Some(cl) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .map(|(_, v)| v.trim().to_string())
-    {
-        if cl.is_empty() || !cl.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid content-length",
-            ));
+        BodyFraming::ContentLength(n64) => {
+            if n64 > MAX_BODY_BYTES as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request body too large",
+                ));
+            }
+            let n = n64 as usize;
+            let budget = try_acquire_buffered_body(n as u64)
+                .ok_or_else(|| io::Error::other(BODY_BUDGET_EXHAUSTED_MSG))?;
+            if expect_continue == (graft_core::http_body::ExpectContinue::Requested {}) && n > 0 {
+                let _ = reader
+                    .stream_mut()
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            }
+            let body = reader.read_exact_bytes(n)?;
+            body_budget = Some(budget);
+            body
         }
-        let n64: u64 = cl
-            .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
-        if n64 > MAX_BODY_BYTES as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request body too large",
-            ));
-        }
-        let n = n64 as usize;
-        let budget = try_acquire_buffered_body(n as u64)
-            .ok_or_else(|| io::Error::other(BODY_BUDGET_EXHAUSTED_MSG))?;
-        if expect_continue && n > 0 {
-            let _ = reader
-                .stream_mut()
-                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        }
-        let body = reader.read_exact_bytes(n)?;
-        body_budget = Some(budget);
-        body
-    } else {
-        Vec::new()
+        BodyFraming::Empty {} => Vec::new(),
     };
 
     Ok(Some(Request {
@@ -711,6 +699,47 @@ mod tests {
         let mut reader = ConnReader::new(std::io::Cursor::new(raw.into_bytes()));
         let err = read_request(&mut reader, "127.0.0.1:1").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_request_rejects_ambiguous_framing_and_bad_headers() {
+        for raw in [
+            b"POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n".as_slice(),
+            b"POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+            b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello",
+            b"POST /x HTTP/1.1\r\nX-A: a\x01b\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nX-A: a\rb\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nBad Header: v\r\n\r\n",
+        ] {
+            let mut reader = ConnReader::new(std::io::Cursor::new(raw.to_vec()));
+            let err = read_request(&mut reader, "127.0.0.1:1").expect_err(&format!(
+                "malformed/ambiguous request must be rejected: {}",
+                String::from_utf8_lossy(raw)
+            ));
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "wrong error kind for {}: {err}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        let raw = b"POST /x HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let mut reader = ConnReader::new(std::io::Cursor::new(raw.to_vec()));
+        let req = read_request(&mut reader, "127.0.0.1:1")
+            .expect("identical duplicate content-length allowed")
+            .unwrap();
+        assert_eq!(req.body, b"{}");
+        let raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let mut reader = ConnReader::new(std::io::Cursor::new(raw.to_vec()));
+        let req = read_request(&mut reader, "127.0.0.1:1")
+            .expect("chunked allowed")
+            .unwrap();
+        assert!(req.body.is_empty());
     }
 
     #[test]

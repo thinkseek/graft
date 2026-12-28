@@ -18,8 +18,8 @@ use graft_core::text::{base64_decode, hex_encode};
 use graft_core::traits::RpcError;
 use graft_core::wire::{
     BlobLookup, COBListRequest, COBWriteRequest, FailoverRequest, PeerSyncRequest,
-    ReadGitBlobRequest, RepoKey, SpawnBundleIngestDPRequest, SpawnBundleIngestRequest,
-    SpawnBundleIngestResponse,
+    ReadGitBlobRequest, RepoKey, ResolveRefRequest, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestRequest, SpawnBundleIngestResponse, SpawnQuarantinePolicy,
 };
 
 use crate::controlplane::ControlPlane;
@@ -340,7 +340,7 @@ impl ControlPlane {
         name: &str,
         peer_git_url: &str,
     ) -> CpResult<graft_core::wire::FederationSyncResponse> {
-        graft_core::model::validate_git_remote_url(peer_git_url).map_err(CpError::Invalid)?;
+        graft_core::model::validate_repo_upstream_url(peer_git_url).map_err(CpError::Invalid)?;
         let cfg = self.store.get_repo(owner, name)?;
         let synced = self.dp.sync_peer(PeerSyncRequest {
             owner: owner.to_string(),
@@ -472,7 +472,10 @@ impl ControlPlane {
         req: SpawnBundleIngestRequest,
     ) -> CpResult<SpawnBundleIngestResponse> {
         let cfg = self.store.get_repo(owner, name)?;
-        if !req.authority.holder().is_valid() || req.authority.lease_epoch == 0 {
+        if !req.authority.holder().is_valid()
+            || req.authority.lease_epoch == 0
+            || req.authority.lease_epoch == u64::MAX
+        {
             return Err(CpError::Federation(FedError::InvalidFencingToken));
         }
         let task_slug = req.task_id.trim();
@@ -489,9 +492,12 @@ impl ControlPlane {
         }
         let bundle_hash = hex_encode(&Sha256::digest(&raw_bundle));
         let declared_sha = req.bundle_sha256.trim();
-        if !declared_sha.is_empty() && !bundle_hash.eq_ignore_ascii_case(declared_sha) {
+        if declared_sha.len() != 64
+            || !declared_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || !bundle_hash.eq_ignore_ascii_case(declared_sha)
+        {
             return Err(CpError::invalid(format!(
-                "bundle sha256 mismatch: got {bundle_hash} want {declared_sha}"
+                "invalid bundle_sha256: got {bundle_hash} want {declared_sha:?} (must be 64 hex chars matching bundle bytes)"
             )));
         }
         let lock = self.repo_shadow_lock(&format!("spawn-bundle:{owner}/{name}:{task_slug}"));
@@ -534,16 +540,29 @@ impl ControlPlane {
                 ),
             });
         }
-        // Write-ahead epoch/bundle-hash persistence BEFORE the DP mutates the
-        // task ref: a crash after DP ingest can only allow an exact same-bundle
-        // retry, never a conflicting or stale replay.
-        self.store.record_spawn_task_bundle_epoch(
-            owner,
-            name,
-            task_slug,
-            req.authority.lease_epoch,
-            &bundle_hash,
-        )?;
+        let base_res = self
+            .dp
+            .resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{}", cfg.default_branch),
+                git_env: Vec::new(),
+            })
+            .ok();
+        let policy_base = base_res
+            .filter(|r| r.found && !r.oid.is_empty())
+            .map(|r| r.oid)
+            .unwrap_or_default();
+        let tp = self.load_trusted_policy(&cfg, &policy_base, &[]);
+        let quarantine = SpawnQuarantinePolicy {
+            privacy_literals: tp.privacy_literals,
+            custom_rules: tp.custom_rules,
+            scan_exclude_globs: tp.scan_exclude_globs,
+            protected_paths: tp.protected_paths,
+            reject_ai_trailer: tp.reject_ai_trailer,
+            max_blob_bytes: tp.max_blob_bytes,
+            max_scan_bytes: tp.max_scan_bytes,
+        };
         let target_ref = format!("refs/changes/spawn-{task_slug}/head");
         // The DP boundary still needs a monotonic fencing watermark for the
         // ref mutation, but it must be the CP ref-mutation sequence (same
@@ -556,8 +575,19 @@ impl ControlPlane {
                 bundle_sha256: bundle_hash.clone(),
                 bundle_bytes: raw_bundle.clone(),
                 fencing_epoch: epoch,
+                quarantine: Some(quarantine.clone()),
             })
         })?;
+        // Persist the accepted task epoch ONLY AFTER the DP verified the
+        // bundle, ran quarantine checks, and updated the task ref. A failed
+        // ingest must never poison the fencing floor.
+        self.store.record_spawn_task_bundle_epoch(
+            owner,
+            name,
+            task_slug,
+            req.authority.lease_epoch,
+            &bundle_hash,
+        )?;
 
         let title = if req.title.is_empty() {
             format!("spawn task {task_slug}")

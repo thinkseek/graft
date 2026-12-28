@@ -1520,7 +1520,7 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
-        graft_core::model::validate_git_remote_url(&req.peer_git_url)
+        graft_core::model::validate_repo_upstream_url(&req.peer_git_url)
             .map_err(RpcError::BadRequest)?;
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
         gitexec::fetch_peer_cobs(&git_dir, &req.peer_git_url).map_err(internal_err)?;
@@ -1596,22 +1596,88 @@ impl DataPlaneClient for DataPlane {
         &self,
         req: SpawnBundleIngestDPRequest,
     ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
+        if req.fencing_epoch == 0 || req.fencing_epoch == u64::MAX {
+            return Err(RpcError::BadRequest(format!(
+                "invalid fencing epoch {} for bundle ingest",
+                req.fencing_epoch
+            )));
+        }
         self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
         let mut hasher = Sha256::new();
         hasher.update(&req.bundle_bytes);
         let got = hex_encode(&hasher.finalize());
-        if !req.bundle_sha256.is_empty() && !got.eq_ignore_ascii_case(req.bundle_sha256.trim()) {
+        let declared = req.bundle_sha256.trim();
+        if declared.len() != 64
+            || !declared.bytes().all(|b| b.is_ascii_hexdigit())
+            || !got.eq_ignore_ascii_case(declared)
+        {
             return Err(RpcError::BadRequest(format!(
-                "bundle sha256 mismatch: got {got} want {}",
-                req.bundle_sha256
+                "invalid bundle_sha256: got {got} want {declared:?} (must be 64 hex chars matching bundle bytes)"
             )));
         }
-        let head_oid = gitexec::unbundle_to_ref(
-            &self.git_dir(&req.owner, &req.name).display().to_string(),
-            &req.bundle_bytes,
-            &req.target_ref,
-        )
-        .map_err(internal_err)?;
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        // Unbundle objects WITHOUT moving any ref; quarantine checks run first.
+        let head_oid = gitexec::unbundle_objects(&git_dir, &req.bundle_bytes)
+            .map_err(|e| RpcError::BadRequest(format!("bundle verification failed: {e}")))?;
+        let (head_ref_oid, head_found) =
+            gitexec::resolve_ref(&git_dir, &[], "HEAD").map_err(internal_err)?;
+        let base = if head_found && !head_ref_oid.is_empty() {
+            match gitexec::merge_base(&git_dir, &[], &head_ref_oid, &head_oid) {
+                Ok((mb, true)) if !mb.is_empty() => mb,
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let q = req.quarantine.clone().unwrap_or_default();
+        let max_blob_bytes = if q.max_blob_bytes > 0 {
+            q.max_blob_bytes
+        } else {
+            graft_core::model::DEFAULT_MAX_BLOB_BYTES
+        };
+        let max_scan_bytes = if q.max_scan_bytes > 0 {
+            q.max_scan_bytes
+        } else {
+            graft_core::model::DEFAULT_MAX_SCAN_BYTES
+        };
+        let params = gitexec::QuarantineScanParams {
+            git_dir: &git_dir,
+            extra_env: &[],
+            base: &base,
+            head: &head_oid,
+            privacy_literals: &q.privacy_literals,
+            reject_ai_trailer: q.reject_ai_trailer,
+            max_blob_bytes,
+            max_scan_bytes,
+            custom_rules: &q.custom_rules,
+            exclude_globs: &q.scan_exclude_globs,
+        };
+        let finding = gitexec::streaming_quarantine_scan(&params)
+            .map_err(|e| RpcError::BadRequest(format!("bundle quarantine scan failed: {e}")))?;
+        if !finding.allowed {
+            return Err(RpcError::BadRequest(format!(
+                "bundle rejected ({} / {}): {}",
+                finding.code, finding.rule_id, finding.summary
+            )));
+        }
+        if !q.protected_paths.is_empty() {
+            let ds = gitexec::diff_stat(&git_dir, &[], &base, &head_oid)
+                .map_err(|e| RpcError::BadRequest(format!("bundle diff failed: {e}")))?;
+            let touched: Vec<String> = ds
+                .all
+                .into_iter()
+                .filter(|p| graft_core::policy::matches_any_prefix_or_glob(p, &q.protected_paths))
+                .collect();
+            if !touched.is_empty() {
+                return Err(RpcError::BadRequest(format!(
+                    "bundle modifies protected paths: {}",
+                    touched.join(", ")
+                )));
+            }
+        }
+        if !req.target_ref.is_empty() {
+            gitexec::update_ref(&git_dir, &req.target_ref, &head_oid, "").map_err(internal_err)?;
+        }
         Ok(SpawnBundleIngestDPResponse {
             ref_name: req.target_ref,
             head_oid,

@@ -223,11 +223,22 @@ struct Inner {
 pub struct Store {
     root: PathBuf,
     inner: RwLock<Inner>,
-    persist_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    persist_locks: Vec<Arc<Mutex<()>>>,
     journal_counts: Mutex<HashMap<String, usize>>,
     tmp_counter: atomic::AtomicU64,
     sse_dropped_events: atomic::AtomicU64,
     webhooks: crate::webhook::WebhookDispatcher,
+}
+
+/// Fixed number of persist-lock stripes; per-repo mutation locks are hashed
+/// into this many buckets so arbitrary/bogus repo keys can never grow the
+/// lock table without bound.
+const PERSIST_LOCK_STRIPES: usize = 256;
+
+fn new_persist_locks() -> Vec<Arc<Mutex<()>>> {
+    (0..PERSIST_LOCK_STRIPES)
+        .map(|_| Arc::new(Mutex::new(())))
+        .collect()
 }
 
 impl Store {
@@ -247,7 +258,7 @@ impl Store {
                 seq: 0,
                 next_sub: 0,
             }),
-            persist_locks: Mutex::new(HashMap::new()),
+            persist_locks: new_persist_locks(),
             journal_counts: Mutex::new(journal_counts),
             tmp_counter: atomic::AtomicU64::new(0),
             sse_dropped_events: atomic::AtomicU64::new(0),
@@ -289,14 +300,13 @@ impl Store {
     }
 
     fn persist_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        let mut map = self
-            .persist_locks
-            .lock()
-            .expect("store persist_locks poisoned");
-        Arc::clone(
-            map.entry(key.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in key.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let idx = (hash as usize) % self.persist_locks.len().max(1);
+        Arc::clone(&self.persist_locks[idx])
     }
 
     fn write_json_atomic<T: serde::Serialize>(
@@ -484,6 +494,14 @@ impl Store {
     where
         F: FnOnce(&mut RepoState) -> CpResult<(R, bool, Vec<(&'static str, serde_json::Value)>)>,
     {
+        // Early existence check before taking a persist lock / cloning state:
+        // bogus repo keys must fail fast without touching lock or state tables.
+        {
+            let inner = self.inner.read().expect("store lock poisoned");
+            if !inner.repos.contains_key(key) {
+                return Err(CpError::NotFound(key.to_string()));
+            }
+        }
         let io_lock = self.persist_lock(key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         let mut candidate = {
@@ -1630,6 +1648,32 @@ impl Store {
             let payload = serde_json::to_value(&att)?;
             Ok((att, true, vec![("attestation.recorded", payload)]))
         })
+    }
+
+    /// Return `(check_id, created_by)` metadata for one attestation/check-run.
+    pub fn attestation_meta(
+        &self,
+        owner: &str,
+        name: &str,
+        id: &str,
+        expected_head_oid: Option<&str>,
+    ) -> CpResult<Option<(String, String)>> {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() {
+            return Ok(None);
+        }
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        Ok(st
+            .attestations
+            .iter()
+            .rev()
+            .find(|a| a.id == trimmed_id && expected_head_oid.is_none_or(|head| a.head_oid == head))
+            .map(|a| (a.check_id.clone(), a.created_by.clone())))
     }
 
     /// Partially update an existing attestation / check-run by ID (#23).
@@ -4278,6 +4322,7 @@ mod tests {
             duration_ms: 0,
             summary: String::new(),
             artifact_digest: String::new(),
+            created_by: String::new(),
             recorded_at: future.clone(),
         };
         let saved_pass = store.add_attestation("o", "att", pass).unwrap();
@@ -4507,6 +4552,33 @@ mod tests {
         assert!(lease_matches_change(&make_lease("42"), &other, &now));
         assert!(lease_matches_change(&make_lease("#42"), &change, &now));
         assert!(!lease_matches_change(&make_lease("99"), &change, &now));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_locks_use_fixed_stripes_and_missing_repo_mutations_fail_fast() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.persist_locks.len(), PERSIST_LOCK_STRIPES);
+        let mut seen = HashSet::new();
+        for i in 0..5_000 {
+            let key = format!("ghost/repo-{i}");
+            let lock = store.persist_lock(&key);
+            seen.insert(Arc::as_ptr(&lock) as usize);
+        }
+        assert_eq!(store.persist_locks.len(), PERSIST_LOCK_STRIPES);
+        assert!(
+            seen.len() <= PERSIST_LOCK_STRIPES,
+            "persist lock table grew past fixed stripes: {}",
+            seen.len()
+        );
+        let mut called = false;
+        let err = store.commit_repo_mutation("ghost/missing", |_st| {
+            called = true;
+            Ok::<_, CpError>(((), false, Vec::new()))
+        });
+        assert!(matches!(err, Err(CpError::NotFound(_))));
+        assert!(!called, "missing repo closure must not run");
         let _ = fs::remove_dir_all(&dir);
     }
 }

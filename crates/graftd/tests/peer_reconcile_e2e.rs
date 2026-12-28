@@ -538,7 +538,14 @@ fn test_peer_reconcile_primary_land_fast_forward_and_zero_rollback() {
     assert!(!push_err.contains("REJECT"), "refs/for push: {push_err}");
 
     let n = find_change_by_head(addr, &tokens.writer, owner, repo, &feature_oid);
-    attest_pass(addr, &tokens.writer, owner, repo, &base_oid, &feature_oid);
+    attest_pass(
+        addr,
+        &tokens.maintainer,
+        owner,
+        repo,
+        &base_oid,
+        &feature_oid,
+    );
     let (land_code, land) = land_change(addr, &tokens.maintainer, owner, repo, n);
     assert_eq!(land_code, 200, "land must succeed: {land}");
 

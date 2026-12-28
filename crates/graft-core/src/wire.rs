@@ -1079,6 +1079,26 @@ pub struct SpawnBundleIngestRequest {
     pub signed_change: Option<SignedCOB>,
 }
 
+/// Trusted policy snapshot carried with a Spawn bundle ingest so the Data
+/// Plane can quarantine-scan bundle commits/blobs before updating refs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnQuarantinePolicy {
+    #[serde(default)]
+    pub privacy_literals: Vec<String>,
+    #[serde(default)]
+    pub custom_rules: Vec<CustomScanRule>,
+    #[serde(default)]
+    pub scan_exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub reject_ai_trailer: bool,
+    #[serde(default)]
+    pub max_blob_bytes: u64,
+    #[serde(default)]
+    pub max_scan_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnBundleIngestDPRequest {
     pub owner: String,
@@ -1089,6 +1109,8 @@ pub struct SpawnBundleIngestDPRequest {
     #[serde(with = "base64_bytes")]
     pub bundle_bytes: Vec<u8>,
     pub fencing_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine: Option<SpawnQuarantinePolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,6 +1193,7 @@ mod tests {
             target_ref: "refs/heads/main".into(),
             bundle_sha256: "x".into(),
             bundle_bytes: vec![0x78, 0x79, 0x7a], // "xyz"
+            quarantine: None,
             fencing_epoch: 7,
         };
         let v = serde_json::to_value(&req).unwrap();

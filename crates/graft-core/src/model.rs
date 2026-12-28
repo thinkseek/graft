@@ -1907,6 +1907,10 @@ pub struct Attestation {
     pub summary: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub artifact_digest: String,
+    /// Authenticated principal that recorded this attestation/check-run
+    /// (server-owned; bound from the token/HTTP principal, never the body).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by: String,
     pub recorded_at: Timestamp,
 }
 

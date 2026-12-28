@@ -111,6 +111,14 @@ fn handle_http1(transport: TransportStream, state: Arc<State>) -> std::io::Resul
                     &[("Content-Type".to_string(), "application/json".to_string())],
                     b"{\"error\":\"buffered request body budget exhausted\"}",
                 );
+            } else if e.kind() == std::io::ErrorKind::InvalidData {
+                let _ = write_response(
+                    reader.stream_mut(),
+                    400,
+                    Some("Bad Request"),
+                    &[("Content-Type".to_string(), "application/json".to_string())],
+                    b"{\"error\":\"bad request\"}",
+                );
             }
             return Ok(()); // malformed, over budget, or client gone
         }

@@ -21,9 +21,9 @@ use sha2::{Digest, Sha256};
 
 use graft_core::http_body::{
     BODY_BUDGET_EXHAUSTED_MSG, BodyFraming, BoundedLineErr, BufferedBodyReservation,
-    ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES,
-    constant_time_eq_secret, finish_chunked, max_git_body_bytes, read_bounded_line,
-    try_acquire_buffered_body, write_chunk,
+    ExpectContinue, FramedBodyReader, HttpHeaderValidator, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS,
+    MAX_HTTP_LINE_BYTES, constant_time_eq_secret, finish_chunked, max_git_body_bytes,
+    read_bounded_line, try_acquire_buffered_body, write_chunk,
 };
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, MergeabilityKind, Principal, RepoModeKind,
@@ -918,14 +918,6 @@ enum HeadReadErr {
     Io {},
 }
 
-fn is_http_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-fn trim_http_ows(s: &str) -> &str {
-    s.trim_matches(|c| c == ' ' || c == '\t')
-}
-
 fn read_request_head(
     reader: &mut BufReader<TransportStream>,
 ) -> Result<(RawHttpHead, String), HeadReadErr> {
@@ -944,10 +936,7 @@ fn read_request_head(
     let version = parts[2].to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_length: Option<u64> = None;
-    let mut has_transfer_encoding = false;
-    let mut chunked = false;
-    let mut expect = ExpectContinue::None {};
+    let mut validator = HttpHeaderValidator::new();
     loop {
         let hline = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
             Ok(Some(l)) => l,
@@ -969,70 +958,12 @@ fn read_request_head(
             .strip_suffix("\r\n")
             .or_else(|| hline.strip_suffix('\n'))
             .unwrap_or(&hline);
-        if trimmed.contains('\r') {
-            return Err(HeadReadErr::BadRequest {});
-        }
-        let Some((k, v)) = trimmed.split_once(':') else {
-            return Err(HeadReadErr::BadRequest {});
-        };
-        if k.is_empty() || !k.bytes().all(is_http_token_byte) {
-            return Err(HeadReadErr::BadRequest {});
-        }
-        let key = k.to_string();
-        let lower = k.to_ascii_lowercase();
-        let is_framing = matches!(lower.as_str(), "content-length" | "transfer-encoding");
-        let val = if is_framing {
-            trim_http_ows(v).to_string()
-        } else {
-            v.trim().to_string()
-        };
-        match lower.as_str() {
-            "content-length" => {
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(HeadReadErr::BadRequest {});
-                }
-                let parsed = val.parse::<u64>().map_err(|_| HeadReadErr::BadRequest {})?;
-                if content_length.is_some_and(|prev| prev != parsed) {
-                    return Err(HeadReadErr::BadRequest {});
-                }
-                content_length = Some(parsed);
-            }
-            "transfer-encoding" => {
-                has_transfer_encoding = true;
-                for coding in val.split(',').map(trim_http_ows) {
-                    if coding.is_empty() {
-                        return Err(HeadReadErr::BadRequest {});
-                    }
-                    if coding.eq_ignore_ascii_case("chunked") && !chunked {
-                        chunked = true;
-                    } else {
-                        return Err(HeadReadErr::BadRequest {});
-                    }
-                }
-            }
-            "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
-                expect = ExpectContinue::Requested {};
-            }
-            _ => {}
-        }
+        let (key, val) = validator
+            .parse_header_line(trimmed)
+            .map_err(|_| HeadReadErr::BadRequest {})?;
         headers.push((key, val));
     }
-
-    if has_transfer_encoding && content_length.is_some() {
-        return Err(HeadReadErr::BadRequest {});
-    }
-
-    let framing = if chunked {
-        BodyFraming::Chunked {}
-    } else if let Some(len) = content_length {
-        if len == 0 {
-            BodyFraming::Empty {}
-        } else {
-            BodyFraming::ContentLength(len)
-        }
-    } else {
-        BodyFraming::Empty {}
-    };
+    let (framing, expect) = validator.finish().map_err(|_| HeadReadErr::BadRequest {})?;
 
     Ok((
         RawHttpHead {
@@ -1880,7 +1811,7 @@ fn dispatch(
         && segs[2] == "admin"
         && segs[3] == "nodes"
     {
-        return if handle_admin_nodes(cp, stream, req, &segs[4..]) {
+        return if handle_admin_nodes(cp, stream, req, &segs[4..], &auth) {
             DispatchOutcome::Handled {}
         } else {
             DispatchOutcome::Unhandled {}
@@ -1979,7 +1910,7 @@ fn dispatch(
             );
             return DispatchOutcome::Handled {};
         }
-        return if dispatch_spawn(cp, stream, req, owner, repo, &segs[6..]) {
+        return if dispatch_spawn(cp, stream, req, owner, repo, &segs[6..], &auth) {
             DispatchOutcome::Handled {}
         } else {
             DispatchOutcome::Unhandled {}
@@ -2340,6 +2271,29 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
+    // POST spawn bundle ingest (both top-level and repo alias) -> Maintainer.
+    if method == "POST"
+        && segs.len() == 7
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && ((segs[2] == "spawn" && segs[3] == "repos" && segs[6] == "ingest-bundle")
+            || (segs[2] == "repos" && segs[5] == "spawn" && segs[6] == "ingest-bundle"))
+    {
+        return Some(Role::Maintainer);
+    }
+    // Attestations / check-runs are proof-gate writers: Maintainer+ only so a
+    // plain Write token can never forge a required-check pass.
+    if segs.len() >= 6 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "repos" {
+        let is_attest_post = method == "POST" && segs.len() == 6 && segs[5] == "attestations";
+        let is_check_run_create =
+            method == "POST" && segs.len() == 8 && segs[5] == "commits" && segs[7] == "check-runs";
+        let is_check_run_patch = method == "PATCH"
+            && ((segs.len() == 7 && segs[5] == "check-runs")
+                || (segs.len() == 9 && segs[5] == "commits" && segs[7] == "check-runs"));
+        if is_attest_post || is_check_run_create || is_check_run_patch {
+            return Some(Role::Maintainer);
+        }
+    }
     // GET /metrics and GET /api/v1/metrics -> Read (explicit for observability).
     if method == "GET" && (segs == ["metrics"] || segs == ["api", "v1", "metrics"]) {
         return Some(Role::Read);
@@ -2397,7 +2351,7 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
-    // Org bulk onboarding (/api/v1/orgs/{org}/repos/bulk) -> Admin (#38).
+    // Org bulk onboarding (/api/v1/orgs/{org}/repos/bulk) -> Maintainer (#38).
     if method == "POST"
         && segs.len() == 6
         && segs[0] == "api"
@@ -2406,7 +2360,7 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
         && segs[4] == "repos"
         && segs[5] == "bulk"
     {
-        return Some(Role::Admin);
+        return Some(Role::Maintainer);
     }
     // Webhooks (/webhooks and /hooks) require Maintainer across all methods (#22).
     if segs.len() >= 6
@@ -2523,6 +2477,9 @@ fn handle_org_bulk_repos(
     org: &str,
     auth: &HttpAuth,
 ) {
+    if enforce_dev_open_token_rbac(cp, stream, auth, Role::Maintainer) {
+        return;
+    }
     if !is_valid_repo_slug(org) {
         send_error(stream, 400, "invalid organization name");
         return;
@@ -2578,6 +2535,27 @@ fn handle_org_bulk_repos(
             }
             _ => graft_core::model::RepoModeKind::Primary,
         };
+        let privileged_entry = mode != graft_core::model::RepoModeKind::Primary
+            || entry
+                .upstream_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || entry
+                .mirror_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || entry
+                .data_plane_node_id
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        if privileged_entry && caller_role(auth) < Role::Maintainer {
+            send_error(
+                stream,
+                403,
+                "bulk repository onboarding configuring mode/upstream requires maintainer role",
+            );
+            return;
+        }
         let default_branch = entry
             .default_branch
             .as_deref()
@@ -2637,13 +2615,18 @@ fn handle_org_bulk_repos(
 }
 
 /// Handle `/api/v1/admin/nodes[/{id}/{action}]` (#17). RBAC (Admin) is enforced
-/// by the shared auth gate before this is reached.
+/// by the shared auth gate in strict mode and re-checked here in dev-open
+/// once any token is configured.
 fn handle_admin_nodes(
     cp: &ControlPlane,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
     tail: &[String],
+    auth: &HttpAuth,
 ) -> bool {
+    if enforce_dev_open_token_rbac(cp, stream, auth, Role::Admin) {
+        return true;
+    }
     let m = req.method.as_str();
     // Collection: GET list / POST register-or-update.
     if tail.is_empty() {
@@ -2786,7 +2769,7 @@ fn dispatch_repo(
     }
     // Repo-relative spawn alias: /api/v1/repos/{o}/{r}/spawn/...
     if tail.first().is_some_and(|t| t == "spawn") {
-        return if dispatch_spawn(cp, stream, req, owner, repo, &tail[1..]) {
+        return if dispatch_spawn(cp, stream, req, owner, repo, &tail[1..], auth) {
             DispatchOutcome::Handled {}
         } else {
             DispatchOutcome::Unhandled {}
@@ -2838,7 +2821,7 @@ fn dispatch_repo(
     if tail.len() == 1 && (tail[0] == "changes" || tail[0] == "pulls") {
         match m {
             "GET" => handle_list_changes(cp, stream, owner, repo, q),
-            "POST" => handle_create_change(cp, stream, req, owner, repo, token_principal.as_ref()),
+            "POST" => handle_create_change(cp, stream, req, owner, repo, auth),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return DispatchOutcome::Handled {};
@@ -2852,7 +2835,7 @@ fn dispatch_repo(
             return DispatchOutcome::Handled {};
         }
         if tail.len() == 2 && m == "PATCH" {
-            handle_patch_change(cp, stream, req, owner, repo, number);
+            handle_patch_change(cp, stream, req, owner, repo, number, auth);
             return DispatchOutcome::Handled {};
         }
         if tail.len() == 3 && tail[2] == "files" && m == "GET" {
@@ -2929,7 +2912,7 @@ fn dispatch_repo(
         let rev = &tail[1];
         match m {
             "GET" => handle_list_check_runs(cp, stream, owner, repo, rev, q),
-            "POST" => handle_create_check_run(cp, stream, req, owner, repo, rev),
+            "POST" => handle_create_check_run(cp, stream, req, owner, repo, rev, auth),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return DispatchOutcome::Handled {};
@@ -2946,7 +2929,7 @@ fn dispatch_repo(
         let sha = &tail[1];
         let id = &tail[3];
         match m {
-            "PATCH" => handle_patch_check_run(cp, stream, req, owner, repo, Some(sha), id),
+            "PATCH" => handle_patch_check_run(cp, stream, req, repo_ref, Some(sha), id, auth),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return DispatchOutcome::Handled {};
@@ -2954,7 +2937,7 @@ fn dispatch_repo(
     if tail.len() == 2 && tail[0] == "check-runs" {
         let id = &tail[1];
         match m {
-            "PATCH" => handle_patch_check_run(cp, stream, req, owner, repo, None, id),
+            "PATCH" => handle_patch_check_run(cp, stream, req, repo_ref, None, id, auth),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return DispatchOutcome::Handled {};
@@ -3007,7 +2990,7 @@ fn dispatch_repo(
     if tail[0] == "attestations" && tail.len() == 1 {
         match m {
             "GET" => handle_list_attestations(cp, stream, owner, repo, q),
-            "POST" => handle_create_attestation(cp, stream, req, owner, repo),
+            "POST" => handle_create_attestation(cp, stream, req, owner, repo, auth),
             _ => send_error(stream, 405, "method not allowed"),
         }
         return DispatchOutcome::Handled {};
@@ -3672,7 +3655,7 @@ fn dispatch_federation(
             send_error(stream, 400, "peer_git_url is required");
             return true;
         }
-        if let Err(msg) = graft_core::model::validate_git_remote_url(peer) {
+        if let Err(msg) = graft_core::model::validate_repo_upstream_url(peer) {
             send_error(stream, 400, &msg);
             return true;
         }
@@ -3723,16 +3706,27 @@ fn dispatch_spawn(
     owner: &str,
     repo: &str,
     tail: &[String],
+    auth: &HttpAuth,
 ) -> bool {
     let m = req.method.as_str();
     if tail.len() == 1 && tail[0] == "ingest-bundle" && m == "POST" {
-        let parsed: SpawnBundleIngestRequest = match serde_json::from_slice(&req.body) {
+        if deny_low_privilege_token(cp, stream, auth, Role::Maintainer) {
+            return true;
+        }
+        let Some(principal) = auth.principal() else {
+            send_auth_error(stream, 401, "authentication required");
+            return true;
+        };
+        let mut parsed: SpawnBundleIngestRequest = match serde_json::from_slice(&req.body) {
             Ok(r) => r,
             Err(e) => {
                 send_error(stream, 400, &e.to_string());
                 return true;
             }
         };
+        // Bind change authorship to the authenticated principal; never trust
+        // the request body's `actor` field.
+        parsed.actor = principal.login;
         match cp.ingest_spawn_bundle(owner, repo, parsed) {
             Ok(res) => send_json(stream, 201, &res),
             Err(e) => {
@@ -3783,6 +3777,74 @@ fn caller_role(auth: &HttpAuth) -> Role {
         HttpAuth::Token(rec) => rec.role,
         HttpAuth::Anonymous { dev_role, .. } => *dev_role,
         HttpAuth::Invalid => Role::Read,
+    }
+}
+
+/// Deny an explicitly presented token whose role is below `need`, and reject
+/// an invalid credential when authentication is meaningfully configured. In
+/// dev-open without any token, anonymous bootstrap stays allowed. Used by
+/// privileged handlers even when the global strict-only RBAC gate is inactive.
+fn deny_low_privilege_token(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    auth: &HttpAuth,
+    need: Role,
+) -> bool {
+    match auth {
+        HttpAuth::Token(rec) if rec.role < need => {
+            send_error(
+                stream,
+                403,
+                &format!(
+                    "role {} insufficient for this operation (requires {})",
+                    rec.role.as_str(),
+                    need.as_str()
+                ),
+            );
+            true
+        }
+        HttpAuth::Invalid if cp.auth_mode.is_strict() || cp.has_any_token() => {
+            send_auth_error(stream, 401, "authentication required");
+            true
+        }
+        HttpAuth::Anonymous { .. } if cp.auth_mode.is_strict() => {
+            send_auth_error(stream, 401, "authentication required");
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Dev-open RBAC guard: once any token is configured, enforce `required_api_role`
+/// semantics even in DevOpen mode (anonymous callers receive 401, low-role
+/// tokens 403). With no tokens configured, local dev bootstrap is unchanged.
+fn enforce_dev_open_token_rbac(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    auth: &HttpAuth,
+    need: Role,
+) -> bool {
+    if cp.auth_mode.is_strict() || !cp.has_any_token() {
+        return false;
+    }
+    match auth {
+        HttpAuth::Token(rec) if rec.role < need => {
+            send_error(
+                stream,
+                403,
+                &format!(
+                    "role {} insufficient for this operation (requires {})",
+                    rec.role.as_str(),
+                    need.as_str()
+                ),
+            );
+            true
+        }
+        HttpAuth::Token(_) => false,
+        HttpAuth::Anonymous { .. } | HttpAuth::Invalid => {
+            send_auth_error(stream, 401, "authentication required");
+            true
+        }
     }
 }
 
@@ -4741,13 +4803,29 @@ fn target_branch_is_hidden(branch: &str, hide_prefixes: &[String]) -> bool {
         || crate::controlplane::is_hidden_revision(trimmed, hide_prefixes)
 }
 
+/// True when `auth` may mutate an existing change: its author principal (or
+/// legacy unowned rows) or a Maintainer/Admin.
+fn can_mutate_change(existing: &graft_core::model::Change, auth: &HttpAuth) -> bool {
+    let role = auth.role().unwrap_or(Role::Read);
+    if role >= Role::Maintainer {
+        return true;
+    }
+    if existing.author.login.is_empty() {
+        return true;
+    }
+    match auth.principal() {
+        Some(p) => crate::store::same_holder(&existing.author, &p),
+        None => false,
+    }
+}
+
 fn handle_create_change(
     cp: &ControlPlane,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
-    token_principal: Option<&Principal>,
+    auth: &HttpAuth,
 ) {
     let raw_body = body_value(req);
     if let Some(state) = raw_body.get("state").and_then(serde_json::Value::as_str) {
@@ -4768,23 +4846,6 @@ fn handle_create_change(
     {
         send_error(stream, 400, "change number is server-assigned");
         return;
-    }
-    if let Some(cid) = raw_body
-        .get("change_id")
-        .and_then(serde_json::Value::as_str)
-    {
-        let cid = cid.trim();
-        if !cid.is_empty()
-            && cp
-                .store
-                .get_change_by_change_id(owner, repo, cid)
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            send_error(stream, 409, "change already exists");
-            return;
-        }
     }
     let mut c = match change_from_value(raw_body) {
         Ok(c) => c,
@@ -4819,8 +4880,48 @@ fn handle_create_change(
         return;
     }
     // Server-bound identity wins over any body/X-Graft-Actor spoofing.
-    if let Some(p) = token_principal {
-        c.author = p.clone();
+    if let Some(p) = auth.principal() {
+        c.author = p;
+    }
+    // Resolve any existing change this POST would upsert (by change_id or by
+    // active source_ref) and enforce author/maintainer ownership before
+    // touching it (prevents cross-user overwrite / close / retarget IDOR).
+    let existing_match = if !c.change_id.is_empty() {
+        cp.store
+            .get_change_by_change_id(owner, repo, &c.change_id)
+            .ok()
+            .flatten()
+    } else if !c.source_ref.is_empty() {
+        cp.store
+            .list_changes(owner, repo, None)
+            .ok()
+            .and_then(|list| {
+                list.into_iter().find(|ex| {
+                    ex.source_ref == c.source_ref
+                        && matches!(
+                            ex.state,
+                            graft_core::model::ChangeStateKind::Open
+                                | graft_core::model::ChangeStateKind::Queued
+                        )
+                })
+            })
+    } else {
+        None
+    };
+    if let Some(existing) = &existing_match {
+        if !can_mutate_change(existing, auth) {
+            send_error(
+                stream,
+                403,
+                "change is owned by another principal; only its author or a maintainer may update it",
+            );
+            return;
+        }
+        // Updating an existing change must not transfer authorship.
+        c.author = existing.author.clone();
+        if c.number == 0 {
+            c.number = existing.number;
+        }
     }
     if c.head_oid.is_empty()
         && !c.source_ref.is_empty()
@@ -4911,6 +5012,7 @@ fn handle_patch_change(
     owner: &str,
     repo: &str,
     number: &str,
+    auth: &HttpAuth,
 ) {
     let Ok(num) = number.parse::<i64>() else {
         send_error(stream, 400, "invalid change number");
@@ -4930,6 +5032,14 @@ fn handle_patch_change(
             return;
         }
     };
+    if !can_mutate_change(&c, auth) {
+        send_error(
+            stream,
+            403,
+            "change is owned by another principal; only its author or a maintainer may update it",
+        );
+        return;
+    }
     if let Some(title) = patch.title {
         let trimmed = title.trim();
         if trimmed.is_empty() {
@@ -5908,15 +6018,31 @@ struct PatchCheckRunBody {
     policy_hash: Option<String>,
 }
 
+fn is_required_check(cp: &ControlPlane, owner: &str, repo: &str, check_id: &str) -> bool {
+    match cp.live_policy(owner, repo) {
+        Ok((_, tp)) => tp.required_checks.iter().any(|c| c == check_id),
+        Err(_) => cp
+            .store
+            .get_repo(owner, repo)
+            .map(|cfg| cfg.required_checks.iter().any(|c| c == check_id))
+            .unwrap_or(false),
+    }
+}
+
 fn handle_patch_check_run(
     cp: &ControlPlane,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
-    owner: &str,
-    repo: &str,
+    repo_ref: RepoRef<'_>,
     expected_head_oid: Option<&str>,
     id: &str,
+    auth: &HttpAuth,
 ) {
+    let owner = repo_ref.owner;
+    let repo = repo_ref.name;
+    if deny_low_privilege_token(cp, stream, auth, Role::Maintainer) {
+        return;
+    }
     let body: PatchCheckRunBody = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
         Err(e) => {
@@ -5972,6 +6098,33 @@ fn handle_patch_check_run(
         ),
         None => None,
     };
+    let role = caller_role(auth);
+    let caller_login = auth.principal().map(|p| p.login).unwrap_or_default();
+    if let Ok(Some((check_id, created_by))) =
+        cp.store
+            .attestation_meta(owner, repo, id, resolved_head.as_deref())
+    {
+        let is_creator = !created_by.is_empty() && created_by == caller_login;
+        if role < Role::Maintainer && !is_creator {
+            send_error(
+                stream,
+                403,
+                "only the check-run creator or a maintainer may update this check-run",
+            );
+            return;
+        }
+        if role < Role::Maintainer
+            && verdict == Some(graft_core::model::AttestationVerdictKind::Pass)
+            && is_required_check(cp, owner, repo, &check_id)
+        {
+            send_error(
+                stream,
+                403,
+                "role insufficient to set a required check to pass",
+            );
+            return;
+        }
+    }
     if let Some(ref ph) = body.policy_hash {
         if ph.trim().is_empty() {
             send_error(stream, 400, "policy_hash cannot be empty");
@@ -6096,8 +6249,20 @@ fn handle_create_check_run(
     owner: &str,
     repo: &str,
     rev: &str,
+    auth: &HttpAuth,
 ) {
+    if deny_low_privilege_token(cp, stream, auth, Role::Maintainer) {
+        return;
+    }
+    if let Err(e) = cp.store.get_repo(owner, repo) {
+        send_store_error(stream, &e);
+        return;
+    }
     let Some(sha) = resolve_commit_ref_for_status(cp, stream, owner, repo, rev) else {
+        return;
+    };
+    let Some(principal) = auth.principal() else {
+        send_auth_error(stream, 401, "authentication required");
         return;
     };
     let mut att = match attestation_from_value(body_value(req)) {
@@ -6108,6 +6273,18 @@ fn handle_create_check_run(
         }
     };
     att.head_oid = sha;
+    att.created_by = principal.login;
+    if caller_role(auth) < Role::Maintainer
+        && (att.verdict == graft_core::model::AttestationVerdictKind::Pass || att.base_also_failed)
+        && is_required_check(cp, owner, repo, &att.check_id)
+    {
+        send_error(
+            stream,
+            403,
+            "role insufficient to forge required-check pass/base_also_failed",
+        );
+        return;
+    }
     if !enforce_live_policy_hash(cp, stream, owner, repo, &att.policy_hash) {
         return;
     }
@@ -6155,14 +6332,40 @@ fn handle_create_attestation(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
+    auth: &HttpAuth,
 ) {
-    let att = match attestation_from_value(body_value(req)) {
+    if deny_low_privilege_token(cp, stream, auth, Role::Maintainer) {
+        return;
+    }
+    // Early repository existence check before decoding/allocating attestation
+    // state for arbitrary bogus repo coordinates.
+    if let Err(e) = cp.store.get_repo(owner, repo) {
+        send_store_error(stream, &e);
+        return;
+    }
+    let Some(principal) = auth.principal() else {
+        send_auth_error(stream, 401, "authentication required");
+        return;
+    };
+    let mut att = match attestation_from_value(body_value(req)) {
         Ok(a) => a,
         Err(e) => {
             send_cp_error(stream, &e);
             return;
         }
     };
+    att.created_by = principal.login;
+    if caller_role(auth) < Role::Maintainer
+        && (att.verdict == graft_core::model::AttestationVerdictKind::Pass || att.base_also_failed)
+        && is_required_check(cp, owner, repo, &att.check_id)
+    {
+        send_error(
+            stream,
+            403,
+            "role insufficient to forge required-check pass/base_also_failed",
+        );
+        return;
+    }
     // Immediate policy-hash rotation gate (#44): an attestation bound to an
     // older policy hash is rejected at ingestion with 412 rather than waiting
     // for the land/train gate. Empty hash preserves legacy callers.

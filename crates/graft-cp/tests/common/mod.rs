@@ -38,6 +38,8 @@ pub struct MockDp {
     pub on_land: Mutex<Option<LandHook>>,
     pub read_blobs: Mutex<HashMap<String, String>>,
     pub fail_failover: Mutex<Option<String>>,
+    pub fail_diff: Mutex<Option<String>>,
+    pub fail_ingest_bundle: Mutex<Option<String>>,
     pub fail_ensure_repo: Mutex<bool>,
     pub extra_refs: Mutex<Vec<Ref>>,
     pub git_blobs: Mutex<HashMap<String, Vec<u8>>>,
@@ -115,6 +117,9 @@ impl DataPlaneClient for MockDp {
 
     fn diff(&self, _req: DiffRequest) -> Result<DiffResponse, RpcError> {
         self.record("diff");
+        if let Some(msg) = self.fail_diff.lock().unwrap().clone() {
+            return Err(RpcError::Internal(msg));
+        }
         Ok(DiffResponse {
             merge_base: "b".repeat(40),
             has_merge_base: true,
@@ -401,6 +406,9 @@ impl DataPlaneClient for MockDp {
         _req: SpawnBundleIngestDPRequest,
     ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
         self.record("ingest_bundle");
+        if let Some(msg) = self.fail_ingest_bundle.lock().unwrap().clone() {
+            return Err(RpcError::Internal(msg));
+        }
         Ok(SpawnBundleIngestDPResponse {
             ref_name: "refs/changes/spawn-task/head".to_string(),
             head_oid: "h".repeat(40),

@@ -258,7 +258,12 @@ fn test_scale_pipe_deadlock_streaming_packfile_and_train_singleflight() {
         token,
         "POST",
         "/api/v1/repos",
-        Some(&json!({"owner": "scale", "name": "bigpack", "default_branch": "main"})),
+        Some(&json!({
+            "owner": "scale",
+            "name": "bigpack",
+            "default_branch": "main",
+            "max_scan_bytes": 128 * 1024 * 1024
+        })),
     );
     assert!(st == 200 || st == 201, "create bigpack status={st}");
     let big = scratch.path().join("bigpack");
