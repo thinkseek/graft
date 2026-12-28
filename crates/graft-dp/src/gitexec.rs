@@ -541,7 +541,15 @@ fn is_direct_ref_name(rev: &str) -> bool {
 }
 
 fn is_hex_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    graft_core::model::is_hex_oid(s)
+}
+
+fn validate_git_rev_arg(rev: &str) -> Result<(), String> {
+    graft_core::model::validate_git_revision(rev)
+}
+
+pub fn validate_git_remote_url(url: &str) -> Result<(), String> {
+    graft_core::model::validate_git_remote_url(url)
 }
 
 /// Resolve a revision to an OID. `Ok((oid, false))` for an unknown revision.
@@ -555,6 +563,7 @@ pub fn resolve_ref(
     extra_env: &[String],
     rev: &str,
 ) -> Result<(String, bool), String> {
+    validate_git_rev_arg(rev)?;
     if extra_env.is_empty() && is_direct_ref_name(rev) {
         let dir = Path::new(git_dir);
         if !dir.join("reftable").is_dir()
@@ -573,6 +582,7 @@ pub fn resolve_ref(
             "rev-parse".into(),
             "--verify".into(),
             "--quiet".into(),
+            "--end-of-options".into(),
             rev.into(),
         ],
     )?;
@@ -646,10 +656,16 @@ pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
 
 /// List remote heads via `git ls-remote --heads`.
 pub fn ls_remote_heads(upstream_url: &str) -> Result<Vec<Ref>, String> {
+    validate_git_remote_url(upstream_url)?;
     let out = must_run(
         "",
         &[],
-        &["ls-remote".into(), "--heads".into(), upstream_url.into()],
+        &[
+            "ls-remote".into(),
+            "--heads".into(),
+            "--".into(),
+            upstream_url.into(),
+        ],
     )?;
     Ok(parse_ref_lines(&out, '\t'))
 }
@@ -661,6 +677,7 @@ pub fn ls_remote_heads_and_prs(
     upstream_url: &str,
     pr_numbers: &[i64],
 ) -> Result<(Vec<Ref>, std::collections::BTreeMap<i64, String>), String> {
+    validate_git_remote_url(upstream_url)?;
     if pr_numbers.is_empty() {
         return Ok((
             ls_remote_heads(upstream_url)?,
@@ -670,7 +687,11 @@ pub fn ls_remote_heads_and_prs(
     let mut heads = Vec::new();
     let mut pr_oids = std::collections::BTreeMap::new();
     for (chunk_idx, chunk) in pr_numbers.chunks(100).enumerate() {
-        let mut args = vec!["ls-remote".to_string(), upstream_url.to_string()];
+        let mut args = vec![
+            "ls-remote".to_string(),
+            "--".to_string(),
+            upstream_url.to_string(),
+        ];
         if chunk_idx == 0 {
             args.push("refs/heads/*".to_string());
         }
@@ -726,6 +747,7 @@ pub fn list_refs_by_prefix(git_dir: &str, prefix: &str) -> Result<Vec<Ref>, Stri
 
 /// Read commit metadata via a unit-separated `show -s` format.
 pub fn commit_info(git_dir: &str, extra_env: &[String], rev: &str) -> Result<CommitMeta, String> {
+    validate_git_rev_arg(rev)?;
     let format = "%H\x1f%T\x1f%P\x1f%an\x1f%ae\x1f%aI\x1f%s\x1f%b";
     // The format MUST be passed as `--format=...`; a bare `%H…` positional is
     // interpreted by `git show` as a revision and fails (exit 128).
@@ -736,6 +758,7 @@ pub fn commit_info(git_dir: &str, extra_env: &[String], rev: &str) -> Result<Com
             "show".into(),
             "-s".into(),
             format!("--format={format}"),
+            "--end-of-options".into(),
             rev.into(),
         ],
     )?;
@@ -767,10 +790,17 @@ pub fn merge_base(
     a: &str,
     b: &str,
 ) -> Result<(String, bool), String> {
+    validate_git_rev_arg(a)?;
+    validate_git_rev_arg(b)?;
     let out = run(
         git_dir,
         extra_env,
-        &["merge-base".into(), a.into(), b.into()],
+        &[
+            "merge-base".into(),
+            "--end-of-options".into(),
+            a.into(),
+            b.into(),
+        ],
     )?;
     if out.code == 1 {
         return Ok((String::new(), false));
@@ -788,13 +818,19 @@ pub fn diff_stat(
     base: &str,
     head: &str,
 ) -> Result<DiffStat, String> {
-    let args = if base.is_empty() || base == ZERO_OID {
+    validate_git_rev_arg(head)?;
+    let has_base = !base.is_empty() && base != ZERO_OID;
+    if has_base {
+        validate_git_rev_arg(base)?;
+    }
+    let args = if !has_base {
         vec![
             "diff-tree".to_string(),
             "--no-commit-id".to_string(),
             "--name-status".to_string(),
             "-r".to_string(),
             "--root".to_string(),
+            "--end-of-options".to_string(),
             head.to_string(),
         ]
     } else {
@@ -803,6 +839,7 @@ pub fn diff_stat(
             "--no-commit-id".to_string(),
             "--name-status".to_string(),
             "-r".to_string(),
+            "--end-of-options".to_string(),
             base.to_string(),
             head.to_string(),
         ]
@@ -1204,6 +1241,10 @@ pub fn read_blob(
     rev: &str,
     path: &str,
 ) -> Result<(String, bool), String> {
+    if rev.is_empty() {
+        return Err("revision must not be empty".to_string());
+    }
+    validate_git_rev_arg(rev)?;
     let spec = format!("{rev}:{path}");
     match run_capped(
         git_dir,
@@ -1674,12 +1715,15 @@ pub fn commit_tree_with_parents(p: &CommitTreeParams<'_>) -> Result<String, Stri
 /// Return true when `ancestor` is an ancestor of (or equal to) `descendant`.
 /// Uses `git merge-base --is-ancestor`, which exits 0 for a true ancestor.
 pub fn is_ancestor(git_dir: &str, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    validate_git_rev_arg(ancestor)?;
+    validate_git_rev_arg(descendant)?;
     let out = run(
         git_dir,
         &[],
         &[
             "merge-base".into(),
             "--is-ancestor".into(),
+            "--end-of-options".into(),
             ancestor.into(),
             descendant.into(),
         ],
@@ -1703,11 +1747,18 @@ pub fn fetch_peer_head(
     branch: &str,
     staging_ref: &str,
 ) -> Result<(), String> {
+    validate_git_remote_url(peer_url)?;
     let refspec = format!("+refs/heads/{branch}:{staging_ref}");
     must_run(
         git_dir,
         &[],
-        &["fetch".into(), "--no-tags".into(), peer_url.into(), refspec],
+        &[
+            "fetch".into(),
+            "--no-tags".into(),
+            "--".into(),
+            peer_url.into(),
+            refspec,
+        ],
     )
     .map(|_| ())
 }
@@ -1757,9 +1808,7 @@ pub fn push_upstream(
     default_branch: &str,
     policy: UpstreamPushPolicy,
 ) -> Result<String, String> {
-    if upstream_url.trim().is_empty() {
-        return Err("upstream_url is empty".to_string());
-    }
+    validate_git_remote_url(upstream_url)?;
     let refspec = if matches!(policy, UpstreamPushPolicy::StagingRefDelete {}) {
         if !source_ref.is_empty()
             || !valid_push_ref(dest_ref)
@@ -2187,6 +2236,7 @@ fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result
 
 /// Fetch standard heads, changes and COB refs from a peer Graft node.
 pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
+    validate_git_remote_url(peer_url)?;
     // Federation peers must see the internal `refs/graft/cob/*` namespace,
     // which the default smart-HTTP advertisement hides from ordinary clients.
     // Request the trusted `all` view via the existing X-Graft-View knob.
@@ -2198,6 +2248,7 @@ pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
             "http.extraHeader=X-Graft-View: all".into(),
             "fetch".into(),
             "--no-tags".into(),
+            "--".into(),
             peer_url.into(),
             "+refs/heads/*:refs/graft/peer-heads/*".into(),
             "+refs/changes/*:refs/changes/*".into(),
@@ -2321,10 +2372,21 @@ pub fn fetch_pr_refs_bisect(
     if nums.is_empty() {
         return Vec::new();
     }
+    if let Err(err) = validate_git_remote_url(upstream_url) {
+        if nums.len() == 1 {
+            return vec![format!("PR #{} fetch failed: {}", nums[0], err)];
+        }
+        return vec![format!(
+            "PR batch fetch aborted (invalid remote url across {} PRs): {}",
+            nums.len(),
+            err
+        )];
+    }
     let mut args = vec!["fetch".to_string(), "--no-tags".to_string()];
     if depth > 0 {
         args.push(format!("--depth={depth}"));
     }
+    args.push("--".to_string());
     args.push(upstream_url.to_string());
     for n in nums {
         args.push(format!("+refs/pull/{n}/head:refs/graft/upstream-pr/{n}"));
@@ -2462,35 +2524,7 @@ impl BrowseError {
 /// as a single argv element (never through a shell), but option/range injection
 /// is still rejected fail-closed before the subprocess is spawned.
 pub fn validate_rev(rev: &str) -> Result<(), BrowseError> {
-    if rev.is_empty() {
-        return Err(BrowseError::bad_request("revision must not be empty"));
-    }
-    if rev.len() > 256 {
-        return Err(BrowseError::bad_request(
-            "revision too long (max 256 bytes)",
-        ));
-    }
-    if rev.starts_with('-') {
-        return Err(BrowseError::bad_request("revision must not start with '-'"));
-    }
-    if rev.contains("..") {
-        return Err(BrowseError::bad_request(
-            "revision must not contain '..' range syntax",
-        ));
-    }
-    for b in rev.bytes() {
-        if b == 0 || b.is_ascii_control() || b == b' ' {
-            return Err(BrowseError::bad_request(
-                "revision must not contain whitespace or control characters",
-            ));
-        }
-    }
-    if rev.chars().any(char::is_whitespace) {
-        return Err(BrowseError::bad_request(
-            "revision must not contain whitespace",
-        ));
-    }
-    Ok(())
+    graft_core::model::validate_git_revision(rev).map_err(BrowseError::bad_request)
 }
 
 /// Validate and normalize a repository-relative path. Trailing `/` separators
@@ -2546,6 +2580,7 @@ fn resolve_commit_oid(
             "rev-parse".into(),
             "--verify".into(),
             "--quiet".into(),
+            "--end-of-options".into(),
             spec,
         ],
     )
@@ -2572,6 +2607,7 @@ fn resolve_tree_oid(git_dir: &str, extra_env: &[String], rev: &str) -> Result<St
             "rev-parse".into(),
             "--verify".into(),
             "--quiet".into(),
+            "--end-of-options".into(),
             spec,
         ],
     )
@@ -3073,10 +3109,17 @@ pub fn patch_diff(
             "--root".into(),
             "-p".into(),
             "--no-color".into(),
+            "--end-of-options".into(),
             head_oid,
         ]
     } else {
-        vec!["diff".into(), "--no-color".into(), base_oid, head_oid]
+        vec![
+            "diff".into(),
+            "--no-color".into(),
+            "--end-of-options".into(),
+            base_oid,
+            head_oid,
+        ]
     };
 
     let capped = run_capped(git_dir, extra_env, &args, cap)?;
@@ -3508,6 +3551,64 @@ mod tests {
             std::time::Duration::ZERO,
             8
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_url_option_injection_is_rejected_before_git_spawn() {
+        let dir = mk_tmp("remote-inject");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let git_dir = bare.to_str().unwrap();
+        let marker = dir.join("pwned");
+        let bad = format!("--upload-pack=sh -c 'touch {}'", marker.display());
+
+        assert!(ls_remote_heads(&bad).is_err());
+        assert!(ls_remote_heads_and_prs(&bad, &[1]).is_err());
+        assert!(fetch_peer_head(git_dir, &bad, "main", "refs/graft/peer-heads/t").is_err());
+        assert!(fetch_peer_cobs(git_dir, &bad).is_err());
+        assert!(
+            push_upstream(
+                git_dir,
+                &bad,
+                "refs/heads/feat",
+                "refs/heads/feat",
+                "main",
+                UpstreamPushPolicy::FeatureBranchOnly {},
+            )
+            .is_err()
+        );
+        let warnings = fetch_pr_refs_bisect(git_dir, &bad, 0, &[1, 2]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("invalid remote url"), "{warnings:?}");
+        assert!(
+            !marker.exists(),
+            "git must never be invoked with option-like remote"
+        );
+
+        for bad_remote in ["ext::sh -c id", "fd::0", "-c core.sshCommand=sh"] {
+            assert!(ls_remote_heads(bad_remote).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_option_injection_is_rejected_before_git_spawn() {
+        let dir = mk_tmp("rev-inject");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let git_dir = bare.to_str().unwrap();
+        let marker = dir.join("overwritten");
+        let bad = format!("--output={}", marker.display());
+
+        assert!(commit_info(git_dir, &[], &bad).is_err());
+        assert!(resolve_ref(git_dir, &[], &bad).is_err());
+        assert!(merge_base(git_dir, &[], &bad, "HEAD").is_err());
+        assert!(diff_stat(git_dir, &[], "", &bad).is_err());
+        assert!(is_ancestor(git_dir, &bad, "HEAD").is_err());
+        assert!(resolve_ref(git_dir, &[], "main..other").is_err());
+        assert!(commit_info(git_dir, &[], "main\n").is_err());
+        assert!(!marker.exists(), "option injection must not create files");
         let _ = fs::remove_dir_all(&dir);
     }
 

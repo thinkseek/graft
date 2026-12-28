@@ -956,3 +956,161 @@ fn p1_6_token_create_and_revoke_persist_across_restart() {
         "revoked token must remain rejected after restart"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round-2 hardening: git option injection (P0-1 / P1-2) and webhook SSRF
+// ---------------------------------------------------------------------------
+
+#[test]
+fn round2_git_option_injection_rce_and_revision_output_overwrite_blocked() {
+    let scratch = ScratchDir::new("r2git");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let admin = "round2-admin-token";
+    let writer = "round2-writer-token";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([
+            token_record("tok-admin", admin, "admin", "human", "admin", &[]),
+            token_record("tok-writer", writer, "writer", "agent", "write", &[]),
+        ]),
+    );
+    let addr = free_addr();
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+        ],
+        &[],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+    create_repo(addr, admin, "org", "inj");
+
+    let marker = std::env::temp_dir().join(format!("graft-r2-pwn-{}", std::process::id()));
+    let _ = fs::remove_file(&marker);
+    let marker_str = marker.to_str().unwrap().to_string();
+
+    // P0-1: federation/sync peer_git_url option injection is rejected before git.
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/org/inj/federation/sync",
+        Some(admin),
+        Some(&json!({"peer_git_url": format!("--upload-pack=sh -c 'touch {marker_str}'")})),
+    );
+    assert_eq!(
+        code, 400,
+        "peer_git_url option injection must be 400: {body}"
+    );
+    assert!(!marker.exists(), "git RCE payload must never execute");
+
+    // Write role cannot invoke federation sync at all (Maintainer gate).
+    let (code, _, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/org/inj/federation/sync",
+        Some(writer),
+        Some(&json!({"peer_git_url": "https://example.com/org/inj.git"})),
+    );
+    assert_eq!(
+        code, 403,
+        "Write must not pass federation sync Maintainer gate"
+    );
+
+    // upstream_url validation on create and update rejects option injection.
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(admin),
+        Some(&json!({
+            "owner": "org",
+            "name": "badurl",
+            "mode": "shadow_read_only",
+            "upstream_url": format!("--upload-pack=sh -c 'touch {marker_str}'")
+        })),
+    );
+    assert_eq!(
+        code, 400,
+        "malicious upstream_url create must be 400: {body}"
+    );
+    let (code, body, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/org/inj",
+        Some(admin),
+        Some(&json!({
+            "mode": "shadow_read_only",
+            "upstream_url": format!("--upload-pack=sh -c 'touch {marker_str}'")
+        })),
+    );
+    assert_eq!(
+        code, 400,
+        "malicious upstream_url PATCH must be 400: {body}"
+    );
+    assert!(!marker.exists(), "git RCE payload must never execute");
+
+    // P1-2: encoded --output= revision must not create/overwrite the target file.
+    let encoded = marker_str.replace('/', "%2F");
+    let (code, _, body) = http_call(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/org/inj/git/commits/--output={encoded}"),
+        &[],
+        Some(&format!("Bearer {admin}")),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        code == 400 || code == 404,
+        "option-injection revision must be 400/404, got {code}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        !marker.exists(),
+        "git show --output= must never create or truncate the target file"
+    );
+
+    // Change creation also rejects non-hex option-injection OIDs.
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/org/inj/changes",
+        Some(writer),
+        Some(&json!({
+            "title": "malicious oid",
+            "source_ref": "refs/heads/x",
+            "head_oid": format!("--output={marker_str}")
+        })),
+    );
+    assert_eq!(code, 400, "malicious head_oid must be rejected: {body}");
+    assert!(!marker.exists());
+
+    // P1-3: webhook creation blocks loopback/metadata SSRF by default.
+    for url in [
+        "http://127.0.0.1:9/hook",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        let (code, body, _) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos/org/inj/webhooks",
+            Some(admin),
+            Some(&json!({"url": url, "events": ["change.opened"]})),
+        );
+        assert_eq!(
+            code, 400,
+            "webhook {url} must be blocked by default: {body}"
+        );
+    }
+}

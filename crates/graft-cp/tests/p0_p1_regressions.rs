@@ -116,6 +116,52 @@ impl TestServer {
         (status, value)
     }
 
+    fn call_raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String) {
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            self.addr,
+            body.len()
+        );
+        for (k, v) in headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut stream = TcpStream::connect(self.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let head_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(raw.len());
+        let head_txt = String::from_utf8_lossy(&raw[..head_end]);
+        let status = head_txt
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body_start = if head_end < raw.len() {
+            head_end + 4
+        } else {
+            raw.len()
+        };
+        (
+            status,
+            String::from_utf8_lossy(&raw[body_start..]).to_string(),
+        )
+    }
+
     fn create_repo(&self, owner: &str, name: &str) {
         let (code, body) = self.call(
             "POST",
@@ -149,7 +195,7 @@ fn create_change_cannot_forge_merged_or_overwrite_existing() {
         Some(&serde_json::json!({
             "title": "legit",
             "source_ref": "refs/heads/a",
-            "head_oid": "h1"
+            "head_oid": "1111111111111111111111111111111111111111"
         })),
     );
     assert_eq!(code, 201, "create change: {created}");
@@ -164,7 +210,7 @@ fn create_change_cannot_forge_merged_or_overwrite_existing() {
         Some(&serde_json::json!({
             "title": "evil",
             "source_ref": "refs/heads/b",
-            "head_oid": "h2",
+            "head_oid": "2222222222222222222222222222222222222222",
             "state": "merged",
             "merged_commit_oid": "d".repeat(40),
             "train_position": 5,
@@ -184,7 +230,7 @@ fn create_change_cannot_forge_merged_or_overwrite_existing() {
             "number": 1,
             "title": "hijacked",
             "source_ref": "refs/heads/a",
-            "head_oid": "h1",
+            "head_oid": "1111111111111111111111111111111111111111",
             "state": "open"
         })),
     );
@@ -216,7 +262,7 @@ fn create_change_cannot_forge_merged_or_overwrite_existing() {
         Some(&serde_json::json!({
             "title": "sanitized",
             "source_ref": "refs/heads/c",
-            "head_oid": "h3",
+            "head_oid": "3333333333333333333333333333333333333333",
             "merged_commit_oid": "d".repeat(40),
             "train_position": 5,
             "speculative_tree_oid": "t".repeat(40),
@@ -514,4 +560,239 @@ fn concurrent_close_is_preserved_across_train_materialization() {
         "stale train snapshot must not resurrect Closed back to Open"
     );
     assert_eq!(current.train_position, 0);
+}
+
+#[test]
+fn federation_sync_rejects_git_option_injection_before_dp() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "r");
+    let before = srv.dp.calls.lock().unwrap().clone();
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/r/federation/sync",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "peer_git_url": "--upload-pack=sh -c 'touch /tmp/pwned'"
+        })),
+    );
+    assert_eq!(code, 400, "malicious peer_git_url must be rejected: {body}");
+    // Ext:: and fd:: helper transports must also fail closed.
+    for peer in ["ext::sh -c id", "fd::0", "-c core.sshCommand=sh"] {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/repos/o/r/federation/sync",
+            Some("admin-secret"),
+            Some(&serde_json::json!({"peer_git_url": peer})),
+        );
+        assert_eq!(code, 400, "peer {peer:?} must be rejected: {body}");
+    }
+    // Write role is now below the Maintainer gate for federation sync.
+    let (code, _) = srv.call(
+        "POST",
+        "/api/v1/repos/o/r/federation/sync",
+        Some("writer-secret"),
+        Some(&serde_json::json!({"peer_git_url": "https://example.com/o/r.git"})),
+    );
+    assert_eq!(code, 403, "Write must not invoke federation sync");
+    let after = srv.dp.calls.lock().unwrap().clone();
+    assert_eq!(
+        before, after,
+        "invalid federation sync must be rejected before any DP/git invocation"
+    );
+}
+
+#[test]
+fn repo_create_git_remote_url_rejects_option_injection() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    for bad in [
+        "--upload-pack=sh -c 'touch /tmp/pwned'",
+        "ext::sh -c id",
+        "fd::3",
+        "-c core.sshCommand=sh",
+    ] {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/repos",
+            Some("writer-secret"),
+            Some(&serde_json::json!({
+                "owner": "o",
+                "name": "badremote",
+                "mode": "shadow_read_only",
+                "upstream_url": bad,
+            })),
+        );
+        assert_eq!(code, 400, "upstream_url {bad:?} must be rejected: {body}");
+    }
+    // PATCH repo update path shares the same validator.
+    srv.create_repo("o", "patchurl");
+    let (code, body) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/patchurl",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "mode": "shadow_read_only",
+            "upstream_url": "--upload-pack=sh -c id"
+        })),
+    );
+    assert_eq!(
+        code, 400,
+        "PATCH upstream_url injection must be rejected: {body}"
+    );
+}
+
+#[test]
+fn write_token_cannot_set_github_api_base_ssrf() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "owner": "o",
+            "name": "ssrf-write",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://github.com/o/ssrf-write.git",
+            "github_repo": "o/ssrf-write",
+            "github_api_base": "http://169.254.169.254"
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "Write token must not set github_api_base: {body}"
+    );
+    assert!(
+        srv.store.get_repo("o", "ssrf-write").is_err(),
+        "rejected repo must not be persisted"
+    );
+
+    // Admin tokens remain allowed to configure mock/LAN API bases.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "owner": "o",
+            "name": "ssrf-admin",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://github.com/o/ssrf-admin.git",
+            "github_repo": "o/ssrf-admin",
+            "github_api_base": "http://127.0.0.1:9"
+        })),
+    );
+    assert_eq!(code, 201, "Admin may configure github_api_base: {body}");
+}
+
+#[test]
+fn csrf_blocks_basic_cross_origin_and_form_posts_but_allows_bearer_same_origin() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    let basic = format!(
+        "Basic {}",
+        graft_core::wire::encode_base64(b"writer:writer-secret")
+    );
+    let bearer = "Bearer writer-secret";
+    let repo_body = br#"{"owner":"o","name":"csrf-repo","mode":"primary"}"#;
+
+    // Cross-origin Origin on a Basic-authenticated mutation -> 403.
+    let (code, body) = srv.call_raw(
+        "POST",
+        "/api/v1/repos",
+        &[
+            ("Authorization", basic.as_str()),
+            ("Content-Type", "application/json"),
+            ("Origin", "http://evil.example"),
+        ],
+        repo_body,
+    );
+    assert_eq!(
+        code, 403,
+        "cross-origin Basic CSRF must be rejected: {body}"
+    );
+
+    // Sec-Fetch-Site: cross-site on a Basic mutation -> 403.
+    let (code, body) = srv.call_raw(
+        "POST",
+        "/api/v1/repos",
+        &[
+            ("Authorization", basic.as_str()),
+            ("Content-Type", "application/json"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        repo_body,
+    );
+    assert_eq!(code, 403, "cross-site Basic CSRF must be rejected: {body}");
+
+    // Form-encoded/text/plain browser simple POST payloads are rejected.
+    for ct in [
+        "application/x-www-form-urlencoded",
+        "text/plain",
+        "multipart/form-data; boundary=x",
+    ] {
+        let (code, body) = srv.call_raw(
+            "POST",
+            "/api/v1/repos",
+            &[
+                ("Authorization", bearer),
+                ("Content-Type", ct),
+                ("Origin", "http://evil.example"),
+            ],
+            repo_body,
+        );
+        assert_eq!(code, 415, "form content-type {ct} must be rejected: {body}");
+    }
+
+    // Same-origin Basic call (e.g. SPA browser session) is allowed.
+    let same_origin = format!("http://{}", srv.addr);
+    let (code, body) = srv.call_raw(
+        "POST",
+        "/api/v1/repos",
+        &[
+            ("Authorization", basic.as_str()),
+            ("Content-Type", "application/json"),
+            ("Origin", same_origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        repo_body,
+    );
+    assert_eq!(
+        code, 201,
+        "same-origin Basic mutation must be allowed: {body}"
+    );
+
+    // Bearer-token CLI/curl calls are not ambient credentials and stay allowed
+    // even when an Origin header is present.
+    let (code, body) = srv.call_raw(
+        "POST",
+        "/api/v1/repos",
+        &[
+            ("Authorization", bearer),
+            ("Content-Type", "application/json"),
+            ("Origin", "http://evil.example"),
+        ],
+        br#"{"owner":"o","name":"csrf-bearer","mode":"primary"}"#,
+    );
+    assert_eq!(code, 201, "Bearer CLI mutation must be allowed: {body}");
+}
+
+#[test]
+fn webhook_creation_blocks_ssrf_targets_by_default() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "hooks");
+    for url in [
+        "http://127.0.0.1:9000/hook",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:9000/hook",
+        "http://10.0.0.5/hook",
+        "http://localhost:9000/hook",
+    ] {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/repos/o/hooks/webhooks",
+            Some("admin-secret"),
+            Some(&serde_json::json!({"url": url, "events": ["change.opened"]})),
+        );
+        assert_eq!(
+            code, 400,
+            "webhook {url} must be blocked by default: {body}"
+        );
+    }
 }

@@ -1697,6 +1697,7 @@ function renderMarkdown(src, ctx){
     var cm=line.match(/^\u0002CODE(\d+)\u0002$/);
     if(cm){
       var cb=codeBlocks[Number(cm[1])];
+      if(!cb){ i++; continue; }
       var plang=(cb.lang||"").trim().toLowerCase();
       if(plang==="poetry"||plang==="poem"||plang==="verse"||plang==="poetry-vertical"){
         var pcls=plang==="poetry-vertical"?"prose-poetry prose-poetry-vertical":"prose-poetry";

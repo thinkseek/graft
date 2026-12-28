@@ -82,6 +82,9 @@ impl DaemonGuard {
         let child = Command::new(graftd_bin())
             .args(args)
             .env_remove("GRAFT_AUTH_MODE")
+            // Explicit test-harness opt-in for the loopback webhook receiver
+            // used by the issue #22 E2E test; production defaults to false.
+            .env("GRAFT_ALLOW_LOOPBACK_WEBHOOKS", "1")
             .stdout(Stdio::from(log_file.try_clone().unwrap()))
             .stderr(Stdio::from(log_file))
             .spawn()

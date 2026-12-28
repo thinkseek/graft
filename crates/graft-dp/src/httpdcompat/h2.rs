@@ -38,12 +38,16 @@ const FLAG_PRIORITY: u8 = 0x20;
 
 const MAX_FRAME_PAYLOAD: usize = 16384;
 const INITIAL_WINDOW: i64 = 65535;
-const MAX_BODY: usize = 256 << 20;
+const MAX_CONCURRENT_STREAMS: usize = 128;
+const MAX_HEADER_BLOCK: usize = 64 * 1024;
+const MAX_BODY: usize = 64 << 20;
+const MAX_CONN_BUFFERED_BODY: usize = 64 << 20;
 
 /// Status code + response headers + body handed to the h2 frame writer.
 type ResponseParts = (u16, Vec<(String, String)>, Vec<u8>);
 
 /// One decoded HTTP/2 frame.
+#[derive(Debug)]
 struct Frame {
     kind: u8,
     flags: u8,
@@ -78,6 +82,8 @@ struct H2Conn {
     decoder: Decoder,
     streams: HashMap<u32, StreamState>,
     conn_send_window: i64,
+    buffered_body_bytes: usize,
+    open_header_stream: Option<u32>,
 }
 
 /// Serve one HTTP/2 connection until it closes or a GOAWAY/RST condition.
@@ -87,6 +93,8 @@ pub(crate) fn serve(stream: TransportStream, state: Arc<State>) -> std::io::Resu
         decoder: Decoder::default(),
         streams: HashMap::new(),
         conn_send_window: INITIAL_WINDOW,
+        buffered_body_bytes: 0,
+        open_header_stream: None,
     };
 
     // Validate the 24-byte client connection preface.
@@ -116,6 +124,11 @@ impl H2Conn {
         let mut head = [0u8; 9];
         self.reader.read_exact(&mut head)?;
         let length = ((head[0] as usize) << 16) | ((head[1] as usize) << 8) | head[2] as usize;
+        if length > MAX_FRAME_PAYLOAD {
+            return Err(bad_frame(
+                "h2 frame payload exceeds SETTINGS_MAX_FRAME_SIZE",
+            ));
+        }
         let kind = head[3];
         let flags = head[4];
         let stream_id = u32::from_be_bytes([head[5] & 0x7f, head[6], head[7], head[8]]);
@@ -160,7 +173,7 @@ impl H2Conn {
             FRAME_WINDOW_UPDATE => self.handle_window_update(&frame),
             FRAME_GOAWAY => Ok(()),
             FRAME_RST_STREAM => {
-                self.streams.remove(&frame.stream_id);
+                self.remove_stream(frame.stream_id);
                 Ok(())
             }
             FRAME_PRIORITY => Ok(()),
@@ -205,49 +218,91 @@ impl H2Conn {
 
     fn handle_headers(&mut self, frame: Frame, state: &Arc<State>) -> std::io::Result<()> {
         let sid = frame.stream_id;
+        if sid == 0 {
+            return Err(bad_frame("HEADERS on stream 0"));
+        }
+        if self.open_header_stream.is_some() {
+            return Err(bad_frame("HEADERS while header block continuation open"));
+        }
         let block = extract_header_block(&frame)?;
         let end_stream = frame.flags & FLAG_END_STREAM != 0;
         let end_headers = frame.flags & FLAG_END_HEADERS != 0;
-        let stream = self.streams.entry(sid).or_insert_with(StreamState::new);
+        if !self.streams.contains_key(&sid) {
+            if self.streams.len() >= MAX_CONCURRENT_STREAMS {
+                return Err(bad_frame("h2 concurrent stream limit exceeded"));
+            }
+            self.streams.insert(sid, StreamState::new());
+        }
+        let stream = self.streams.get_mut(&sid).expect("stream inserted");
+        if !stream.header_block.is_empty() || stream.end_stream {
+            return Err(bad_frame("duplicate or trailing HEADERS not supported"));
+        }
         stream.header_block.extend_from_slice(&block);
+        if stream.header_block.len() > MAX_HEADER_BLOCK {
+            return Err(bad_frame("h2 header block too large"));
+        }
         stream.block_open = !end_headers;
         stream.end_stream = end_stream;
-        if end_headers && end_stream {
+        if !end_headers {
+            self.open_header_stream = Some(sid);
+            return Ok(());
+        }
+        if end_stream {
             self.finalize_stream(sid, state)?;
         }
         Ok(())
     }
 
     fn handle_continuation(&mut self, frame: Frame, state: &Arc<State>) -> std::io::Result<()> {
-        let Some(stream) = self.streams.get_mut(&frame.stream_id) else {
-            return Ok(());
+        let sid = frame.stream_id;
+        if self.open_header_stream != Some(sid) {
+            return Err(bad_frame("unexpected CONTINUATION frame"));
+        }
+        let Some(stream) = self.streams.get_mut(&sid) else {
+            return Err(bad_frame("CONTINUATION for unknown stream"));
         };
+        if !stream.block_open {
+            return Err(bad_frame("CONTINUATION without open header block"));
+        }
+        if stream.header_block.len() + frame.payload.len() > MAX_HEADER_BLOCK {
+            return Err(bad_frame("h2 header block too large"));
+        }
         stream.header_block.extend_from_slice(&frame.payload);
+        let mut end_stream = false;
         if frame.flags & FLAG_END_HEADERS != 0 {
             stream.block_open = false;
-            if stream.end_stream {
-                self.finalize_stream(frame.stream_id, state)?;
-            }
+            end_stream = stream.end_stream;
+            self.open_header_stream = None;
+        }
+        if end_stream {
+            self.finalize_stream(sid, state)?;
         }
         Ok(())
     }
 
     fn handle_data(&mut self, frame: Frame, state: &Arc<State>) -> std::io::Result<()> {
         let sid = frame.stream_id;
+        if sid == 0 {
+            return Err(bad_frame("DATA on stream 0"));
+        }
         let data = extract_data(&frame)?;
         let data_len = data.len();
         let end_stream = frame.flags & FLAG_END_STREAM != 0;
+        if let Some(stream) = self.streams.get(&sid)
+            && (stream.body.len() + data.len() > MAX_BODY
+                || self.buffered_body_bytes + data.len() > MAX_CONN_BUFFERED_BODY)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "h2 body too large",
+            ));
+        }
         {
             let Some(stream) = self.streams.get_mut(&sid) else {
                 return Ok(());
             };
-            if stream.body.len() + data.len() > MAX_BODY {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "h2 body too large",
-                ));
-            }
             stream.body.extend_from_slice(&data);
+            self.buffered_body_bytes += data.len();
         }
         // Replenish receive windows as the body is consumed.
         self.send_window_update(0, data_len)?;
@@ -259,6 +314,19 @@ impl H2Conn {
             self.finalize_stream(sid, state)?;
         }
         Ok(())
+    }
+
+    /// Remove a stream and release its buffered body bytes from the
+    /// connection-wide accounting budget.
+    fn remove_stream(&mut self, sid: u32) -> Option<StreamState> {
+        if self.open_header_stream == Some(sid) {
+            self.open_header_stream = None;
+        }
+        let removed = self.streams.remove(&sid);
+        if let Some(stream) = &removed {
+            self.buffered_body_bytes = self.buffered_body_bytes.saturating_sub(stream.body.len());
+        }
+        removed
     }
 
     fn send_window_update(&mut self, stream_id: u32, increment: usize) -> std::io::Result<()> {
@@ -294,7 +362,7 @@ impl H2Conn {
         let log_bytes = body.len();
         self.send_response(sid, status, headers, body)?;
         state.append_access_log(&req, status, log_bytes);
-        self.streams.remove(&sid);
+        self.remove_stream(sid);
         Ok(())
     }
 
@@ -566,4 +634,154 @@ fn dechunk(input: &[u8]) -> std::io::Result<Vec<u8>> {
         pos += size + 2;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::net::{TcpListener, TcpStream};
+
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    fn test_conn(server: TcpStream) -> H2Conn {
+        H2Conn {
+            reader: BufReader::new(TransportStream::Plain(server)),
+            decoder: Decoder::default(),
+            streams: HashMap::new(),
+            conn_send_window: INITIAL_WINDOW,
+            buffered_body_bytes: 0,
+            open_header_stream: None,
+        }
+    }
+
+    fn test_state(tag: &str) -> Arc<State> {
+        let root = std::env::temp_dir().join(format!(
+            "graft-h2-unit-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        Arc::new(State::new(root, BTreeSet::new()))
+    }
+
+    #[test]
+    fn read_frame_rejects_oversized_frame_payload_before_allocating() {
+        let (mut client, server) = loopback_pair();
+        let mut conn = test_conn(server);
+        // Length 16385 (> RFC default SETTINGS_MAX_FRAME_SIZE 16384).
+        let header = [0x00u8, 0x40, 0x01, FRAME_DATA, 0, 0, 0, 0, 1];
+        client.write_all(&header).unwrap();
+        let err = conn.read_frame().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn continuation_flood_and_wrong_stream_are_rejected() {
+        let (client, server) = loopback_pair();
+        let mut conn = test_conn(server);
+        let state = test_state("continuation");
+        // Open a header block on stream 1 without END_HEADERS.
+        conn.handle_headers(
+            Frame {
+                kind: FRAME_HEADERS,
+                flags: 0,
+                stream_id: 1,
+                payload: vec![0x82],
+            },
+            &state,
+        )
+        .unwrap();
+        // CONTINUATION on a non-active stream must fail closed.
+        let err = conn
+            .handle_continuation(
+                Frame {
+                    kind: FRAME_CONTINUATION,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 3,
+                    payload: vec![],
+                },
+                &state,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // A second connection floods CONTINUATION frames > 64 KiB total.
+        let (_client2, server2) = loopback_pair();
+        let mut conn2 = test_conn(server2);
+        conn2
+            .handle_headers(
+                Frame {
+                    kind: FRAME_HEADERS,
+                    flags: 0,
+                    stream_id: 1,
+                    payload: vec![0u8; MAX_FRAME_PAYLOAD],
+                },
+                &state,
+            )
+            .unwrap();
+        let mut hit_limit = false;
+        for _ in 0..5 {
+            match conn2.handle_continuation(
+                Frame {
+                    kind: FRAME_CONTINUATION,
+                    flags: 0,
+                    stream_id: 1,
+                    payload: vec![0u8; MAX_FRAME_PAYLOAD],
+                },
+                &state,
+            ) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    hit_limit = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+        assert!(
+            hit_limit,
+            "CONTINUATION header-block flood must be rejected"
+        );
+        drop(client);
+    }
+
+    #[test]
+    fn concurrent_stream_cap_is_enforced() {
+        let (_client, server) = loopback_pair();
+        let mut conn = test_conn(server);
+        let state = test_state("stream-cap");
+        for i in 0..MAX_CONCURRENT_STREAMS {
+            conn.handle_headers(
+                Frame {
+                    kind: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: (i as u32) * 2 + 1,
+                    payload: vec![0x82],
+                },
+                &state,
+            )
+            .unwrap();
+        }
+        let err = conn
+            .handle_headers(
+                Frame {
+                    kind: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: (MAX_CONCURRENT_STREAMS as u32) * 2 + 1,
+                    payload: vec![0x82],
+                },
+                &state,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
 }

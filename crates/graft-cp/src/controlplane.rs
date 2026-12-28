@@ -5206,14 +5206,10 @@ impl ControlPlane {
             };
 
             let resp: RawHttpResponse = if use_gh {
-                github::fetch_via_gh(&next_path, &if_none_match)?
+                let validated = github::validate_github_next_link(&base_url, &next_path, true)?;
+                github::fetch_via_gh(&validated, &if_none_match)?
             } else {
-                let req_url =
-                    if next_path.starts_with("http://") || next_path.starts_with("https://") {
-                        next_path.clone()
-                    } else {
-                        format!("{base_url}/{}", next_path.trim_start_matches('/'))
-                    };
+                let req_url = github::validate_github_next_link(&base_url, &next_path, false)?;
                 github::fetch_via_http(&req_url, &if_none_match, &github::github_token())?
             };
 

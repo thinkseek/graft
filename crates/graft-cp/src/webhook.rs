@@ -2,7 +2,7 @@
 //! webhook delivery for Graft Control Plane (#22).
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -97,9 +97,97 @@ pub enum WebhookScheme {
     Https {},
 }
 
+/// True when the loopback-webhook test harness opt-in is explicitly enabled.
+/// Defaults to false so production deployments always reject SSRF targets.
+fn loopback_webhooks_allowed() -> bool {
+    [
+        "GRAFT_ALLOW_LOOPBACK_WEBHOOKS",
+        "GRAFT_WEBHOOK_ALLOW_LOOPBACK",
+    ]
+    .iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .any(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// True when `ip` is loopback or an IPv4-mapped loopback address.
+#[must_use]
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::LOCALHOST || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Closed SSRF denylist for webhook destinations: loopback, RFC1918 private,
+/// link-local/metadata, CGNAT, multicast, unspecified, reserved, and
+/// IPv4-mapped IPv6 forms of any forbidden IPv4 address.
+#[must_use]
+pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_webhook_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_webhook_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_unspecified = v6 == Ipv6Addr::UNSPECIFIED;
+            let is_loopback = v6 == Ipv6Addr::LOCALHOST;
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_multicast = (segs[0] & 0xff00) == 0xff00;
+            // IPv4-compatible ::a.b.c.d (deprecated but still routable on some stacks).
+            let is_compat_v4 = segs[0..6] == [0, 0, 0, 0, 0, 0]
+                && !segs[6..8].iter().all(|s| *s == 0)
+                && segs[7] != 1;
+            is_unspecified
+                || is_loopback
+                || is_unique_local
+                || is_link_local
+                || is_multicast
+                || (is_compat_v4
+                    && is_forbidden_webhook_ipv4(Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    )))
+        }
+    }
+}
+
+fn is_forbidden_webhook_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || o[0] == 0
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || o[0] >= 240
+}
+
+fn host_is_loopback_literal(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
+}
+
 /// Validate a webhook URL fail-closed: only `http://` or `https://`, printable
-/// ASCII, no userinfo (`@`), no control/whitespace chars, non-empty host.
+/// ASCII, no userinfo (`@`), no control/whitespace chars, non-empty host, and
+/// no SSRF-denied literal IP/loopback destination unless the test-only opt-in
+/// env flag is set.
 pub fn validate_webhook_url(raw: &str) -> CpResult<ParsedWebhookUrl> {
+    validate_webhook_url_with_opt_in(raw, loopback_webhooks_allowed())
+}
+
+fn validate_webhook_url_with_opt_in(raw: &str, allow_loopback: bool) -> CpResult<ParsedWebhookUrl> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_WEBHOOK_URL_LEN {
         return Err(CpError::invalid("webhook url must be 1..=512 bytes"));
@@ -134,6 +222,17 @@ pub fn validate_webhook_url(raw: &str) -> CpResult<ParsedWebhookUrl> {
     if host.is_empty() || port == 0 {
         return Err(CpError::invalid("webhook url has empty host or zero port"));
     }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_webhook_ip(ip) && !(allow_loopback && is_loopback_ip(ip)) {
+            return Err(CpError::invalid(
+                "webhook destination address is blocked by SSRF policy",
+            ));
+        }
+    } else if host_is_loopback_literal(&host) && !allow_loopback {
+        return Err(CpError::invalid(
+            "loopback webhook destination is blocked by SSRF policy",
+        ));
+    }
     let request_path = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -157,6 +256,33 @@ pub fn validate_webhook_url(raw: &str) -> CpResult<ParsedWebhookUrl> {
         path: request_path,
         raw: trimmed.to_string(),
     })
+}
+
+/// Resolve a webhook destination and enforce the SSRF policy against every
+/// resolved socket address. Returns the validated addresses for pinned connect.
+fn resolve_webhook_addrs(parsed: &ParsedWebhookUrl) -> Result<Vec<SocketAddr>, ()> {
+    let allow_loopback = loopback_webhooks_allowed();
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = parsed.host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, parsed.port)]
+    } else {
+        if host_is_loopback_literal(&parsed.host) && !allow_loopback {
+            return Err(());
+        }
+        (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()
+            .map_err(|_| ())?
+            .collect()
+    };
+    if addrs.is_empty() {
+        return Err(());
+    }
+    for addr in &addrs {
+        let ip = addr.ip();
+        if is_forbidden_webhook_ip(ip) && !(allow_loopback && is_loopback_ip(ip)) {
+            return Err(());
+        }
+    }
+    Ok(addrs)
 }
 
 fn parse_authority(authority: &str, default_port: u16) -> CpResult<(String, u16)> {
@@ -306,6 +432,9 @@ fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
     let Ok(parsed) = validate_webhook_url(&target.url) else {
         return;
     };
+    let Ok(addrs) = resolve_webhook_addrs(&parsed) else {
+        return;
+    };
     let Ok(body) = serde_json::to_vec(event) else {
         return;
     };
@@ -321,10 +450,10 @@ fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
     for attempt in 0..=RETRY_BACKOFF_MS.len() {
         let ok = match parsed.scheme {
             WebhookScheme::Http {} => {
-                deliver_http(&parsed, event, &body, sig_header.as_deref()).is_ok()
+                deliver_http(&parsed, &addrs, event, &body, sig_header.as_deref()).is_ok()
             }
             WebhookScheme::Https {} => {
-                deliver_https(&parsed, event, &body, sig_header.as_deref()).is_ok()
+                deliver_https(&parsed, &addrs, event, &body, sig_header.as_deref()).is_ok()
             }
         };
         if ok {
@@ -338,15 +467,12 @@ fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
 
 fn deliver_http(
     parsed: &ParsedWebhookUrl,
+    addrs: &[SocketAddr],
     event: &Event,
     body: &[u8],
     sig: Option<&str>,
 ) -> Result<(), ()> {
-    let addr = (parsed.host.as_str(), parsed.port)
-        .to_socket_addrs()
-        .map_err(|_| ())?
-        .next()
-        .ok_or(())?;
+    let addr = *addrs.first().ok_or(())?;
     let mut stream = TcpStream::connect_timeout(&addr, WEBHOOK_IO_TIMEOUT).map_err(|_| ())?;
     let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
@@ -391,16 +517,20 @@ fn deliver_http(
 
 fn deliver_https(
     parsed: &ParsedWebhookUrl,
+    addrs: &[SocketAddr],
     event: &Event,
     body: &[u8],
     sig: Option<&str>,
 ) -> Result<(), ()> {
+    let pinned = *addrs.first().ok_or(())?;
     let safe_kind = sanitize_event_kind(&event.kind);
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sS",
         "--proto",
         "=https",
+        "--noproxy",
+        "*",
         "--max-time",
         "5",
         "--max-redirs",
@@ -420,6 +550,17 @@ fn deliver_https(
         "-H",
         &format!("X-Graft-Delivery: {}", event.seq),
     ]);
+    if parsed.host.parse::<IpAddr>().is_err() {
+        let pin_ip = if pinned.is_ipv6() {
+            format!("[{}]", pinned.ip())
+        } else {
+            pinned.ip().to_string()
+        };
+        cmd.args([
+            "--resolve",
+            &format!("{}:{}:{pin_ip}", parsed.host, parsed.port),
+        ]);
+    }
     if let Some(s) = sig {
         cmd.args([
             "-H",
@@ -473,17 +614,71 @@ mod tests {
 
     #[test]
     fn validate_webhook_url_enforces_scheme_and_no_userinfo() {
-        assert!(validate_webhook_url("http://127.0.0.1:9000/hook").is_ok());
-        assert!(validate_webhook_url("https://example.com/webhooks/graft").is_ok());
-        let v6 = validate_webhook_url("http://[::1]/hook").unwrap();
+        // Loopback is only permitted with the explicit test harness opt-in.
+        assert!(validate_webhook_url_with_opt_in("http://127.0.0.1:9000/hook", true).is_ok());
+        assert!(
+            validate_webhook_url_with_opt_in("https://example.com/webhooks/graft", false).is_ok()
+        );
+        let v6 = validate_webhook_url_with_opt_in("http://[::1]/hook", true).unwrap();
         assert_eq!(v6.host_header, "[::1]");
-        let v6p = validate_webhook_url("http://[::1]:8080/hook").unwrap();
+        let v6p = validate_webhook_url_with_opt_in("http://[::1]:8080/hook", true).unwrap();
         assert_eq!(v6p.host_header, "[::1]:8080");
-        assert!(validate_webhook_url("http://127.0.0.1:9000/hook#frag").is_err());
-        assert!(validate_webhook_url("http://example.com#frag").is_err());
-        assert!(validate_webhook_url("ftp://example.com/hook").is_err());
-        assert!(validate_webhook_url("http://user:pass@example.com/hook").is_err());
-        assert!(validate_webhook_url("http://example.com/hook\r\nX: y").is_err());
+        assert!(validate_webhook_url_with_opt_in("http://127.0.0.1:9000/hook#frag", true).is_err());
+        assert!(validate_webhook_url_with_opt_in("http://example.com#frag", false).is_err());
+        assert!(validate_webhook_url_with_opt_in("ftp://example.com/hook", false).is_err());
+        assert!(
+            validate_webhook_url_with_opt_in("http://user:pass@example.com/hook", false).is_err()
+        );
+        assert!(
+            validate_webhook_url_with_opt_in("http://example.com/hook\r\nX: y", false).is_err()
+        );
+    }
+
+    #[test]
+    fn validate_webhook_url_blocks_ssrf_destinations_by_default() {
+        for blocked in [
+            "http://127.0.0.1:9000/hook",
+            "http://127.1.2.3/hook",
+            "http://[::1]:9000/hook",
+            "http://[::ffff:127.0.0.1]/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/hook",
+            "http://172.16.0.1/hook",
+            "http://192.168.1.10/hook",
+            "http://100.64.0.1/hook",
+            "http://224.0.0.1/hook",
+            "http://0.0.0.0/hook",
+            "http://[fe80::1]/hook",
+            "http://[fc00::1]/hook",
+            "http://localhost:9000/hook",
+        ] {
+            assert!(
+                validate_webhook_url_with_opt_in(blocked, false).is_err(),
+                "expected SSRF block for {blocked}"
+            );
+        }
+        // Link-local metadata stays blocked even when loopback test opt-in is on.
+        assert!(validate_webhook_url_with_opt_in("http://169.254.169.254/", true).is_err());
+        assert!(validate_webhook_url_with_opt_in("http://10.0.0.1/", true).is_err());
+        assert!(validate_webhook_url_with_opt_in("http://127.0.0.1:9000/hook", true).is_ok());
+        assert!(validate_webhook_url("http://169.254.169.254/latest").is_err());
+    }
+
+    #[test]
+    fn forbidden_ip_classifier_covers_mapped_and_ipv6_ranges() {
+        assert!(is_forbidden_webhook_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_forbidden_webhook_ip("::1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("fe80::1".parse().unwrap()));
+        assert!(is_forbidden_webhook_ip("fc00::1".parse().unwrap()));
+        assert!(!is_forbidden_webhook_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_forbidden_webhook_ip(
+            "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
+        ));
     }
 
     #[test]

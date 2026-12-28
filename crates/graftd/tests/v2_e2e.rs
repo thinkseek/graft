@@ -463,6 +463,32 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
     assert_eq!(code, 200, "failover failed: {fail_res}");
     assert_eq!(fail_res["failover"]["persisted_term"], 10);
 
+    // Cross-repository QuorumCert replay: a cert validly signed by the same
+    // delegates for o/other (or with an empty repo) must be rejected on
+    // nwverse/fed-demo BEFORE DP failover is applied.
+    for foreign_repo in ["nwverse/other", ""] {
+        let mut foreign = QuorumCert {
+            repo: foreign_repo.to_string(),
+            term: 11,
+            node_id: "n199".to_string(),
+            boot_id: "boot-2".to_string(),
+            leader_pub_key: kp2.pub_key_hex(),
+            issued_at: graft_core::Timestamp::now_utc(),
+            signatures: std::collections::BTreeMap::new(),
+        };
+        foreign.sign(&kp1);
+        foreign.sign(&kp2);
+        let (code, replay_res) = post_json(
+            addr,
+            "/api/v1/federation/repos/nwverse/fed-demo/failover",
+            &serde_json::to_value(&foreign).unwrap(),
+        );
+        assert_eq!(
+            code, 403,
+            "foreign-repo cert {foreign_repo:?} must be rejected: {replay_res}"
+        );
+    }
+
     // Restart graftd process against the same data_dir (#14 persistence check).
     drop(node);
     let restarted_addr = free_addr();
