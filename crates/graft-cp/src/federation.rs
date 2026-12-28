@@ -190,6 +190,7 @@ impl ControlPlane {
         name: &str,
         peer_git_url: &str,
     ) -> CpResult<graft_core::wire::FederationSyncResponse> {
+        graft_core::model::validate_git_remote_url(peer_git_url).map_err(CpError::Invalid)?;
         let cfg = self.store.get_repo(owner, name)?;
         let synced = self.dp.sync_peer(PeerSyncRequest {
             owner: owner.to_string(),
@@ -259,7 +260,7 @@ impl ControlPlane {
         &self,
         owner: &str,
         name: &str,
-        mut cert: QuorumCert,
+        cert: QuorumCert,
     ) -> CpResult<(
         graft_core::wire::FailoverResponse,
         graft_core::wire::FederationSyncResponse,
@@ -271,8 +272,12 @@ impl ControlPlane {
                 "missing .graft/delegates.json in trusted base".to_string(),
             )));
         }
-        if cert.repo.is_empty() {
-            cert.repo = cfg.full_name();
+        if cert.repo.is_empty() || cert.repo != cfg.full_name() {
+            return Err(CpError::Federation(FedError::InvalidSignature(format!(
+                "quorum cert repo {:?} does not match {}",
+                cert.repo,
+                cfg.full_name()
+            ))));
         }
         verify_quorum_cert(&dcfg, &cert)?;
         let res = self.dp.apply_failover(FailoverRequest {

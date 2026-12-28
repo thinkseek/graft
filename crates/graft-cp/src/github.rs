@@ -7,7 +7,7 @@
 //! real HTTPS is reached through the `gh` CLI so the crate needs no TLS
 //! dependency beyond the allowed set.
 
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -342,6 +342,79 @@ fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
     )))
 }
 
+const MAX_GH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GH_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_GH_HEADER_COUNT: usize = 128;
+
+/// Read one LF-terminated line with a hard byte cap so a hostile or broken
+/// upstream cannot allocate an unbounded header/status line.
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    cap: usize,
+    label: &str,
+) -> CpResult<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .map_err(|e| CpError::Upstream(format!("read {label}: {e}")))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+            if buf.len() + pos + 1 > cap {
+                return Err(CpError::Upstream(format!(
+                    "{label} line exceeds {cap} byte limit"
+                )));
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len > cap {
+            return Err(CpError::Upstream(format!(
+                "{label} line exceeds {cap} byte limit"
+            )));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn read_body_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    chunked: bool,
+    content_length: Option<usize>,
+) -> CpResult<Vec<u8>> {
+    if chunked {
+        return read_chunked_body(reader);
+    }
+    if let Some(len) = content_length {
+        if len > MAX_GH_RESPONSE_BYTES {
+            return Err(CpError::Upstream("github response too large".into()));
+        }
+        let mut buf = vec![0u8; len];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
+        return Ok(buf);
+    }
+    let mut buf = Vec::new();
+    let mut limited = reader.by_ref().take((MAX_GH_RESPONSE_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
+    if buf.len() > MAX_GH_RESPONSE_BYTES {
+        return Err(CpError::Upstream("github response too large".into()));
+    }
+    Ok(buf)
+}
+
 /// Minimal blocking HTTP/1.1 GET for `http://` URLs (local mock servers and
 /// LAN relays). Returns the parsed status/headers/body.
 pub fn fetch_via_http(
@@ -371,10 +444,8 @@ pub fn fetch_via_http(
     // Content-Length / chunked encoding. This returns as soon as the body is
     // complete instead of waiting for the server to close the connection.
     let mut reader = std::io::BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| CpError::Upstream(format!("read status: {e}")))?;
+    let status_line = read_bounded_line(&mut reader, MAX_GH_HEADER_LINE_BYTES, "status")?
+        .ok_or_else(|| CpError::Upstream("malformed status line".into()))?;
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -384,13 +455,18 @@ pub fn fetch_via_http(
     let mut link = String::new();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| CpError::Upstream(format!("read header: {e}")))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+    let mut header_count = 0usize;
+    let mut header_bytes = status_line.len();
+    while let Some(line) = read_bounded_line(&mut reader, MAX_GH_HEADER_LINE_BYTES, "header")? {
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_count > MAX_GH_HEADER_COUNT || header_bytes > MAX_GH_HEADER_LINE_BYTES * 8 {
+            return Err(CpError::Upstream(
+                "github response headers too large".into(),
+            ));
         }
         if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
             match k.trim().to_ascii_lowercase().as_str() {
@@ -405,24 +481,7 @@ pub fn fetch_via_http(
         }
     }
 
-    let body = if chunked {
-        read_chunked_body(&mut reader)?
-    } else if let Some(len) = content_length {
-        if len > 16 << 20 {
-            return Err(CpError::Upstream("github response too large".into()));
-        }
-        let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader
-            .read_to_end(&mut buf)
-            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
-        buf
-    };
+    let body = read_body_bounded(&mut reader, chunked, content_length)?;
 
     Ok(RawHttpResponse {
         status,
@@ -432,20 +491,18 @@ pub fn fetch_via_http(
     })
 }
 
-fn read_chunked_body<R: Read>(reader: &mut std::io::BufReader<R>) -> CpResult<Vec<u8>> {
+fn read_chunked_body<R: std::io::BufRead>(reader: &mut R) -> CpResult<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        reader
-            .read_line(&mut size_line)
-            .map_err(|e| CpError::Upstream(format!("chunk size: {e}")))?;
+        let size_line = read_bounded_line(reader, MAX_GH_HEADER_LINE_BYTES, "chunk size")?
+            .ok_or_else(|| CpError::Upstream("chunked: missing size".into()))?;
         let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_str, 16)
             .map_err(|e| CpError::Upstream(format!("bad chunk size: {e}")))?;
         if size == 0 {
             break;
         }
-        if out.len() + size > 16 << 20 {
+        if size > MAX_GH_RESPONSE_BYTES.saturating_sub(out.len()) {
             return Err(CpError::Upstream("github response too large".into()));
         }
         let mut chunk = vec![0u8; size];
@@ -645,10 +702,8 @@ pub fn http_request_json(
         .map_err(|e| CpError::Upstream(format!("write request: {e}")))?;
 
     let mut reader = std::io::BufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| CpError::Upstream(format!("read status: {e}")))?;
+    let status_line = read_bounded_line(&mut reader, MAX_GH_HEADER_LINE_BYTES, "status")?
+        .ok_or_else(|| CpError::Upstream("malformed status line".into()))?;
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -656,13 +711,18 @@ pub fn http_request_json(
         .ok_or_else(|| CpError::Upstream("malformed status line".into()))?;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
-    loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| CpError::Upstream(format!("read header: {e}")))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+    let mut header_count = 0usize;
+    let mut header_bytes = status_line.len();
+    while let Some(line) = read_bounded_line(&mut reader, MAX_GH_HEADER_LINE_BYTES, "header")? {
+        if line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_count > MAX_GH_HEADER_COUNT || header_bytes > MAX_GH_HEADER_LINE_BYTES * 8 {
+            return Err(CpError::Upstream(
+                "github response headers too large".into(),
+            ));
         }
         if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
             match k.trim().to_ascii_lowercase().as_str() {
@@ -674,30 +734,127 @@ pub fn http_request_json(
             }
         }
     }
-    let resp_body = if chunked {
-        read_chunked_body(&mut reader)?
-    } else if let Some(len) = content_length {
-        if len > 16 << 20 {
-            return Err(CpError::Upstream("github response too large".into()));
-        }
-        let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader
-            .read_to_end(&mut buf)
-            .map_err(|e| CpError::Upstream(format!("read body: {e}")))?;
-        buf
-    };
+    let resp_body = read_body_bounded(&mut reader, chunked, content_length)?;
     Ok(RawHttpResponse {
         status,
         etag: String::new(),
         link: String::new(),
         body: resp_body,
     })
+}
+
+/// Validate a pagination `Link` URL/path and anchor it to the configured API
+/// origin before any auth header (`Authorization: Bearer ...` or `gh api`
+/// credentials) is attached to the follow-up request.
+pub fn validate_github_next_link(
+    base_url: &str,
+    next_path: &str,
+    use_gh: bool,
+) -> CpResult<String> {
+    let link = next_path.trim();
+    if link.is_empty() {
+        return Ok(String::new());
+    }
+    if link.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CpError::Upstream(
+            "github pagination link contains whitespace or control characters".into(),
+        ));
+    }
+    let effective_base = if base_url.trim().is_empty() {
+        "https://api.github.com"
+    } else {
+        base_url.trim().trim_end_matches('/')
+    };
+    let Some(allowed_origin) = origin_of_url(effective_base) else {
+        return Err(CpError::Upstream(format!(
+            "invalid configured github api base {base_url:?}"
+        )));
+    };
+    if link.contains("://") {
+        let Some(link_origin) = origin_of_url(link) else {
+            return Err(CpError::Upstream(format!(
+                "invalid github pagination link {link:?}"
+            )));
+        };
+        if link_origin != allowed_origin {
+            return Err(CpError::Upstream(format!(
+                "github pagination link {link:?} leaves configured api origin {allowed_origin}"
+            )));
+        }
+        return Ok(link.to_string());
+    }
+    if link.starts_with("//") {
+        return Err(CpError::Upstream(
+            "github pagination link must not be protocol-relative".into(),
+        ));
+    }
+    if use_gh {
+        return Ok(link.to_string());
+    }
+    Ok(format!(
+        "{}/{}",
+        effective_base.trim_end_matches('/'),
+        link.trim_start_matches('/')
+    ))
+}
+
+fn origin_of_url(url: &str) -> Option<String> {
+    let (scheme_raw, rest) = url.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let authority = normalize_authority(authority, &scheme)?;
+    Some(format!("{scheme}://{authority}"))
+}
+
+fn normalize_authority(authority: &str, scheme: &str) -> Option<String> {
+    let mut auth = authority.trim().to_ascii_lowercase();
+    if auth.is_empty() {
+        return None;
+    }
+    if let Some(rest) = auth.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(format!("[{host}]"));
+        }
+        let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let default_port = if scheme == "http" { "80" } else { "443" };
+        if port == default_port {
+            return Some(format!("[{host}]"));
+        }
+        return Some(format!("[{host}]:{port}"));
+    }
+    let (host, port) = match auth.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h.to_string(), Some(p.to_string()))
+        }
+        None => (auth.clone(), None),
+    };
+    if host.contains(':') {
+        return None;
+    }
+    let default_port = if scheme == "http" { "80" } else { "443" };
+    let normalized = match port {
+        Some(p) if p == default_port => host,
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    };
+    auth = normalized;
+    Some(auth)
 }
 
 /// One individual status entry from GitHub Combined Commit Status.
@@ -805,6 +962,53 @@ mod tests {
             "https://api.github.com/repos/o/r/pulls?page=2"
         );
         assert_eq!(parse_next_link(""), "");
+    }
+
+    #[test]
+    fn validates_next_link_stays_on_configured_origin() {
+        let base = "http://127.0.0.1:8080";
+        assert_eq!(
+            validate_github_next_link(base, "/repos/o/r/pulls?page=2", false).unwrap(),
+            "http://127.0.0.1:8080/repos/o/r/pulls?page=2"
+        );
+        assert_eq!(
+            validate_github_next_link(base, "http://127.0.0.1:8080/repos/o/r/pulls?page=2", false)
+                .unwrap(),
+            "http://127.0.0.1:8080/repos/o/r/pulls?page=2"
+        );
+        assert!(validate_github_next_link(base, "http://169.254.169.254/latest", false).is_err());
+        assert!(validate_github_next_link(base, "https://127.0.0.1:8080/x", false).is_err());
+        assert!(validate_github_next_link(base, "//evil.example/x", false).is_err());
+        assert!(validate_github_next_link(base, "/x\r\nX-Token: y", false).is_err());
+        assert_eq!(
+            validate_github_next_link("", "https://api.github.com/repos/o/r/pulls?page=2", true)
+                .unwrap(),
+            "https://api.github.com/repos/o/r/pulls?page=2"
+        );
+        assert!(
+            validate_github_next_link("", "https://evil.example/repos/o/r/pulls", true).is_err()
+        );
+    }
+
+    #[test]
+    fn response_body_without_content_length_is_bounded() {
+        let oversized = vec![b'a'; MAX_GH_RESPONSE_BYTES + 64];
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(oversized));
+        let err = read_body_bounded(&mut reader, false, None).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn oversized_header_line_is_rejected_without_unbounded_allocation() {
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nX-Giant: {}\r\n\r\n",
+            "A".repeat(64 * 1024)
+        );
+        let mut reader = std::io::BufReader::new(std::io::Cursor::new(raw.into_bytes()));
+        let status = read_bounded_line(&mut reader, MAX_GH_HEADER_LINE_BYTES, "status").unwrap();
+        assert!(status.is_some());
+        let err = read_bounded_line(&mut reader, MAX_GH_HEADER_LINE_BYTES, "header").unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
     }
 
     #[test]

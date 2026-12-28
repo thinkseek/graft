@@ -811,6 +811,7 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
+        gitexec::validate_rev(&req.rev).map_err(browse_err)?;
         let (oid, found) = gitexec::resolve_ref(
             &self.git_dir(&req.owner, &req.name).display().to_string(),
             &req.git_env,
@@ -821,6 +822,7 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
+        gitexec::validate_rev(&req.rev).map_err(browse_err)?;
         gitexec::commit_info(
             &self.git_dir(&req.owner, &req.name).display().to_string(),
             &req.git_env,
@@ -831,7 +833,11 @@ impl DataPlaneClient for DataPlane {
 
     fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::validate_rev(&req.head).map_err(browse_err)?;
         let has_base = !req.base.is_empty() && req.base != ZERO_OID;
+        if has_base {
+            gitexec::validate_rev(&req.base).map_err(browse_err)?;
+        }
         let mut merge_base = String::new();
         let mut has_merge_base = false;
         let mut diff_base = req.base.clone();
@@ -1116,6 +1122,7 @@ impl DataPlaneClient for DataPlane {
                 "peer probe requires branch and peer_url".into(),
             ));
         }
+        graft_core::model::validate_git_remote_url(&req.peer_url).map_err(RpcError::BadRequest)?;
         // Ensure the local bare repo exists (idempotent).
         self.ensure_repo(EnsureRepoRequest {
             owner: req.owner.clone(),
@@ -1201,6 +1208,8 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
+        graft_core::model::validate_git_remote_url(&req.upstream_url)
+            .map_err(RpcError::BadRequest)?;
         self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
         self.ensure_repo(EnsureRepoRequest {
             owner: req.owner.clone(),
@@ -1291,6 +1300,7 @@ impl DataPlaneClient for DataPlane {
             if req.shallow_depth > 0 {
                 fetch_args.push(format!("--depth={}", req.shallow_depth));
             }
+            fetch_args.push("--".to_string());
             fetch_args.push(req.upstream_url.clone());
             fetch_args.extend(branch_refspecs);
             gitexec::must_run(&git_dir, &[], &fetch_args).map_err(internal_err)?;
@@ -1495,6 +1505,8 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
+        graft_core::model::validate_git_remote_url(&req.peer_git_url)
+            .map_err(RpcError::BadRequest)?;
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
         gitexec::fetch_peer_cobs(&git_dir, &req.peer_git_url).map_err(internal_err)?;
         let listed = self.list_cobs(COBListRequest {

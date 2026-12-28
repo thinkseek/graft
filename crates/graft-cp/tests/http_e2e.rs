@@ -150,7 +150,7 @@ fn change_radar_train_land_flow() {
         &[("Content-Type", "application/json")],
         br#"{"owner":"o","name":"r","mode":"primary"}"#,
     );
-    let body = br#"{"title":"first","source_ref":"refs/heads/a","head_oid":"h1"}"#;
+    let body = br#"{"title":"first","source_ref":"refs/heads/a","head_oid":"1111111111111111111111111111111111111111"}"#;
     let r = h.request(
         "POST",
         "/api/v1/repos/o/r/changes",
@@ -222,7 +222,7 @@ fn patch_state_allows_closed_reopen_but_merged_is_absorbing() {
         "POST",
         "/api/v1/repos/o/r/changes",
         &[("Content-Type", "application/json")],
-        br#"{"title":"reopen","source_ref":"refs/heads/a","head_oid":"h1"}"#,
+        br#"{"title":"reopen","source_ref":"refs/heads/a","head_oid":"1111111111111111111111111111111111111111"}"#,
     );
     assert_eq!(created.status, 201);
     assert_eq!(json_body(&created)["number"], 1);

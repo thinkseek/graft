@@ -20,6 +20,8 @@ pub enum ModelError {
     InvalidRepoMode(String),
     #[error("invalid RFC3339 timestamp {0:?}")]
     InvalidTimestamp(String),
+    #[error("invalid upstream url {0:?}")]
+    InvalidUpstreamUrl(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,6 +1320,89 @@ pub fn valid_segment(s: &str) -> bool {
     !s.starts_with('.') && !s.ends_with(".git")
 }
 
+/// True when `s` is a full lowercase/uppercase hex SHA-1 (40) or SHA-256 (64) OID.
+#[must_use]
+pub fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validate a caller-supplied Git revision before it reaches a `git` argv.
+///
+/// Rejects empty strings, option-like leading `-`, range/expression `..`,
+/// whitespace/control bytes, and oversized values. Every revision is passed to
+/// git as a single argv element after `--end-of-options`; this is the shared
+/// fail-closed guard for both HTTP/CP and DP boundaries.
+pub fn validate_git_revision(rev: &str) -> Result<(), String> {
+    if rev.is_empty() {
+        return Err("revision must not be empty".to_string());
+    }
+    if rev.len() > 256 {
+        return Err("revision too long (max 256 bytes)".to_string());
+    }
+    if rev.starts_with('-') {
+        return Err("revision must not start with '-'".to_string());
+    }
+    if rev.contains("..") {
+        return Err("revision must not contain '..' range syntax".to_string());
+    }
+    if rev.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("revision must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a Git remote URL/path before invoking `git fetch` / `ls-remote` /
+/// `push`.
+///
+/// Rejects empty values, leading `-` (option injection), whitespace/control
+/// characters, and remote-helper transports (`ext::`, `fd::`, arbitrary
+/// `<helper>::`). Allows `http://`, `https://`, `ssh://`, `git://`, `file://`,
+/// and local bare-repository paths used by tests/self-hosted setups. Callers
+/// must still pass remote positional arguments after `--`.
+pub fn validate_git_remote_url(raw: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err("git remote url must not be empty".to_string());
+    }
+    if raw.len() > 4096 {
+        return Err("git remote url too long (max 4096 bytes)".to_string());
+    }
+    if raw.starts_with('-') {
+        return Err("git remote url must not start with '-'".to_string());
+    }
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("git remote url must not contain whitespace or control characters".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") {
+        return Err("git remote url must not use ext:: or fd:: transport helpers".to_string());
+    }
+    if let Some(idx) = raw.find("::") {
+        let before = &raw[..idx];
+        if !before.contains('/') && !before.contains(':') {
+            return Err("git remote url must not use remote-helper syntax".to_string());
+        }
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if !matches!(
+            scheme_lower.as_str(),
+            "http" | "https" | "ssh" | "git" | "file"
+        ) {
+            return Err(format!("unsupported git remote url scheme {scheme:?}"));
+        }
+        if rest.is_empty() {
+            return Err("git remote url has an empty host/path".to_string());
+        }
+        if scheme_lower != "file" {
+            let authority = rest.split('/').next().unwrap_or("");
+            if authority.is_empty() || authority.contains('\\') {
+                return Err("git remote url has an invalid authority".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Normalize a path prefix for segment-boundary comparison (#31).
 ///
 /// Strips leading `./`, leading/trailing `/`, and collapses repeated `/`.
@@ -1463,6 +1548,10 @@ impl RepoConfig {
         // `with_default_mode` when the mode is genuinely unset.
         if !self.mode.is_valid() {
             return Err(ModelError::InvalidRepoMode(self.mode.as_str().to_string()));
+        }
+        if !self.upstream_url.is_empty() {
+            validate_git_remote_url(&self.upstream_url)
+                .map_err(|_| ModelError::InvalidUpstreamUrl(self.upstream_url.clone()))?;
         }
         if self.hide_ref_prefixes.is_empty() {
             self.hide_ref_prefixes = default_string_list(DEFAULT_HIDDEN_REF_PREFIXES);
@@ -2271,6 +2360,30 @@ mod tests {
         assert!(!valid_segment("../etc"));
         assert!(!valid_segment("a/b"));
         assert!(!valid_segment("a b"));
+    }
+
+    #[test]
+    fn git_remote_url_and_revision_validators_reject_option_injection() {
+        assert!(validate_git_remote_url("https://github.com/o/r.git").is_ok());
+        assert!(validate_git_remote_url("http://127.0.0.1:8080/o/r.git").is_ok());
+        assert!(validate_git_remote_url("file:///tmp/r.git").is_ok());
+        assert!(validate_git_remote_url("/tmp/r.git").is_ok());
+        assert!(validate_git_remote_url("--upload-pack=sh -c 'touch /tmp/pwned'").is_err());
+        assert!(validate_git_remote_url("-c core.sshCommand=sh").is_err());
+        assert!(validate_git_remote_url("ext::sh -c id").is_err());
+        assert!(validate_git_remote_url("fd::3").is_err());
+        assert!(validate_git_remote_url("helper::payload").is_err());
+        assert!(validate_git_remote_url("").is_err());
+        assert!(validate_git_remote_url("https://example.com/a b").is_err());
+
+        assert!(validate_git_revision("refs/heads/main").is_ok());
+        assert!(validate_git_revision(&"a".repeat(40)).is_ok());
+        assert!(validate_git_revision("--output=/tmp/x").is_err());
+        assert!(validate_git_revision("main..other").is_err());
+        assert!(validate_git_revision("").is_err());
+        assert!(validate_git_revision("main\n--exec").is_err());
+        assert!(is_hex_oid(&"a".repeat(40)));
+        assert!(!is_hex_oid("h1"));
     }
 
     #[test]

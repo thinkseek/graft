@@ -7,6 +7,7 @@
 use std::io::Write;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use graft_core::rustls::ServerConfig;
@@ -18,17 +19,37 @@ use crate::httpdcompat::state::State;
 use crate::httpmod::{ConnReader, read_request, write_response};
 use crate::reply::Kind;
 
+/// Maximum concurrently accepted HTTP/compat connections. Excess accepts are
+/// dropped immediately instead of spawning unbounded worker threads.
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+
+struct ActiveConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn serve(
     listener: TcpListener,
     state: Arc<State>,
     tls: Option<Arc<ServerConfig>>,
 ) -> std::io::Result<()> {
+    let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
+                if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
+                let guard_budget = Arc::clone(&active);
                 let state = Arc::clone(&state);
                 let tls = tls.clone();
                 std::thread::spawn(move || {
+                    let _guard = ActiveConnectionGuard(guard_budget);
                     let _ = handle_connection(stream, state, tls);
                 });
             }

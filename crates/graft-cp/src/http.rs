@@ -373,6 +373,14 @@ fn is_full_hex_oid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn validate_optional_oid(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || graft_core::model::is_hex_oid(value) {
+        Ok(())
+    } else {
+        Err(format!("{field} must be a valid hex OID"))
+    }
+}
+
 enum DispatchOutcome {
     Handled {},
     Unhandled {},
@@ -420,17 +428,25 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
             Err(HeadReadErr::Io {}) => break,
         };
         let (path, _) = split_target(&head.target);
+        // Decode/normalize the percent-encoded request path ONCE at the CP
+        // boundary so encoded Git Smart HTTP RPC / bundle / LFS paths cannot
+        // bypass the streaming branches and hit the buffered fallback.
+        let decoded_path = percent_decode(path);
 
         // Stream Git Smart HTTP RPCs, Git LFS transfers, and static bundles
         // before buffering the body so large packfiles/LFS objects never hit
         // MAX_BODY or amplify RAM.
         if !ctx.cp.dp_http_base.is_empty()
-            && (is_git_smart_http_path(path) || is_git_bundle_path(path) || is_git_lfs_path(path))
+            && (is_git_smart_http_path_decoded(&decoded_path)
+                || is_git_bundle_path_decoded(&decoded_path)
+                || is_git_lfs_path_decoded(&decoded_path))
         {
             proxy_git_smart_http_stream(&ctx.cp, &mut reader, &head, ctx.tls.is_some());
             break;
         }
-        if (is_git_smart_http_rpc_path(path) || is_git_bundle_path(path) || is_git_lfs_path(path))
+        if (is_git_smart_http_rpc_path_decoded(&decoded_path)
+            || is_git_bundle_path_decoded(&decoded_path)
+            || is_git_lfs_path_decoded(&decoded_path))
             && let Some(sf) = &ctx.stream_fallback
             && sf(&mut reader, &head)
         {
@@ -456,10 +472,11 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
             body,
         };
         let (req_path, _) = split_target(&req.target);
+        let req_decoded_path = percent_decode(req_path);
         let can_keep = req_idx + 1 < KEEP_ALIVE_MAX
             && client_wants_keep_alive(&version, &req)
-            && !is_git_smart_http_path(req_path)
-            && !is_git_bundle_path(req_path);
+            && !is_git_smart_http_path_decoded(&req_decoded_path)
+            && !is_git_bundle_path_decoded(&req_decoded_path);
         let encoding = if client_accepts_gzip(&req) {
             ResponseEncoding::Gzip {}
         } else {
@@ -534,6 +551,10 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
 /// optionally prefixed by `/all/` for the unfiltered view.
 #[must_use]
 pub fn is_git_smart_http_path(path: &str) -> bool {
+    is_git_smart_http_path_decoded(&percent_decode(path))
+}
+
+fn is_git_smart_http_path_decoded(path: &str) -> bool {
     let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.first().is_some_and(|s| *s == "all") {
         segs.remove(0);
@@ -552,7 +573,7 @@ pub fn is_git_smart_http_path(path: &str) -> bool {
     false
 }
 
-fn is_git_smart_http_rpc_path(path: &str) -> bool {
+fn is_git_smart_http_rpc_path_decoded(path: &str) -> bool {
     let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.first().is_some_and(|s| *s == "all") {
         segs.remove(0);
@@ -566,7 +587,11 @@ fn is_git_smart_http_rpc_path(path: &str) -> bool {
         )
 }
 
-fn is_git_bundle_path(path: &str) -> bool {
+pub fn is_git_bundle_path(path: &str) -> bool {
+    is_git_bundle_path_decoded(&percent_decode(path))
+}
+
+fn is_git_bundle_path_decoded(path: &str) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segs.len() == 4
         && !segs[0].is_empty()
@@ -579,6 +604,10 @@ fn is_git_bundle_path(path: &str) -> bool {
 /// `/{owner}/{repo}[.git]/info/lfs/{objects/batch,objects/{oid},verify}`.
 #[must_use]
 pub fn is_git_lfs_path(path: &str) -> bool {
+    is_git_lfs_path_decoded(&percent_decode(path))
+}
+
+fn is_git_lfs_path_decoded(path: &str) -> bool {
     let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.first().is_some_and(|s| *s == "all") {
         segs.remove(0);
@@ -1321,6 +1350,143 @@ fn token_allows_repo(auth: &HttpAuth, owner: &str, name: &str) -> bool {
     }
 }
 
+fn is_form_content_type(raw: &str) -> bool {
+    let media = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media.as_str(),
+        "application/x-www-form-urlencoded" | "text/plain" | "multipart/form-data"
+    )
+}
+
+fn authorization_is_basic(req: &RawHttpRequest) -> bool {
+    header(req, "Authorization").is_some_and(|raw| {
+        raw.split_whitespace()
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
+    })
+}
+
+fn parse_origin_authority(origin: &str) -> Option<(String, String)> {
+    let (scheme, rest) = origin.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some((scheme_lower, authority.to_string()))
+}
+
+fn normalize_authority_token(raw: &str, default_port: &str) -> Option<String> {
+    let auth = raw.trim().to_ascii_lowercase();
+    if auth.is_empty() || auth.contains('@') || auth.contains('/') || auth.contains('\\') {
+        return None;
+    }
+    if let Some(rest) = auth.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(format!("[{host}]"));
+        }
+        let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if port == default_port {
+            return Some(format!("[{host}]"));
+        }
+        return Some(format!("[{host}]:{port}"));
+    }
+    let (host, port) = match auth.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h.to_string(), Some(p.to_string()))
+        }
+        None => (auth.clone(), None),
+    };
+    if host.contains(':') {
+        return None;
+    }
+    match port {
+        Some(p) if p == default_port => Some(host),
+        Some(p) => Some(format!("{host}:{p}")),
+        None => Some(host),
+    }
+}
+
+/// CSRF defense for mutating `/api/*` routes:
+/// * reject HTML form content types (browser simple-request CSRF vectors) on
+///   JSON API mutations, and
+/// * for HTTP Basic (ambient browser credentials), reject cross-site
+///   `Sec-Fetch-Site` and mismatched `Origin` headers.
+///
+/// Bearer-token CLI/SPA calls and same-origin requests remain unaffected.
+fn csrf_rejection(
+    cp: &ControlPlane,
+    req: &RawHttpRequest,
+    segs: &[String],
+) -> Option<(u16, &'static str)> {
+    if !matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        return None;
+    }
+    if segs.first().is_none_or(|s| s != "api") {
+        return None;
+    }
+    if header(req, "Content-Type").is_some_and(is_form_content_type) {
+        return Some((
+            415,
+            "form content types are not allowed on JSON API mutation routes",
+        ));
+    }
+    if !authorization_is_basic(req) {
+        return None;
+    }
+    if header(req, "Sec-Fetch-Site").is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site")) {
+        return Some((403, "cross-site request rejected for HTTP Basic session"));
+    }
+    if let Some(origin_raw) = header(req, "Origin") {
+        let origin = origin_raw.trim();
+        if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+            return Some((403, "cross-origin request rejected for HTTP Basic session"));
+        }
+        let Some((scheme, authority)) = parse_origin_authority(origin) else {
+            return Some((403, "cross-origin request rejected for HTTP Basic session"));
+        };
+        let default_port = if scheme == "https" { "443" } else { "80" };
+        let Some(origin_auth) = normalize_authority_token(&authority, default_port) else {
+            return Some((403, "cross-origin request rejected for HTTP Basic session"));
+        };
+        let host_raw = if cp.trust_proxy {
+            header(req, "X-Forwarded-Host")
+                .and_then(|v| v.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| header(req, "Host"))
+        } else {
+            header(req, "Host")
+        };
+        let Some(host_auth) = host_raw.and_then(|h| normalize_authority_token(h, default_port))
+        else {
+            return Some((403, "cross-origin request rejected for HTTP Basic session"));
+        };
+        if origin_auth != host_auth {
+            return Some((403, "cross-origin request rejected for HTTP Basic session"));
+        }
+    }
+    None
+}
+
 fn dispatch(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -1445,6 +1611,13 @@ fn dispatch(
         }
     }
 
+    // -- CSRF hardening for mutating API routes -----------------------------
+    if let Some((status, msg)) = csrf_rejection(cp, req, &segs) {
+        cp.record_auth_denied(status, m, path);
+        send_error(stream, status, msg);
+        return DispatchOutcome::Handled {};
+    }
+
     // -- observability metrics (Role::Read; filtered by token repo scope) ---
     if m == "GET" && (segs == ["metrics"] || segs == ["api", "v1", "metrics"]) {
         let metrics = scoped_daemon_metrics(cp, &auth);
@@ -1520,7 +1693,21 @@ fn dispatch(
                 send_json(stream, 200, &repos);
             }
             "POST" => {
-                let cfg = match repo_config_from_value(body_value(req)) {
+                let raw_body = body_value(req);
+                if raw_body
+                    .get("github_api_base")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|base| !base.trim().is_empty())
+                    && caller_role(&auth) < Role::Admin
+                {
+                    send_error(
+                        stream,
+                        403,
+                        "github_api_base requires admin role (prevents SSRF/token exfiltration)",
+                    );
+                    return DispatchOutcome::Handled {};
+                }
+                let cfg = match repo_config_from_value(raw_body) {
                     Ok(c) => c,
                     Err(e) => {
                         send_cp_error(stream, &e);
@@ -2041,20 +2228,20 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
-    // POST .../federation/{failover,reconstruct} -> Maintainer.
+    // POST .../federation/{failover,reconstruct,sync} -> Maintainer.
     if method == "POST"
         && ((segs.len() == 7
             && segs[0] == "api"
             && segs[1] == "v1"
             && segs[2] == "federation"
             && segs[3] == "repos"
-            && matches!(segs[6].as_str(), "failover" | "reconstruct"))
+            && matches!(segs[6].as_str(), "failover" | "reconstruct" | "sync"))
             || (segs.len() == 7
                 && segs[0] == "api"
                 && segs[1] == "v1"
                 && segs[2] == "repos"
                 && segs[5] == "federation"
-                && matches!(segs[6].as_str(), "failover" | "reconstruct")))
+                && matches!(segs[6].as_str(), "failover" | "reconstruct" | "sync")))
     {
         return Some(Role::Maintainer);
     }
@@ -3183,6 +3370,14 @@ fn handle_persona_create_pull(
     } else {
         body.base_sha.trim().to_string()
     };
+    if let Err(msg) = validate_optional_oid("head_oid", &head_oid) {
+        send_error(stream, 400, &msg);
+        return;
+    }
+    if let Err(msg) = validate_optional_oid("base_oid", &base_oid) {
+        send_error(stream, 400, &msg);
+        return;
+    }
     let author = token_principal.cloned().unwrap_or_else(|| Principal {
         kind: graft_core::model::PrincipalKind::Human,
         login: header(req, "X-Graft-Actor")
@@ -3329,8 +3524,13 @@ fn dispatch_federation(
             send_error(stream, 400, "peer_git_url is required");
             return true;
         }
+        if let Err(msg) = graft_core::model::validate_git_remote_url(peer) {
+            send_error(stream, 400, &msg);
+            return true;
+        }
         match cp.sync_peer_federation(owner, repo, peer) {
             Ok(res) => send_json(stream, 200, &res),
+            Err(CpError::Invalid(msg)) => send_error(stream, 400, &msg),
             Err(e) => send_error(stream, 502, &e.to_string()),
         }
         return true;
@@ -4079,6 +4279,10 @@ fn handle_commit_diff(
         send_error(stream, 404, "not found");
         return;
     }
+    if let Err(msg) = graft_core::model::validate_git_revision(sha) {
+        send_error(stream, 400, &msg);
+        return;
+    }
     let meta = match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
@@ -4164,6 +4368,10 @@ fn handle_git_commit(
         send_error(stream, 404, "not found");
         return;
     }
+    if let Err(msg) = graft_core::model::validate_git_revision(sha) {
+        send_error(stream, 400, &msg);
+        return;
+    }
     match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
@@ -4201,6 +4409,14 @@ fn handle_compare(
     };
     if base_s.is_empty() || head_s.is_empty() {
         send_error(stream, 400, "compare spec must be base...head");
+        return;
+    }
+    if let Err(msg) = graft_core::model::validate_git_revision(base_s) {
+        send_error(stream, 400, &msg);
+        return;
+    }
+    if let Err(msg) = graft_core::model::validate_git_revision(head_s) {
+        send_error(stream, 400, &msg);
         return;
     }
     if !show_all
@@ -4415,6 +4631,14 @@ fn handle_create_change(
             return;
         }
     };
+    if let Err(msg) = validate_optional_oid("head_oid", &c.head_oid) {
+        send_error(stream, 400, &msg);
+        return;
+    }
+    if let Err(msg) = validate_optional_oid("base_oid", &c.base_oid) {
+        send_error(stream, 400, &msg);
+        return;
+    }
     c.number = 0;
     c.state = graft_core::model::ChangeStateKind::Open;
     // Server-bound identity wins over any body/X-Graft-Actor spoofing.
@@ -6553,6 +6777,14 @@ mod link1_route_tests {
             Some(Role::Write)
         );
         assert_eq!(
+            required_api_role("POST", &segs("/api/v1/federation/repos/acme/widgets/sync")),
+            Some(Role::Maintainer)
+        );
+        assert_eq!(
+            required_api_role("POST", &segs("/api/v1/repos/acme/widgets/federation/sync")),
+            Some(Role::Maintainer)
+        );
+        assert_eq!(
             required_api_role("GET", &segs("/api/v1/persona/repos/acme/widgets/events")),
             Some(Role::Read)
         );
@@ -6581,6 +6813,14 @@ mod link1_route_tests {
         assert!(!is_git_smart_http_path("/acme/widgets/info"));
         assert!(!is_git_smart_http_path("/acme/widgets/git-foo"));
         assert!(!is_git_smart_http_path("/all/acme/widgets"));
+    }
+
+    #[test]
+    fn classifies_percent_encoded_git_rpc_and_bundle_paths() {
+        assert!(is_git_smart_http_path("/o/r/g%69t-upload-pack"));
+        assert!(is_git_smart_http_path("/o/r/git-receive%2Dpack"));
+        assert!(is_git_smart_http_path("/o/r/info/r%65fs"));
+        assert!(super::is_git_bundle_path("/o/r/bundles/base%2Ebundle"));
     }
 
     #[test]

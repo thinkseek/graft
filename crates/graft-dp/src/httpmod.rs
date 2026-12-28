@@ -9,7 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use graft_core::text::{base64_decode, percent_decode};
 
+/// Hard caps for the HTTP/1.1 request parser to prevent pre-auth OOM.
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 128;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// A parsed HTTP request.
+#[derive(Debug)]
 pub struct Request {
     pub method: String,
     /// Raw request target exactly as sent (path?query or absolute-URI).
@@ -214,7 +221,7 @@ impl<S: Read> ConnReader<S> {
     }
 
     /// Read a line terminated by LF (tolerating CRLF). Returns None on EOF with
-    /// no bytes.
+    /// no bytes. Lines longer than [`MAX_LINE_BYTES`] fail closed.
     pub fn read_line(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut line: Vec<u8> = Vec::new();
         loop {
@@ -239,10 +246,23 @@ impl<S: Read> ConnReader<S> {
                 if chunk.last() == Some(&b'\r') {
                     chunk.pop();
                 }
+                if line.len() + chunk.len() > MAX_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "header line too long",
+                    ));
+                }
                 line.extend_from_slice(&chunk);
                 return Ok(Some(line));
             }
             // No LF yet; consume whole buffered tail and refill.
+            let tail_len = self.len - start;
+            if line.len() + tail_len > MAX_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "header line too long",
+                ));
+            }
             line.extend_from_slice(&self.buf[start..self.len]);
             self.pos = self.len;
         }
@@ -250,7 +270,7 @@ impl<S: Read> ConnReader<S> {
 
     /// Read exactly `n` bytes.
     pub fn read_exact_bytes(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(64 * 1024));
         while out.len() < n {
             if self.pos >= self.len {
                 let r = self.fill()?;
@@ -267,7 +287,8 @@ impl<S: Read> ConnReader<S> {
         Ok(out)
     }
 
-    /// Drain `Transfer-Encoding: chunked` body into a single buffer.
+    /// Drain `Transfer-Encoding: chunked` body into a single buffer, bounded
+    /// at [`MAX_BODY_BYTES`].
     pub fn read_chunked(&mut self) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
         loop {
@@ -292,6 +313,12 @@ impl<S: Read> ConnReader<S> {
                     }
                 }
                 break;
+            }
+            if size > MAX_BODY_BYTES.saturating_sub(body.len()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request body too large",
+                ));
             }
             let chunk = self.read_exact_bytes(size)?;
             body.extend_from_slice(&chunk);
@@ -472,9 +499,17 @@ pub fn read_request<S: Read + Write>(
     let proto = parts[2].to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
+    let mut header_bytes = line.len();
     while let Some(hl) = reader.read_line()? {
         if hl.is_empty() {
             break;
+        }
+        header_bytes = header_bytes.saturating_add(hl.len());
+        if headers.len() >= MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
         }
         let s = String::from_utf8_lossy(&hl);
         if let Some((k, v)) = s.split_once(':') {
@@ -504,7 +539,22 @@ pub fn read_request<S: Read + Write>(
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .map(|(_, v)| v.trim().to_string())
     {
-        let n: usize = cl.parse().unwrap_or(0);
+        if cl.is_empty() || !cl.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid content-length",
+            ));
+        }
+        let n64: u64 = cl
+            .parse()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid content-length"))?;
+        if n64 > MAX_BODY_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request body too large",
+            ));
+        }
+        let n = n64 as usize;
         if expect_continue && n > 0 {
             let _ = reader
                 .stream_mut()
@@ -526,4 +576,47 @@ pub fn read_request<S: Read + Write>(
         body,
         remote: peer.to_string(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_request_rejects_huge_content_length_before_allocating() {
+        let raw = b"POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1099511627776\r\n\r\n";
+        let mut reader = ConnReader::new(std::io::Cursor::new(raw.to_vec()));
+        let err = read_request(&mut reader, "127.0.0.1:1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_request_rejects_oversized_header_line() {
+        let giant = "A".repeat(MAX_LINE_BYTES + 64);
+        let raw = format!("GET / HTTP/1.1\r\nHost: x\r\nX-Giant: {giant}\r\n\r\n");
+        let mut reader = ConnReader::new(std::io::Cursor::new(raw.into_bytes()));
+        let err = read_request(&mut reader, "127.0.0.1:1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_request_rejects_too_many_headers() {
+        let mut raw = String::from("GET / HTTP/1.1\r\nHost: x\r\n");
+        for i in 0..=MAX_HEADERS {
+            raw.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        raw.push_str("\r\n");
+        let mut reader = ConnReader::new(std::io::Cursor::new(raw.into_bytes()));
+        let err = read_request(&mut reader, "127.0.0.1:1").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_chunked_rejects_body_over_limit_without_allocating() {
+        let mut raw = format!("{:x}\r\n", MAX_BODY_BYTES + 1).into_bytes();
+        raw.extend_from_slice(b"never-read");
+        let mut reader = ConnReader::new(std::io::Cursor::new(raw));
+        let err = reader.read_chunked().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }

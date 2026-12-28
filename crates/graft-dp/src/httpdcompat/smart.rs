@@ -1020,13 +1020,25 @@ pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
         return None;
     }
     let day: u64 = parts[1].parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
     let mon = months.iter().position(|m| *m == parts[2])? as u64 + 1;
     let year: u64 = parts[3].parse().ok()?;
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
     let hmsp: Vec<&str> = parts[4].split(':').collect();
+    if hmsp.len() != 3 {
+        return None;
+    }
     let hh: u64 = hmsp[0].parse().ok()?;
     let mm: u64 = hmsp[1].parse().ok()?;
     let ss: u64 = hmsp[2].parse().ok()?;
-    // days since epoch via simple leap-year count.
+    if hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // days since epoch via simple leap-year count (bounded by 1970..=9999).
     let mut days: u64 = 0;
     for y in 1970..year {
         days += if is_leap(y) { 366 } else { 365 };
@@ -1091,4 +1103,20 @@ pub fn resolve_git_dir(www_dir: &Path, repo_rel: &str) -> Option<PathBuf> {
         }
     }
     Some(cand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_date;
+
+    #[test]
+    fn parse_http_date_rejects_panics_and_huge_years() {
+        assert!(parse_http_date("Fri, 18 Dec 2026 09:42:26 GMT").is_some());
+        assert!(parse_http_date("Fri, 18 Dec 2026 09:42 GMT").is_none());
+        assert!(parse_http_date("Fri, 18 Dec 2026 09:42:26:99 GMT").is_none());
+        assert!(parse_http_date("Fri, 0 Dec 2026 09:42:26 GMT").is_none());
+        assert!(parse_http_date("Fri, 18 Dec 999999999999 09:42:26 GMT").is_none());
+        assert!(parse_http_date("Fri, 18 Dec 1969 09:42:26 GMT").is_none());
+        assert!(parse_http_date("Fri, 18 Dec 10000 09:42:26 GMT").is_none());
+    }
 }
