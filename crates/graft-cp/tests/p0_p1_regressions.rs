@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
 use graft_core::model::{AuthMode, Principal, PrincipalKind, RepoConfig, Role};
-use graft_core::wire::UpdateRefRequest;
+use graft_core::wire::{HookRefUpdate, HookRequest, UpdateRefRequest};
 use graft_cp::{ControlPlane, Store, serve};
+use sha2::{Digest, Sha256};
 
 use common::MockDp;
 
@@ -42,6 +44,16 @@ impl TestServer {
                 "writer",
                 PrincipalKind::Human,
                 Role::Write,
+                Vec::new(),
+            )
+            .unwrap();
+        cp.tokens
+            .try_register_raw(
+                "tok-maint",
+                "maint-secret",
+                "maint",
+                PrincipalKind::Human,
+                Role::Maintainer,
                 Vec::new(),
             )
             .unwrap();
@@ -1173,4 +1185,485 @@ fn create_repo_rolls_back_cp_state_when_dp_ensure_repo_fails() {
         .create_repo(RepoConfig::new("o", "rollback", None))
         .unwrap();
     assert_eq!(saved.full_name(), "o/rollback");
+}
+
+#[test]
+fn attestation_and_check_run_writes_require_maintainer_and_record_creator() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    let (code, repo) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "owner": "o",
+            "name": "att2",
+            "mode": "primary",
+            "required_checks": ["unit"]
+        })),
+    );
+    assert_eq!(code, 201, "create repo: {repo}");
+    let head = "1".repeat(40);
+
+    // Plain Write tokens can never write attestations/check-runs.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/att2/attestations",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "check_id": "unit",
+            "head_oid": head,
+            "verdict": "pass"
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "Write POST /attestations must be forbidden: {body}"
+    );
+
+    let (code, body) = srv.call(
+        "POST",
+        &format!("/api/v1/repos/o/att2/commits/{head}/check-runs"),
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "check_id": "unit",
+            "verdict": "pass",
+            "base_also_failed": true
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "Write POST /check-runs must be forbidden: {body}"
+    );
+
+    // Maintainer creates a check-run; creator identity is bound server-side.
+    let (code, created) = srv.call(
+        "POST",
+        &format!("/api/v1/repos/o/att2/commits/{head}/check-runs"),
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "check_id": "unit",
+            "verdict": "pass"
+        })),
+    );
+    assert_eq!(code, 201, "maintainer check-run create: {created}");
+    assert_eq!(created["created_by"], "maint");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Plain Write cannot PATCH a check-run verdict either.
+    let (code, body) = srv.call(
+        "PATCH",
+        &format!("/api/v1/repos/o/att2/check-runs/{id}"),
+        Some("writer-secret"),
+        Some(&serde_json::json!({"verdict": "fail"})),
+    );
+    assert_eq!(
+        code, 403,
+        "Write PATCH /check-runs must be forbidden: {body}"
+    );
+
+    let (code, updated) = srv.call(
+        "PATCH",
+        &format!("/api/v1/repos/o/att2/check-runs/{id}"),
+        Some("maint-secret"),
+        Some(&serde_json::json!({"verdict": "fail", "summary": "failed"})),
+    );
+    assert_eq!(code, 200, "maintainer PATCH: {updated}");
+    assert_eq!(updated["verdict"], "fail");
+
+    // Maintainer POST /attestations also records the creator principal.
+    let (code, att) = srv.call(
+        "POST",
+        "/api/v1/repos/o/att2/attestations",
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "check_id": "unit",
+            "head_oid": head,
+            "base_oid": head,
+            "verdict": "pass"
+        })),
+    );
+    assert_eq!(code, 201, "maintainer attestation: {att}");
+    assert_eq!(att["created_by"], "maint");
+
+    // Attestation writes to a bogus repo fail fast before storing state.
+    let (code, _) = srv.call(
+        "POST",
+        "/api/v1/repos/no/such/attestations",
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "check_id": "unit",
+            "head_oid": head,
+            "verdict": "pass"
+        })),
+    );
+    assert_eq!(code, 404);
+}
+
+#[test]
+fn spawn_ingest_requires_maintainer_binds_actor_and_validates_sha_and_epoch() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "spawn");
+    let bytes = b"bundle-bytes";
+    let sha: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut body = serde_json::json!({
+        "owner": "o",
+        "name": "spawn",
+        "task_id": "t1",
+        "base_oid": "b".repeat(40),
+        "head_oid": "h".repeat(40),
+        "bundle_sha256": sha,
+        "bundle_base64": b64,
+        "authority": {"node_id": "node", "boot_id": "boot", "lease_epoch": 1},
+        "actor": "spoofed-actor"
+    });
+
+    for path in [
+        "/api/v1/spawn/repos/o/spawn/ingest-bundle",
+        "/api/v1/repos/o/spawn/spawn/ingest-bundle",
+    ] {
+        let (code, resp) = srv.call("POST", path, Some("writer-secret"), Some(&body));
+        assert_eq!(
+            code, 403,
+            "Write must not ingest bundles via {path}: {resp}"
+        );
+    }
+
+    let mut bad_sha = body.clone();
+    bad_sha["bundle_sha256"] = serde_json::json!("not-a-sha");
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/spawn/ingest-bundle",
+        Some("maint-secret"),
+        Some(&bad_sha),
+    );
+    assert_eq!(
+        code, 400,
+        "malformed bundle_sha256 must be rejected: {resp}"
+    );
+
+    let mut max_epoch = body.clone();
+    max_epoch["authority"]["lease_epoch"] = serde_json::json!(u64::MAX);
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/spawn/ingest-bundle",
+        Some("maint-secret"),
+        Some(&max_epoch),
+    );
+    assert_eq!(code, 400, "u64::MAX lease_epoch must be rejected: {resp}");
+    assert!(
+        !srv.dp
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "ingest_bundle"),
+        "invalid spawn ingest requests must not reach the DP"
+    );
+
+    let (code, ingested) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/spawn/ingest-bundle",
+        Some("maint-secret"),
+        Some(&body),
+    );
+    assert_eq!(code, 201, "maintainer spawn ingest: {ingested}");
+    assert_eq!(
+        ingested["change"]["author"]["login"], "maint",
+        "actor must bind to authenticated principal, not body actor: {ingested}"
+    );
+    assert_ne!(ingested["change"]["author"]["login"], "spoofed-actor");
+
+    // A failed DP ingest must not poison the persisted fencing floor.
+    body["task_id"] = serde_json::json!("t2");
+    *srv.dp.fail_ingest_bundle.lock().unwrap() = Some("dp verify failed".into());
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/spawn/ingest-bundle",
+        Some("maint-secret"),
+        Some(&body),
+    );
+    assert_eq!(code, 400, "DP failure must surface: {resp}");
+    assert_eq!(
+        srv.store.spawn_fencing_floor("o", "spawn", "t2").unwrap(),
+        0,
+        "task epoch must not persist before DP success"
+    );
+    *srv.dp.fail_ingest_bundle.lock().unwrap() = None;
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/spawn/ingest-bundle",
+        Some("maint-secret"),
+        Some(&body),
+    );
+    assert_eq!(code, 201, "retry after DP recovery: {resp}");
+    assert_eq!(
+        srv.store.spawn_fencing_floor("o", "spawn", "t2").unwrap(),
+        1
+    );
+}
+
+#[test]
+fn change_mutations_enforce_author_or_maintainer_ownership() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "own");
+    srv.cp
+        .tokens
+        .try_register_raw(
+            "tok-writer2",
+            "writer2-secret",
+            "writer2",
+            PrincipalKind::Human,
+            Role::Write,
+            Vec::new(),
+        )
+        .unwrap();
+
+    let (code, created) = srv.call(
+        "POST",
+        "/api/v1/repos/o/own/changes",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "change_id": "owned-1",
+            "title": "owner change",
+            "source_ref": "refs/heads/feature",
+            "head_oid": "1".repeat(40)
+        })),
+    );
+    assert_eq!(code, 201, "create change: {created}");
+    let num = created["number"].as_i64().unwrap();
+
+    // Another Write principal cannot overwrite via source_ref, change_id, or PATCH.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/own/changes",
+        Some("writer2-secret"),
+        Some(&serde_json::json!({
+            "title": "hijack",
+            "source_ref": "refs/heads/feature",
+            "head_oid": "2".repeat(40)
+        })),
+    );
+    assert_eq!(code, 403, "cross-author POST overwrite must fail: {body}");
+
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/own/changes",
+        Some("writer2-secret"),
+        Some(&serde_json::json!({
+            "change_id": "owned-1",
+            "title": "hijack id",
+            "source_ref": "refs/heads/other",
+            "head_oid": "2".repeat(40)
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "cross-author change_id collision must fail: {body}"
+    );
+
+    let (code, body) = srv.call(
+        "PATCH",
+        &format!("/api/v1/repos/o/own/changes/{num}"),
+        Some("writer2-secret"),
+        Some(&serde_json::json!({"state": "closed"})),
+    );
+    assert_eq!(code, 403, "cross-author PATCH close must fail: {body}");
+
+    // proc-receive Change-Id collision follows the same ownership rule.
+    let proc_req = HookRequest {
+        kind: "proc-receive".into(),
+        repo: "o/own".into(),
+        actor: "writer2".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: "0".repeat(40),
+            new_oid: "3".repeat(40),
+            ref_name: "refs/for/main".into(),
+        }],
+        push_options: vec!["change-id=owned-1".into()],
+        git_env: Vec::new(),
+        principal: Some(Principal {
+            kind: PrincipalKind::Human,
+            login: "writer2".into(),
+            agent_id: String::new(),
+            machine_id: String::new(),
+            session_id: String::new(),
+            role: Some(Role::Write),
+        }),
+    };
+    let resp = srv.cp.handle_hook(proc_req).unwrap();
+    assert_eq!(resp.results.len(), 1);
+    assert!(
+        !resp.results[0].ok,
+        "cross-author Change-Id collision must be rejected: {resp:?}"
+    );
+
+    let current = srv.store.get_change("o", "own", num).unwrap();
+    assert_eq!(current.title, "owner change");
+    assert_eq!(current.state, graft_core::model::ChangeStateKind::Open);
+    assert_eq!(current.head_oid, "1".repeat(40));
+    assert_eq!(current.author.login, "writer");
+
+    // Maintainer/Admin may close another principal's change.
+    let (code, closed) = srv.call(
+        "PATCH",
+        &format!("/api/v1/repos/o/own/changes/{num}"),
+        Some("maint-secret"),
+        Some(&serde_json::json!({"state": "closed"})),
+    );
+    assert_eq!(code, 200, "maintainer close: {closed}");
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(closed["author"]["login"], "writer");
+}
+
+#[test]
+fn hook_diff_errors_fail_closed_in_pre_and_proc_receive() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "diff");
+    *srv.dp.fail_diff.lock().unwrap() = Some("git diff exploded".into());
+    let principal = Principal {
+        kind: PrincipalKind::Human,
+        login: "writer".into(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: Some(Role::Write),
+    };
+    let pre = HookRequest {
+        kind: "pre-receive".into(),
+        repo: "o/diff".into(),
+        actor: "writer".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: "0".repeat(40),
+            new_oid: "1".repeat(40),
+            ref_name: "refs/heads/feature".into(),
+        }],
+        push_options: Vec::new(),
+        git_env: Vec::new(),
+        principal: Some(principal.clone()),
+    };
+    let resp = srv.cp.handle_hook(pre).unwrap();
+    assert!(!resp.allowed, "pre-receive diff error must fail closed");
+    assert!(
+        resp.messages.iter().any(|m| m.contains("fail-closed")),
+        "message must explain fail-closed diff error: {:?}",
+        resp.messages
+    );
+
+    let proc_req = HookRequest {
+        kind: "proc-receive".into(),
+        repo: "o/diff".into(),
+        actor: "writer".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: "0".repeat(40),
+            new_oid: "2".repeat(40),
+            ref_name: "refs/for/main".into(),
+        }],
+        push_options: Vec::new(),
+        git_env: Vec::new(),
+        principal: Some(principal),
+    };
+    let resp = srv.cp.handle_hook(proc_req).unwrap();
+    assert_eq!(resp.results.len(), 1);
+    assert!(
+        !resp.results[0].ok,
+        "proc-receive diff error must fail closed"
+    );
+    assert!(
+        resp.results[0].reason.contains("fail-closed"),
+        "reason must explain fail-closed diff error: {:?}",
+        resp.results[0].reason
+    );
+}
+
+#[test]
+fn federation_sync_enforces_http_only_peer_transport_policy_before_dp() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "fedurl");
+    let before = srv.dp.calls.lock().unwrap().clone();
+    for peer in [
+        "file:///tmp/peer.git",
+        "/tmp/peer.git",
+        "git://example.com/o/r.git",
+        "ssh://git@example.com/o/r.git",
+    ] {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/repos/o/fedurl/federation/sync",
+            Some("admin-secret"),
+            Some(&serde_json::json!({"peer_git_url": peer})),
+        );
+        assert_eq!(
+            code, 400,
+            "non-HTTP(S) peer_git_url {peer:?} must be rejected: {body}"
+        );
+    }
+    let after = srv.dp.calls.lock().unwrap().clone();
+    assert_eq!(
+        before, after,
+        "rejected federation sync must not invoke DP/git"
+    );
+}
+
+#[test]
+fn dev_open_with_tokens_enforces_rbac_on_admin_nodes_and_org_bulk() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let (code, _) = srv.call("GET", "/api/v1/admin/nodes", None, None);
+    assert_eq!(
+        code, 401,
+        "anonymous must not list admin nodes when tokens exist"
+    );
+    let (code, _) = srv.call("GET", "/api/v1/admin/nodes", Some("writer-secret"), None);
+    assert_eq!(code, 403, "Write token must not list admin nodes");
+    let (code, nodes) = srv.call("GET", "/api/v1/admin/nodes", Some("admin-secret"), None);
+    assert_eq!(code, 200, "admin node list: {nodes}");
+    assert!(nodes.is_array());
+
+    let bulk = serde_json::json!({"repos": [{"name": "one", "mode": "primary"}]});
+    let (code, body) = srv.call("POST", "/api/v1/orgs/acme/repos/bulk", None, Some(&bulk));
+    assert_eq!(code, 401, "anonymous bulk onboarding must be 401: {body}");
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("writer-secret"),
+        Some(&bulk),
+    );
+    assert_eq!(code, 403, "Write bulk onboarding must be 403: {body}");
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("maint-secret"),
+        Some(&bulk),
+    );
+    assert_eq!(code, 200, "maintainer bulk onboarding: {body}");
+    assert_eq!(body["created"].as_array().unwrap().len(), 1);
+
+    // Privileged fields still require Maintainer+ (Writer never reaches here).
+    let priv_bulk = serde_json::json!({
+        "repos": [{
+            "name": "shadow",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://github.com/acme/shadow.git"
+        }]
+    });
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("writer-secret"),
+        Some(&priv_bulk),
+    );
+    assert_eq!(
+        code, 403,
+        "privileged bulk fields require maintainer: {body}"
+    );
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("maint-secret"),
+        Some(&priv_bulk),
+    );
+    assert_eq!(code, 200, "maintainer privileged bulk onboarding: {body}");
 }

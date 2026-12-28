@@ -152,6 +152,10 @@ fn origin_repo_ref() -> Option<String> {
 }
 
 /// Extract `owner/name` from an HTTPS/SSH/scp-like/local origin URL.
+///
+/// Both inferred segments must pass [`graft_core::model::valid_segment`] and
+/// must never start with `-`, so a hostile `origin` cannot inject CLI flags
+/// such as `--repo=victim/repo` into the argument vector.
 fn parse_origin_url(url: &str) -> Option<String> {
     let cleaned = url.strip_suffix(".git").unwrap_or(url);
     let path = if let Some(rest) = cleaned.strip_prefix("ssh://") {
@@ -165,15 +169,44 @@ fn parse_origin_url(url: &str) -> Option<String> {
         let comps: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty()).collect();
         let name = comps.last()?;
         let owner = comps.get(comps.len().checked_sub(2)?)?;
-        return Some(format!("{owner}/{name}"));
+        return origin_repo_pair(owner, name);
     };
     let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    Some(format!("{}/{}", comps.first()?, comps.get(1)?))
+    origin_repo_pair(comps.first()?, comps.get(1)?)
+}
+
+fn origin_repo_pair(owner: &str, name: &str) -> Option<String> {
+    let valid = |seg: &str| {
+        graft_core::model::valid_segment(seg) && !seg.starts_with('-') && !seg.contains('=')
+    };
+    if !valid(owner) || !valid(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
 }
 
 #[cfg(test)]
 mod inference_tests {
     use super::{is_repo_scoped_invocation, parse_origin_url};
+
+    #[test]
+    fn rejects_flag_injection_from_origin_segments() {
+        for bad in [
+            "https://example.invalid/--repo=victim/repo.git",
+            "https://example.invalid/--upload-pack=sh/repo.git",
+            "git@example.invalid:--repo=victim/repo.git",
+            "ssh://git@example.invalid/-owner/repo.git",
+            "https://example.invalid/owner/--flag=.git",
+            "https://example.invalid/../repo.git",
+            "https://example.invalid/owner/repo name.git",
+        ] {
+            assert_eq!(
+                parse_origin_url(bad),
+                None,
+                "bad origin must be rejected: {bad}"
+            );
+        }
+    }
 
     #[test]
     fn parses_common_origin_forms() {

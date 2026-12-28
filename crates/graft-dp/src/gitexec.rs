@@ -989,13 +989,9 @@ pub fn streaming_quarantine_scan(
         return Ok(f);
     }
 
-    // Stage 2: newly introduced blobs vs the configured size cap.
-    let blob_finding = scan_blob_sizes(
-        params.git_dir,
-        params.extra_env,
-        &spec,
-        params.max_blob_bytes,
-    )?;
+    // Stage 2: newly introduced blobs vs the configured size cap, plus raw
+    // blob content scanning for every new blob reachable from the range.
+    let blob_finding = scan_blobs(params, &spec, &rules)?;
     if let Some(f) = blob_finding {
         return Ok(f);
     }
@@ -1088,12 +1084,15 @@ fn scan_commit_messages_stream(
     Ok(None)
 }
 
-fn scan_blob_sizes(
-    git_dir: &str,
-    extra_env: &[String],
+type ScannedBlob = (String, String, u64);
+
+fn scan_blobs(
+    params: &QuarantineScanParams<'_>,
     spec: &str,
-    max_blob_bytes: u64,
+    rules: &[CompiledCustomRule],
 ) -> Result<Option<QuarantineFinding>, String> {
+    let git_dir = params.git_dir;
+    let extra_env = params.extra_env;
     let listed = run(
         git_dir,
         extra_env,
@@ -1137,6 +1136,8 @@ fn scan_blob_sizes(
             checked.stderr_lossy()
         ));
     }
+    // Size gate applies to every new blob; content scan skips excluded paths.
+    let mut scan_list: Vec<ScannedBlob> = Vec::new();
     for line in checked.stdout_lossy().split('\n') {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 3 || fields[1] != "blob" {
@@ -1145,9 +1146,9 @@ fn scan_blob_sizes(
         let Ok(size) = fields[2].parse::<u64>() else {
             continue;
         };
-        if size > max_blob_bytes {
-            let oid = fields[0];
-            let path = oid_to_path.get(oid).cloned().unwrap_or_default();
+        let oid = fields[0];
+        let path = oid_to_path.get(oid).cloned().unwrap_or_default();
+        if size > params.max_blob_bytes {
             let display = if path.is_empty() {
                 oid.to_string()
             } else {
@@ -1157,12 +1158,160 @@ fn scan_blob_sizes(
                 "blob_too_large",
                 "max-blob-bytes",
                 format!(
-                    "blob {display} is {size} bytes which exceeds max_blob_bytes={max_blob_bytes}; \
-                     upload large binaries via POST /api/v1/repos/{{owner}}/{{repo}}/artifacts"
+                    "blob {display} is {size} bytes which exceeds max_blob_bytes={}; \
+                     upload large binaries via POST /api/v1/repos/{{owner}}/{{repo}}/artifacts",
+                    params.max_blob_bytes
                 ),
                 vec![path],
             )));
         }
+        if !path.is_empty() && path_excluded(&path, params.exclude_globs) {
+            continue;
+        }
+        scan_list.push((oid.to_string(), path, size));
+    }
+    if scan_list.is_empty() {
+        return Ok(None);
+    }
+    scan_blob_contents(params, &scan_list, rules)
+}
+
+/// Stream raw blob bytes through `git cat-file --batch` (bounded by
+/// `max_scan_bytes`, fail closed) so secrets added in transient commits or
+/// hidden inside binary blobs are caught before quarantine migration.
+fn scan_blob_contents(
+    params: &QuarantineScanParams<'_>,
+    blobs: &[ScannedBlob],
+    rules: &[CompiledCustomRule],
+) -> Result<Option<QuarantineFinding>, String> {
+    let mut full: Vec<String> = Vec::with_capacity(4);
+    if !params.git_dir.is_empty() {
+        full.push("--git-dir".to_string());
+        full.push(params.git_dir.to_string());
+    }
+    full.push("cat-file".to_string());
+    full.push("--batch".to_string());
+    let mut cmd = Command::new("git");
+    cmd.args(&full);
+    apply_env(&mut cmd, params.extra_env);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn git cat-file --batch: {e}"))?;
+
+    let input = {
+        let mut s = String::new();
+        for (oid, _, _) in blobs {
+            s.push_str(oid);
+            s.push('\n');
+        }
+        s
+    };
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        })
+    });
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git cat-file --batch stdout unavailable".to_string())?;
+    let mut reader = BufReader::new(stdout);
+    let mut total_scanned: u64 = 0;
+    let mut header = String::new();
+    for (expected_oid, path, expected_size) in blobs {
+        header.clear();
+        let n = reader
+            .read_line(&mut header)
+            .map_err(|e| format!("read cat-file header: {e}"))?;
+        if n == 0 {
+            kill_wait(child);
+            return Err("git cat-file --batch ended early".to_string());
+        }
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        if fields.len() < 3 || fields[0] != expected_oid || fields[1] != "blob" {
+            kill_wait(child);
+            return Err(format!(
+                "unexpected cat-file --batch header for {expected_oid}: {header:?}"
+            ));
+        }
+        let size = fields[2]
+            .parse::<u64>()
+            .map_err(|_| format!("invalid blob size in cat-file header: {header:?}"))?;
+        if *expected_size != size {
+            kill_wait(child);
+            return Err(format!(
+                "blob size changed during quarantine scan for {expected_oid}"
+            ));
+        }
+        if total_scanned.saturating_add(size) > params.max_scan_bytes {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "scan_budget_exceeded",
+                "max-scan-bytes",
+                format!(
+                    "blob content stream exceeded max_scan_bytes={}; \
+                     aborting fail-closed (no silent truncation)",
+                    params.max_scan_bytes
+                ),
+                vec![path.clone()],
+            )));
+        }
+        let mut data = vec![0u8; size as usize];
+        reader
+            .read_exact(&mut data)
+            .map_err(|e| format!("read blob {expected_oid}: {e}"))?;
+        let mut nl = [0u8; 1];
+        reader
+            .read_exact(&mut nl)
+            .map_err(|e| format!("read blob {expected_oid} terminator: {e}"))?;
+        if nl[0] != b'\n' {
+            kill_wait(child);
+            return Err(format!(
+                "malformed cat-file --batch terminator for {expected_oid}"
+            ));
+        }
+        total_scanned = total_scanned.saturating_add(size);
+        let text = String::from_utf8_lossy(&data);
+        let display_path = if path.is_empty() {
+            expected_oid.as_str()
+        } else {
+            path.as_str()
+        };
+        if let Some(rule_id) = secret_rule_id(&text, params.privacy_literals) {
+            kill_wait(child);
+            return Ok(Some(reject(
+                "privacy_violation",
+                rule_id,
+                format!("blob content matched secret/privacy rule {rule_id} in {display_path}"),
+                vec![path.clone()],
+            )));
+        }
+        for rule in rules {
+            if rule.matches(&text) {
+                kill_wait(child);
+                return Ok(Some(reject(
+                    "custom_rule",
+                    &rule.rule.id,
+                    format!(
+                        "blob content matched custom scan rule {} in {display_path}",
+                        rule.rule.id
+                    ),
+                    vec![path.clone()],
+                )));
+            }
+        }
+    }
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("git cat-file wait: {e}"))?;
+    if !status.success() {
+        return Err("git cat-file --batch failed while scanning blobs".to_string());
     }
     Ok(None)
 }
@@ -2318,7 +2467,7 @@ fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result
 
 /// Fetch standard heads, changes and COB refs from a peer Graft node.
 pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
-    validate_git_remote_url(peer_url)?;
+    graft_core::model::validate_repo_upstream_url(peer_url)?;
     // Federation peers must see the internal `refs/graft/cob/*` namespace,
     // which the default smart-HTTP advertisement hides from ordinary clients.
     // Request the trusted `all` view via the existing X-Graft-View knob.
@@ -2525,12 +2674,10 @@ fn unique_temp_bundle(git_dir: &str) -> PathBuf {
     ))
 }
 
-/// Unbundle bytes into the ODB and point `target_ref` at the first head.
-pub fn unbundle_to_ref(
-    git_dir: &str,
-    bundle_data: &[u8],
-    target_ref: &str,
-) -> Result<String, String> {
+/// Unbundle bytes into the ODB WITHOUT updating any ref, returning the first
+/// bundle head OID. Callers must run quarantine/policy checks before pointing
+/// a ref at the object graph.
+pub fn unbundle_objects(git_dir: &str, bundle_data: &[u8]) -> Result<String, String> {
     let tmp_path = unique_temp_bundle(git_dir);
     fs::write(&tmp_path, bundle_data).map_err(|e| format!("write temp bundle: {e}"))?;
 
@@ -2547,7 +2694,7 @@ pub fn unbundle_to_ref(
         let mut head_oid = String::new();
         for line in out.split('\n') {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 2 {
+            if fields.len() >= 2 && is_hex_oid(fields[0]) {
                 head_oid = fields[0].to_string();
                 break;
             }
@@ -2555,14 +2702,24 @@ pub fn unbundle_to_ref(
         if head_oid.is_empty() {
             return Err("bundle contained no refs".to_string());
         }
-        if !target_ref.is_empty() {
-            update_ref(git_dir, target_ref, &head_oid, "")?;
-        }
         Ok(head_oid)
     })();
 
     let _ = fs::remove_file(&tmp_path);
     result
+}
+
+/// Unbundle bytes into the ODB and point `target_ref` at the first head.
+pub fn unbundle_to_ref(
+    git_dir: &str,
+    bundle_data: &[u8],
+    target_ref: &str,
+) -> Result<String, String> {
+    let head_oid = unbundle_objects(git_dir, bundle_data)?;
+    if !target_ref.is_empty() {
+        update_ref(git_dir, target_ref, &head_oid, "")?;
+    }
+    Ok(head_oid)
 }
 
 /// Shell-quote a path for embedding in a POSIX `sh -c` wrapper.
@@ -3730,6 +3887,99 @@ mod tests {
             custom_rules: &[],
             exclude_globs: &[],
         }
+    }
+
+    #[test]
+    fn quarantine_scan_catches_transient_commit_and_binary_blob_secrets() {
+        let (root, work) = work_repo("scan-blobs");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        // Commit A introduces a secret blob; commit B removes it again so the
+        // net base..head diff is empty and only raw blob scanning can catch it.
+        git_in(&work, &["checkout", "-b", "transient"]);
+        let fake_tok = format!("ghp_{}", "B".repeat(36));
+        fs::write(work.join("transient.txt"), format!("{fake_tok}\n")).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "add secret"]);
+        fs::remove_file(work.join("transient.txt")).unwrap();
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-m", "remove secret"]);
+        let transient_head = git_in(&work, &["rev-parse", "HEAD"]);
+
+        // Binary blob containing a secret behind NUL bytes.
+        git_in(&work, &["checkout", "-b", "binary", &base]);
+        let binary_tok = format!("ghp_{}", "C".repeat(36));
+        let mut bin = vec![0u8, 1, 2, 0, 0xff];
+        bin.extend_from_slice(binary_tok.as_bytes());
+        bin.extend_from_slice(&[0u8, 3, 4]);
+        fs::write(work.join("payload.bin"), &bin).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "binary secret"]);
+        let binary_head = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_str = bare.to_str().unwrap().to_string();
+        must_run(
+            &bare_str,
+            &[],
+            &[
+                "fetch".into(),
+                work.to_str().unwrap().into(),
+                "main".into(),
+                "transient".into(),
+                "binary".into(),
+            ],
+        )
+        .unwrap();
+        let base_s = must_run(&bare_str, &[], &["rev-parse".into(), base])
+            .unwrap()
+            .trim()
+            .to_string();
+        let transient_s = must_run(&bare_str, &[], &["rev-parse".into(), transient_head])
+            .unwrap()
+            .trim()
+            .to_string();
+        let binary_s = must_run(&bare_str, &[], &["rev-parse".into(), binary_head])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let transient_finding =
+            streaming_quarantine_scan(&base_params(&bare_str, &base_s, &transient_s)).unwrap();
+        assert!(
+            !transient_finding.allowed && transient_finding.code == "privacy_violation",
+            "secret added then removed in transient commit must be caught: {transient_finding:?}"
+        );
+        assert!(
+            transient_finding.paths.iter().any(|p| p == "transient.txt"),
+            "finding must name transient.txt: {transient_finding:?}"
+        );
+
+        let binary_finding =
+            streaming_quarantine_scan(&base_params(&bare_str, &base_s, &binary_s)).unwrap();
+        assert!(
+            !binary_finding.allowed && binary_finding.code == "privacy_violation",
+            "secret inside binary blob must be caught: {binary_finding:?}"
+        );
+        assert!(
+            binary_finding.paths.iter().any(|p| p == "payload.bin"),
+            "finding must name payload.bin: {binary_finding:?}"
+        );
+
+        // Excluded paths skip raw blob content scanning.
+        let mut excluded = base_params(&bare_str, &base_s, &binary_s);
+        let globs = vec!["payload.bin".to_string()];
+        excluded.exclude_globs = &globs;
+        let excluded_finding = streaming_quarantine_scan(&excluded).unwrap();
+        assert!(
+            excluded_finding.allowed,
+            "excluded blob path must be skipped by content scan: {excluded_finding:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -677,7 +677,7 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
     // unit pass + lint fail(base_also_failed=true) -> 412 naming base flag.
     let (c1, _) = post_attestation(
         addr,
-        &tokens.writer,
+        &tokens.maintainer,
         "nwverse",
         "proof",
         &AttArgs {
@@ -692,7 +692,7 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
     assert_eq!(c1, 201);
     let (c2, _) = post_attestation(
         addr,
-        &tokens.writer,
+        &tokens.maintainer,
         "nwverse",
         "proof",
         &AttArgs {
@@ -741,7 +741,7 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
     // lint now passes -> persona passed and land succeeds.
     let (c3, _) = post_attestation(
         addr,
-        &tokens.writer,
+        &tokens.maintainer,
         "nwverse",
         "proof",
         &AttArgs {
@@ -792,7 +792,7 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
     for check in ["unit", "lint"] {
         let (c, _) = post_attestation(
             addr,
-            &tokens.writer,
+            &tokens.maintainer,
             "nwverse",
             "proof",
             &AttArgs {
@@ -853,7 +853,7 @@ fn test_issue32_enforce_exact_head_policy_hash_attestation_gate() {
     for check in ["unit", "lint"] {
         let (c, _) = post_attestation(
             addr,
-            &tokens.writer,
+            &tokens.maintainer,
             "nwverse",
             "proof",
             &AttArgs {
@@ -970,7 +970,7 @@ fn test_issue25_speculative_merge_train_execution_controller() {
     ] {
         let (c, v) = post_attestation(
             addr,
-            &tokens.writer,
+            &tokens.maintainer,
             "nwverse",
             "train",
             &AttArgs {
@@ -1109,7 +1109,7 @@ fn test_issue25_speculative_merge_train_execution_controller() {
     for head in [&s4, &s5] {
         let (c, v) = post_attestation(
             addr,
-            &tokens.writer,
+            &tokens.maintainer,
             "nwverse",
             "train",
             &AttArgs {
@@ -1428,7 +1428,7 @@ fn attest_and_execute(
         {
             let (c, v) = post_attestation(
                 addr,
-                &tokens.writer,
+                &tokens.maintainer,
                 owner,
                 repo,
                 &AttArgs {
@@ -2383,7 +2383,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
             addr,
             "POST",
             &format!("/api/v1/repos/nwverse/{repo}/commits/{main_sha}/check-runs"),
-            Some(&tokens.writer),
+            Some(&tokens.maintainer),
             Some(&body),
         );
         assert_eq!(c, 201, "create {name}: {resp}");
@@ -2454,7 +2454,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "PATCH",
         &format!("/api/v1/repos/nwverse/{repo}/check-runs/{test_id}"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&bad_patch),
     );
     assert_eq!(b_code, 400);
@@ -2463,7 +2463,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "PATCH",
         &format!("/api/v1/repos/nwverse/{repo}/check-runs/att-doesnotexist"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&fail_patch),
     );
     assert_eq!(m_code, 404);
@@ -2473,7 +2473,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "PATCH",
         &format!("/api/v1/repos/nwverse/{repo}/check-runs/{test_id}"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&fail_patch),
     );
     assert_eq!(u1_code, 200, "PATCH fail: {u1}");
@@ -2497,7 +2497,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "PATCH",
         &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs/{test_id}"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&pass_patch),
     );
     assert_eq!(u2_code, 200, "PATCH pass: {u2}");
@@ -2520,7 +2520,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "POST",
         &format!("/api/v1/repos/nwverse/{repo}/commits/no-such-ref/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "ghost", "verdict": "pass"})),
     );
     assert_eq!(bad_post_code, 404);
@@ -2530,7 +2530,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "POST",
         &format!("/api/v1/repos/nwverse/{repo}/commits/{upper_sha}/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "sec", "verdict": "pass"})),
     );
     assert_eq!(up_code, 201, "POST uppercase sha: {up_resp}");
@@ -2541,7 +2541,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "POST",
         &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "unit", "verdict": "pass", "summary": "v1 pass"})),
     );
     assert_eq!(u_old_code, 201, "POST branch ref: {u_old}");
@@ -2553,7 +2553,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "POST",
         &format!("/api/v1/repos/nwverse/{repo}/commits/main/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "unit", "verdict": "fail", "summary": "v2 fail"})),
     );
     assert_eq!(u_new_code, 201);
@@ -2563,7 +2563,7 @@ fn test_issue23_check_runs_patch_pagination_and_combined_status() {
         addr,
         "PATCH",
         &format!("/api/v1/repos/nwverse/{repo}/check-runs/{old_unit_id}"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"summary": "edited historical note"})),
     );
     assert_eq!(hist_code, 200);
@@ -2704,7 +2704,7 @@ fn test_issue22_sse_last_event_id_filter_and_hmac_webhook_delivery() {
         addr,
         "POST",
         &format!("/api/v1/repos/nwverse/{repo}/commits/{sha}/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "ci-1", "verdict": "pass", "summary": "first"})),
     );
     assert_eq!(ac1, 201);
@@ -2778,7 +2778,7 @@ fn test_issue22_sse_last_event_id_filter_and_hmac_webhook_delivery() {
         addr,
         "POST",
         &format!("/api/v1/repos/nwverse/{repo}/commits/{sha}/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "ci-2", "verdict": "pass", "summary": "second"})),
     );
     assert_eq!(ac2, 201);
@@ -5067,7 +5067,7 @@ fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
         addr,
         "PATCH",
         &format!("/api/v1/repos/acme/i37/pulls/{n_close}"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"state": "closed"})),
     );
     assert_eq!(cl_code, 200);
@@ -5089,7 +5089,7 @@ fn test_issue37_shadow_telemetry_and_drift_prediction_ledger() {
         addr,
         "POST",
         &format!("/api/v1/repos/acme/i37/commits/{reg_head}/check-runs"),
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({"check_id": "unit", "verdict": "fail", "summary": "regression on pair_b"})),
     );
     assert_eq!(att_code, 201);
@@ -5492,7 +5492,7 @@ fn test_issue36_persona_code_host_adapter_full_contract() {
         addr,
         "POST",
         "/api/v1/repos/acme/p36/attestations",
-        Some(&tokens.writer),
+        Some(&tokens.maintainer),
         Some(&json!({
             "check_id": "unit",
             "base_oid": base_sha,

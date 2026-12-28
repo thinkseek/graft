@@ -1813,7 +1813,7 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
     // Old-hash attestation is immediately rejected with 412.
     let (stale_code, stale_body) = post_attestation(
         a_addr,
-        &tokens.writer,
+        &tokens.maintainer,
         "nwverse",
         "mega-train",
         &AttArgs {
@@ -1855,7 +1855,7 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
             if n == 3 || n == 8 {
                 let (c, b) = post_attestation(
                     a_addr,
-                    &tokens.writer,
+                    &tokens.maintainer,
                     "nwverse",
                     "mega-train",
                     &AttArgs {
@@ -1871,7 +1871,7 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
             } else if survivor_numbers.contains(&n) {
                 let (c, b) = post_attestation(
                     a_addr,
-                    &tokens.writer,
+                    &tokens.maintainer,
                     "nwverse",
                     "mega-train",
                     &AttArgs {

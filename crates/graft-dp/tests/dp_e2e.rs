@@ -934,3 +934,154 @@ fn write_cob_is_create_only_and_archived_quorum_cert_is_not_clobbered() {
     assert_eq!(oid, sentinel);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() {
+    use graft_core::wire::{SpawnBundleIngestDPRequest, SpawnQuarantinePolicy};
+    use sha2::{Digest, Sha256};
+
+    let root = temp_root("spawn-scan");
+    let base = "http://127.0.0.1:1";
+    let dp = DataPlane::new(&root, base.to_string(), "tok".into(), None, None).unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+    let bare = dp.git_dir("o", "r");
+    let bare_s = bare.display().to_string();
+
+    let work = seed_work_repo(&root);
+    let base_oid = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["branch", "base", &base_oid]);
+    // Populate only the clean base commit into the bare repo so the scanner
+    // has a trusted base for incremental bundles.
+    gitexec::must_run(
+        &bare_s,
+        &[],
+        &[
+            "fetch".into(),
+            work.display().to_string(),
+            "base:refs/heads/main".into(),
+        ],
+    )
+    .unwrap();
+
+    let make_bundle = |label: &str, file: &str, content: &[u8]| -> (Vec<u8>, String, String) {
+        git(&work, &["checkout", "-B", label, &base_oid]);
+        std::fs::write(work.join(file), content).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", &format!("commit {label}")]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        let path = root.join(format!("{label}.bundle"));
+        git(
+            &work,
+            &[
+                "bundle",
+                "create",
+                path.to_str().unwrap(),
+                &format!("{base_oid}..HEAD"),
+            ],
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let sha: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        (bytes, sha, head)
+    };
+
+    // 1) Secret inside bundle blob is rejected before ref update.
+    let secret = format!("ghp_{}\n", "D".repeat(36));
+    let (bytes, sha, _) = make_bundle("secret", "secret.txt", secret.as_bytes());
+    let target = "refs/changes/spawn-secret/head";
+    let err = dp
+        .ingest_bundle(SpawnBundleIngestDPRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            target_ref: target.into(),
+            bundle_sha256: sha,
+            bundle_bytes: bytes,
+            fencing_epoch: 5,
+            quarantine: Some(SpawnQuarantinePolicy::default()),
+        })
+        .expect_err("secret-bearing bundle must be rejected");
+    assert!(
+        matches!(err, RpcError::BadRequest(_)) && err.to_string().contains("privacy_violation"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !gitexec::resolve_ref(&bare_s, &[], target).unwrap().1,
+        "rejected bundle must not update the target ref"
+    );
+
+    // 2) Protected-path modification is rejected before ref update.
+    let (bytes, sha, _) = make_bundle("protected", "protected.txt", b"gate\n");
+    let target_prot = "refs/changes/spawn-protected/head";
+    let err = dp
+        .ingest_bundle(SpawnBundleIngestDPRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            target_ref: target_prot.into(),
+            bundle_sha256: sha,
+            bundle_bytes: bytes,
+            fencing_epoch: 6,
+            quarantine: Some(SpawnQuarantinePolicy {
+                protected_paths: vec!["protected.txt".into()],
+                ..SpawnQuarantinePolicy::default()
+            }),
+        })
+        .expect_err("protected-path bundle must be rejected");
+    assert!(
+        matches!(err, RpcError::BadRequest(_)) && err.to_string().contains("protected paths"),
+        "unexpected error: {err}"
+    );
+    assert!(!gitexec::resolve_ref(&bare_s, &[], target_prot).unwrap().1);
+
+    // 3) Clean bundle passes quarantine and updates the target ref.
+    let (bytes, sha, clean_head) = make_bundle("clean", "clean.txt", b"clean\n");
+    let target_clean = "refs/changes/spawn-clean/head";
+    let resp = dp
+        .ingest_bundle(SpawnBundleIngestDPRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            target_ref: target_clean.into(),
+            bundle_sha256: sha,
+            bundle_bytes: bytes,
+            fencing_epoch: 7,
+            quarantine: Some(SpawnQuarantinePolicy::default()),
+        })
+        .expect("clean bundle must ingest");
+    assert_eq!(resp.head_oid, clean_head);
+    assert_eq!(
+        gitexec::resolve_ref(&bare_s, &[], target_clean).unwrap().0,
+        clean_head
+    );
+
+    // 4) Strict sha / epoch validation on the DP boundary.
+    let (bytes, sha, _) = make_bundle("clean2", "clean2.txt", b"clean2\n");
+    let bad_sha = dp.ingest_bundle(SpawnBundleIngestDPRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        target_ref: "refs/changes/spawn-badsha/head".into(),
+        bundle_sha256: String::new(),
+        bundle_bytes: bytes.clone(),
+        fencing_epoch: 8,
+        quarantine: Some(SpawnQuarantinePolicy::default()),
+    });
+    assert!(matches!(bad_sha, Err(RpcError::BadRequest(_))));
+    let max_epoch = dp.ingest_bundle(SpawnBundleIngestDPRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        target_ref: "refs/changes/spawn-max/head".into(),
+        bundle_sha256: sha,
+        bundle_bytes: bytes,
+        fencing_epoch: u64::MAX,
+        quarantine: Some(SpawnQuarantinePolicy::default()),
+    });
+    assert!(matches!(max_epoch, Err(RpcError::BadRequest(_))));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

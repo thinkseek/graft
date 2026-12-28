@@ -129,24 +129,7 @@ fn spawn_bundle_ingest_accepts_and_rejects_stale_epoch() {
     // fences Spawn tasks; the failover term does.
     let term = store.advance_spawn_quorum_term("o", "r", 2).unwrap();
     assert_eq!(term, 2);
-    let stale = SpawnBundleIngestRequest {
-        owner: "o".to_string(),
-        name: "r".to_string(),
-        task_id: "task-8".to_string(),
-        title: String::new(),
-        target_branch: String::new(),
-        base_oid: String::new(),
-        head_oid: String::new(),
-        bundle_sha256: String::new(),
-        bundle_base64: base64::engine::general_purpose::STANDARD.encode(b"x"),
-        authority: FencingToken {
-            node_id: "node".to_string(),
-            boot_id: "boot".to_string(),
-            lease_epoch: 1,
-        },
-        actor: String::new(),
-        signed_change: None,
-    };
+    let stale = spawn_req_bytes("task-8", 1, b"x");
     let err = cp
         .ingest_spawn_bundle("o", "r", stale)
         .expect_err("stale epoch must be rejected");

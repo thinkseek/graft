@@ -16,8 +16,9 @@ use serde::de::DeserializeOwned;
 
 use graft_core::http_body::{
     BODY_BUDGET_EXHAUSTED_MSG, BodyFraming, BoundedLineErr, BufferedBodyReservation,
-    ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES,
-    constant_time_eq_secret, query_value, read_bounded_line, try_acquire_buffered_body,
+    ExpectContinue, FramedBodyReader, HttpHeaderValidator, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS,
+    MAX_HTTP_LINE_BYTES, constant_time_eq_secret, query_value, read_bounded_line,
+    try_acquire_buffered_body,
 };
 use graft_core::model::ArtifactMeta;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
@@ -691,8 +692,10 @@ pub fn serve_listener_with_tls(
     Ok(())
 }
 
+#[derive(Debug)]
 enum DpHeadErr {
     HeadersTooLarge {},
+    BadRequest {},
     Io {},
 }
 
@@ -709,16 +712,14 @@ fn read_dp_head<S: Read + Write>(
     let mut head_bytes = line.len();
     let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() < 3 {
-        return Err(DpHeadErr::Io {});
+        return Err(DpHeadErr::BadRequest {});
     }
     let method = parts[0].to_string();
     let target = parts[1].to_string();
     let proto = parts[2].to_string();
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut content_length: Option<u64> = None;
-    let mut chunked = false;
-    let mut expect = ExpectContinue::None {};
+    let mut validator = HttpHeaderValidator::new();
     loop {
         let hline = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
             Ok(Some(l)) => l,
@@ -736,35 +737,16 @@ fn read_dp_head<S: Read + Write>(
         if headers.len() >= MAX_HTTP_HEADERS {
             return Err(DpHeadErr::HeadersTooLarge {});
         }
-        let trimmed = hline.trim_end_matches(['\r', '\n']);
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            match key.to_ascii_lowercase().as_str() {
-                "content-length" => content_length = val.parse::<u64>().ok(),
-                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
-                    chunked = true;
-                }
-                "expect" if val.trim().eq_ignore_ascii_case("100-continue") => {
-                    expect = ExpectContinue::Requested {};
-                }
-                _ => {}
-            }
-            headers.push((key, val));
-        }
+        let trimmed = hline
+            .strip_suffix("\r\n")
+            .or_else(|| hline.strip_suffix('\n'))
+            .unwrap_or(&hline);
+        let (key, val) = validator
+            .parse_header_line(trimmed)
+            .map_err(|_| DpHeadErr::BadRequest {})?;
+        headers.push((key, val));
     }
-
-    let framing = if chunked {
-        BodyFraming::Chunked {}
-    } else if let Some(len) = content_length {
-        if len == 0 {
-            BodyFraming::Empty {}
-        } else {
-            BodyFraming::ContentLength(len)
-        }
-    } else {
-        BodyFraming::Empty {}
-    };
+    let (framing, expect) = validator.finish().map_err(|_| DpHeadErr::BadRequest {})?;
     let (raw_path, raw_query) = split_target(&target);
     let path = percent_decode(&raw_path);
     Ok(Some((
@@ -808,6 +790,10 @@ fn handle_connection(
     let (mut req, framing, expect) = match read_dp_head(&mut reader, &peer) {
         Ok(Some(v)) => v,
         Ok(None) | Err(DpHeadErr::Io {}) => return Ok(()),
+        Err(DpHeadErr::BadRequest {}) => {
+            write_reply(reader.get_mut(), error_reply(400, "bad request"));
+            return Ok(());
+        }
         Err(DpHeadErr::HeadersTooLarge {}) => {
             write_reply(
                 reader.get_mut(),
@@ -1743,5 +1729,42 @@ mod route_tests {
         assert!(classify_git_path("/healthz").is_none());
         assert!(parse_owner_repo("/o/r.git").is_some());
         assert!(parse_owner_repo("/o").is_none());
+    }
+
+    #[test]
+    fn read_dp_head_rejects_ambiguous_framing_and_control_headers() {
+        let parse = |raw: &[u8]| {
+            let mut reader = std::io::BufReader::new(std::io::Cursor::new(raw.to_vec()));
+            read_dp_head(&mut reader, "127.0.0.1:1")
+        };
+        for raw in [
+            b"POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n".as_slice(),
+            b"POST /x HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello",
+            b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nContent-Length : 5\r\n\r\nhello",
+            b"POST /x HTTP/1.1\r\nX-A: a\x01b\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nX-A: a\rb\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nBad Header: v\r\n\r\n",
+        ] {
+            assert!(
+                matches!(parse(raw), Err(DpHeadErr::BadRequest {})),
+                "malformed/ambiguous head must be 400 BadRequest: {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        let (_, framing, _) =
+            parse(b"POST /x HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+                .expect("identical duplicate content-length allowed")
+                .unwrap();
+        assert_eq!(framing, BodyFraming::ContentLength(2));
+        let (_, framing, _) =
+            parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                .expect("chunked allowed")
+                .unwrap();
+        assert_eq!(framing, BodyFraming::Chunked {});
     }
 }

@@ -28,11 +28,11 @@ use graft_core::text::short_oid;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
-    CommitTreeRequest, DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult,
-    HookRequest, HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult,
-    PeerProbeRequest, ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest,
-    ShadowFetchRequest, UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest,
-    lease_id_from_push_options, strict_lease_enabled,
+    CommitTreeRequest, DiffMode, DiffRequest, EnsureRepoRequest, HookRefResult, HookRequest,
+    HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult, PeerProbeRequest,
+    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest,
+    UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options,
+    strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -3717,17 +3717,26 @@ impl ControlPlane {
             if u.new_oid == ZERO_OID {
                 continue;
             }
-            let diff = self
-                .dp
-                .diff(DiffRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    base: base_oid.clone(),
-                    head: u.new_oid.clone(),
-                    git_env: req.git_env.clone(),
-                    mode: DiffMode::FallbackTwoDot {},
-                })
-                .unwrap_or_else(|_| empty_diff());
+            let diff = match self.dp.diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: base_oid.clone(),
+                head: u.new_oid.clone(),
+                git_env: req.git_env.clone(),
+                mode: DiffMode::FallbackTwoDot {},
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    return HookResponse {
+                        allowed: false,
+                        messages: vec![format!(
+                            "[graft] REJECT {}: diff failed (fail-closed): {e}",
+                            u.ref_name
+                        )],
+                        results: Vec::new(),
+                    };
+                }
+            };
             let touches_protected = !analyze_blast(&tp, &diff.all).protected_paths.is_empty();
             let mut protected_authorized = principal_role.at_least(Role::Maintainer);
             if touches_protected && !protected_authorized && !approval_token.is_empty() {
@@ -3990,17 +3999,26 @@ impl ControlPlane {
                 })
                 .map(|r| r.oid)
                 .unwrap_or_default();
-            let diff = self
-                .dp
-                .diff(DiffRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    base: base_oid,
-                    head: u.new_oid.clone(),
-                    git_env: req.git_env.clone(),
-                    mode: DiffMode::FallbackTwoDot {},
-                })
-                .unwrap_or_else(|_| empty_diff());
+            let diff = match self.dp.diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: base_oid,
+                head: u.new_oid.clone(),
+                git_env: req.git_env.clone(),
+                mode: DiffMode::FallbackTwoDot {},
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    results.push(HookRefResult {
+                        ref_name: u.ref_name.clone(),
+                        ok: false,
+                        actual_ref: String::new(),
+                        new_oid: String::new(),
+                        reason: format!("diff failed (fail-closed): {e}"),
+                    });
+                    continue;
+                }
+            };
             if let Some(reason) = self.lease_contention_reject(
                 &cfg,
                 owner,
@@ -4074,6 +4092,25 @@ impl ControlPlane {
                     .ok()
                     .flatten()
             };
+            if let Some(existing) = &prior {
+                let principal_role = principal.role.unwrap_or(Role::Write);
+                let owned = principal_role >= Role::Maintainer
+                    || existing.author.login.is_empty()
+                    || crate::store::same_holder(&existing.author, &principal);
+                if !owned {
+                    results.push(HookRefResult {
+                        ref_name: u.ref_name.clone(),
+                        ok: false,
+                        actual_ref: String::new(),
+                        new_oid: String::new(),
+                        reason: format!(
+                            "change {} is owned by another principal; only its author or a maintainer may update it",
+                            existing.change_id
+                        ),
+                    });
+                    continue;
+                }
+            }
             let saved = match self.store.upsert_change(owner, name, evaluated) {
                 Ok(c) => c,
                 Err(e) => {
@@ -5840,17 +5877,6 @@ fn intersect_sorted_capped(a: &HashSet<&str>, b: &HashSet<&str>, limit: usize) -
     hits.into_iter().map(str::to_string).collect()
 }
 
-fn empty_diff() -> DiffResponse {
-    DiffResponse {
-        merge_base: String::new(),
-        has_merge_base: false,
-        added: Vec::new(),
-        modified: Vec::new(),
-        deleted: Vec::new(),
-        all: Vec::new(),
-    }
-}
-
 fn blocked_entry(c: &Change, base_oid: &str, reason: String) -> TrainEntry {
     TrainEntry {
         position: 0,
@@ -6562,6 +6588,7 @@ fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
 #[cfg(test)]
 mod wave1_tests {
     use super::*;
+    use graft_core::wire::DiffResponse;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 

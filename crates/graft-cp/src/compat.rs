@@ -322,6 +322,7 @@ pub fn attestation_from_value(body: Value) -> CpResult<graft_core::model::Attest
     // The server owns `recorded_at`; a client-supplied (possibly future)
     // timestamp must not pin the latest-verdict selection.
     att.recorded_at = Timestamp::now_utc();
+    att.created_by.clear();
     Ok(att)
 }
 
