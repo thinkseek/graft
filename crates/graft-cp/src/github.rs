@@ -8,8 +8,10 @@
 //! dependency beyond the allowed set.
 
 use std::io::{BufRead, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -148,16 +150,154 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Default wall-clock limit for a single `gh api` invocation.
+const DEFAULT_GH_TIMEOUT_SECS: u64 = 30;
+/// Upper bound preventing `Instant::now() + timeout` overflow on extreme env values.
+const MAX_GH_TIMEOUT_SECS: u64 = 86_400;
+/// Total connect timeout budget for the in-process `http://` client (seconds).
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Read/write socket timeout for the in-process `http://` client (seconds).
+const HTTP_IO_TIMEOUT_SECS: u64 = 30;
+
+fn parse_timeout_secs(raw: Option<&str>, default_secs: u64, max_secs: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map_or(default_secs, |s| s.min(max_secs))
+}
+
+fn gh_timeout() -> Duration {
+    let raw = std::env::var("GRAFT_GH_TIMEOUT_SECS").ok();
+    Duration::from_secs(parse_timeout_secs(
+        raw.as_deref(),
+        DEFAULT_GH_TIMEOUT_SECS,
+        MAX_GH_TIMEOUT_SECS,
+    ))
+}
+
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        if pgid > 0 {
+            let kill_bin = if std::path::Path::new("/usr/bin/kill").exists() {
+                "/usr/bin/kill"
+            } else {
+                "/bin/kill"
+            };
+            let _ = Command::new(kill_bin)
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<Receiver<std::io::Result<Vec<u8>>>> {
+    let mut pipe = pipe?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(res);
+    });
+    Some(rx)
+}
+
+fn recv_pipe_by_deadline(
+    rx: Option<Receiver<std::io::Result<Vec<u8>>>>,
+    deadline: Instant,
+    child: &mut Child,
+    label: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let Some(rx) = rx else {
+        return Ok(Vec::new());
+    };
+    let wait_for = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(wait_for) {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(e)) => {
+            terminate_child(child);
+            Err(format!("{label} read failed: {e}"))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            terminate_child(child);
+            Err(format!(
+                "timeout: timed out after {timeout:?} waiting for {label} pipe"
+            ))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            terminate_child(child);
+            Err(format!("{label} reader panicked"))
+        }
+    }
+}
+
+/// Run a `gh` command with a wall-clock timeout while concurrently draining
+/// stdout and stderr via detached threads so pipe buffers (> 64 KiB) never
+/// deadlock and surviving grandchildren cannot hang timeout returns.
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GH_TIMEOUT_SECS));
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
+
+    // Drain pipes before reaping the leader so the kernel keeps `pgid == child.id()`
+    // reserved until any timeout-triggered process-group kill has completed.
+    let stdout = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, "stdout", timeout)?;
+    let stderr = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, "stderr", timeout)?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    terminate_child(&mut child);
+                    return Err(format!("timeout: command timed out after {timeout:?}"));
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+            }
+            Err(e) => {
+                terminate_child(&mut child);
+                return Err(format!("wait failed: {e}"));
+            }
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Fetch one page through the `gh api -i` subprocess.
 pub fn fetch_via_gh(endpoint: &str, if_none_match: &str) -> CpResult<RawHttpResponse> {
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = Command::new("gh");
     cmd.arg("api").arg("-i");
     if !if_none_match.is_empty() {
         cmd.arg("-H").arg(format!("If-None-Match: {if_none_match}"));
     }
     cmd.arg(endpoint);
-    let out = cmd
-        .output()
+    let out = run_command_with_timeout(cmd, gh_timeout())
         .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
     let mut combined = out.stdout.clone();
     combined.extend_from_slice(&out.stderr);
@@ -173,6 +313,38 @@ pub fn fetch_via_gh(endpoint: &str, if_none_match: &str) -> CpResult<RawHttpResp
     }
 }
 
+/// Open an HTTP/1.1 TCP connection with a shared connect budget and I/O timeouts.
+fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
+    let addrs = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| CpError::Upstream(format!("resolve {url}: {e}")))?;
+    let connect_deadline = Instant::now() + Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS);
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connect timeout budget exhausted",
+            ));
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => {
+                let io_timeout = Some(Duration::from_secs(HTTP_IO_TIMEOUT_SECS));
+                let _ = stream.set_read_timeout(io_timeout);
+                let _ = stream.set_write_timeout(io_timeout);
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(CpError::Upstream(format!(
+        "connect {url}: {}",
+        last_err.map_or_else(|| "no addresses resolved".to_string(), |e| e.to_string())
+    )))
+}
+
 /// Minimal blocking HTTP/1.1 GET for `http://` URLs (local mock servers and
 /// LAN relays). Returns the parsed status/headers/body.
 pub fn fetch_via_http(
@@ -181,10 +353,7 @@ pub fn fetch_via_http(
     auth_token: &str,
 ) -> CpResult<RawHttpResponse> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .map_err(|e| CpError::Upstream(format!("connect {url}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut stream = connect_http(url, &parsed)?;
 
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n",
@@ -461,10 +630,7 @@ pub fn http_request_json(
     body: &[u8],
 ) -> CpResult<RawHttpResponse> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .map_err(|e| CpError::Upstream(format!("connect {url}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut stream = connect_http(url, &parsed)?;
 
     let mut req = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -596,13 +762,12 @@ fn mutate_via_gh(
     endpoint: &str,
     fields: &[(&str, &str)],
 ) -> CpResult<RawHttpResponse> {
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = Command::new("gh");
     cmd.arg("api").arg("-i").arg("-X").arg(method).arg(endpoint);
     for (k, v) in fields {
         cmd.arg("-f").arg(format!("{k}={v}"));
     }
-    let out = cmd
-        .output()
+    let out = run_command_with_timeout(cmd, gh_timeout())
         .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
     let mut combined = out.stdout.clone();
     combined.extend_from_slice(&out.stderr);
@@ -652,5 +817,121 @@ mod tests {
         assert_eq!(r.status, 304);
         assert_eq!(r.etag, "\"abc\"");
         assert_eq!(r.link, "<u>; rel=\"next\"");
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hung_process_promptly() {
+        let dir = std::env::temp_dir().join(format!("graft-github-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo $$ > \"$1\"; exec sleep 5")
+            .arg("sh")
+            .arg(&pid_file);
+        let started = Instant::now();
+        let err = run_command_with_timeout(cmd, Duration::from_millis(100))
+            .expect_err("sleep 5 must time out after 100ms");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child should record its pid before sleeping")
+            .trim()
+            .parse()
+            .expect("pid should parse");
+        assert!(
+            !process_alive(pid),
+            "timed-out child pid {pid} must be killed and reaped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_timeout_drains_stdout_over_pipe_buffer() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("head -c 262144 /dev/zero | base64");
+        let out = run_command_with_timeout(cmd, Duration::from_secs(5))
+            .expect("large stdout must complete without deadlock");
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert!(
+            out.stdout.len() > 128 * 1024,
+            "expected >128 KiB stdout, got {} bytes",
+            out.stdout.len()
+        );
+    }
+
+    #[test]
+    fn connect_http_applies_timeouts_and_resolves_local() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let parsed = parse_http_url(&format!("http://127.0.0.1:{}/x", addr.port())).unwrap();
+        let stream = connect_http("http://127.0.0.1/", &parsed).unwrap();
+        assert!(stream.read_timeout().unwrap().is_some());
+        assert!(stream.write_timeout().unwrap().is_some());
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(pos) = stat.rfind(')') else {
+            return false;
+        };
+        !matches!(
+            stat.as_bytes().get(pos + 2).copied(),
+            Some(b'Z') | Some(b'X')
+        )
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_grandchild_and_bounds_pipe_drain() {
+        assert_eq!(
+            parse_timeout_secs(Some("18446744073709551615"), 30, MAX_GH_TIMEOUT_SECS),
+            MAX_GH_TIMEOUT_SECS
+        );
+        for (name, script, timeout_ms) in [
+            ("grandchild-live", "sleep 5 & echo $! > \"$1\"; wait", 100),
+            (
+                "grandchild-after-exit",
+                "sleep 5 & echo $! > \"$1\"; exit 0",
+                150,
+            ),
+            (
+                "closed-pipes-hung",
+                "exec >/dev/null 2>&1; sleep 5 & echo $! > \"$1\"; wait",
+                150,
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!("graft-gh-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid_file = dir.join("pid");
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script).arg("sh").arg(&pid_file);
+            let started = Instant::now();
+            let err = run_command_with_timeout(cmd, Duration::from_millis(timeout_ms))
+                .expect_err("grandchild or hung leader must time out");
+            assert!(err.contains("timeout"), "{name}: unexpected error: {err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{name}: too slow"
+            );
+            let gpid: u32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while process_alive(gpid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!process_alive(gpid), "{name}: grandchild {gpid} survived");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -123,6 +123,10 @@ const MAX_APPROVALS_PER_REPO: usize = 500;
 const MAX_ARTIFACTS_PER_REPO: usize = 1_000;
 const MAX_ACTIVE_LEASES_PER_REPO: usize = 1_000;
 const MAX_LEASE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Maximum byte length accepted for a Spawn task slug (P1 #7).
+pub(crate) const MAX_SPAWN_TASK_SLUG_LEN: usize = 256;
+/// Maximum per-repo `spawn_task_epochs` fencing entries retained (P1 #7).
+const MAX_SPAWN_TASK_EPOCHS_PER_REPO: usize = 4_096;
 
 /// Partial mutation applied to an existing attestation / check-run (#23).
 #[derive(Debug, Default, Clone)]
@@ -843,7 +847,9 @@ impl Store {
     }
 
     /// Record `epoch` as the highest accepted lease epoch for `task_slug`.
-    /// Lower replays are ignored; the map only ever moves forward.
+    /// Lower replays are ignored; the map only ever moves forward. The slug
+    /// length is bounded and the map is evicted past its high-water cap so a
+    /// stream of fresh task ids cannot grow state without bound.
     pub fn record_spawn_task_epoch(
         &self,
         owner: &str,
@@ -851,12 +857,25 @@ impl Store {
         task_slug: &str,
         epoch: u64,
     ) -> CpResult<u64> {
+        validate_spawn_task_slug(task_slug)?;
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
             let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
-            let dirty = epoch > prev;
+            let mut dirty = epoch > prev;
             if dirty {
                 st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
+            }
+            if st.spawn_task_epochs.len() > MAX_SPAWN_TASK_EPOCHS_PER_REPO {
+                let mut protected = protected_spawn_task_slugs(&st.changes);
+                // Never immediately evict the slug just being recorded.
+                protected.insert(task_slug.to_string());
+                if bound_spawn_task_epochs(
+                    &mut st.spawn_task_epochs,
+                    &protected,
+                    MAX_SPAWN_TASK_EPOCHS_PER_REPO,
+                ) {
+                    dirty = true;
+                }
             }
             Ok((prev.max(epoch), dirty, Vec::new()))
         })
@@ -2386,6 +2405,72 @@ fn bound_tail<T>(vec: &mut Vec<T>, max_len: usize) {
     }
 }
 
+/// Validate a canonical Spawn task slug (bounded to 256 bytes).
+pub(crate) fn validate_spawn_task_slug(task_slug: &str) -> CpResult<()> {
+    if task_slug.len() > MAX_SPAWN_TASK_SLUG_LEN {
+        return Err(CpError::invalid(format!(
+            "spawn task slug must be at most {MAX_SPAWN_TASK_SLUG_LEN} bytes (got {})",
+            task_slug.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Slugs referenced by retained `spawn-{slug}` changes are never evicted from
+/// `spawn_task_epochs`, preserving fencing continuity for tracked tasks.
+fn protected_spawn_task_slugs(changes: &[Change]) -> HashSet<String> {
+    let mut slugs = HashSet::new();
+    for c in changes {
+        if let Some(slug) = c.change_id.strip_prefix("spawn-")
+            && !slug.is_empty()
+        {
+            slugs.insert(slug.to_string());
+        }
+        if let Some(rest) = c.source_ref.strip_prefix("refs/changes/spawn-")
+            && let Some(slug) = rest.strip_suffix("/head")
+            && !slug.is_empty()
+        {
+            slugs.insert(slug.to_string());
+        }
+    }
+    slugs
+}
+
+/// Cap `epochs` at `max_entries` by evicting the lowest-epoch inactive slugs
+/// (ties broken deterministically by slug). Protected slugs are always kept,
+/// even when that means the cap cannot be reached. Returns true when at least
+/// one entry was evicted.
+fn bound_spawn_task_epochs(
+    epochs: &mut BTreeMap<String, u64>,
+    protected: &HashSet<String>,
+    max_entries: usize,
+) -> bool {
+    if epochs.len() <= max_entries {
+        return false;
+    }
+    let excess = epochs.len() - max_entries;
+    let mut victims: Vec<(u64, String)> = epochs
+        .iter()
+        .filter(|(slug, _)| !protected.contains(*slug))
+        .map(|(slug, &epoch)| (epoch, slug.clone()))
+        .collect();
+    victims.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut removed = false;
+    for (_, slug) in victims.into_iter().take(excess) {
+        if epochs.remove(&slug).is_some() {
+            removed = true;
+        }
+    }
+    removed
+}
+
+fn prune_spawn_task_epochs(st: &mut RepoState, max_entries: usize) -> usize {
+    let before = st.spawn_task_epochs.len();
+    let protected = protected_spawn_task_slugs(&st.changes);
+    bound_spawn_task_epochs(&mut st.spawn_task_epochs, &protected, max_entries);
+    before.saturating_sub(st.spawn_task_epochs.len())
+}
+
 fn prune_approvals(approvals: &mut Vec<ProtectedApproval>) {
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2442,6 +2527,7 @@ fn compact_repo_state(st: &mut RepoState) {
     }
     let now_unix = timex::now().unix_seconds();
     let _ = prune_expired_closed_changes(st, now_unix, None);
+    let _ = prune_spawn_task_epochs(st, MAX_SPAWN_TASK_EPOCHS_PER_REPO);
     for rec in &mut st.drift_ledger {
         bound_alerts(&mut rec.previous_alerts);
     }
@@ -3866,6 +3952,163 @@ mod tests {
         assert_eq!(rep_active.early_interception_count, 1);
         assert!((rep_active.early_interception_rate - 0.5).abs() < 1e-9);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_spawn_task_epoch_rejects_overlong_slug() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "spawn-len", None))
+            .unwrap();
+
+        let at_limit = "a".repeat(MAX_SPAWN_TASK_SLUG_LEN);
+        assert_eq!(
+            store
+                .record_spawn_task_epoch("o", "spawn-len", &at_limit, 3)
+                .unwrap(),
+            3
+        );
+        let over_limit = "a".repeat(MAX_SPAWN_TASK_SLUG_LEN + 1);
+        let err = store
+            .record_spawn_task_epoch("o", "spawn-len", &over_limit, 4)
+            .expect_err("slug over 256 bytes must be rejected");
+        assert!(
+            matches!(err, CpError::Invalid(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            store
+                .spawn_fencing_floor("o", "spawn-len", &over_limit)
+                .unwrap(),
+            0
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_task_epochs_cap_evicts_lowest_epoch_inactive_entries() {
+        let max = MAX_SPAWN_TASK_EPOCHS_PER_REPO;
+        let mut epochs = BTreeMap::new();
+        for i in 0..(max + 10) {
+            epochs.insert(format!("task-{i:05}"), i as u64 + 1);
+        }
+        let mut protected = HashSet::new();
+        protected.insert("task-00000".to_string());
+        protected.insert("task-00100".to_string());
+
+        assert!(bound_spawn_task_epochs(&mut epochs, &protected, max));
+        assert_eq!(epochs.len(), max);
+        assert!(epochs.contains_key("task-00000"));
+        assert!(epochs.contains_key("task-00100"));
+        assert!(!epochs.contains_key("task-00001"));
+        assert!(!epochs.contains_key("task-00010"));
+        assert!(epochs.contains_key(&format!("task-{:05}", max + 9)));
+
+        // All-protected maps are preserved even when that exceeds the cap.
+        let all: HashSet<String> = epochs.keys().cloned().collect();
+        assert!(!bound_spawn_task_epochs(&mut epochs, &all, max - 1));
+        assert_eq!(epochs.len(), max);
+    }
+
+    #[test]
+    fn record_spawn_task_epoch_bounds_growth_past_high_water_mark() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "spawn-cap", None))
+            .unwrap();
+        let max = MAX_SPAWN_TASK_EPOCHS_PER_REPO;
+        {
+            let mut inner = store.inner.write().unwrap();
+            let st = inner.repos.get_mut("o/spawn-cap").unwrap();
+            for i in 0..max {
+                st.spawn_task_epochs
+                    .insert(format!("old-{i:05}"), i as u64 + 100);
+            }
+            let mut active = crate::controlplane::zero_change();
+            active.change_id = "spawn-old-00000".into();
+            active.source_ref = "refs/changes/spawn-old-00000/head".into();
+            st.changes.push(active);
+        }
+
+        // Recording one more slug evicts the lowest-epoch inactive entry and
+        // keeps both the active spawn-* slug and the just-recorded slug.
+        store
+            .record_spawn_task_epoch("o", "spawn-cap", "fresh", 1)
+            .unwrap();
+        let epochs = {
+            let inner = store.inner.read().unwrap();
+            inner
+                .repos
+                .get("o/spawn-cap")
+                .unwrap()
+                .spawn_task_epochs
+                .clone()
+        };
+        assert_eq!(epochs.len(), max);
+        assert_eq!(epochs.get("fresh"), Some(&1));
+        assert_eq!(epochs.get("old-00000"), Some(&100));
+        assert!(!epochs.contains_key("old-00001"));
+        assert!(epochs.contains_key(&format!("old-{:05}", max - 1)));
+
+        // The bounded state persists across reopen/compaction.
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        let epochs2 = {
+            let inner = reopened.inner.read().unwrap();
+            inner
+                .repos
+                .get("o/spawn-cap")
+                .unwrap()
+                .spawn_task_epochs
+                .clone()
+        };
+        assert_eq!(epochs2.len(), max);
+        assert_eq!(epochs2.get("old-00000"), Some(&100));
+        assert_eq!(epochs2.get("fresh"), Some(&1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_repo_state_preserves_active_spawn_changes_during_prune() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "spawn-prune", None))
+            .unwrap();
+        let mut st = {
+            let inner = store.inner.read().unwrap();
+            inner.repos.get("o/spawn-prune").unwrap().clone()
+        };
+        let max = MAX_SPAWN_TASK_EPOCHS_PER_REPO;
+        for i in 0..(max + 25) {
+            st.spawn_task_epochs
+                .insert(format!("old-{i:05}"), i as u64 + 1);
+        }
+        st.spawn_task_epochs.insert("active-low".into(), 1);
+        st.spawn_task_epochs.insert("ref-only".into(), 2);
+        let mut active = crate::controlplane::zero_change();
+        active.change_id = "spawn-active-low".into();
+        active.source_ref = "refs/changes/spawn-active-low/head".into();
+        st.changes.push(active);
+        let mut ref_only = crate::controlplane::zero_change();
+        ref_only.change_id = "chg-999".into();
+        ref_only.source_ref = "refs/changes/spawn-ref-only/head".into();
+        st.changes.push(ref_only);
+
+        compact_repo_state(&mut st);
+        assert_eq!(st.spawn_task_epochs.len(), max);
+        assert!(st.spawn_task_epochs.contains_key("active-low"));
+        assert!(st.spawn_task_epochs.contains_key("ref-only"));
+        assert!(!st.spawn_task_epochs.contains_key("old-00000"));
+        assert!(!st.spawn_task_epochs.contains_key("old-00026"));
+        assert!(st.spawn_task_epochs.contains_key("old-00027"));
+        assert!(
+            st.spawn_task_epochs
+                .contains_key(&format!("old-{:05}", max + 24))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
