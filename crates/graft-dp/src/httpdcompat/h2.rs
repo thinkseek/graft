@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::sync::Arc;
 
+use graft_core::text::find_subslice;
 use graft_core::tls::TransportStream;
 
 use super::dispatch;
@@ -536,10 +537,6 @@ fn is_hop_header(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "connection" | "transfer-encoding" | "keep-alive" | "upgrade" | "proxy-connection"
     )
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Decode an HTTP/1.1 chunked body into contiguous bytes.

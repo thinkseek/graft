@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use graft_core::federation::verify_cob;
 use graft_core::model::{ArtifactMeta, PeerRelation, Principal, Role, Timestamp, valid_segment};
+use graft_core::text::hex_encode;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
@@ -692,16 +693,6 @@ fn random_hex_token() -> String {
         bytes.copy_from_slice(&digest[..24]);
     }
     hex_encode(&bytes)
-}
-
-pub fn hex_encode(bytes: &[u8]) -> String {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(H[(b >> 4) as usize] as char);
-        out.push(H[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn internal_err<E: std::fmt::Display>(e: E) -> RpcError {

@@ -55,13 +55,6 @@ impl SshGitService {
             Self::UploadArchive {} => "git-upload-archive",
         }
     }
-
-    /// `receive-pack` mutates the repository and needs Write; the read
-    /// services need Read.
-    #[must_use]
-    pub fn requires_write(self) -> bool {
-        matches!(self, Self::ReceivePack {})
-    }
 }
 
 /// Virtual ref view, identical in semantics to Smart HTTP's `/all/` view.

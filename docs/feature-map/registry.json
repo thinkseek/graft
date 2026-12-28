@@ -140,6 +140,7 @@
         "crates/graft-core/src/model.rs",
         "crates/graft-core/src/pattern.rs",
         "crates/graft-core/src/policy.rs",
+        "crates/graft-core/src/text.rs",
         "crates/graft-core/src/tls.rs",
         "crates/graft-core/src/traits.rs",
         "crates/graft-core/src/wire.rs",
@@ -267,12 +268,15 @@
         "crates/graft-cp/src/store.rs",
         "crates/graft-cp/src/timex.rs",
         "crates/graft-cp/src/web_ui.html",
+        "crates/graft-cp/src/webhook.rs",
         "crates/graft-cp/tests/common/mod.rs",
         "crates/graft-cp/tests/federation_cob.rs",
         "crates/graft-cp/tests/github_http.rs",
         "crates/graft-cp/tests/http_e2e.rs",
         "crates/graft-cp/tests/live_state.rs",
-        "crates/graft-cp/tests/loops.rs"
+        "crates/graft-cp/tests/loops.rs",
+        "crates/graft-cp/tests/p0_p1_regressions.rs",
+        "crates/graft-cp/tests/peer_and_terminal_invariants.rs"
       ],
       "relations": [
         {
@@ -396,6 +400,8 @@
       ],
       "files": [
         ".github/ISSUE_TEMPLATE/sub-issue.md",
+        ".github/workflows/ci.yml",
+        ".github/workflows/release-cli.yml",
         ".gitignore",
         "AGENTS.md",
         "Cargo.toml",
@@ -426,6 +432,7 @@
         "scripts/release.sh",
         "scripts/run-git-suite.sh",
         "scripts/test_graft_watchdog.py",
+        "scripts/ui-l1-check.mjs",
         "scripts/upgrade-systemd.sh",
         "scripts/verify-and-tag.sh"
       ],

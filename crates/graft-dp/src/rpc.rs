@@ -644,12 +644,6 @@ impl ControlPlaneClient for RemoteControlPlaneClient {
 // Server
 // ---------------------------------------------------------------------------
 
-/// Serve the Data Plane HTTP front door on `addr` until the listener errors.
-pub fn serve_http(addr: &str, dp: Arc<DataPlane>) -> Result<(), String> {
-    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
-    serve_listener(listener, dp)
-}
-
 /// Serve on an already-bound listener (useful for tests with an ephemeral port).
 pub fn serve_listener(listener: TcpListener, dp: Arc<DataPlane>) -> Result<(), String> {
     serve_listener_with_tls(listener, dp, None)

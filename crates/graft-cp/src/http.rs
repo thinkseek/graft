@@ -28,6 +28,7 @@ use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, MergeabilityKind, Principal, RepoModeKind,
     Role, Timestamp,
 };
+use graft_core::text::percent_decode;
 use graft_core::tls::TransportStream;
 use graft_core::wire::{
     DeliveryGateState, INTERNAL_TOKEN_HEADER, MergeProof, MergeProofAttestation, PersonaPRStatus,
@@ -1231,25 +1232,6 @@ fn split_target(target: &str) -> (&str, &str) {
         Some((p, q)) => (p, q),
         None => (target, ""),
     }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16)
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn path_segments(path: &str) -> Vec<String> {

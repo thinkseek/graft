@@ -24,6 +24,8 @@ use graft_core::model::{
     validate_repo_mode_transition,
 };
 
+use graft_core::text::hex_encode;
+
 use crate::compat::normalize_go_json;
 use crate::error::{CpError, CpResult};
 use crate::timex;
@@ -672,32 +674,6 @@ impl Store {
             bound_tail(&mut st.approvals, MAX_APPROVALS_PER_REPO);
             Ok(((), true, Vec::new()))
         })
-    }
-
-    /// Find a matching unconsumed, unexpired approval without consuming it.
-    #[must_use]
-    pub fn find_approval(
-        &self,
-        owner: &str,
-        name: &str,
-        ref_name: &str,
-        head_oid: &str,
-        token_sha256: &str,
-        now_unix: i64,
-    ) -> Option<ProtectedApproval> {
-        let key = repo_key(owner, name);
-        let inner = self.inner.read().expect("store lock poisoned");
-        let st = inner.repos.get(&key)?;
-        st.approvals
-            .iter()
-            .find(|a| {
-                !a.consumed
-                    && a.token_sha256 == token_sha256
-                    && a.ref_name == ref_name
-                    && a.head_oid == head_oid
-                    && !a.expires_at.is_expired_at(now_unix)
-            })
-            .cloned()
     }
 
     /// Atomically consume the matching approval so it can never be replayed.
@@ -1379,11 +1355,6 @@ impl Store {
             .ok_or_else(|| CpError::NotFound(format!("lease {lease_id}")))
     }
 
-    /// Release a lease by id (internal / unchecked caller).
-    pub fn release_lease(&self, owner: &str, name: &str, lease_id: &str) -> CpResult<()> {
-        self.release_lease_with_auth(owner, name, lease_id, LeaseReleaseAuth::Unchecked {})
-    }
-
     /// Release a lease by id, enforcing holder ownership for non-maintainers.
     pub fn release_lease_with_auth(
         &self,
@@ -1893,21 +1864,6 @@ impl Store {
         Ok(())
     }
 
-    /// Append a bounded snapshot and reconcile the drift-prediction ledger.
-    pub fn record_shadow_snapshot(
-        &self,
-        owner: &str,
-        name: &str,
-        snap: ShadowSnapshot,
-        active_alerts: &BTreeMap<i64, Vec<String>>,
-    ) -> CpResult<()> {
-        let key = repo_key(owner, name);
-        self.commit_repo_mutation(&key, |st| {
-            apply_shadow_snapshot_locked(st, snap, active_alerts, &HashSet::new());
-            Ok(((), true, Vec::new()))
-        })
-    }
-
     /// Build the rolling shadow report.
     pub fn get_shadow_report(&self, owner: &str, name: &str) -> CpResult<ShadowReport> {
         let key = repo_key(owner, name);
@@ -2054,19 +2010,6 @@ impl Store {
             .get(&key)
             .map(|hist| hist.iter().filter(|e| e.seq > since).cloned().collect())
             .unwrap_or_default()
-    }
-
-    /// Highest buffered event sequence for a repo (0 when it has none). Used
-    /// by the SSE live-tail mode when `since` is omitted.
-    #[must_use]
-    pub fn latest_event_seq(&self, owner: &str, name: &str) -> i64 {
-        let key = repo_key(owner, name);
-        let inner = self.inner.read().expect("store lock poisoned");
-        inner
-            .events
-            .get(&key)
-            .and_then(|hist| hist.last().map(|e| e.seq))
-            .unwrap_or(0)
     }
 
     /// Subscribe to live events for a repository.
@@ -2914,14 +2857,6 @@ fn civil_from_secs(secs: u64) -> (i32, u32, u32) {
     (y as i32, m as u32, d as u32)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 fn latest_attestation_locked(
     all: &[Attestation],
     head_oid: &str,
@@ -3171,6 +3106,24 @@ fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
     dst.staging_cleanup_failed = dst
         .staging_cleanup_failed
         .max(sidecar.staging_cleanup_failed);
+}
+
+#[cfg(test)]
+impl Store {
+    /// Append a bounded snapshot and reconcile the drift-prediction ledger.
+    pub fn record_shadow_snapshot(
+        &self,
+        owner: &str,
+        name: &str,
+        snap: ShadowSnapshot,
+        active_alerts: &BTreeMap<i64, Vec<String>>,
+    ) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            apply_shadow_snapshot_locked(st, snap, active_alerts, &HashSet::new());
+            Ok(((), true, Vec::new()))
+        })
+    }
 }
 
 #[cfg(test)]

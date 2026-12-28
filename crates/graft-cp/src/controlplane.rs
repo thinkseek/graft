@@ -140,28 +140,56 @@ pub struct RuntimeTelemetry {
     pub http_5xx: AtomicU64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RadarCacheChange {
+    number: i64,
+    head_oid: String,
+    state: ChangeStateKind,
+    title: String,
+    target_branch: String,
+    touched_paths: usize,
+    deleted_paths: usize,
+    core_paths: usize,
+}
+
 /// Cache key for [`RadarReport`] pinned to base, policy hash, and active
-/// change head/path fingerprints.
+/// change head/title/target/path fingerprints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RadarCacheKey {
     base_oid: String,
     policy_hash: String,
-    changes: Vec<(i64, String, ChangeStateKind, usize, usize, usize)>,
+    changes: Vec<RadarCacheChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrainCacheChange {
+    number: i64,
+    head_oid: String,
+    state: ChangeStateKind,
+    draft: bool,
+    evicted_head_oid: String,
+    title: String,
+    target_branch: String,
 }
 
 /// Cache key for [`TrainReport`] pinned to base, policy hash, and active
-/// change ordering / head / draft / eviction state.
+/// change ordering / head / title / target / draft / eviction state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TrainCacheKey {
     base_oid: String,
     policy_hash: String,
-    changes: Vec<(i64, String, ChangeStateKind, bool, String)>,
+    changes: Vec<TrainCacheChange>,
 }
 
 struct Candidate {
     idx_a: usize,
     idx_b: usize,
     pair: OverlapPair,
+}
+
+enum TrainSlotPreview {
+    Clean { mr: MergeTreeResult },
+    Blocked { entry: TrainEntry },
 }
 
 /// Request payload for `PATCH /api/v1/repos/{owner}/{repo}/git/refs/{ref}` (#19).
@@ -431,25 +459,6 @@ impl ControlPlane {
     pub fn with_tokens(mut self, tokens: Arc<TokenRegistry>) -> Self {
         self.tokens = tokens;
         self
-    }
-
-    /// Add a prebuilt token record (hashed) to the registry.
-    pub fn add_token(&self, record: TokenRecord) {
-        self.tokens.add(record);
-    }
-
-    /// Register a raw token, hashing it immediately.
-    pub fn register_token(
-        &self,
-        id: impl Into<String>,
-        raw_token: &str,
-        login: impl Into<String>,
-        principal_kind: PrincipalKind,
-        role: Role,
-        repos: Vec<String>,
-    ) -> TokenRecord {
-        self.tokens
-            .register_raw(id, raw_token, login, principal_kind, role, repos)
     }
 
     /// Authenticate an HTTP `Authorization` header according to the current
@@ -1208,15 +1217,15 @@ impl ControlPlane {
             policy_hash: tp.policy_hash.clone(),
             changes: changes
                 .iter()
-                .map(|c| {
-                    (
-                        c.number,
-                        c.head_oid.clone(),
-                        c.state,
-                        c.touched_paths.len(),
-                        c.deleted_paths.len(),
-                        c.core_paths.len(),
-                    )
+                .map(|c| RadarCacheChange {
+                    number: c.number,
+                    head_oid: c.head_oid.clone(),
+                    state: c.state,
+                    title: c.title.clone(),
+                    target_branch: c.target_branch.clone(),
+                    touched_paths: c.touched_paths.len(),
+                    deleted_paths: c.deleted_paths.len(),
+                    core_paths: c.core_paths.len(),
                 })
                 .collect(),
         };
@@ -1560,6 +1569,111 @@ impl ControlPlane {
 
     // -- train -------------------------------------------------------------
 
+    fn train_candidates(&self, owner: &str, name: &str, cfg: &RepoConfig) -> CpResult<Vec<Change>> {
+        let mut changes: Vec<Change> = self
+            .active_changes(owner, name)?
+            .into_iter()
+            .filter(|c| change_target_branch(c, cfg) == cfg.default_branch.as_str())
+            .collect();
+        changes.sort_by(|a, b| {
+            let qa = a.state == ChangeStateKind::Queued;
+            let qb = b.state == ChangeStateKind::Queued;
+            match (qa, qb) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.number.cmp(&b.number),
+            }
+        });
+        Ok(changes)
+    }
+
+    fn resolve_train_base_tree(&self, owner: &str, name: &str, base_oid: &str) -> CpResult<String> {
+        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("{base_oid}^{{tree}}"),
+            git_env: Vec::new(),
+        });
+        match tree_res {
+            Ok(r) if r.found => Ok(r.oid),
+            _ => Err(CpError::invalid(format!(
+                "cannot resolve base tree for {base_oid}"
+            ))),
+        }
+    }
+
+    fn preview_train_slot(
+        &self,
+        cfg: &RepoConfig,
+        base_oid: &str,
+        cur_tree: &str,
+        c: &Change,
+        tp: &TrustedPolicy,
+    ) -> CpResult<TrainSlotPreview> {
+        let diff = self.dp.diff(DiffRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            base: base_oid.to_string(),
+            head: c.head_oid.clone(),
+            git_env: Vec::new(),
+            mode: DiffMode::MergeBaseOnly {},
+        });
+        let diff = match diff {
+            Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
+            Ok(_) => {
+                return Ok(TrainSlotPreview::Blocked {
+                    entry: blocked_entry(
+                        c,
+                        base_oid,
+                        "no common merge-base with ".to_string() + &cfg.default_branch,
+                    ),
+                });
+            }
+            Err(e) => {
+                return Ok(TrainSlotPreview::Blocked {
+                    entry: blocked_entry(c, base_oid, e.to_string()),
+                });
+            }
+        };
+        let job = MergeTreeJob {
+            merge_base: diff.merge_base.clone(),
+            tree_a: cur_tree.to_string(),
+            tree_b: c.head_oid.clone(),
+            resolutions: Vec::new(),
+        };
+        let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            git_env: Vec::new(),
+            jobs: vec![job.clone()],
+        });
+        let mr = match batch {
+            Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => b.results[0].clone(),
+            Ok(b) => {
+                let reason = b
+                    .results
+                    .first()
+                    .map(|r| r.error.clone())
+                    .unwrap_or_default();
+                return Ok(TrainSlotPreview::Blocked {
+                    entry: blocked_entry(c, base_oid, reason),
+                });
+            }
+            Err(e) => {
+                return Ok(TrainSlotPreview::Blocked {
+                    entry: blocked_entry(c, base_oid, e.to_string()),
+                });
+            }
+        };
+        let mr = self.resolve_if_mechanical(&cfg.owner, &cfg.name, &[], &job, mr, tp)?;
+        if !mr.clean {
+            return Ok(TrainSlotPreview::Blocked {
+                entry: conflict_entry(c, base_oid, &mr),
+            });
+        }
+        Ok(TrainSlotPreview::Clean { mr })
+    }
+
     /// Re-run merge-tree with trusted-policy resolutions; the DP rebuilds and
     /// verifies the tree. Undeclared/ambiguous/unverifiable conflicts return
     /// the conflict result with a refusal reason (semantic conflicts block).
@@ -1625,34 +1739,21 @@ impl ControlPlane {
             return Ok(report);
         }
         let tp = self.load_trusted_policy(&cfg, &base_res.oid, &[]);
-        let mut changes: Vec<Change> = self
-            .active_changes(owner, name)?
-            .into_iter()
-            .filter(|c| change_target_branch(c, &cfg) == cfg.default_branch.as_str())
-            .collect();
-        changes.sort_by(|a, b| {
-            let qa = a.state == ChangeStateKind::Queued;
-            let qb = b.state == ChangeStateKind::Queued;
-            match (qa, qb) {
-                (true, false) => std::cmp::Ordering::Less,
-                (false, true) => std::cmp::Ordering::Greater,
-                _ => a.number.cmp(&b.number),
-            }
-        });
+        let changes = self.train_candidates(owner, name, &cfg)?;
         let repo_key = cfg.full_name();
         let train_key = TrainCacheKey {
             base_oid: base_res.oid.clone(),
             policy_hash: tp.policy_hash.clone(),
             changes: changes
                 .iter()
-                .map(|c| {
-                    (
-                        c.number,
-                        c.head_oid.clone(),
-                        c.state,
-                        c.draft,
-                        c.train_evicted_head_oid.clone(),
-                    )
+                .map(|c| TrainCacheChange {
+                    number: c.number,
+                    head_oid: c.head_oid.clone(),
+                    state: c.state,
+                    draft: c.draft,
+                    evicted_head_oid: c.train_evicted_head_oid.clone(),
+                    title: c.title.clone(),
+                    target_branch: c.target_branch.clone(),
                 })
                 .collect(),
         };
@@ -1681,112 +1782,25 @@ impl ControlPlane {
         }
         let _permit = self.analysis_gate.acquire();
 
-        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            rev: format!("{}^{{tree}}", base_res.oid),
-            git_env: Vec::new(),
-        });
-        let tree_oid = match tree_res {
-            Ok(r) if r.found => r.oid,
-            _ => {
-                return Err(CpError::invalid(format!(
-                    "cannot resolve base tree for {}",
-                    base_res.oid
-                )));
-            }
-        };
-
-        let mut cur_tree = tree_oid;
+        let mut cur_tree = self.resolve_train_base_tree(owner, name, &base_res.oid)?;
         let mut pos: i64 = 0;
         for c in &changes {
             if c.draft {
-                report.entries.push(TrainEntry {
-                    position: 0,
-                    change_number: c.number,
-                    change_id: c.change_id.clone(),
-                    title: c.title.clone(),
-                    base_oid: base_res.oid.clone(),
-                    head_oid: c.head_oid.clone(),
-                    status: TrainEntryStatus::Skipped,
-                    cumulative_tree_oid: String::new(),
-                    speculative_commit_oid: String::new(),
-                    conflict_paths: Vec::new(),
-                    mechanical_only: false,
-                    hotspot_hits: Vec::new(),
-                    reason: "draft".to_string(),
-                    auto_resolved_paths: Vec::new(),
-                });
+                report
+                    .entries
+                    .push(skipped_train_entry(c, &base_res.oid, "draft", Vec::new()));
                 continue;
             }
-            let diff = self.dp.diff(DiffRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                base: base_res.oid.clone(),
-                head: c.head_oid.clone(),
-                git_env: Vec::new(),
-                mode: DiffMode::MergeBaseOnly {},
-            });
-            let diff = match diff {
-                Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
-                Ok(_) => {
+            let preview = self.preview_train_slot(&cfg, &base_res.oid, &cur_tree, c, &tp)?;
+            let mr = match preview {
+                TrainSlotPreview::Clean { mr } => mr,
+                TrainSlotPreview::Blocked { entry } => {
                     report.blocked_count += 1;
-                    report.entries.push(blocked_entry(
-                        c,
-                        &base_res.oid,
-                        "no common merge-base with ".to_string() + &cfg.default_branch,
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    report.blocked_count += 1;
-                    report
-                        .entries
-                        .push(blocked_entry(c, &base_res.oid, e.to_string()));
+                    report.entries.push(entry);
                     continue;
                 }
             };
-            let job = MergeTreeJob {
-                merge_base: diff.merge_base.clone(),
-                tree_a: cur_tree.clone(),
-                tree_b: c.head_oid.clone(),
-                resolutions: Vec::new(),
-            };
-            let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                git_env: Vec::new(),
-                jobs: vec![job.clone()],
-            });
-            let mr = match batch {
-                Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => {
-                    b.results[0].clone()
-                }
-                Ok(b) => {
-                    let reason = b
-                        .results
-                        .first()
-                        .map(|r| r.error.clone())
-                        .unwrap_or_default();
-                    report.blocked_count += 1;
-                    report.entries.push(blocked_entry(c, &base_res.oid, reason));
-                    continue;
-                }
-                Err(e) => {
-                    report.blocked_count += 1;
-                    report
-                        .entries
-                        .push(blocked_entry(c, &base_res.oid, e.to_string()));
-                    continue;
-                }
-            };
-            let mr = self.resolve_if_mechanical(owner, name, &[], &job, mr, &tp)?;
             let auto_resolved = !mr.auto_resolved_paths.is_empty();
-            if !mr.clean {
-                report.blocked_count += 1;
-                report.entries.push(conflict_entry(c, &base_res.oid, &mr));
-                continue;
-            }
             pos += 1;
             cur_tree = mr.tree_oid.clone();
             report.clean_count += 1;
@@ -1930,20 +1944,7 @@ impl ControlPlane {
             return Ok(report);
         }
         let base_oid = base_res.oid;
-        let tree_res = self.dp.resolve_ref(ResolveRefRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            rev: format!("{base_oid}^{{tree}}"),
-            git_env: Vec::new(),
-        });
-        let mut cur_tree = match tree_res {
-            Ok(r) if r.found => r.oid,
-            _ => {
-                return Err(CpError::invalid(format!(
-                    "cannot resolve base tree for {base_oid}"
-                )));
-            }
-        };
+        let mut cur_tree = self.resolve_train_base_tree(owner, name, &base_oid)?;
         let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
 
         let mut changes: Vec<Change> = self
@@ -1982,113 +1983,32 @@ impl ControlPlane {
         let mut pos: i64 = 0;
         for c in &changes {
             if c.draft {
-                report.entries.push(TrainEntry {
-                    position: 0,
-                    change_number: c.number,
-                    change_id: c.change_id.clone(),
-                    title: c.title.clone(),
-                    base_oid: base_oid.clone(),
-                    head_oid: c.head_oid.clone(),
-                    status: TrainEntryStatus::Skipped,
-                    cumulative_tree_oid: String::new(),
-                    speculative_commit_oid: String::new(),
-                    conflict_paths: Vec::new(),
-                    mechanical_only: false,
-                    hotspot_hits: Vec::new(),
-                    reason: "draft".to_string(),
-                    auto_resolved_paths: Vec::new(),
-                });
+                report
+                    .entries
+                    .push(skipped_train_entry(c, &base_oid, "draft", Vec::new()));
                 continue;
             }
             // Evicted at this exact head: excluded until a new commit lands.
             if !c.train_evicted_head_oid.is_empty() && c.train_evicted_head_oid == c.head_oid {
-                report.entries.push(TrainEntry {
-                    position: 0,
-                    change_number: c.number,
-                    change_id: c.change_id.clone(),
-                    title: c.title.clone(),
-                    base_oid: base_oid.clone(),
-                    head_oid: c.head_oid.clone(),
-                    status: TrainEntryStatus::Skipped,
-                    cumulative_tree_oid: String::new(),
-                    speculative_commit_oid: String::new(),
-                    conflict_paths: Vec::new(),
-                    mechanical_only: false,
-                    hotspot_hits: c.hotspot_hits.clone(),
-                    reason: "evicted from speculative train".to_string(),
-                    auto_resolved_paths: Vec::new(),
-                });
+                report.entries.push(skipped_train_entry(
+                    c,
+                    &base_oid,
+                    "evicted from speculative train",
+                    c.hotspot_hits.clone(),
+                ));
                 continue;
             }
 
-            let diff = self.dp.diff(DiffRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                base: base_oid.clone(),
-                head: c.head_oid.clone(),
-                git_env: Vec::new(),
-                mode: DiffMode::MergeBaseOnly {},
-            });
-            let diff = match diff {
-                Ok(d) if d.has_merge_base && !d.merge_base.is_empty() => d,
-                Ok(_) => {
+            let preview = self.preview_train_slot(&cfg, &base_oid, &cur_tree, c, &tp)?;
+            let mr = match preview {
+                TrainSlotPreview::Clean { mr } => mr,
+                TrainSlotPreview::Blocked { entry } => {
                     report.blocked_count += 1;
-                    report.entries.push(blocked_entry(
-                        c,
-                        &base_oid,
-                        "no common merge-base with ".to_string() + &cfg.default_branch,
-                    ));
-                    continue;
-                }
-                Err(e) => {
-                    report.blocked_count += 1;
-                    report
-                        .entries
-                        .push(blocked_entry(c, &base_oid, e.to_string()));
+                    report.entries.push(entry);
                     continue;
                 }
             };
-            let job = MergeTreeJob {
-                merge_base: diff.merge_base.clone(),
-                tree_a: cur_tree.clone(),
-                tree_b: c.head_oid.clone(),
-                resolutions: Vec::new(),
-            };
-            let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                git_env: Vec::new(),
-                jobs: vec![job.clone()],
-            });
-            let mr = match batch {
-                Ok(b) if !b.results.is_empty() && b.results[0].error.is_empty() => {
-                    b.results[0].clone()
-                }
-                Ok(b) => {
-                    let reason = b
-                        .results
-                        .first()
-                        .map(|r| r.error.clone())
-                        .unwrap_or_default();
-                    report.blocked_count += 1;
-                    report.entries.push(blocked_entry(c, &base_oid, reason));
-                    continue;
-                }
-                Err(e) => {
-                    report.blocked_count += 1;
-                    report
-                        .entries
-                        .push(blocked_entry(c, &base_oid, e.to_string()));
-                    continue;
-                }
-            };
-            let mr = self.resolve_if_mechanical(owner, name, &[], &job, mr, &tp)?;
             let auto_resolved = !mr.auto_resolved_paths.is_empty();
-            if !mr.clean {
-                report.blocked_count += 1;
-                report.entries.push(conflict_entry(c, &base_oid, &mr));
-                continue;
-            }
 
             let pos_after = pos + 1;
             let new_tree = mr.tree_oid.clone();
@@ -2779,14 +2699,20 @@ impl ControlPlane {
         cvar.notify_all();
     }
 
+    /// Snapshot the peer wake counter before a reconcile pass so wakes that
+    /// arrive mid-pass are never missed.
+    fn peer_wake_count(&self) -> u64 {
+        let (lock, _) = &*self.peer_wake;
+        *lock.lock().expect("peer wake lock poisoned")
+    }
+
     /// Block the calling (background) thread until a peer wake or `timeout`
-    /// elapses, returning early when the wake counter advances. Stop checks are
-    /// chunked so loop shutdown is prompt.
-    fn wait_peer_wake(&self, stop: &AtomicBool, timeout: Duration) {
+    /// elapses, returning early when the wake counter advances past `start`.
+    /// Stop checks are chunked so loop shutdown is prompt.
+    fn wait_peer_wake(&self, stop: &AtomicBool, timeout: Duration, start: u64) {
         let (lock, cvar) = &*self.peer_wake;
         let deadline = std::time::Instant::now() + timeout;
         let mut count = lock.lock().expect("peer wake lock poisoned");
-        let start = *count;
         loop {
             if stop.load(Ordering::SeqCst) {
                 return;
@@ -2815,28 +2741,32 @@ impl ControlPlane {
             return;
         }
         let key = cfg.full_name();
-        let mut status = self
-            .store
-            .get_peer_status(&cfg.owner, &cfg.name)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| PeerStatus {
-                repo: key.clone(),
-                peer_url: cfg.upstream_url.clone(),
-                branch: cfg.default_branch.clone(),
-                ..PeerStatus::default()
-            });
-        status.repo = key.clone();
-        status.peer_url = cfg.upstream_url.clone();
-        status.branch = cfg.default_branch.clone();
-        if !new_local_oid.is_empty() {
-            status.local_oid = new_local_oid.to_string();
+        {
+            let lock = self.repo_shadow_lock(&key);
+            let _guard = lock.lock().expect("shadow lock poisoned");
+            let mut status = self
+                .store
+                .get_peer_status(&cfg.owner, &cfg.name)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| PeerStatus {
+                    repo: key.clone(),
+                    peer_url: cfg.upstream_url.clone(),
+                    branch: cfg.default_branch.clone(),
+                    ..PeerStatus::default()
+                });
+            status.repo = key.clone();
+            status.peer_url = cfg.upstream_url.clone();
+            status.branch = cfg.default_branch.clone();
+            if !new_local_oid.is_empty() {
+                status.local_oid = new_local_oid.to_string();
+            }
+            status.state = PeerSyncState::PendingPush {};
+            status.last_sync_at = timex::now();
+            let _ = self
+                .store
+                .update_peer_status(&cfg.owner, &cfg.name, status.clone());
         }
-        status.state = PeerSyncState::PendingPush {};
-        status.last_sync_at = timex::now();
-        let _ = self
-            .store
-            .update_peer_status(&cfg.owner, &cfg.name, status.clone());
         self.store.emit(
             &key,
             "peer.sync_queued",
@@ -3049,6 +2979,7 @@ impl ControlPlane {
                     None,
                     "resolved: fast-forwarded to peer",
                 );
+                self.recompute_open_mergeability(&cfg, &branch, &probe.peer_oid);
                 self.store
                     .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
                         m.peer_reconcile_ok += 1;
@@ -3353,13 +3284,10 @@ impl ControlPlane {
 
     fn inspect_staged_peer_status(&self, cfg: &RepoConfig, local_oid: &str) -> Option<String> {
         let (gh_owner, gh_repo) = github::parse_github_repo(&cfg.upstream_url)?;
-        let status = github::fetch_combined_commit_status(
-            &self.github_api_base,
-            &gh_owner,
-            &gh_repo,
-            local_oid,
-        )
-        .ok()??;
+        let api_base = self.resolve_github_api_base(cfg);
+        let status =
+            github::fetch_combined_commit_status(&api_base, &gh_owner, &gh_repo, local_oid)
+                .ok()??;
         let failing: Vec<String> = status
             .statuses
             .iter()
@@ -4294,13 +4222,7 @@ impl ControlPlane {
         let Some((gh_owner, gh_repo)) = slug.split_once('/') else {
             return;
         };
-        let api_base = if !cfg.github_api_base.is_empty() {
-            cfg.github_api_base.clone()
-        } else if !self.github_api_base.is_empty() {
-            self.github_api_base.clone()
-        } else {
-            std::env::var("GRAFT_GITHUB_API_BASE").unwrap_or_default()
-        };
+        let api_base = self.resolve_github_api_base(cfg);
         let token = github::github_token();
         let title = if saved.title.is_empty() {
             format!("{branch} (#{})", saved.number)
@@ -4853,25 +4775,6 @@ impl ControlPlane {
         Ok(status)
     }
 
-    /// Task-named alias for [`ControlPlane::shadow_sync`].
-    pub fn sync_shadow(
-        &self,
-        owner: &str,
-        name: &str,
-        opts: ShadowSyncOptions,
-    ) -> CpResult<ShadowStatus> {
-        self.shadow_sync(owner, name, opts)
-    }
-
-    /// Task-named alias for the rolling shadow report.
-    pub fn shadow_report(
-        &self,
-        owner: &str,
-        name: &str,
-    ) -> CpResult<graft_core::model::ShadowReport> {
-        self.store.get_shadow_report(owner, name)
-    }
-
     fn record_shadow_err(
         &self,
         owner: &str,
@@ -5149,6 +5052,16 @@ impl ControlPlane {
     }
 
     // -- GitHub fetch + pagination -----------------------------------------
+
+    fn resolve_github_api_base(&self, cfg: &RepoConfig) -> String {
+        if !cfg.github_api_base.is_empty() {
+            cfg.github_api_base.clone()
+        } else if !self.github_api_base.is_empty() {
+            self.github_api_base.clone()
+        } else {
+            std::env::var("GRAFT_GITHUB_API_BASE").unwrap_or_default()
+        }
+    }
 
     fn github_transport(&self, repo_api_base: &str) -> (bool, String) {
         let base_url = if !repo_api_base.is_empty() {
@@ -5519,6 +5432,7 @@ pub fn start_shadow_loop(
     let stop_peer = stop.clone();
     let cp_peer = Arc::clone(&cp);
     let peer_thread = std::thread::spawn(move || {
+        let mut seen = cp_peer.peer_wake_count();
         if run_on_start {
             run_peer_reconcile_pass(&cp_peer, &stop_peer);
         }
@@ -5527,7 +5441,8 @@ pub fn start_shadow_loop(
                 break;
             }
             let timeout = peer_poll_interval(&cp_peer, interval);
-            cp_peer.wait_peer_wake(&stop_peer, timeout);
+            cp_peer.wait_peer_wake(&stop_peer, timeout, seen);
+            seen = cp_peer.peer_wake_count();
             if stop_peer.load(Ordering::SeqCst) {
                 break;
             }
@@ -5773,6 +5688,30 @@ fn blocked_entry(c: &Change, base_oid: &str, reason: String) -> TrainEntry {
         mechanical_only: false,
         hotspot_hits: c.hotspot_hits.clone(),
         reason,
+        auto_resolved_paths: Vec::new(),
+    }
+}
+
+fn skipped_train_entry(
+    c: &Change,
+    base_oid: &str,
+    reason: &str,
+    hotspot_hits: Vec<String>,
+) -> TrainEntry {
+    TrainEntry {
+        position: 0,
+        change_number: c.number,
+        change_id: c.change_id.clone(),
+        title: c.title.clone(),
+        base_oid: base_oid.to_string(),
+        head_oid: c.head_oid.clone(),
+        status: TrainEntryStatus::Skipped,
+        cumulative_tree_oid: String::new(),
+        speculative_commit_oid: String::new(),
+        conflict_paths: Vec::new(),
+        mechanical_only: false,
+        hotspot_hits,
+        reason: reason.to_string(),
         auto_resolved_paths: Vec::new(),
     }
 }

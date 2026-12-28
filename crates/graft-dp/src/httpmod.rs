@@ -7,6 +7,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use graft_core::text::{base64_decode, percent_decode};
+
 /// A parsed HTTP request.
 pub struct Request {
     pub method: String,
@@ -77,14 +79,6 @@ impl Request {
     }
 }
 
-pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(input)
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(input.replace('\n', "")))
-        .ok()
-}
-
 /// Canonical HTTP reason phrase for a status code.
 pub fn reason_phrase(code: u16) -> &'static str {
     match code {
@@ -116,37 +110,6 @@ pub fn reason_phrase(code: u16) -> &'static str {
         504 => "Gateway Timeout",
         207 => "Multi-Status",
         _ => "OK",
-    }
-}
-
-/// Percent-decode a path component sequence (mirrors Go url.URL.Path).
-pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' && i + 2 < bytes.len() {
-            let hi = hex_val(bytes[i + 1]);
-            let lo = hex_val(bytes[i + 2]);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(h << 4 | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 

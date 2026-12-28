@@ -35,22 +35,26 @@ impl TestServer {
         let cp = Arc::new(
             ControlPlane::new(store.clone(), dp.clone(), "", "control-plane").with_auth_mode(mode),
         );
-        cp.register_token(
-            "tok-writer",
-            "writer-secret",
-            "writer",
-            PrincipalKind::Human,
-            Role::Write,
-            Vec::new(),
-        );
-        cp.register_token(
-            "tok-admin",
-            "admin-secret",
-            "admin",
-            PrincipalKind::Human,
-            Role::Admin,
-            Vec::new(),
-        );
+        cp.tokens
+            .try_register_raw(
+                "tok-writer",
+                "writer-secret",
+                "writer",
+                PrincipalKind::Human,
+                Role::Write,
+                Vec::new(),
+            )
+            .unwrap();
+        cp.tokens
+            .try_register_raw(
+                "tok-admin",
+                "admin-secret",
+                "admin",
+                PrincipalKind::Human,
+                Role::Admin,
+                Vec::new(),
+            )
+            .unwrap();
         let server = serve(cp.clone(), "127.0.0.1:0", None).unwrap();
         let addr = server.addr;
         Self {

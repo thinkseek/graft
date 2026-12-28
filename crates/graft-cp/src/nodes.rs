@@ -181,18 +181,6 @@ impl NodeRegistry {
         Ok(updated)
     }
 
-    /// Mark a node unhealthy (admin/ops use).
-    pub fn mark_unhealthy(&self, id: &str) -> CpResult<DataPlaneNode> {
-        let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
-        let node = nodes
-            .get_mut(id)
-            .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
-        node.status = DataPlaneNodeStatus::Unhealthy {};
-        let updated = node.clone();
-        self.persist_locked(&nodes)?;
-        Ok(updated)
-    }
-
     pub fn get(&self, id: &str) -> CpResult<DataPlaneNode> {
         let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
         nodes
