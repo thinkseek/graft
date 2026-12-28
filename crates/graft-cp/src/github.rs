@@ -8,8 +8,9 @@
 //! dependency beyond the allowed set.
 
 use std::io::{BufRead, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -148,16 +149,104 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Default wall-clock limit for a single `gh api` invocation.
+const DEFAULT_GH_TIMEOUT_SECS: u64 = 30;
+/// Connect timeout for the in-process `http://` client (seconds).
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+/// Read/write socket timeout for the in-process `http://` client (seconds).
+const HTTP_IO_TIMEOUT_SECS: u64 = 30;
+
+fn gh_timeout() -> Duration {
+    let secs = std::env::var("GRAFT_GH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_GH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Run a `gh` command with a wall-clock timeout while concurrently draining
+/// stdout and stderr so pipe buffers (> 64 KiB) never deadlock. On expiry the
+/// child is killed and reaped and an explicit timeout error is returned.
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
+
+    std::thread::scope(|s| {
+        let stdout_reader = child.stdout.take().map(|mut pipe| {
+            s.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            s.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        });
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("timeout: command timed out after {timeout:?}"));
+                    }
+                    let sleep_for = (deadline - now).min(Duration::from_millis(10));
+                    std::thread::sleep(sleep_for);
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("wait failed: {e}"));
+                }
+            }
+        };
+        let status = status?;
+        let stdout = match stdout_reader {
+            Some(h) => match h.join() {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => return Err(format!("stdout read failed: {e}")),
+                Err(_) => return Err("stdout reader panicked".to_string()),
+            },
+            None => Vec::new(),
+        };
+        let stderr = match stderr_reader {
+            Some(h) => match h.join() {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => return Err(format!("stderr read failed: {e}")),
+                Err(_) => return Err("stderr reader panicked".to_string()),
+            },
+            None => Vec::new(),
+        };
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
 /// Fetch one page through the `gh api -i` subprocess.
 pub fn fetch_via_gh(endpoint: &str, if_none_match: &str) -> CpResult<RawHttpResponse> {
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = Command::new("gh");
     cmd.arg("api").arg("-i");
     if !if_none_match.is_empty() {
         cmd.arg("-H").arg(format!("If-None-Match: {if_none_match}"));
     }
     cmd.arg(endpoint);
-    let out = cmd
-        .output()
+    let out = run_command_with_timeout(cmd, gh_timeout())
         .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
     let mut combined = out.stdout.clone();
     combined.extend_from_slice(&out.stderr);
@@ -173,6 +262,30 @@ pub fn fetch_via_gh(endpoint: &str, if_none_match: &str) -> CpResult<RawHttpResp
     }
 }
 
+/// Open an HTTP/1.1 TCP connection with bounded connect and I/O timeouts.
+fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
+    let addrs = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| CpError::Upstream(format!("resolve {url}: {e}")))?;
+    let connect_timeout = Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS);
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, connect_timeout) {
+            Ok(stream) => {
+                let io_timeout = Some(Duration::from_secs(HTTP_IO_TIMEOUT_SECS));
+                let _ = stream.set_read_timeout(io_timeout);
+                let _ = stream.set_write_timeout(io_timeout);
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(CpError::Upstream(format!(
+        "connect {url}: {}",
+        last_err.map_or_else(|| "no addresses resolved".to_string(), |e| e.to_string())
+    )))
+}
+
 /// Minimal blocking HTTP/1.1 GET for `http://` URLs (local mock servers and
 /// LAN relays). Returns the parsed status/headers/body.
 pub fn fetch_via_http(
@@ -181,10 +294,7 @@ pub fn fetch_via_http(
     auth_token: &str,
 ) -> CpResult<RawHttpResponse> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .map_err(|e| CpError::Upstream(format!("connect {url}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut stream = connect_http(url, &parsed)?;
 
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n",
@@ -461,10 +571,7 @@ pub fn http_request_json(
     body: &[u8],
 ) -> CpResult<RawHttpResponse> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .map_err(|e| CpError::Upstream(format!("connect {url}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut stream = connect_http(url, &parsed)?;
 
     let mut req = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nAccept: application/vnd.github+json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -596,13 +703,12 @@ fn mutate_via_gh(
     endpoint: &str,
     fields: &[(&str, &str)],
 ) -> CpResult<RawHttpResponse> {
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = Command::new("gh");
     cmd.arg("api").arg("-i").arg("-X").arg(method).arg(endpoint);
     for (k, v) in fields {
         cmd.arg("-f").arg(format!("{k}={v}"));
     }
-    let out = cmd
-        .output()
+    let out = run_command_with_timeout(cmd, gh_timeout())
         .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
     let mut combined = out.stdout.clone();
     combined.extend_from_slice(&out.stderr);
@@ -652,5 +758,61 @@ mod tests {
         assert_eq!(r.status, 304);
         assert_eq!(r.etag, "\"abc\"");
         assert_eq!(r.link, "<u>; rel=\"next\"");
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hung_process_promptly() {
+        let dir = std::env::temp_dir().join(format!("graft-github-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo $$ > \"$1\"; exec sleep 5")
+            .arg("sh")
+            .arg(&pid_file);
+        let started = Instant::now();
+        let err = run_command_with_timeout(cmd, Duration::from_millis(100))
+            .expect_err("sleep 5 must time out after 100ms");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child should record its pid before sleeping")
+            .trim()
+            .parse()
+            .expect("pid should parse");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "timed-out child pid {pid} must be killed and reaped"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_timeout_drains_stdout_over_pipe_buffer() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("head -c 262144 /dev/zero | base64");
+        let out = run_command_with_timeout(cmd, Duration::from_secs(5))
+            .expect("large stdout must complete without deadlock");
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert!(
+            out.stdout.len() > 128 * 1024,
+            "expected >128 KiB stdout, got {} bytes",
+            out.stdout.len()
+        );
+    }
+
+    #[test]
+    fn connect_http_applies_timeouts_and_resolves_local() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let parsed = parse_http_url(&format!("http://127.0.0.1:{}/x", addr.port())).unwrap();
+        let stream = connect_http("http://127.0.0.1/", &parsed).unwrap();
+        assert!(stream.read_timeout().unwrap().is_some());
+        assert!(stream.write_timeout().unwrap().is_some());
     }
 }

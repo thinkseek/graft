@@ -251,3 +251,30 @@ fn spawn_quorum_term_fences_old_controller_tokens() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn spawn_bundle_ingest_rejects_overlong_task_slug() {
+    let (store, cp, dp, dir) = harness();
+    let at_limit = "s".repeat(256);
+    cp.ingest_spawn_bundle("o", "r", spawn_req(&at_limit, 1))
+        .unwrap();
+
+    let over_limit = "s".repeat(257);
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req(&over_limit, 1))
+        .expect_err("task slug over 256 bytes must be rejected");
+    assert!(
+        matches!(err, CpError::Invalid(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(store.spawn_fencing_floor("o", "r", &over_limit).unwrap(), 0);
+    let ingest_calls = dp
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| *c == "ingest_bundle")
+        .count();
+    assert_eq!(ingest_calls, 1, "overlong slug must fail before DP ingest");
+    let _ = std::fs::remove_dir_all(&dir);
+}

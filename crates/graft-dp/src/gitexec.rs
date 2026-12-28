@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use graft_core::mechanical::{MechanicalStrategy, PathResolution, union_sorted_lines};
 use graft_core::model::CustomScanRule;
@@ -88,7 +88,110 @@ pub fn run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<GitOu
     run_with_stdin(git_dir, extra_env, args, None)
 }
 
-/// Run git, feeding `stdin` bytes to the child.
+/// Default wall-clock limit for a single git invocation.
+const DEFAULT_GIT_TIMEOUT_SECS: u64 = 180;
+
+fn git_timeout() -> Duration {
+    let secs = std::env::var("GRAFT_GIT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_GIT_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Run a command with an optional stdin payload, concurrently draining stdin,
+/// stdout and stderr so large pipe payloads never deadlock, while enforcing a
+/// wall-clock timeout. On expiry the child is killed and reaped and an
+/// explicit timeout error is returned.
+fn run_command_with_timeout(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+    let deadline = Instant::now() + timeout;
+
+    std::thread::scope(|s| {
+        let writer = stdin.zip(child.stdin.take()).map(|(data, mut sin)| {
+            s.spawn(move || {
+                let _ = sin.write_all(data);
+            })
+        });
+        let stdout_reader = child.stdout.take().map(|mut pipe| {
+            s.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut pipe| {
+            s.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                pipe.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        });
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!("git timeout: command timed out after {timeout:?}"));
+                    }
+                    let sleep_for = (deadline - now).min(Duration::from_millis(10));
+                    std::thread::sleep(sleep_for);
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("git wait failed: {e}"));
+                }
+            }
+        };
+        let status = status?;
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        let stdout = match stdout_reader {
+            Some(h) => match h.join() {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => return Err(format!("git stdout read failed: {e}")),
+                Err(_) => return Err("git stdout reader panicked".to_string()),
+            },
+            None => Vec::new(),
+        };
+        let stderr = match stderr_reader {
+            Some(h) => match h.join() {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => return Err(format!("git stderr read failed: {e}")),
+                Err(_) => return Err("git stderr reader panicked".to_string()),
+            },
+            None => Vec::new(),
+        };
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+}
+
+/// Run git, feeding `stdin` bytes to the child. Enforces a wall-clock timeout
+/// (`GRAFT_GIT_TIMEOUT_SECS`, default 180s) while draining all pipes
+/// concurrently.
 pub fn run_with_stdin(
     git_dir: &str,
     extra_env: &[String],
@@ -106,32 +209,7 @@ pub fn run_with_stdin(
     cmd.args(&full);
     apply_env(&mut cmd, extra_env);
 
-    if stdin.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-
-    // Feed stdin concurrently while draining stdout/stderr so large inputs
-    // (e.g. `git cat-file --batch-check` on >=5,000 objects) never deadlock on
-    // the OS 64 KiB pipe buffer.
-    let output = std::thread::scope(|s| {
-        let writer = stdin.zip(child.stdin.take()).map(|(data, mut sin)| {
-            s.spawn(move || {
-                let _ = sin.write_all(data);
-            })
-        });
-        let out = child.wait_with_output();
-        if let Some(h) = writer {
-            let _ = h.join();
-        }
-        out
-    })
-    .map_err(|e| format!("git wait failed: {e}"))?;
+    let output = run_command_with_timeout(cmd, stdin, git_timeout())?;
     let code = output.status.code().unwrap_or(-1);
     Ok(GitOutput {
         code,
@@ -3270,6 +3348,50 @@ mod tests {
         let lines = out.stdout_lossy().lines().filter(|l| !l.is_empty()).count();
         assert_eq!(lines, count);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hung_process_promptly() {
+        let dir = mk_tmp("timeout");
+        let pid_file = dir.join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("echo $$ > \"$1\"; exec sleep 5")
+            .arg("sh")
+            .arg(&pid_file);
+        let started = Instant::now();
+        let err = run_command_with_timeout(cmd, None, Duration::from_millis(100))
+            .expect_err("sleep 5 must time out after 100ms");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .expect("child should record its pid before sleeping")
+            .trim()
+            .parse()
+            .expect("pid should parse");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "timed-out child pid {pid} must be killed and reaped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_command_with_timeout_drains_stdout_over_pipe_buffer() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("head -c 262144 /dev/zero | base64");
+        let out = run_command_with_timeout(cmd, None, Duration::from_secs(5))
+            .expect("large stdout must complete without deadlock");
+        assert!(out.status.success(), "status={:?}", out.status);
+        assert!(
+            out.stdout.len() > 128 * 1024,
+            "expected >128 KiB stdout, got {} bytes",
+            out.stdout.len()
+        );
     }
 
     #[test]

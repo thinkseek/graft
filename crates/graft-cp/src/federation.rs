@@ -309,6 +309,7 @@ impl ControlPlane {
         } else {
             task_slug
         };
+        crate::store::validate_spawn_task_slug(task_slug)?;
         // Spawn fencing is decoupled from the DP `ref_epoch` mutation
         // sequence: the floor is the controller failover term plus this
         // task's own high-water lease epoch. Ordinary PeerReconcile/land/
