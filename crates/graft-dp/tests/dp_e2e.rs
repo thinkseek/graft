@@ -97,7 +97,10 @@ fn epoch_meta_persists_across_restart() {
     let meta = root.join("dp-repos/o/r/epoch.meta");
     assert!(meta.is_file(), "epoch.meta must be atomically written");
     let raw = std::fs::read_to_string(&meta).unwrap();
-    assert!(raw.contains("\"epoch\": 7") || raw.contains("\"epoch\":7"));
+    assert!(
+        raw.contains("\"failover_term\": 7") || raw.contains("\"failover_term\":7"),
+        "failover term must be persisted separately from ref epoch: {raw}"
+    );
 
     // A lower fencing epoch is rejected before touching git.
     let stale = dp.update_ref(UpdateRefRequest {
@@ -129,7 +132,85 @@ fn epoch_meta_persists_across_restart() {
         .unwrap();
     assert_eq!(advanced.persisted_term, 9);
     let raw = std::fs::read_to_string(&meta).unwrap();
-    assert!(raw.contains("9"));
+    assert!(raw.contains("\"failover_term\": 9") || raw.contains("\"failover_term\":9"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failover_term_decoupled_from_ref_epoch_and_idempotent_retry() {
+    let root = temp_root("failover-sep");
+    let base = "http://127.0.0.1:1";
+    let dp = DataPlane::new(&root, base.to_string(), "tok".into(), None, None).unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+
+    let c7 = cert(7);
+    let first = dp
+        .apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: c7.clone(),
+        })
+        .unwrap();
+    assert_eq!(first.persisted_term, 7);
+
+    // Exact same already-applied (term, digest) is idempotent.
+    let replay = dp
+        .apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: c7.clone(),
+        })
+        .unwrap();
+    assert_eq!(replay.persisted_term, 7);
+
+    // Same term with a different cert digest is rejected.
+    let mut altered = c7;
+    altered.node_id = "node-2".into();
+    assert!(matches!(
+        dp.apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: altered,
+        }),
+        Err(RpcError::StaleEpoch(_))
+    ));
+
+    // Ordinary ref-mutation epoch churn far above the failover term persists
+    // epoch=100 independently.
+    let _ = dp.update_ref(UpdateRefRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        r#ref: "refs/heads/x".into(),
+        new_oid: "a".repeat(40),
+        expected_old_oid: String::new(),
+        fencing_epoch: 100,
+    });
+    // A later higher failover term is accepted even though ref epoch is 100.
+    let next = dp
+        .apply_failover(FailoverRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            cert: cert(8),
+        })
+        .unwrap();
+    assert_eq!(next.persisted_term, 8);
+    // Ref mutations below the failover term are still fenced.
+    let stale_ref = dp.update_ref(UpdateRefRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        r#ref: "refs/heads/y".into(),
+        new_oid: "b".repeat(40),
+        expected_old_oid: String::new(),
+        fencing_epoch: 9,
+    });
+    assert!(matches!(stale_ref, Err(RpcError::StaleEpoch(_))));
 
     let _ = std::fs::remove_dir_all(&root);
 }

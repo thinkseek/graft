@@ -7,6 +7,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use graft_core::http_body::{
+    BODY_BUDGET_EXHAUSTED_MSG, BufferedBodyReservation, try_acquire_buffered_body,
+};
 pub use graft_core::text::{base64_decode, percent_decode};
 
 /// Hard caps for the HTTP/1.1 request parser to prevent pre-auth OOM.
@@ -33,6 +36,8 @@ pub struct Request {
     pub body: Vec<u8>,
     /// Peer address as `ip:port`.
     pub remote: String,
+    /// RAII reservation charging `body` against the global buffered-body budget.
+    pub body_budget: Option<BufferedBodyReservation<'static>>,
 }
 
 impl Request {
@@ -120,10 +125,11 @@ pub fn reason_phrase(code: u16) -> &'static str {
     }
 }
 
-/// True when a decoded path contains NUL, a backslash, or `.`/`..` segments.
+/// True when a decoded path contains an ASCII control character, backslash,
+/// or `.`/`..` traversal segments.
 #[must_use]
 pub fn has_unsafe_path_segments(path: &str) -> bool {
-    path.contains('\0')
+    path.bytes().any(|b| b < 0x20 || b == 0x7f)
         || path.contains('\\')
         || path.split('/').any(|seg| seg == "." || seg == "..")
 }
@@ -166,23 +172,36 @@ pub fn resolve_under_dir(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
-/// Split a request target into `(path, raw_query)`, handling absolute-URI.
-pub fn split_target(target: &str) -> (String, String) {
-    // Absolute-form: scheme://host/path?query
-    let rest = if let Some(idx) = target.find("://") {
-        &target[idx + 3..]
+fn strip_http_scheme_prefix(target: &str) -> Option<&str> {
+    let bytes = target.as_bytes();
+    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some(&target[7..])
+    } else if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some(&target[8..])
     } else {
-        target
-    };
-    // Strip authority up to the first '/'.
-    let pathq = match rest.find('/') {
-        Some(i) => &rest[i..],
-        None => "/",
-    };
-    match pathq.find('?') {
-        Some(i) => (pathq[..i].to_string(), pathq[i + 1..].to_string()),
-        None => (pathq.to_string(), String::new()),
+        None
     }
+}
+
+/// Split a request target into `(path, raw_query)`, handling absolute-URI.
+///
+/// The target is treated as absolute-form only when it starts with
+/// `http://` or `https://`. The query is separated FIRST so `://` inside the
+/// query can never rewrite the path or authority.
+pub fn split_target(target: &str) -> (String, String) {
+    let (path_part, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+    let path = if let Some(rest) = strip_http_scheme_prefix(path_part) {
+        match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "/",
+        }
+    } else {
+        path_part
+    };
+    (path.to_string(), query.to_string())
 }
 
 /// A buffered reader that retains the underlying stream for hijacking and
@@ -290,6 +309,13 @@ impl<S: Read> ConnReader<S> {
     /// Drain `Transfer-Encoding: chunked` body into a single buffer, bounded
     /// at [`MAX_BODY_BYTES`].
     pub fn read_chunked(&mut self) -> io::Result<Vec<u8>> {
+        self.read_chunked_budgeted(None)
+    }
+
+    fn read_chunked_budgeted(
+        &mut self,
+        mut budget: Option<&mut BufferedBodyReservation<'static>>,
+    ) -> io::Result<Vec<u8>> {
         let mut body = Vec::new();
         loop {
             let line = match self.read_line()? {
@@ -319,6 +345,11 @@ impl<S: Read> ConnReader<S> {
                     io::ErrorKind::InvalidData,
                     "request body too large",
                 ));
+            }
+            if let Some(g) = budget.as_deref_mut()
+                && !g.try_reserve(size as u64)
+            {
+                return Err(io::Error::other(BODY_BUDGET_EXHAUSTED_MSG));
             }
             let chunk = self.read_exact_bytes(size)?;
             body.extend_from_slice(&chunk);
@@ -459,6 +490,20 @@ pub fn write_response<W: Write>(
     body: &[u8],
 ) -> io::Result<()> {
     let reason = reason.unwrap_or_else(|| reason_phrase(status));
+    if reason.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "response reason contains control characters",
+        ));
+    }
+    for (k, v) in headers {
+        if k.bytes().any(|b| b < 0x20 || b == 0x7f) || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "response header contains control characters",
+            ));
+        }
+    }
     let mut out: Vec<u8> = Vec::with_capacity(body.len() + 256);
     out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
     let mut has_len = false;
@@ -525,6 +570,7 @@ pub fn read_request<S: Read + Write>(
         k.eq_ignore_ascii_case("expect") && v.trim().eq_ignore_ascii_case("100-continue")
     });
 
+    let mut body_budget: Option<BufferedBodyReservation<'static>> = None;
     let body = if headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     }) {
@@ -533,7 +579,11 @@ pub fn read_request<S: Read + Write>(
                 .stream_mut()
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
-        reader.read_chunked()?
+        let mut budget = try_acquire_buffered_body(0)
+            .ok_or_else(|| io::Error::other(BODY_BUDGET_EXHAUSTED_MSG))?;
+        let body = reader.read_chunked_budgeted(Some(&mut budget))?;
+        body_budget = Some(budget);
+        body
     } else if let Some(cl) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
@@ -555,12 +605,16 @@ pub fn read_request<S: Read + Write>(
             ));
         }
         let n = n64 as usize;
+        let budget = try_acquire_buffered_body(n as u64)
+            .ok_or_else(|| io::Error::other(BODY_BUDGET_EXHAUSTED_MSG))?;
         if expect_continue && n > 0 {
             let _ = reader
                 .stream_mut()
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
-        reader.read_exact_bytes(n)?
+        let body = reader.read_exact_bytes(n)?;
+        body_budget = Some(budget);
+        body
     } else {
         Vec::new()
     };
@@ -575,12 +629,60 @@ pub fn read_request<S: Read + Write>(
         headers,
         body,
         remote: peer.to_string(),
+        body_budget,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_path_and_response_header_controls_are_rejected() {
+        for bad in ["/a/\rb", "/a/\nX:1", "/a/\tb", "/a/\0b", "/a/\x7fb"] {
+            assert!(
+                has_unsafe_path_segments(bad),
+                "control-char path must be rejected: {bad:?}"
+            );
+        }
+        assert!(!has_unsafe_path_segments("/a/normal/path.txt"));
+        assert!(!has_unsafe_path_segments("/a%20b"));
+        let mut out = Vec::new();
+        let err = write_response(
+            &mut out,
+            200,
+            None,
+            &[("Location".to_string(), "/x\r\nInjected: 1".to_string())],
+            b"ok",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(out.is_empty(), "rejected response must not be written");
+    }
+
+    #[test]
+    fn split_target_ignores_authority_like_text_inside_query() {
+        let (path, query) = split_target("/a/b/git-receive-pack?x=http://h/internal/dp/git/refs");
+        assert_eq!(path, "/a/b/git-receive-pack");
+        assert_eq!(query, "x=http://h/internal/dp/git/refs");
+
+        let (path, query) = split_target("http://host:8080/owner/repo/info/refs?service=x");
+        assert_eq!(path, "/owner/repo/info/refs");
+        assert_eq!(query, "service=x");
+
+        let (path, query) = split_target("https://host/");
+        assert_eq!(path, "/");
+        assert_eq!(query, "");
+
+        let (path, query) = split_target("http://host");
+        assert_eq!(path, "/");
+        assert_eq!(query, "");
+
+        // Relative targets containing '://' do NOT get their authority stripped.
+        let (path, query) = split_target("/foo/http://h/internal/dp/x?q=1");
+        assert_eq!(path, "/foo/http://h/internal/dp/x");
+        assert_eq!(query, "q=1");
+    }
 
     #[test]
     fn read_request_rejects_huge_content_length_before_allocating() {

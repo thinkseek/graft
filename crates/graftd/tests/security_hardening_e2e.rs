@@ -1114,3 +1114,138 @@ fn round2_git_option_injection_rce_and_revision_output_overwrite_blocked() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// P0-1: Split CP->DP proxy target reconstruction blocks internal RPC smuggling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_1_split_proxy_query_authority_hijack_cannot_reach_internal_dp() {
+    let scratch = ScratchDir::new("split-target");
+    let admin = "split-target-admin";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([token_record(
+            "tok-admin",
+            admin,
+            "admin",
+            "human",
+            "admin",
+            &[]
+        )]),
+    );
+    let cp_data = scratch.path().join("cp");
+    let dp_data = scratch.path().join("dp");
+    fs::create_dir_all(&cp_data).unwrap();
+    fs::create_dir_all(&dp_data).unwrap();
+    let cp_addr = free_addr();
+    let dp_addr = free_addr();
+    let cp_url = format!("http://{cp_addr}");
+    let dp_url = format!("http://{dp_addr}");
+    let internal = "split-target-internal-token";
+
+    let _dp = DaemonGuard::spawn(
+        &[
+            "--role",
+            "data-plane",
+            "--listen",
+            &dp_addr.to_string(),
+            "--data-dir",
+            dp_data.to_str().unwrap(),
+            "--cp-url",
+            &cp_url,
+            "--internal-token",
+            internal,
+            "--auth-mode",
+            "strict",
+        ],
+        &[],
+        dp_addr,
+        &scratch.path().join("dp.log"),
+    );
+    let _cp = DaemonGuard::spawn(
+        &[
+            "--role",
+            "control-plane",
+            "--listen",
+            &cp_addr.to_string(),
+            "--data-dir",
+            cp_data.to_str().unwrap(),
+            "--dp-url",
+            &dp_url,
+            "--internal-token",
+            internal,
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--auth-mode",
+            "strict",
+            "--maintenance-interval",
+            "0",
+            "--shadow-interval",
+            "0",
+        ],
+        &[],
+        cp_addr,
+        &scratch.path().join("cp.log"),
+    );
+    create_repo(cp_addr, admin, "org", "app");
+
+    // Unauthenticated client tries to smuggle an internal DP RPC path via the
+    // query string's :// authority. Even with the proxy's internal token, the
+    // DP must see the git path and enforce git authorization (401/403).
+    let exploit = "/org/app/git-receive-pack?x=http://h/internal/dp/git/refs";
+    let (code, _hdrs, body) = http_call(
+        cp_addr,
+        "POST",
+        exploit,
+        &[("Content-Type", "application/json")],
+        None,
+        br#"{"owner":"org","name":"app"}"#,
+    )
+    .unwrap();
+    assert!(
+        code == 401 || code == 403,
+        "split-role unauth internal RPC smuggle must return 401/403, got {code}: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    let exploit2 = "/org/app/git-upload-pack?x=https://evil/internal/dp/repos/ensure";
+    let (code2, _, body2) = http_call(
+        cp_addr,
+        "POST",
+        exploit2,
+        &[("Content-Type", "application/json")],
+        None,
+        br#"{"owner":"org","name":"evil"}"#,
+    )
+    .unwrap();
+    assert!(
+        code2 == 401 || code2 == 403,
+        "split-role unauth internal RPC smuggle must return 401/403, got {code2}: {}",
+        String::from_utf8_lossy(&body2)
+    );
+
+    // Legitimate split-role git smart-HTTP proxying still authorizes via the
+    // client's Authorization header (no internal token injected to DP git).
+    let auth = format!("Bearer {admin}");
+    let (code, headers, body) = http_call(
+        cp_addr,
+        "GET",
+        "/org/app.git/info/refs?service=git-upload-pack",
+        &[],
+        Some(&auth),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        code,
+        200,
+        "split-role authenticated git info/refs must work: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        header_val(&headers, "content-type"),
+        Some("application/x-git-upload-pack-advertisement")
+    );
+}

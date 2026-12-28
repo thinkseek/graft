@@ -42,9 +42,18 @@ fn log_runtime(message: &str) {
 }
 
 /// Persisted fencing epoch + sequencer identity (mirrors `persistedEpoch`).
+///
+/// `epoch` tracks the monotonic CP ref-mutation fencing sequence while
+/// `failover_term` tracks verified quorum failover terms independently so
+/// ordinary ref mutation churn cannot block a later failover and vice versa.
+/// Legacy `epoch.meta` files deserialize `failover_term` as 0.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PersistedEpoch {
     pub epoch: u64,
+    #[serde(default)]
+    pub failover_term: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert_digest: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub node_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -356,7 +365,7 @@ impl DataPlane {
                     continue;
                 };
                 if let Ok(pe) = serde_json::from_str::<PersistedEpoch>(&raw)
-                    && pe.epoch > 0
+                    && (pe.epoch > 0 || pe.failover_term > 0)
                 {
                     epochs.insert(format!("{owner}/{name}"), pe);
                 }
@@ -429,10 +438,10 @@ impl DataPlane {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
             inner.epochs.get(&key).cloned().unwrap_or_default()
         };
-        if epoch < cur.epoch {
+        let current = cur.epoch.max(cur.failover_term);
+        if epoch < current {
             return Err(RpcError::StaleEpoch(format!(
-                "got {epoch} < current {} for {key}",
-                cur.epoch
+                "got {epoch} < current {current} for {key}"
             )));
         }
         if epoch > cur.epoch {
@@ -1522,34 +1531,55 @@ impl DataPlaneClient for DataPlane {
 
     fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
         let key = format!("{}/{}", req.owner, req.name);
-        let next = {
-            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let cur = inner.epochs.get(&key).cloned().unwrap_or_default();
-            if req.cert.term <= cur.epoch {
-                return Err(RpcError::StaleEpoch(format!(
-                    "failover term {} <= current persisted {}",
-                    req.cert.term, cur.epoch
-                )));
-            }
+        let cert_bytes = serde_json::to_vec(&req.cert).map_err(internal_err)?;
+        let cert_digest = hex_encode(&Sha256::digest(&cert_bytes));
+        let lock = self.epoch_lock(&key);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cur = {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            inner.epochs.get(&key).cloned().unwrap_or_default()
+        };
+        let idempotent = req.cert.term == cur.failover_term
+            && !cur.cert_digest.is_empty()
+            && cur.cert_digest == cert_digest;
+        if req.cert.term < cur.failover_term || (req.cert.term == cur.failover_term && !idempotent)
+        {
+            return Err(RpcError::StaleEpoch(format!(
+                "failover term {} <= current persisted {}",
+                req.cert.term, cur.failover_term
+            )));
+        }
+        let next = if idempotent {
+            cur
+        } else {
             let next = PersistedEpoch {
-                epoch: req.cert.term,
+                epoch: cur.epoch,
+                failover_term: req.cert.term,
+                cert_digest,
                 node_id: req.cert.node_id.clone(),
                 boot_id: req.cert.boot_id.clone(),
                 leader_pub_key: req.cert.leader_pub_key.clone(),
             };
             self.save_epoch_locked(&req.owner, &req.name, &next)
-                .map_err(RpcError::Internal)?;
-            inner.epochs.insert(key, next.clone());
+                .map_err(|e| RpcError::Internal(format!("persist failover term: {e}")))?;
+            self.inner
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .epochs
+                .insert(key, next.clone());
             next
         };
         let raw_cert = serde_json::to_vec(&req.cert).map_err(internal_err)?;
+        // Best-effort cert archival; retries re-attempt this idempotently.
         let _ = gitexec::write_blob_ref(
             &self.git_dir(&req.owner, &req.name).display().to_string(),
             &format!("refs/graft/cob/quorum_cert/term-{}", req.cert.term),
             &raw_cert,
         );
         Ok(FailoverResponse {
-            persisted_term: next.epoch,
+            persisted_term: next.failover_term,
             node_id: next.node_id,
             boot_id: next.boot_id,
             leader_pub_key: next.leader_pub_key,

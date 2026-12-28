@@ -22,6 +22,8 @@ pub enum ModelError {
     InvalidTimestamp(String),
     #[error("invalid upstream url {0:?}")]
     InvalidUpstreamUrl(String),
+    #[error("invalid custom scan rule: {0}")]
+    InvalidCustomRule(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -232,14 +234,19 @@ fn offset_suffix(offset_secs: i32) -> String {
     if offset_secs == 0 {
         return "Z".to_string();
     }
-    let abs = offset_secs.abs();
+    let abs = offset_secs.unsigned_abs();
     let sign = if offset_secs > 0 { '+' } else { '-' };
     format!("{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
 }
 
 fn parse_rfc3339(input: &str) -> Result<Timestamp, ModelError> {
-    let b = input.as_bytes();
     let bad = || ModelError::InvalidTimestamp(input.to_string());
+    // Byte-index slicing below is only valid for ASCII input; reject any
+    // multibyte character before touching the buffer.
+    if !input.is_ascii() {
+        return Err(bad());
+    }
+    let b = input.as_bytes();
     if b.len() < 19 {
         return Err(bad());
     }
@@ -256,6 +263,15 @@ fn parse_rfc3339(input: &str) -> Result<Timestamp, ModelError> {
     let minute = parse_digits(&input[14..16])?;
     expect_byte(b[16], b':')?;
     let second = parse_digits(&input[17..19])?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(bad());
+    }
 
     let mut idx = 19;
     let mut nano = 0u32;
@@ -301,13 +317,32 @@ fn parse_rfc3339(input: &str) -> Result<Timestamp, ModelError> {
     })
 }
 
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_offset_part(raw: &str) -> Option<i32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i32>().ok()
+}
+
 fn parse_offset(rest: &str) -> Option<i32> {
     if rest.is_empty() {
         return Some(0);
     }
     let b = rest.as_bytes();
     if b[0] == b'Z' || b[0] == b'z' {
-        return Some(0);
+        return (rest.len() == 1).then_some(0);
     }
     let sign = match b[0] {
         b'+' => 1,
@@ -315,18 +350,21 @@ fn parse_offset(rest: &str) -> Option<i32> {
         _ => return None,
     };
     let body = &rest[1..];
-    let (hh, mm) = if let Some(colon) = body.find(':') {
-        let h = body[..colon].parse::<i32>().ok()?;
-        let m = body[colon + 1..].parse::<i32>().ok()?;
-        (h, m)
+    let (hh, mm) = if let Some((h, m)) = body.split_once(':') {
+        (parse_offset_part(h)?, parse_offset_part(m)?)
     } else if body.len() == 4 {
-        let h = body[..2].parse::<i32>().ok()?;
-        let m = body[2..].parse::<i32>().ok()?;
-        (h, m)
+        (
+            parse_offset_part(&body[..2])?,
+            parse_offset_part(&body[2..])?,
+        )
     } else {
         return None;
     };
-    Some(sign * (hh * 3600 + mm * 60))
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    let total = hh.checked_mul(3600)?.checked_add(mm.checked_mul(60)?)?;
+    Some(sign * total)
 }
 
 fn parse_digits(s: &str) -> Result<u32, ModelError> {
@@ -1572,6 +1610,16 @@ impl RepoConfig {
         if self.hotspot_paths.is_empty() && is_persona {
             self.hotspot_paths = default_string_list(DEFAULT_HOTSPOT_PATHS);
         }
+        for rule in &self.custom_rules {
+            if rule.id.trim().is_empty() {
+                return Err(ModelError::InvalidCustomRule(
+                    "custom_rules entry has empty id".to_string(),
+                ));
+            }
+        }
+        if let Err(err) = crate::policy::compile_custom_rules(&self.custom_rules) {
+            return Err(ModelError::InvalidCustomRule(err));
+        }
         if self.created_at.is_zero() {
             self.created_at = Timestamp::now_utc();
         }
@@ -2633,5 +2681,49 @@ mod tests {
         assert_eq!(dec, fp);
         assert!(dec.is_false_positive());
         assert!(!dec.is_predicted_hit());
+    }
+
+    #[test]
+    fn timestamp_parse_rejects_non_ascii_and_out_of_range_fields() {
+        assert!(Timestamp::parse("€€€€€€€").is_err());
+        for bad in [
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2025-02-29T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:00+00:60",
+            "2026-01-01T00:00:00+99999999999999999999:00",
+            "2026-01-01T00:00:00+05:00junk",
+        ] {
+            assert!(Timestamp::parse(bad).is_err(), "must reject {bad}");
+        }
+        assert!(Timestamp::parse("2024-02-29T12:34:56+05:30").is_ok());
+        assert!(Timestamp::parse("2026-01-01T00:00:00-23:59").is_ok());
+        assert!(Timestamp::parse("2026-01-01T00:00:00Z").is_ok());
+    }
+
+    #[test]
+    fn repo_config_normalize_rejects_invalid_custom_rules() {
+        let mut cfg = RepoConfig::new("o", "r", None);
+        cfg.custom_rules = vec![CustomScanRule {
+            id: "bad".into(),
+            pattern: "(".repeat(5000),
+            description: String::new(),
+        }];
+        assert!(matches!(
+            cfg.normalize(),
+            Err(ModelError::InvalidCustomRule(_))
+        ));
+        let mut cfg2 = RepoConfig::new("o", "r", None);
+        cfg2.custom_rules = vec![CustomScanRule {
+            id: "ok".into(),
+            pattern: "SECRET_[0-9]+".into(),
+            description: String::new(),
+        }];
+        assert!(cfg2.normalize().is_ok());
     }
 }

@@ -3,14 +3,18 @@ mod common;
 use base64::Engine;
 use std::sync::Arc;
 
-use graft_core::federation::{COBKind, FencingToken, FencingVerdict, KeyPair, SignedCOB};
+use graft_core::federation::{
+    COBKind, FencingToken, FencingVerdict, KeyPair, QuorumCert, SignedCOB,
+};
 use graft_core::wire::SpawnBundleIngestRequest;
 use graft_cp::{ControlPlane, CpError, Store};
+use sha2::Digest;
 
 use common::MockDp;
 
-/// Build a minimal valid spawn bundle request for one task/epoch.
-fn spawn_req(task_id: &str, lease_epoch: u64) -> SpawnBundleIngestRequest {
+fn spawn_req_bytes(task_id: &str, lease_epoch: u64, bytes: &[u8]) -> SpawnBundleIngestRequest {
+    let sha = sha2::Sha256::digest(bytes);
+    let hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
     SpawnBundleIngestRequest {
         owner: "o".to_string(),
         name: "r".to_string(),
@@ -19,8 +23,8 @@ fn spawn_req(task_id: &str, lease_epoch: u64) -> SpawnBundleIngestRequest {
         target_branch: String::new(),
         base_oid: "b".repeat(40),
         head_oid: "h".repeat(40),
-        bundle_sha256: "a".repeat(64),
-        bundle_base64: base64::engine::general_purpose::STANDARD.encode(b"bundle-bytes"),
+        bundle_sha256: hex,
+        bundle_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         authority: FencingToken {
             node_id: "node".to_string(),
             boot_id: "boot".to_string(),
@@ -29,6 +33,29 @@ fn spawn_req(task_id: &str, lease_epoch: u64) -> SpawnBundleIngestRequest {
         actor: String::new(),
         signed_change: None,
     }
+}
+
+/// Build a minimal valid spawn bundle request for one task/epoch.
+fn spawn_req(task_id: &str, lease_epoch: u64) -> SpawnBundleIngestRequest {
+    spawn_req_bytes(task_id, lease_epoch, b"bundle-bytes")
+}
+
+fn configure_delegates(dp: &std::sync::Arc<MockDp>, kp: &KeyPair, roles: &[&str]) {
+    let cfg = serde_json::json!({
+        "version": 1,
+        "quorum": 1,
+        "sequencer_pub_key": kp.pub_key_hex(),
+        "delegates": [{
+            "id": "d1",
+            "pub_key": kp.pub_key_hex(),
+            "roles": roles
+        }]
+    })
+    .to_string();
+    dp.read_blobs
+        .lock()
+        .unwrap()
+        .insert(".graft/delegates.json".to_string(), cfg);
 }
 
 fn harness() -> (Arc<Store>, ControlPlane, Arc<MockDp>, std::path::PathBuf) {
@@ -52,8 +79,9 @@ fn harness() -> (Arc<Store>, ControlPlane, Arc<MockDp>, std::path::PathBuf) {
 
 #[test]
 fn signed_change_cob_verifies_and_projects() {
-    let (store, cp, _dp, dir) = harness();
+    let (store, cp, dp, dir) = harness();
     let kp = KeyPair::from_seed([9u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "attester"]);
 
     let change = graft_cp::controlplane::zero_change();
     let payload = serde_json::to_value(change).unwrap();
@@ -91,24 +119,7 @@ fn signed_change_cob_verifies_and_projects() {
 fn spawn_bundle_ingest_accepts_and_rejects_stale_epoch() {
     let (store, cp, _dp, dir) = harness();
 
-    let req = SpawnBundleIngestRequest {
-        owner: "o".to_string(),
-        name: "r".to_string(),
-        task_id: "task-7".to_string(),
-        title: String::new(),
-        target_branch: String::new(),
-        base_oid: "b".repeat(40),
-        head_oid: "h".repeat(40),
-        bundle_sha256: "a".repeat(64),
-        bundle_base64: base64::engine::general_purpose::STANDARD.encode(b"bundle-bytes"),
-        authority: FencingToken {
-            node_id: "node".to_string(),
-            boot_id: "boot".to_string(),
-            lease_epoch: 1,
-        },
-        actor: String::new(),
-        signed_change: None,
-    };
+    let req = spawn_req("task-7", 1);
     let resp = cp.ingest_spawn_bundle("o", "r", req).unwrap();
     assert_eq!(resp.change.change_id, "spawn-task-7");
     assert_eq!(store.list_changes("o", "r", None).unwrap().len(), 1);
@@ -276,5 +287,189 @@ fn spawn_bundle_ingest_rejects_overlong_task_slug() {
         .filter(|c| *c == "ingest_bundle")
         .count();
     assert_eq!(ingest_calls, 1, "overlong slug must fail before DP ingest");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn change_cob_requires_trust_root_and_delegate_authorization() {
+    let (_store, cp, dp, dir) = harness();
+    let payload = serde_json::to_value(graft_cp::controlplane::zero_change()).unwrap();
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "cob-untrusted-1".to_string(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "agent-1".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: payload.clone(),
+        signature: String::new(),
+    };
+    let rogue = KeyPair::from_seed([7u8; 32]).unwrap();
+    cob.sign(&rogue).unwrap();
+    // No delegates configured -> untrusted/self-signed Change COB rejected.
+    assert!(cp.record_signed_cob("o", "r", cob.clone()).is_err());
+
+    // Configure a trusted delegate; rogue signer must still be rejected.
+    let trusted = KeyPair::from_seed([8u8; 32]).unwrap();
+    configure_delegates(&dp, &trusted, &["delegate", "attester"]);
+    assert!(cp.record_signed_cob("o", "r", cob).is_err());
+
+    let mut good = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "cob-trusted-1".to_string(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "agent-2".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload,
+        signature: String::new(),
+    };
+    good.sign(&trusted).unwrap();
+    cp.record_signed_cob("o", "r", good).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn change_cob_projection_preserves_server_managed_fields() {
+    let (store, cp, dp, dir) = harness();
+    let trusted = KeyPair::from_seed([11u8; 32]).unwrap();
+    configure_delegates(&dp, &trusted, &["delegate"]);
+
+    let mut local = graft_cp::controlplane::zero_change();
+    local.change_id = "cob-preserve-1".into();
+    local.title = "local title".into();
+    local.source_ref = "refs/heads/local".into();
+    local.target_branch = "main".into();
+    local.head_oid = "1".repeat(40);
+    local.author = graft_core::model::Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: "local-owner".into(),
+        ..graft_cp::controlplane::zero_principal()
+    };
+    local.train_position = 3;
+    local.speculative_tree_oid = "t".repeat(40);
+    local.speculative_commit_oid = "c".repeat(40);
+    local.train_evicted_head_oid = "e".repeat(40);
+    let saved = store.upsert_change("o", "r", local).unwrap();
+
+    let mut forged = graft_cp::controlplane::zero_change();
+    forged.change_id = "cob-preserve-1".into();
+    forged.number = 999;
+    forged.title = "updated title".into();
+    forged.source_ref = "refs/heads/updated".into();
+    forged.target_branch = "main".into();
+    forged.head_oid = "2".repeat(40);
+    forged.state = graft_core::model::ChangeStateKind::Merged;
+    forged.merged_commit_oid = "9".repeat(40);
+    forged.author = graft_core::model::Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: "attacker".into(),
+        ..graft_cp::controlplane::zero_principal()
+    };
+    forged.train_position = 77;
+    forged.speculative_tree_oid = "x".repeat(40);
+    forged.speculative_commit_oid = "y".repeat(40);
+    forged.train_evicted_head_oid = "z".repeat(40);
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "cob-preserve-1".to_string(),
+        seq: 2,
+        author_pub_key: String::new(),
+        author_id: "delegate".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::to_value(forged).unwrap(),
+        signature: String::new(),
+    };
+    cob.sign(&trusted).unwrap();
+    cp.record_signed_cob("o", "r", cob).unwrap();
+
+    let after = store.get_change("o", "r", saved.number).unwrap();
+    assert_eq!(after.number, saved.number);
+    assert_eq!(after.state, graft_core::model::ChangeStateKind::Open);
+    assert_eq!(after.author.login, "local-owner");
+    assert!(after.merged_commit_oid.is_empty());
+    assert_eq!(after.train_position, 3);
+    assert_eq!(after.speculative_tree_oid, "t".repeat(40));
+    assert_eq!(after.speculative_commit_oid, "c".repeat(40));
+    assert_eq!(after.train_evicted_head_oid, "e".repeat(40));
+    assert_eq!(after.title, "updated title");
+    assert_eq!(after.head_oid, "2".repeat(40));
+
+    // Projection errors are propagated (no silent success).
+    let mut broken = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "cob-broken".to_string(),
+        seq: 3,
+        author_pub_key: String::new(),
+        author_id: "delegate".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::json!({"title": 123}),
+        signature: String::new(),
+    };
+    broken.sign(&trusted).unwrap();
+    assert!(cp.record_signed_cob("o", "r", broken).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failover_sequencer_persists_spawn_term_before_dp_apply_and_propagates_errors() {
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([21u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "sequencer", "attester"]);
+    let mut cert = QuorumCert {
+        repo: "o/r".to_string(),
+        term: 5,
+        node_id: "node-1".to_string(),
+        boot_id: "boot-1".to_string(),
+        leader_pub_key: kp.pub_key_hex(),
+        issued_at: graft_core::model::Timestamp::now_utc(),
+        signatures: std::collections::BTreeMap::new(),
+    };
+    cert.sign(&kp);
+    *dp.fail_failover.lock().unwrap() = Some("injected dp failure".to_string());
+    let err = cp.failover_sequencer("o", "r", cert.clone()).unwrap_err();
+    assert!(matches!(err, CpError::Rpc(_)), "unexpected error: {err:?}");
+    // CP fencing floor was durably advanced BEFORE the DP failure.
+    assert_eq!(
+        store.spawn_fencing_floor("o", "r", "fresh-task").unwrap(),
+        5
+    );
+    assert!(dp.calls.lock().unwrap().iter().any(|c| c == "failover"));
+
+    // Retrying after the DP recovers succeeds and reconstructs state.
+    *dp.fail_failover.lock().unwrap() = None;
+    let (res, _rebuilt) = cp.failover_sequencer("o", "r", cert).unwrap();
+    assert_eq!(res.persisted_term, 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_bundle_conflicting_equal_epoch_replay_rejected() {
+    let (_store, cp, _dp, dir) = harness();
+    cp.ingest_spawn_bundle("o", "r", spawn_req_bytes("task-eq", 5, b"bundle-a"))
+        .unwrap();
+    // Exact same bundle at same epoch is an idempotent replay.
+    let replay = cp
+        .ingest_spawn_bundle("o", "r", spawn_req_bytes("task-eq", 5, b"bundle-a"))
+        .unwrap();
+    assert_eq!(replay.fencing_verdict, FencingVerdict::Accepted {});
+    // Same epoch with different bundle content is rejected.
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req_bytes("task-eq", 5, b"bundle-b"))
+        .expect_err("conflicting equal-epoch replay must be rejected");
+    assert!(err.fencing_verdict().is_some(), "unexpected error: {err:?}");
+    // Stale lower epoch with identical bytes remains rejected.
+    let stale = cp
+        .ingest_spawn_bundle("o", "r", spawn_req_bytes("task-eq", 4, b"bundle-a"))
+        .expect_err("stale replay must be rejected");
+    assert!(stale.fencing_verdict().is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }

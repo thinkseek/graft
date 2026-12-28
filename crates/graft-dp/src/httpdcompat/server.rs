@@ -16,6 +16,8 @@ use graft_core::tls::{self, TransportStream};
 use crate::httpdcompat::dispatch;
 use crate::httpdcompat::h2;
 use crate::httpdcompat::state::State;
+use graft_core::http_body::BODY_BUDGET_EXHAUSTED_MSG;
+
 use crate::httpmod::{ConnReader, read_request, write_response};
 use crate::reply::Kind;
 
@@ -100,7 +102,18 @@ fn handle_http1(transport: TransportStream, state: Arc<State>) -> std::io::Resul
     let req = match read_request(&mut reader, &peer) {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()), // readiness probe / clean EOF
-        Err(_) => return Ok(()),   // malformed or client gone
+        Err(e) => {
+            if e.to_string().contains(BODY_BUDGET_EXHAUSTED_MSG) {
+                let _ = write_response(
+                    reader.stream_mut(),
+                    503,
+                    Some("Service Unavailable"),
+                    &[("Content-Type".to_string(), "application/json".to_string())],
+                    b"{\"error\":\"buffered request body budget exhausted\"}",
+                );
+            }
+            return Ok(()); // malformed, over budget, or client gone
+        }
     };
 
     // CONNECT tunnelling (proxy mode) only runs over the plain transport.

@@ -5,8 +5,124 @@
 //! large packfiles and clones never buffer whole payloads in memory.
 
 use std::io::{self, BufRead, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
+
+/// Process-wide cap for concurrently buffered (non-streaming) HTTP request
+/// bodies. Git Smart HTTP RPCs and CAS artifact streams use separate streaming
+/// paths and are never charged against this budget.
+pub const GLOBAL_BUFFERED_BODY_BUDGET_BYTES: u64 = 256 << 20;
+
+/// Lock-free byte budget for in-flight buffered HTTP request bodies.
+#[derive(Debug)]
+pub struct BufferedBodyBudget {
+    limit: u64,
+    in_use: AtomicU64,
+}
+
+impl BufferedBodyBudget {
+    /// Construct a budget with the given maximum number of bytes.
+    #[must_use]
+    pub const fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            in_use: AtomicU64::new(0),
+        }
+    }
+
+    /// Current number of reserved bytes.
+    #[must_use]
+    pub fn in_use(&self) -> u64 {
+        self.in_use.load(Ordering::Acquire)
+    }
+
+    /// Reserve `bytes` if the budget allows, returning an RAII guard that
+    /// releases the reservation on drop.
+    #[must_use]
+    pub fn try_acquire(&self, bytes: u64) -> Option<BufferedBodyReservation<'_>> {
+        let mut guard = BufferedBodyReservation {
+            budget: self,
+            bytes: 0,
+        };
+        if !guard.try_reserve(bytes) {
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+/// RAII reservation against a [`BufferedBodyBudget`].
+#[derive(Debug)]
+pub struct BufferedBodyReservation<'a> {
+    budget: &'a BufferedBodyBudget,
+    bytes: u64,
+}
+
+impl BufferedBodyReservation<'_> {
+    /// Number of bytes currently reserved by this guard.
+    #[must_use]
+    pub fn reserved(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Grow this reservation by `additional` bytes. Returns `false` and leaves
+    /// the reservation unchanged when the budget would be exceeded.
+    pub fn try_reserve(&mut self, additional: u64) -> bool {
+        if additional == 0 {
+            return true;
+        }
+        let mut cur = self.budget.in_use.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(additional) else {
+                return false;
+            };
+            if next > self.budget.limit {
+                return false;
+            }
+            match self.budget.in_use.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.bytes = self.bytes.saturating_add(additional);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for BufferedBodyReservation<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.in_use.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.bytes = 0;
+        }
+    }
+}
+
+/// Global process-wide buffered body budget shared by CP and DP servers.
+static GLOBAL_BUFFERED_BODY_BUDGET: BufferedBodyBudget =
+    BufferedBodyBudget::new(GLOBAL_BUFFERED_BODY_BUDGET_BYTES);
+
+/// Reserve `bytes` from the process-wide buffered body budget.
+#[must_use]
+pub fn try_acquire_buffered_body(bytes: u64) -> Option<BufferedBodyReservation<'static>> {
+    GLOBAL_BUFFERED_BODY_BUDGET.try_acquire(bytes)
+}
+
+/// Bytes currently reserved from the process-wide buffered body budget.
+#[must_use]
+pub fn buffered_body_bytes_in_use() -> u64 {
+    GLOBAL_BUFFERED_BODY_BUDGET.in_use()
+}
+
+/// Error message used by servers when the global buffered body budget is full.
+pub const BODY_BUDGET_EXHAUSTED_MSG: &str = "buffered request body budget exhausted";
 
 /// Constant-time comparison of two secret tokens regardless of length.
 /// Both inputs are SHA-256 hashed so length differences never leak via timing.
@@ -500,5 +616,37 @@ mod tests {
             parse_http_range(Some("bytes=0-1, 5-6"), 100),
             RangeParseResult::None {}
         );
+    }
+
+    #[test]
+    fn buffered_body_budget_enforces_cap_and_releases_on_drop() {
+        let budget = BufferedBodyBudget::new(100);
+        let mut first = budget.try_acquire(60).expect("within budget");
+        assert_eq!(budget.in_use(), 60);
+        assert!(budget.try_acquire(41).is_none(), "aggregate cap exceeded");
+        // Growing an existing reservation is checked atomically too.
+        assert!(!first.try_reserve(41));
+        assert_eq!(first.reserved(), 60);
+        assert!(first.try_reserve(30), "grow up to the cap");
+        assert_eq!(budget.in_use(), 90);
+        assert!(budget.try_acquire(11).is_none());
+        drop(first);
+        assert_eq!(budget.in_use(), 0, "RAII drop returns bytes");
+        let second = budget.try_acquire(100).expect("full cap available again");
+        assert_eq!(budget.in_use(), 100);
+        drop(second);
+        assert_eq!(budget.in_use(), 0);
+
+        // Process-wide global budget rejects over-cap reservations and returns
+        // bytes on RAII drop.
+        let before = buffered_body_bytes_in_use();
+        assert!(
+            try_acquire_buffered_body(GLOBAL_BUFFERED_BODY_BUDGET_BYTES.saturating_add(1))
+                .is_none()
+        );
+        let guard = try_acquire_buffered_body(64).expect("small global reservation");
+        assert!(buffered_body_bytes_in_use() >= before.saturating_add(64));
+        drop(guard);
+        assert_eq!(buffered_body_bytes_in_use(), before);
     }
 }

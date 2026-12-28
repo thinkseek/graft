@@ -536,6 +536,7 @@ fn build_request(sid: u32, fields: &[HeaderField], body: Vec<u8>, remote: &str) 
         headers,
         body,
         remote,
+        body_budget: None,
     }
 }
 

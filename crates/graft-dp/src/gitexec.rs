@@ -18,7 +18,8 @@ use graft_core::mechanical::{MechanicalStrategy, PathResolution, union_sorted_li
 use graft_core::model::CustomScanRule;
 use graft_core::pattern::path_excluded;
 use graft_core::policy::{
-    CompiledCustomRule, ai_trailer_present, compile_custom_rules, secret_rule_id,
+    CompiledCustomRule, UnifiedDiffScanner, ai_trailer_present, compile_custom_rules,
+    secret_rule_id,
 };
 use graft_core::wire::{
     BlobPayload, CommitMeta, CommitSummary, ListCommitsRequest, ListCommitsResponse,
@@ -29,6 +30,10 @@ use graft_core::wire::{
 
 /// The all-zero object id used as the "no parent / empty tree boundary".
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+/// Git's canonical empty tree OID, used as the diff base for root/initial
+/// pushes so merge commits cannot emit an empty diff.
+pub const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Structured result of the streaming quarantine scanner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -812,6 +817,11 @@ pub fn merge_base(
 }
 
 /// Name-status diff summary (`diff-stat`).
+///
+/// Always diffs against Git's canonical empty tree for root/initial pushes
+/// (never `diff-tree --root`, which is empty for merge commits) and parses
+/// NUL-delimited `-z` records so newlines/non-ASCII/quoted filenames cannot be
+/// split or spoofed.
 pub fn diff_stat(
     git_dir: &str,
     extra_env: &[String],
@@ -820,50 +830,72 @@ pub fn diff_stat(
 ) -> Result<DiffStat, String> {
     validate_git_rev_arg(head)?;
     let has_base = !base.is_empty() && base != ZERO_OID;
-    if has_base {
+    let base_rev = if has_base {
         validate_git_rev_arg(base)?;
-    }
-    let args = if !has_base {
-        vec![
-            "diff-tree".to_string(),
-            "--no-commit-id".to_string(),
-            "--name-status".to_string(),
-            "-r".to_string(),
-            "--root".to_string(),
-            "--end-of-options".to_string(),
-            head.to_string(),
-        ]
+        base.to_string()
     } else {
-        vec![
-            "diff-tree".to_string(),
-            "--no-commit-id".to_string(),
-            "--name-status".to_string(),
-            "-r".to_string(),
-            "--end-of-options".to_string(),
-            base.to_string(),
-            head.to_string(),
-        ]
+        EMPTY_TREE_OID.to_string()
     };
-    let out = must_run(git_dir, extra_env, &args)?;
+    let args = vec![
+        "diff-tree".to_string(),
+        "--no-commit-id".to_string(),
+        "--name-status".to_string(),
+        "-r".to_string(),
+        "-z".to_string(),
+        "-M".to_string(),
+        "--end-of-options".to_string(),
+        base_rev,
+        head.to_string(),
+    ];
+    let out = must_run(git_dir, extra_env, &args).map_err(|e| format!("diff-tree failed: {e}"))?;
     let mut ds = DiffStat::default();
     let mut seen = std::collections::HashSet::new();
-    for line in out.split('\n') {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 2 {
-            continue;
-        }
-        let status = fields[0];
-        let path = fields[fields.len() - 1];
-        if seen.insert(path.to_string()) {
+    let tokens: Vec<&str> = out.split('\0').collect();
+    let mut push_all = |path: &str| {
+        if !path.is_empty() && seen.insert(path.to_string()) {
             ds.all.push(path.to_string());
         }
-        if status.starts_with('A') {
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let status = tokens[i];
+        if status.is_empty() {
+            i += 1;
+            continue;
+        }
+        let Some(&kind) = status.as_bytes().first() else {
+            i += 1;
+            continue;
+        };
+        if kind == b'R' || kind == b'C' {
+            if i + 2 >= tokens.len() {
+                break;
+            }
+            let old_path = tokens[i + 1];
+            let new_path = tokens[i + 2];
+            i += 3;
+            if !new_path.is_empty() {
+                push_all(new_path);
+                ds.modified.push(new_path.to_string());
+            }
+            if kind == b'R' && !old_path.is_empty() {
+                push_all(old_path);
+                ds.deleted.push(old_path.to_string());
+            }
+            continue;
+        }
+        if i + 1 >= tokens.len() {
+            break;
+        }
+        let path = tokens[i + 1];
+        i += 2;
+        if path.is_empty() {
+            continue;
+        }
+        push_all(path);
+        if kind == b'A' {
             ds.added.push(path.to_string());
-        } else if status.starts_with('D') {
+        } else if kind == b'D' {
             ds.deleted.push(path.to_string());
         } else {
             ds.modified.push(path.to_string());
@@ -1139,31 +1171,27 @@ fn scan_diff_stream(
     params: &QuarantineScanParams<'_>,
     rules: &[CompiledCustomRule],
 ) -> Result<Option<QuarantineFinding>, String> {
-    let root = params.base.is_empty() || params.base == ZERO_OID;
-    let args = if root {
-        vec![
-            "diff-tree".to_string(),
-            "-p".to_string(),
-            "-U0".to_string(),
-            "--no-color".to_string(),
-            "--root".to_string(),
-            params.head.to_string(),
-        ]
+    let base_rev = if params.base.is_empty() || params.base == ZERO_OID {
+        EMPTY_TREE_OID
     } else {
-        vec![
-            "diff".to_string(),
-            "-U0".to_string(),
-            "--no-color".to_string(),
-            params.base.to_string(),
-            params.head.to_string(),
-        ]
+        params.base
     };
+    let args = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
+        "diff".to_string(),
+        "-U0".to_string(),
+        "--no-color".to_string(),
+        "--end-of-options".to_string(),
+        base_rev.to_string(),
+        params.head.to_string(),
+    ];
     let mut child = spawn_piped(params.git_dir, params.extra_env, &args)?;
     let stdout = child.stdout.take().ok_or("git diff stdout unavailable")?;
     let mut reader = BufReader::new(stdout);
     let mut buf: Vec<u8> = Vec::new();
     let mut total: u64 = 0;
-    let mut cur_file = String::new();
+    let mut scanner = UnifiedDiffScanner::new();
     loop {
         buf.clear();
         let n = reader
@@ -1174,6 +1202,7 @@ fn scan_diff_stream(
         }
         total = total.saturating_add(n as u64);
         if total > params.max_scan_bytes {
+            let cur_file = scanner.current_file().to_string();
             kill_wait(child);
             return Ok(Some(reject(
                 "scan_budget_exceeded",
@@ -1186,15 +1215,11 @@ fn scan_diff_stream(
                 vec![cur_file],
             )));
         }
-        let line = String::from_utf8_lossy(&buf).into_owned();
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            cur_file = rest.trim_end_matches(['\n', '\r']).to_string();
+        let line = String::from_utf8_lossy(&buf);
+        let Some(added) = scanner.feed(&line) else {
             continue;
-        }
-        if line.starts_with("+++ ") || !line.starts_with('+') || line.starts_with("+++") {
-            continue;
-        }
-        let added = &line[1..];
+        };
+        let cur_file = scanner.current_file().to_string();
         if !cur_file.is_empty() && path_excluded(&cur_file, params.exclude_globs) {
             continue;
         }
@@ -3103,24 +3128,20 @@ pub fn patch_diff(
         resolve_commit_oid(git_dir, extra_env, &base)?
     };
 
-    let args: Vec<String> = if base_oid.is_empty() {
-        vec![
-            "diff-tree".into(),
-            "--root".into(),
-            "-p".into(),
-            "--no-color".into(),
-            "--end-of-options".into(),
-            head_oid,
-        ]
+    let base_rev = if base_oid.is_empty() {
+        EMPTY_TREE_OID.to_string()
     } else {
-        vec![
-            "diff".into(),
-            "--no-color".into(),
-            "--end-of-options".into(),
-            base_oid,
-            head_oid,
-        ]
+        base_oid
     };
+    let args: Vec<String> = vec![
+        "-c".into(),
+        "core.quotePath=false".into(),
+        "diff".into(),
+        "--no-color".into(),
+        "--end-of-options".into(),
+        base_rev,
+        head_oid,
+    ];
 
     let capped = run_capped(git_dir, extra_env, &args, cap)?;
     // Trim any cut multi-byte UTF-8 sequence at the cap to a char boundary.
@@ -3610,6 +3631,204 @@ mod tests {
         assert!(commit_info(git_dir, &[], "main\n").is_err());
         assert!(!marker.exists(), "option injection must not create files");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()
+            .expect("git spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn work_repo(label: &str) -> (PathBuf, PathBuf) {
+        let root = mk_tmp(label);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        git_in(&work, &["init", "-b", "main"]);
+        git_in(&work, &["config", "user.name", "Test"]);
+        git_in(&work, &["config", "user.email", "test@example.com"]);
+        (root, work)
+    }
+
+    fn base_params<'a>(git_dir: &'a str, base: &'a str, head: &'a str) -> QuarantineScanParams<'a> {
+        QuarantineScanParams {
+            git_dir,
+            extra_env: &[],
+            base,
+            head,
+            privacy_literals: &[],
+            reject_ai_trailer: false,
+            max_blob_bytes: 4 << 20,
+            max_scan_bytes: 16 << 20,
+            custom_rules: &[],
+            exclude_globs: &[],
+        }
+    }
+
+    #[test]
+    fn quarantine_scan_catches_header_spoof_inside_hunk_and_root_merge() {
+        let (root, work) = work_repo("scan-spoof");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        // Added content starting with "++ b/<token>" renders in a unified diff
+        // as a raw "+++ b/<token>" line inside the hunk.
+        let fake_tok = format!("ghp_{}", "A".repeat(36));
+        git_in(&work, &["checkout", "-b", "side"]);
+        fs::write(work.join("spoof.txt"), format!("++ b/{fake_tok}\n")).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "spoof"]);
+        let head = git_in(&work, &["rev-parse", "HEAD"]);
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_str = bare.to_str().unwrap().to_string();
+        // Fetch the work repo objects into the bare repo.
+        must_run(
+            &bare_str,
+            &[],
+            &[
+                "fetch".into(),
+                work.to_str().unwrap().into(),
+                "main".into(),
+                "side".into(),
+            ],
+        )
+        .unwrap();
+        let base_resolved = must_run(&bare_str, &[], &["rev-parse".into(), base.clone()]).unwrap();
+        let head_resolved = must_run(&bare_str, &[], &["rev-parse".into(), head.clone()]).unwrap();
+        let base_s = base_resolved.trim().to_string();
+        let head_s = head_resolved.trim().to_string();
+        let finding = streaming_quarantine_scan(&base_params(&bare_str, &base_s, &head_s)).unwrap();
+        assert!(
+            !finding.allowed && finding.code == "privacy_violation",
+            "hunk header-spoof line must be scanned: {finding:?}"
+        );
+        // Empty base (initial push) still scans the same added content.
+        let root_finding = streaming_quarantine_scan(&base_params(&bare_str, "", &head_s)).unwrap();
+        assert!(
+            !root_finding.allowed && root_finding.code == "privacy_violation",
+            "root push must scan merge/initial content: {root_finding:?}"
+        );
+
+        // Merge commit pushed to an empty base must not bypass scanning.
+        git_in(&work, &["checkout", "main"]);
+        fs::write(work.join("other.txt"), "other\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "main move"]);
+        git_in(&work, &["merge", "--no-ff", "side", "-m", "merge side"]);
+        let merge_oid = git_in(&work, &["rev-parse", "HEAD"]);
+        must_run(
+            &bare_str,
+            &[],
+            &["fetch".into(), work.to_str().unwrap().into(), "main".into()],
+        )
+        .unwrap();
+        let merge_resolved = must_run(&bare_str, &[], &["rev-parse".into(), merge_oid]).unwrap();
+        let merge_s = merge_resolved.trim().to_string();
+        let merge_finding =
+            streaming_quarantine_scan(&base_params(&bare_str, "", &merge_s)).unwrap();
+        assert!(
+            !merge_finding.allowed && merge_finding.code == "privacy_violation",
+            "merge commit root push must be scanned against empty tree: {merge_finding:?}"
+        );
+        let pd = patch_diff(
+            &bare_str,
+            &[],
+            &PatchDiffRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                base: String::new(),
+                head: merge_s.clone(),
+                max_bytes: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            pd.diff.contains("spoof.txt"),
+            "root merge patch diff must include merged file: {}",
+            pd.diff
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_stat_preserves_newline_and_quoted_filenames() {
+        let (root, work) = work_repo("diff-newline");
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        fs::create_dir_all(work.join(".graft")).unwrap();
+        let evil = ".graft/evil\nname.txt";
+        fs::write(work.join(evil), "evil\n").unwrap();
+        let non_ascii = "na\u{00ef}ve.txt";
+        fs::write(work.join(non_ascii), "unicode\n").unwrap();
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-m", "evil"]);
+        let head = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_str = bare.to_str().unwrap().to_string();
+        must_run(
+            &bare_str,
+            &[],
+            &["fetch".into(), work.to_str().unwrap().into(), "main".into()],
+        )
+        .unwrap();
+        let base_s = must_run(&bare_str, &[], &["rev-parse".into(), base])
+            .unwrap()
+            .trim()
+            .to_string();
+        let head_s = must_run(&bare_str, &[], &["rev-parse".into(), head])
+            .unwrap()
+            .trim()
+            .to_string();
+        let ds = diff_stat(&bare_str, &[], &base_s, &head_s).unwrap();
+        assert!(
+            ds.all.contains(&evil.to_string()),
+            "newline filename must survive -z parsing: {:?}",
+            ds.all
+        );
+        assert!(ds.added.contains(&evil.to_string()));
+        assert!(ds.all.contains(&non_ascii.to_string()), "{:?}", ds.all);
+
+        // Rename into a protected path reports both old and new paths.
+        git_in(&work, &["mv", "a.txt", ".graft/renamed.txt"]);
+        git_in(&work, &["commit", "-m", "rename"]);
+        let rename_oid = git_in(&work, &["rev-parse", "HEAD"]);
+        must_run(
+            &bare_str,
+            &[],
+            &["fetch".into(), work.to_str().unwrap().into(), "main".into()],
+        )
+        .unwrap();
+        let rename_s = must_run(&bare_str, &[], &["rev-parse".into(), rename_oid])
+            .unwrap()
+            .trim()
+            .to_string();
+        let rds = diff_stat(&bare_str, &[], &head_s, &rename_s).unwrap();
+        assert!(
+            rds.all.contains(&".graft/renamed.txt".to_string())
+                && (rds.all.contains(&"a.txt".to_string())
+                    || rds.deleted.contains(&"a.txt".to_string())
+                    || rds.added.contains(&".graft/renamed.txt".to_string())),
+            "rename paths must be preserved: {rds:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn write_blob_tree(git_dir: &str) -> String {

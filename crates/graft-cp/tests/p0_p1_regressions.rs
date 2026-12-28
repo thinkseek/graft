@@ -796,3 +796,253 @@ fn webhook_creation_blocks_ssrf_targets_by_default() {
         );
     }
 }
+
+#[test]
+fn land_change_pins_snapshot_head_against_concurrent_mutation() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "landpin", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    let mut c = graft_cp::controlplane::zero_change();
+    c.title = "land pin".into();
+    c.source_ref = "refs/heads/a".into();
+    c.target_branch = "main".into();
+    c.head_oid = "1".repeat(40);
+    let saved = srv.store.upsert_change("o", "landpin", c).unwrap();
+
+    let store_cb = srv.store.clone();
+    let number = saved.number;
+    *srv.dp.on_land.lock().unwrap() =
+        Some(Arc::new(move |_req: &graft_core::wire::LandRequest| {
+            if let Ok(mut cur) = store_cb.get_change("o", "landpin", number) {
+                cur.head_oid = "2".repeat(40);
+                let _ = store_cb.upsert_change("o", "landpin", cur);
+            }
+        }));
+    let err = srv
+        .cp
+        .land_change("o", "landpin", saved.number, "actor")
+        .expect_err("snapshot head changed during land must abort merge marking");
+    assert!(matches!(err, graft_cp::CpError::Invalid(_)), "{err:?}");
+    let after = srv.store.get_change("o", "landpin", saved.number).unwrap();
+    assert_eq!(after.state, graft_core::model::ChangeStateKind::Open);
+    assert_eq!(after.head_oid, "2".repeat(40));
+    assert!(after.merged_commit_oid.is_empty());
+}
+
+#[test]
+fn train_revalidates_prefix_and_pins_speculative_commit() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "trainpin", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    let mut c1 = graft_cp::controlplane::zero_change();
+    c1.title = "one".into();
+    c1.source_ref = "refs/heads/a".into();
+    c1.target_branch = "main".into();
+    c1.head_oid = "1".repeat(40);
+    let s1 = srv.store.upsert_change("o", "trainpin", c1).unwrap();
+    let mut c2 = graft_cp::controlplane::zero_change();
+    c2.title = "two".into();
+    c2.source_ref = "refs/heads/b".into();
+    c2.target_branch = "main".into();
+    c2.head_oid = "2".repeat(40);
+    let s2 = srv.store.upsert_change("o", "trainpin", c2).unwrap();
+
+    // Mutate slot 1's head while materializing slot 2; execute_train must
+    // revalidate all prefix slots and abort the ref update.
+    let store_cb = srv.store.clone();
+    let num1 = s1.number;
+    *srv.dp.on_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        if req.r#ref == "refs/graft/train/main/2"
+            && !req.new_oid.chars().all(|ch| ch == '0')
+            && let Ok(mut cur) = store_cb.get_change("o", "trainpin", num1)
+        {
+            cur.head_oid = "f".repeat(40);
+            let _ = store_cb.upsert_change("o", "trainpin", cur);
+        }
+    }));
+    let report = srv.cp.execute_train("o", "trainpin", "tester").unwrap();
+    assert!(
+        report.landed_numbers.is_empty(),
+        "stale prefix must abort landing: {report:?}"
+    );
+    assert!(
+        srv.dp
+            .update_ref_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.r#ref != "refs/heads/main"),
+        "stale prefix must never advance main"
+    );
+    let after1 = srv.store.get_change("o", "trainpin", s1.number).unwrap();
+    assert_eq!(after1.state, graft_core::model::ChangeStateKind::Open);
+    assert_eq!(after1.head_oid, "f".repeat(40));
+    let after2 = srv.store.get_change("o", "trainpin", s2.number).unwrap();
+    assert_eq!(after2.state, graft_core::model::ChangeStateKind::Open);
+
+    // Reset hook: mutate speculative_commit_oid/head while landing ref update;
+    // the final update_change_if guard must refuse to mark Merged.
+    *srv.dp.on_update_ref.lock().unwrap() = None;
+    let store_cb2 = srv.store.clone();
+    let num2 = s2.number;
+    *srv.dp.on_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        if req.r#ref == "refs/heads/main"
+            && let Ok(mut cur) = store_cb2.get_change("o", "trainpin", num2)
+        {
+            cur.speculative_commit_oid = "e".repeat(40);
+            let _ = store_cb2.upsert_change("o", "trainpin", cur);
+        }
+    }));
+    // Re-run a fresh train pass (change 1 now has head f).
+    let _ = srv.cp.execute_train("o", "trainpin", "tester").unwrap();
+    let after2 = srv.store.get_change("o", "trainpin", s2.number).unwrap();
+    assert_ne!(
+        after2.state,
+        graft_core::model::ChangeStateKind::Merged,
+        "guard must not mark a change whose speculative commit changed"
+    );
+}
+
+#[test]
+fn hidden_refs_rejected_for_source_target_and_status() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "hidden", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    cfg.hide_ref_prefixes = vec!["refs/heads/artifacts/".into()];
+    srv.cp.create_repo(cfg).unwrap();
+
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos/o/hidden/changes",
+        None,
+        Some(&serde_json::json!({
+            "title": "hidden src",
+            "source_ref": "refs/heads/artifacts/secret"
+        })),
+    );
+    assert_eq!(code, 400, "hidden source_ref must reject: {body}");
+
+    let (code, created) = srv.call(
+        "POST",
+        "/api/v1/repos/o/hidden/changes",
+        None,
+        Some(&serde_json::json!({
+            "title": "valid",
+            "source_ref": "refs/heads/feat",
+            "head_oid": "1".repeat(40)
+        })),
+    );
+    assert_eq!(code, 201, "{created}");
+    let number = created["number"].as_i64().unwrap();
+    let (code, body) = srv.call(
+        "PATCH",
+        &format!("/api/v1/repos/o/hidden/changes/{number}"),
+        None,
+        Some(&serde_json::json!({"target_branch": "artifacts/secret"})),
+    );
+    assert_eq!(code, 400, "hidden target_branch must reject: {body}");
+
+    let (code, body) = srv.call(
+        "GET",
+        "/api/v1/repos/o/hidden/commits/artifacts%2Fsecret/status",
+        None,
+        None,
+    );
+    assert_eq!(code, 404, "hidden status rev must be 404: {body}");
+    let (code, body) = srv.call(
+        "GET",
+        "/api/v1/repos/o/hidden/commits/refs%2Fheads%2Fmain/status",
+        None,
+        None,
+    );
+    assert_eq!(code, 200, "visible status rev must work: {body}");
+}
+
+#[test]
+fn token_creation_strictly_parses_repos_scope() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    for (i, bad) in [
+        serde_json::json!("o/r"),
+        serde_json::json!([1]),
+        serde_json::json!(["o/r", null]),
+        serde_json::json!({"o": "r"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/auth/tokens",
+            Some("admin-secret"),
+            Some(&serde_json::json!({
+                "login": format!("bad-{i}"),
+                "role": "read",
+                "repos": bad
+            })),
+        );
+        assert_eq!(code, 400, "malformed repos scope must be 400: {body}");
+    }
+    for (i, repos) in [
+        None,
+        Some(serde_json::json!(null)),
+        Some(serde_json::json!([])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = serde_json::json!({"login": format!("ok-{i}"), "role": "read"});
+        if let Some(r) = repos {
+            body["repos"] = r;
+        }
+        let (code, resp) = srv.call(
+            "POST",
+            "/api/v1/auth/tokens",
+            Some("admin-secret"),
+            Some(&body),
+        );
+        assert_eq!(code, 201, "absent/null/empty repos accepted: {resp}");
+    }
+}
+
+#[test]
+fn streaming_artifact_upload_enforces_basic_csrf() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "artcsrf");
+    let basic = format!(
+        "Basic {}",
+        graft_core::wire::encode_base64(b"writer:writer-secret")
+    );
+    let (code, body) = srv.call_raw(
+        "POST",
+        "/api/v1/repos/o/artcsrf/artifacts?filename=a.txt",
+        &[
+            ("Authorization", basic.as_str()),
+            ("Content-Type", "application/json"),
+            ("Origin", "http://evil.example"),
+        ],
+        b"data",
+    );
+    assert_eq!(
+        code, 403,
+        "cross-origin Basic artifact upload must be 403: {body}"
+    );
+
+    let same_origin = format!("http://{}", srv.addr);
+    let (code, body) = srv.call_raw(
+        "POST",
+        "/api/v1/repos/o/artcsrf/artifacts?filename=a.txt",
+        &[
+            ("Authorization", basic.as_str()),
+            ("Content-Type", "text/plain"),
+            ("Origin", same_origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+        b"data",
+    );
+    assert_eq!(
+        code, 201,
+        "same-origin Basic artifact upload must succeed: {body}"
+    );
+}

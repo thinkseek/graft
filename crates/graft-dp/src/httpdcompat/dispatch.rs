@@ -29,15 +29,50 @@ fn reason_for(code: u16) -> &'static str {
     crate::httpmod::reason_phrase(code)
 }
 
+/// Percent-encode bytes that are unsafe in an HTTP `Location` header value
+/// (controls, whitespace, non-ASCII, and header/HTML delimiters).
+fn encode_location(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        let keep = (0x21..=0x7e).contains(&b)
+            && !matches!(
+                b,
+                b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn redirect(target: String, code: u16) -> Reply {
     let reason = reason_for(code).to_string();
-    let body = format!("<a href=\"{target}\">{reason}</a>.\n\n");
+    let href = html_escape(&target);
+    let body = format!("<a href=\"{href}\">{}</a>.\n\n", html_escape(&reason));
     Reply::buf_reason(
         code,
         reason,
         vec![
             h("Content-Type", "text/html; charset=utf-8"),
-            h("Location", target),
+            h("Location", encode_location(&target)),
         ],
         body.into_bytes(),
     )
@@ -100,7 +135,9 @@ pub(crate) fn proxy_auth_required() -> Reply {
 }
 
 pub fn is_absolute_form(req: &Request) -> bool {
-    req.target.contains("://")
+    let b = req.target.as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
 }
 
 pub fn dispatch(state: &State, req: &Request) -> Reply {
@@ -563,6 +600,7 @@ mod tests {
             headers,
             body: body.to_vec(),
             remote: "127.0.0.1:0".to_string(),
+            body_budget: None,
         }
     }
 
@@ -662,5 +700,42 @@ mod tests {
         assert!(www.join("moved.txt").is_file());
         assert!(!www.join("src.txt").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redirect_escapes_location_and_html_body_and_rejects_control_paths() {
+        let root = temp_root("redir");
+        let state = State::new(root.clone(), std::collections::BTreeSet::new());
+        // Raw control characters in the decoded path are rejected as 400.
+        let ctl = make_request("GET", "/redir-to/%0d%0aX-Evil%3A1", Vec::new(), b"");
+        let reply = dispatch(&state, &ctl);
+        let (status, _) = reply_status_body(&reply);
+        assert_eq!(status, 400);
+
+        // HTML markup in the redirect target is percent-encoded in Location
+        // and HTML-escaped in the anchor body.
+        let req = make_request(
+            "GET",
+            "/redir-to/%3Cscript%3Ealert(1)%3C%2Fscript%3E?q=%22onload%3D1",
+            Vec::new(),
+            b"",
+        );
+        let reply = dispatch(&state, &req);
+        let (status, body) = reply_status_body(&reply);
+        assert_eq!(status, 302);
+        let Kind::Buf(b) = reply.kind else {
+            panic!("expected buffered redirect");
+        };
+        let location = b
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.as_str())
+            .expect("Location header");
+        assert!(!location.contains('<') && !location.contains('>'));
+        assert!(!location.contains('\r') && !location.contains('\n'));
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("<script>"));
+        assert!(text.contains("&lt;script&gt;"), "{text}");
     }
 }

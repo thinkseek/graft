@@ -4,12 +4,16 @@
 //! verification and canonicalization live in `graft_core::federation`; Git
 //! ref/ODB operations go through [`graft_core::traits::DataPlaneClient`].
 
+use sha2::{Digest, Sha256};
+
 use graft_core::federation::{
     COBKind, DelegatesConfig, FedError, FencingVerdict, QuorumCert, SignedCOB, fingerprint_hex,
     parse_delegates_config, state_digest, verify_cob, verify_cob_authorized, verify_quorum_cert,
 };
-use graft_core::model::{Attestation, Change, Principal, PrincipalKind, RepoConfig};
-use graft_core::text::base64_decode;
+use graft_core::model::{
+    Attestation, Change, ChangeStateKind, Principal, PrincipalKind, RepoConfig,
+};
+use graft_core::text::{base64_decode, hex_encode};
 use graft_core::wire::{
     COBListRequest, COBWriteRequest, FailoverRequest, PeerSyncRequest, SpawnBundleIngestDPRequest,
     SpawnBundleIngestRequest, SpawnBundleIngestResponse,
@@ -17,6 +21,29 @@ use graft_core::wire::{
 
 use crate::controlplane::ControlPlane;
 use crate::error::{CpError, CpResult};
+
+fn authorize_projected_cob(
+    dcfg: &DelegatesConfig,
+    has_delegates: bool,
+    cob: &SignedCOB,
+) -> CpResult<()> {
+    match cob.kind {
+        COBKind::Change => {
+            if !has_delegates {
+                return Err(CpError::Federation(FedError::InvalidDelegates(
+                    "missing .graft/delegates.json trust root for change COB".to_string(),
+                )));
+            }
+            verify_cob_authorized(dcfg, cob, "delegator")?;
+        }
+        COBKind::Attestation if has_delegates => {
+            verify_cob_authorized(dcfg, cob, "attester")?;
+        }
+        COBKind::Attestation => {}
+        _ => {}
+    }
+    Ok(())
+}
 
 impl ControlPlane {
     fn load_trusted_delegates(
@@ -75,10 +102,8 @@ impl ControlPlane {
         verify_cob(&cob)?;
 
         let (dcfg, base_oid, has_delegates) = self.load_trusted_delegates(&cfg)?;
+        authorize_projected_cob(&dcfg, has_delegates, &cob)?;
         if cob.kind == COBKind::Attestation {
-            if has_delegates {
-                verify_cob_authorized(&dcfg, &cob, "attester")?;
-            }
             let att: Attestation = serde_json::from_value(cob.payload.clone())
                 .map_err(|e| CpError::Invalid(format!("invalid attestation payload: {e}")))?;
             let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
@@ -98,7 +123,7 @@ impl ControlPlane {
             name: name.to_string(),
             cob: cob.clone(),
         })?;
-        let _ = self.project_cob(&cfg, &cob);
+        self.project_cob(&cfg, &cob)?;
         Ok(written)
     }
 
@@ -119,25 +144,59 @@ impl ControlPlane {
     fn project_cob(&self, cfg: &RepoConfig, cob: &SignedCOB) -> CpResult<String> {
         match cob.kind {
             COBKind::Change => {
-                let mut c: Change = serde_json::from_value(cob.payload.clone())
-                    .map_err(|e| CpError::Invalid(e.to_string()))?;
-                if c.change_id.is_empty() {
-                    c.change_id = cob.id.clone();
-                }
-                if c.author.login.is_empty() {
-                    c.author = Principal {
-                        kind: PrincipalKind::Agent,
-                        login: fingerprint_hex(&cob.author_pub_key),
-                        agent_id: cob.author_id.clone(),
-                        ..crate::controlplane::zero_principal()
-                    };
-                }
-                if let Ok((evaluated, _)) =
-                    self.evaluate_change(&cfg.owner, &cfg.name, &[], c.clone())
-                {
-                    c = evaluated;
-                }
-                self.store.upsert_change(&cfg.owner, &cfg.name, c)?;
+                let mut incoming: Change = crate::compat::change_from_value(cob.payload.clone())?;
+                let change_id = if incoming.change_id.is_empty() {
+                    cob.id.clone()
+                } else {
+                    incoming.change_id.clone()
+                };
+                let existing = self
+                    .store
+                    .get_change_by_change_id(&cfg.owner, &cfg.name, &change_id)?;
+                let c = if let Some(existing) = existing {
+                    // COBs may update content fields only; state, number,
+                    // author, merged commit and speculative train fields are
+                    // server-managed and derived from the local store.
+                    let mut merged = existing;
+                    merged.title = incoming.title;
+                    merged.source_ref = incoming.source_ref;
+                    if !incoming.target_branch.is_empty() {
+                        merged.target_branch = incoming.target_branch;
+                    }
+                    merged.base_oid = incoming.base_oid;
+                    merged.head_oid = incoming.head_oid;
+                    merged.draft = incoming.draft;
+                    merged.claim_issue = incoming.claim_issue;
+                    merged.upstream_url = incoming.upstream_url;
+                    merged.upstream_pr_number = incoming.upstream_pr_number;
+                    if !incoming.updated_at.is_zero() {
+                        merged.updated_at = incoming.updated_at;
+                    }
+                    merged
+                } else {
+                    incoming.change_id = change_id;
+                    // New projected changes are server-numbered and always
+                    // start open; never accept a COB-forged Merged/Closed state
+                    // or train/merge bookkeeping.
+                    incoming.number = 0;
+                    incoming.state = ChangeStateKind::Open;
+                    incoming.merged_commit_oid.clear();
+                    incoming.train_position = 0;
+                    incoming.speculative_tree_oid.clear();
+                    incoming.speculative_commit_oid.clear();
+                    incoming.train_evicted_head_oid.clear();
+                    if incoming.author.login.is_empty() {
+                        incoming.author = Principal {
+                            kind: PrincipalKind::Agent,
+                            login: fingerprint_hex(&cob.author_pub_key),
+                            agent_id: cob.author_id.clone(),
+                            ..crate::controlplane::zero_principal()
+                        };
+                    }
+                    incoming
+                };
+                let (evaluated, _) = self.evaluate_change(&cfg.owner, &cfg.name, &[], c)?;
+                self.store.upsert_change(&cfg.owner, &cfg.name, evaluated)?;
                 Ok("change".to_string())
             }
             COBKind::Attestation => {
@@ -225,11 +284,11 @@ impl ControlPlane {
                 out.rejected_cobs += 1;
                 continue;
             }
+            if authorize_projected_cob(&dcfg, has_delegates, c).is_err() {
+                out.rejected_cobs += 1;
+                continue;
+            }
             if c.kind == COBKind::Attestation {
-                if has_delegates && verify_cob_authorized(&dcfg, c, "attester").is_err() {
-                    out.rejected_cobs += 1;
-                    continue;
-                }
                 let att_ok =
                     serde_json::from_value::<Attestation>(c.payload.clone()).is_ok_and(|att| {
                         att.policy_hash.is_empty()
@@ -241,13 +300,18 @@ impl ControlPlane {
                     continue;
                 }
             }
-            valid.push(c.clone());
-            out.valid_cobs += 1;
-            if let Ok(kind) = self.project_cob(cfg, c) {
-                match kind.as_str() {
-                    "change" => out.projected_change += 1,
-                    "attestation" => out.projected_attest += 1,
-                    _ => {}
+            match self.project_cob(cfg, c) {
+                Ok(kind) => {
+                    valid.push(c.clone());
+                    out.valid_cobs += 1;
+                    match kind.as_str() {
+                        "change" => out.projected_change += 1,
+                        "attestation" => out.projected_attest += 1,
+                        _ => {}
+                    }
+                }
+                Err(_) => {
+                    out.rejected_cobs += 1;
                 }
             }
         }
@@ -280,20 +344,18 @@ impl ControlPlane {
             ))));
         }
         verify_quorum_cert(&dcfg, &cert)?;
+        // Durably persist the Spawn controller fencing term BEFORE the DP
+        // accepts the failover so a crash cannot leave an accepted new term
+        // with an old CP fencing floor.
+        self.store
+            .advance_spawn_quorum_term(owner, name, cert.term)?;
         let res = self.dp.apply_failover(FailoverRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             cert: cert.clone(),
         })?;
-        let _ = self
-            .store
-            .advance_ref_epoch(owner, name, res.persisted_term);
-        // The failover term also fences Spawn controllers: an old partitioned
-        // controller still reporting a lower per-task lease epoch is rejected
-        // even though `ref_epoch` doubles as the DP ref-mutation sequence.
-        let _ = self
-            .store
-            .advance_spawn_quorum_term(owner, name, res.persisted_term);
+        self.store
+            .advance_ref_epoch(owner, name, res.persisted_term)?;
         let rebuilt = self.reconstruct_from_cobs(owner, name)?;
         Ok((res, rebuilt))
     }
@@ -316,11 +378,28 @@ impl ControlPlane {
             task_slug
         };
         crate::store::validate_spawn_task_slug(task_slug)?;
+        let raw_bundle = base64_decode(req.bundle_base64.trim())
+            .ok_or_else(|| CpError::invalid("invalid base64 bundle payload"))?;
+        if raw_bundle.is_empty() {
+            return Err(CpError::invalid("invalid base64 bundle payload"));
+        }
+        let bundle_hash = hex_encode(&Sha256::digest(&raw_bundle));
+        let declared_sha = req.bundle_sha256.trim();
+        if !declared_sha.is_empty() && !bundle_hash.eq_ignore_ascii_case(declared_sha) {
+            return Err(CpError::invalid(format!(
+                "bundle sha256 mismatch: got {bundle_hash} want {declared_sha}"
+            )));
+        }
+        let lock = self.repo_shadow_lock(&format!("spawn-bundle:{owner}/{name}:{task_slug}"));
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Spawn fencing is decoupled from the DP `ref_epoch` mutation
         // sequence: the floor is the controller failover term plus this
         // task's own high-water lease epoch. Ordinary PeerReconcile/land/
         // shadow_sync churn must not fence fresh tasks that start at epoch 1.
         let floor = self.store.spawn_fencing_floor(owner, name, task_slug)?;
+        let (recorded_epoch, recorded_hash) = self
+            .store
+            .spawn_task_bundle_fencing(owner, name, task_slug)?;
         if req.authority.lease_epoch < floor {
             let verdict = FencingVerdict::StaleEpoch {
                 current_epoch: floor,
@@ -334,11 +413,33 @@ impl ControlPlane {
                 ),
             });
         }
-        let raw_bundle = base64_decode(req.bundle_base64.trim())
-            .ok_or_else(|| CpError::invalid("invalid base64 bundle payload"))?;
-        if raw_bundle.is_empty() {
-            return Err(CpError::invalid("invalid base64 bundle payload"));
+        if req.authority.lease_epoch == floor
+            && recorded_epoch == floor
+            && !recorded_hash.is_empty()
+            && !recorded_hash.eq_ignore_ascii_case(&bundle_hash)
+        {
+            let verdict = FencingVerdict::StaleEpoch {
+                current_epoch: floor,
+                reported_epoch: req.authority.lease_epoch,
+            };
+            return Err(CpError::FencingRejected {
+                verdict,
+                message: format!(
+                    "conflicting spawn bundle replay at epoch {} for task {task_slug}",
+                    req.authority.lease_epoch
+                ),
+            });
         }
+        // Write-ahead epoch/bundle-hash persistence BEFORE the DP mutates the
+        // task ref: a crash after DP ingest can only allow an exact same-bundle
+        // retry, never a conflicting or stale replay.
+        self.store.record_spawn_task_bundle_epoch(
+            owner,
+            name,
+            task_slug,
+            req.authority.lease_epoch,
+            &bundle_hash,
+        )?;
         let target_ref = format!("refs/changes/spawn-{task_slug}/head");
         // The DP boundary still needs a monotonic fencing watermark for the
         // ref mutation, but it must be the CP ref-mutation sequence (same
@@ -348,14 +449,11 @@ impl ControlPlane {
                 owner: owner.to_string(),
                 name: name.to_string(),
                 target_ref: target_ref.clone(),
-                bundle_sha256: req.bundle_sha256.clone(),
+                bundle_sha256: bundle_hash.clone(),
                 bundle_bytes: raw_bundle.clone(),
                 fencing_epoch: epoch,
             })
         })?;
-        let _ =
-            self.store
-                .record_spawn_task_epoch(owner, name, task_slug, req.authority.lease_epoch);
 
         let title = if req.title.is_empty() {
             format!("spawn task {task_slug}")

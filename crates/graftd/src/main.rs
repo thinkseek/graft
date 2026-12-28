@@ -691,6 +691,7 @@ fn dp_stream_fallback_handler(dp: Arc<DataPlane>) -> StreamFallbackHandler {
                 headers: head.headers.clone(),
                 body: Vec::new(),
                 remote,
+                body_budget: None,
             };
             dp.handle_streaming_git(reader, &dp_req, head.framing, head.expect)
         },
@@ -716,6 +717,7 @@ fn dp_fallback_handler(dp: Arc<DataPlane>) -> FallbackHandler {
                 headers: raw.headers.clone(),
                 body: raw.body.clone(),
                 remote,
+                body_budget: None,
             };
             dp.handle_raw_request(stream, &dp_req)
         },

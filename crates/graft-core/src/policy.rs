@@ -781,115 +781,12 @@ pub fn scan_content(
         }
     }
 
-    let mut cur_file = String::new();
-    let mut in_hunk = false;
-    let mut in_diff_header = false;
-    let mut saw_minus_hdr = false;
-    let mut hunk_old: Option<usize> = None;
-    let mut hunk_new: Option<usize> = None;
+    let mut scanner = UnifiedDiffScanner::new();
     for line in unified_diff.split('\n') {
-        if in_hunk {
-            if let Some(rest) = line.strip_prefix('+') {
-                if let Some(n) = hunk_new.as_mut() {
-                    *n = n.saturating_sub(1);
-                }
-                if hunk_old == Some(0) && hunk_new == Some(0) {
-                    in_hunk = false;
-                    hunk_old = None;
-                    hunk_new = None;
-                }
-                if let Some(rule_id) = match_secret(rest, privacy_literals) {
-                    return ContentFinding {
-                        allowed: false,
-                        code: "privacy_violation".to_string(),
-                        rule_id: rule_id.to_string(),
-                        summary: format!(
-                            "added content matched secret/privacy rule {rule_id} in {cur_file}"
-                        ),
-                        paths: vec![cur_file],
-                    };
-                }
-                continue;
-            }
-            if line.starts_with('-') {
-                if let Some(o) = hunk_old.as_mut() {
-                    *o = o.saturating_sub(1);
-                }
-            } else if line.starts_with(' ') {
-                if let Some(o) = hunk_old.as_mut() {
-                    *o = o.saturating_sub(1);
-                }
-                if let Some(n) = hunk_new.as_mut() {
-                    *n = n.saturating_sub(1);
-                }
-            } else if line.starts_with('\\') {
-                continue;
-            } else if hunk_old.is_some() {
-                in_hunk = false;
-                hunk_old = None;
-                hunk_new = None;
-            }
-            if hunk_old == Some(0) && hunk_new == Some(0) {
-                in_hunk = false;
-                hunk_old = None;
-                hunk_new = None;
-            }
-            if in_hunk {
-                continue;
-            }
-        }
-        if line.starts_with("diff --git ") {
-            in_diff_header = true;
-            saw_minus_hdr = false;
-            continue;
-        }
-        if line.starts_with("@@ ") {
-            let counts = parse_hunk_counts(line);
-            hunk_old = counts.map(|(o, _)| o);
-            hunk_new = counts.map(|(_, n)| n);
-            in_hunk = true;
-            in_diff_header = false;
-            saw_minus_hdr = false;
-            continue;
-        }
-        if line.starts_with("--- ") {
-            saw_minus_hdr = true;
-            continue;
-        }
-        if line.starts_with("+++ ") {
-            if in_diff_header || saw_minus_hdr {
-                if let Some(rest) = line.strip_prefix("+++ b/") {
-                    cur_file = rest.to_string();
-                }
-                in_diff_header = false;
-                saw_minus_hdr = false;
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("+++ b/")
-                && match_secret(&line[1..], privacy_literals).is_none()
-            {
-                cur_file = rest.to_string();
-                continue;
-            }
-        }
-        if !line.starts_with("index ")
-            && !line.starts_with("new file mode ")
-            && !line.starts_with("deleted file mode ")
-            && !line.starts_with("old mode ")
-            && !line.starts_with("new mode ")
-            && !line.starts_with("rename ")
-            && !line.starts_with("similarity ")
-            && !line.starts_with("dissimilarity ")
-            && !line.starts_with("copy ")
+        if let Some(added) = scanner.feed(line)
+            && let Some(rule_id) = match_secret(added, privacy_literals)
         {
-            in_diff_header = false;
-            saw_minus_hdr = false;
-        }
-        if !line.starts_with('+') {
-            continue;
-        }
-        let added = &line[1..];
-        if let Some(rule_id) = match_secret(added, privacy_literals) {
+            let cur_file = scanner.current_file().to_string();
             return ContentFinding {
                 allowed: false,
                 code: "privacy_violation".to_string(),
@@ -902,6 +799,144 @@ pub fn scan_content(
         }
     }
     ContentFinding::allow()
+}
+
+/// Streaming unified-diff line classifier shared by CP policy scanning and DP
+/// quarantine diff scanning.
+///
+/// Tracks hunk old/new line counts so added lines that happen to start with
+/// `+++ b/...`, `diff --git`, etc. inside a hunk are always returned as
+/// content, never mistaken for file headers. Only lines outside a hunk's
+/// counted body update the current file path from unified-diff headers.
+pub struct UnifiedDiffScanner {
+    cur_file: String,
+    in_hunk: bool,
+    header_context: HeaderContext,
+    hunk_old: Option<usize>,
+    hunk_new: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderContext {
+    None,
+    DiffHeader,
+    MinusHeader,
+}
+
+impl Default for UnifiedDiffScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UnifiedDiffScanner {
+    /// Create a fresh scanner with no current file.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cur_file: String::new(),
+            in_hunk: false,
+            header_context: HeaderContext::None,
+            hunk_old: None,
+            hunk_new: None,
+        }
+    }
+
+    /// Current file path being scanned.
+    #[must_use]
+    pub fn current_file(&self) -> &str {
+        &self.cur_file
+    }
+
+    /// Feed one unified-diff line. Returns `Some(added_content)` (the line
+    /// without its leading `+`) when the line is an added content line that
+    /// must be scanned.
+    pub fn feed<'a>(&mut self, raw_line: &'a str) -> Option<&'a str> {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if self.in_hunk {
+            if let Some(rest) = line.strip_prefix('+') {
+                if let Some(n) = self.hunk_new.as_mut() {
+                    *n = n.saturating_sub(1);
+                }
+                if self.hunk_old == Some(0) && self.hunk_new == Some(0) {
+                    self.in_hunk = false;
+                    self.hunk_old = None;
+                    self.hunk_new = None;
+                }
+                return Some(rest);
+            }
+            if line.starts_with('-') {
+                if let Some(o) = self.hunk_old.as_mut() {
+                    *o = o.saturating_sub(1);
+                }
+            } else if line.starts_with(' ') {
+                if let Some(o) = self.hunk_old.as_mut() {
+                    *o = o.saturating_sub(1);
+                }
+                if let Some(n) = self.hunk_new.as_mut() {
+                    *n = n.saturating_sub(1);
+                }
+            } else if line.starts_with('\\') {
+                return None;
+            } else if self.hunk_old.is_some() {
+                self.in_hunk = false;
+                self.hunk_old = None;
+                self.hunk_new = None;
+            }
+            if self.hunk_old == Some(0) && self.hunk_new == Some(0) {
+                self.in_hunk = false;
+                self.hunk_old = None;
+                self.hunk_new = None;
+            }
+            if self.in_hunk {
+                return None;
+            }
+        }
+        if line.starts_with("diff --git ") {
+            self.header_context = HeaderContext::DiffHeader;
+            return None;
+        }
+        if line.starts_with("@@ ") {
+            let counts = parse_hunk_counts(line);
+            self.hunk_old = counts.map(|(o, _)| o);
+            self.hunk_new = counts.map(|(_, n)| n);
+            self.in_hunk = true;
+            self.header_context = HeaderContext::None;
+            return None;
+        }
+        if line.starts_with("--- ") {
+            self.header_context = HeaderContext::MinusHeader;
+            return None;
+        }
+        if line.starts_with("+++ ") {
+            if self.header_context != HeaderContext::None {
+                if let Some(rest) = line.strip_prefix("+++ b/") {
+                    self.cur_file = rest.to_string();
+                }
+                self.header_context = HeaderContext::None;
+                return None;
+            }
+            // Headerless fragment: record the file hint but keep scanning the
+            // line as added content so embedded secrets are never skipped.
+            if let Some(rest) = line.strip_prefix("+++ b/") {
+                self.cur_file = rest.to_string();
+            }
+        }
+        if !line.starts_with("index ")
+            && !line.starts_with("new file mode ")
+            && !line.starts_with("deleted file mode ")
+            && !line.starts_with("old mode ")
+            && !line.starts_with("new mode ")
+            && !line.starts_with("rename ")
+            && !line.starts_with("similarity ")
+            && !line.starts_with("dissimilarity ")
+            && !line.starts_with("copy ")
+        {
+            self.header_context = HeaderContext::None;
+        }
+        line.strip_prefix('+')
+    }
 }
 
 fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
@@ -1071,79 +1106,115 @@ pub fn go_path_base(p: &str) -> String {
 }
 
 /// Faithful subset of Go `path.Match`: `*` (no `/`), `?` (no `/`), `[...]`.
+///
+/// Implemented with an iterative O(pattern_len × name_len) DP so adversarial
+/// patterns like many `*a` groups can never trigger exponential backtracking.
 #[must_use]
 pub fn path_match(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
+    let Some(tokens) = parse_path_match_tokens(&p) else {
+        return false;
+    };
     let n: Vec<char> = name.chars().collect();
-    glob_rec(&p, 0, &n, 0)
-}
-
-fn glob_rec(p: &[char], pi: usize, n: &[char], ni: usize) -> bool {
-    if pi == p.len() {
-        return ni == n.len();
-    }
-    match p[pi] {
-        '*' => {
-            // Collapse consecutive stars implicitly via the recursion.
-            let mut k = ni;
-            loop {
-                if glob_rec(p, pi + 1, n, k) {
-                    return true;
-                }
-                if k < n.len() && n[k] != '/' {
-                    k += 1;
-                } else {
-                    break;
+    let mut prev = vec![false; n.len() + 1];
+    prev[0] = true;
+    for tok in &tokens {
+        let mut cur = vec![false; n.len() + 1];
+        match tok {
+            PathMatchTok::Star => {
+                cur[0] = prev[0];
+                for j in 1..=n.len() {
+                    cur[j] = prev[j] || (cur[j - 1] && n[j - 1] != '/');
                 }
             }
-            false
+            PathMatchTok::Any => {
+                for j in 1..=n.len() {
+                    cur[j] = prev[j - 1] && n[j - 1] != '/';
+                }
+            }
+            PathMatchTok::Class { ranges, negated } => {
+                for j in 1..=n.len() {
+                    let ch = n[j - 1];
+                    let mut hit = false;
+                    for &(lo, hi) in ranges {
+                        if ch >= lo && ch <= hi {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    let ok = if *negated { !hit } else { hit };
+                    cur[j] = prev[j - 1] && ch != '/' && ok;
+                }
+            }
+            PathMatchTok::Literal(pc) => {
+                for j in 1..=n.len() {
+                    cur[j] = prev[j - 1] && n[j - 1] == *pc;
+                }
+            }
         }
-        '?' => ni < n.len() && n[ni] != '/' && glob_rec(p, pi + 1, n, ni + 1),
-        '[' => match_class(p, pi, n, ni),
-        pc => ni < n.len() && n[ni] == pc && glob_rec(p, pi + 1, n, ni + 1),
+        prev = cur;
     }
+    prev[n.len()]
 }
 
-fn match_class(p: &[char], pi: usize, n: &[char], ni: usize) -> bool {
-    if ni >= n.len() || n[ni] == '/' {
-        return false;
+enum PathMatchTok {
+    Star,
+    Any,
+    Literal(char),
+    Class {
+        ranges: Vec<(char, char)>,
+        negated: bool,
+    },
+}
+
+fn parse_path_match_tokens(p: &[char]) -> Option<Vec<PathMatchTok>> {
+    let mut tokens = Vec::with_capacity(p.len());
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                tokens.push(PathMatchTok::Star);
+                i += 1;
+            }
+            '?' => {
+                tokens.push(PathMatchTok::Any);
+                i += 1;
+            }
+            '[' => {
+                let (tok, next) = parse_path_class(p, i)?;
+                tokens.push(tok);
+                i = next;
+            }
+            c => {
+                tokens.push(PathMatchTok::Literal(c));
+                i += 1;
+            }
+        }
     }
-    // Parse the class from pi+1 to the closing ']'.
-    let mut j = pi + 1;
-    let mut negate = false;
+    Some(tokens)
+}
+
+fn parse_path_class(p: &[char], start: usize) -> Option<(PathMatchTok, usize)> {
+    let mut j = start + 1;
+    let mut negated = false;
     if j < p.len() && (p[j] == '^' || p[j] == '!') {
-        negate = true;
+        negated = true;
         j += 1;
     }
-    let ch = n[ni];
-    let mut matched = false;
-    let mut closed = false;
+    let mut ranges = Vec::new();
     while j < p.len() {
         if p[j] == ']' {
-            closed = true;
-            j += 1;
-            break;
+            return Some((PathMatchTok::Class { ranges, negated }, j + 1));
         }
-        // Range a-z.
         if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
-            let lo = p[j];
-            let hi = p[j + 2];
-            if ch >= lo && ch <= hi {
-                matched = true;
-            }
+            ranges.push((p[j], p[j + 2]));
             j += 3;
         } else {
-            if p[j] == ch {
-                matched = true;
-            }
+            ranges.push((p[j], p[j]));
             j += 1;
         }
     }
-    if !closed {
-        return false;
-    }
-    let ok = if negate { !matched } else { matched };
-    ok && glob_rec(p, j, n, ni + 1)
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1285,6 +1356,18 @@ mod tests {
         assert!(path_match("*.go", "foo.go"));
         assert!(!path_match("*.go", "a/b.go")); // star does not cross /
         assert!(path_match("**".replace("**", "*").as_str(), "x")); // sanity
+    }
+
+    #[test]
+    fn path_match_stays_linear_on_adversarial_star_pattern() {
+        let pattern = "*a".repeat(20);
+        let name = format!("{}b", "a".repeat(40));
+        let start = std::time::Instant::now();
+        assert!(!path_match(&pattern, &name));
+        assert!(start.elapsed() < std::time::Duration::from_millis(5));
+        assert!(path_match("file[0-9]?.txt", "file7x.txt"));
+        assert!(!path_match("file[!0-9].txt", "file5.txt"));
+        assert!(path_match("a*b*c", "axxxbxxxc"));
     }
 
     #[test]

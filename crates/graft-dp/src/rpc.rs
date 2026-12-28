@@ -15,8 +15,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use graft_core::http_body::{
-    BodyFraming, BoundedLineErr, ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES,
-    MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES, constant_time_eq_secret, read_bounded_line,
+    BODY_BUDGET_EXHAUSTED_MSG, BodyFraming, BoundedLineErr, BufferedBodyReservation,
+    ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES,
+    constant_time_eq_secret, read_bounded_line, try_acquire_buffered_body,
 };
 use graft_core::model::ArtifactMeta;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
@@ -40,7 +41,7 @@ use crate::httpdcompat::smart::{self, SmartFlags, SmartGitOptions};
 use crate::httpmod::{Request, percent_decode, split_target, write_response};
 use crate::reply::{Kind, Reply, h};
 
-const MAX_DP_BUFFERED_BODY: u64 = 64 << 20;
+const MAX_DP_BUFFERED_BODY: u64 = 16 << 20;
 const DEFAULT_MAX_DP_CONNS: usize = 256;
 
 fn max_dp_conns() -> usize {
@@ -777,6 +778,7 @@ fn read_dp_head<S: Read + Write>(
             headers,
             body: Vec::new(),
             remote: peer.to_string(),
+            body_budget: None,
         },
         framing,
         expect,
@@ -823,20 +825,63 @@ fn handle_connection(
         write_reply(reader.get_mut(), error_reply(413, "request body too large"));
         return Ok(());
     }
+    let mut body_budget: Option<BufferedBodyReservation<'static>> = None;
+    match framing {
+        BodyFraming::ContentLength(n) => match try_acquire_buffered_body(n) {
+            Some(g) => body_budget = Some(g),
+            None => {
+                write_reply(
+                    reader.get_mut(),
+                    error_reply(503, BODY_BUDGET_EXHAUSTED_MSG),
+                );
+                return Ok(());
+            }
+        },
+        BodyFraming::Chunked {} => match try_acquire_buffered_body(0) {
+            Some(g) => body_budget = Some(g),
+            None => {
+                write_reply(
+                    reader.get_mut(),
+                    error_reply(503, BODY_BUDGET_EXHAUSTED_MSG),
+                );
+                return Ok(());
+            }
+        },
+        BodyFraming::Empty {} => {}
+    }
     if expect == (ExpectContinue::Requested {}) && framing != (BodyFraming::Empty {}) {
         let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = reader.get_mut().flush();
     }
     let mut body = Vec::new();
     let mut body_reader = FramedBodyReader::new(&mut reader, framing, MAX_DP_BUFFERED_BODY);
-    if body_reader.read_to_end(&mut body).is_err() {
-        if body_reader.exceeded_limit() {
-            write_reply(reader.get_mut(), error_reply(413, "request body too large"));
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = match body_reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                if body_reader.exceeded_limit() {
+                    write_reply(reader.get_mut(), error_reply(413, "request body too large"));
+                }
+                return Ok(());
+            }
+        };
+        if framing == (BodyFraming::Chunked {})
+            && let Some(g) = body_budget.as_mut()
+            && !g.try_reserve(n as u64)
+        {
+            write_reply(
+                reader.get_mut(),
+                error_reply(503, BODY_BUDGET_EXHAUSTED_MSG),
+            );
+            return Ok(());
         }
-        return Ok(());
+        body.extend_from_slice(&chunk[..n]);
     }
     req.body = body;
     let _ = dp.handle_raw_request(reader.get_mut(), &req);
+    drop(body_budget);
     Ok(())
 }
 

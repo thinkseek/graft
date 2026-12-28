@@ -122,3 +122,110 @@ fn paginates_beyond_100_and_honors_etag_304() {
     let _ = std::fs::remove_dir_all(&dir);
     drop(server);
 }
+
+#[test]
+fn shadow_sync_matches_gh_pr_change_id_and_skips_terminal_prs() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let handle = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            let body = format!("[{},{}]", pr_json(1), pr_json(2));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "graft-cp-gh-id-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let dp = MockDp::new();
+    let cp = ControlPlane::new(store.clone(), dp, "", "control-plane").with_github_api_base(base);
+    cp.create_repo(graft_core::model::RepoConfig::new(
+        "o",
+        "r",
+        Some("https://github.com/o/r.git".to_string()),
+    ))
+    .unwrap();
+
+    // Local non-GitHub change occupying server number 1 must never be
+    // clobbered by GitHub PR #1.
+    let mut local = graft_cp::controlplane::zero_change();
+    local.change_id = "local-1".into();
+    local.title = "local change".into();
+    local.source_ref = "refs/heads/local".into();
+    local.target_branch = "main".into();
+    local.head_oid = "a".repeat(40);
+    let local_saved = store.upsert_change("o", "r", local).unwrap();
+    assert_eq!(local_saved.number, 1);
+
+    // An already-Merged gh-pr-2 change must be skipped, not abort the batch.
+    let mut merged = graft_cp::controlplane::zero_change();
+    merged.change_id = "gh-pr-2".into();
+    merged.title = "already merged".into();
+    merged.source_ref = "refs/heads/branch-2".into();
+    merged.target_branch = "main".into();
+    merged.head_oid = "b".repeat(40);
+    merged.state = graft_core::model::ChangeStateKind::Merged;
+    merged.merged_commit_oid = "c".repeat(40);
+    let merged_saved = store.upsert_change("o", "r", merged).unwrap();
+
+    let status = cp
+        .shadow_sync("o", "r", ShadowSyncOptions::default())
+        .unwrap();
+    assert_eq!(status.last_error, "");
+    let changes = store.list_changes("o", "r", None).unwrap();
+    let local_after = changes
+        .iter()
+        .find(|c| c.change_id == "local-1")
+        .expect("local change preserved");
+    assert_eq!(local_after.number, local_saved.number);
+    assert_eq!(local_after.title, "local change");
+    assert_eq!(local_after.head_oid, "a".repeat(40));
+
+    let merged_after = changes
+        .iter()
+        .find(|c| c.change_id == "gh-pr-2")
+        .expect("merged gh-pr preserved");
+    assert_eq!(
+        merged_after.state,
+        graft_core::model::ChangeStateKind::Merged
+    );
+    assert_eq!(merged_after.merged_commit_oid, "c".repeat(40));
+    assert_eq!(merged_after.number, merged_saved.number);
+
+    let pr1 = changes
+        .iter()
+        .find(|c| c.change_id == "gh-pr-1")
+        .expect("PR #1 projected");
+    assert_ne!(pr1.number, local_saved.number, "PR #1 must not collide");
+    assert_eq!(pr1.state, graft_core::model::ChangeStateKind::Open);
+
+    let ok = store.metrics_rows()[0].snapshot.counters.shadow_sync_ok;
+    assert_eq!(ok, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(handle);
+}
