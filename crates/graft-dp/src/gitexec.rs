@@ -114,7 +114,12 @@ fn terminate_child(child: &mut Child) {
     {
         let pgid = child.id();
         if pgid > 0 {
-            let _ = Command::new("/usr/bin/kill")
+            let kill_bin = if Path::new("/usr/bin/kill").exists() {
+                "/usr/bin/kill"
+            } else {
+                "/bin/kill"
+            };
+            let _ = Command::new(kill_bin)
                 .args(["-KILL", "--", &format!("-{pgid}")])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -149,19 +154,23 @@ fn recv_pipe_by_deadline(
     let Some(rx) = rx else {
         return Ok(Vec::new());
     };
-    let wait_for = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(25));
+    let wait_for = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(wait_for) {
         Ok(Ok(buf)) => Ok(buf),
-        Ok(Err(e)) => Err(format!("git {label} read failed: {e}")),
+        Ok(Err(e)) => {
+            terminate_child(child);
+            Err(format!("git {label} read failed: {e}"))
+        }
         Err(RecvTimeoutError::Timeout) => {
             terminate_child(child);
             Err(format!(
-                "git timeout: {label} pipe stayed open after {timeout:?}"
+                "git timeout: timed out after {timeout:?} waiting for {label} pipe"
             ))
         }
-        Err(RecvTimeoutError::Disconnected) => Err(format!("git {label} reader panicked")),
+        Err(RecvTimeoutError::Disconnected) => {
+            terminate_child(child);
+            Err(format!("git {label} reader panicked"))
+        }
     }
 }
 
@@ -202,6 +211,10 @@ fn run_command_with_timeout(
     let stdout_rx = spawn_pipe_reader(child.stdout.take());
     let stderr_rx = spawn_pipe_reader(child.stderr.take());
 
+    // Drain pipes before reaping the leader so the kernel keeps `pgid == child.id()`
+    // reserved until any timeout-triggered process-group kill has completed.
+    let stdout = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, "stdout", timeout)?;
+    let stderr = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, "stderr", timeout)?;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -219,8 +232,6 @@ fn run_command_with_timeout(
             }
         }
     };
-    let stdout = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, "stdout", timeout)?;
-    let stderr = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, "stderr", timeout)?;
     Ok(std::process::Output {
         status,
         stdout,
@@ -3413,7 +3424,7 @@ mod tests {
             .parse()
             .expect("pid should parse");
         assert!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
+            !process_alive(pid),
             "timed-out child pid {pid} must be killed and reaped"
         );
         let _ = fs::remove_dir_all(&dir);
@@ -3433,6 +3444,19 @@ mod tests {
         );
     }
 
+    fn process_alive(pid: u32) -> bool {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(pos) = stat.rfind(')') else {
+            return false;
+        };
+        !matches!(
+            stat.as_bytes().get(pos + 2).copied(),
+            Some(b'Z') | Some(b'X')
+        )
+    }
+
     #[test]
     fn run_command_with_timeout_kills_grandchild_and_bounds_pipe_drain() {
         assert_eq!(
@@ -3446,6 +3470,11 @@ mod tests {
                 "sleep 5 & echo $! > \"$1\"; exit 0",
                 150,
             ),
+            (
+                "closed-pipes-hung",
+                "exec >/dev/null 2>&1; sleep 5 & echo $! > \"$1\"; wait",
+                150,
+            ),
         ] {
             let dir = mk_tmp(name);
             let pid_file = dir.join("pid");
@@ -3453,7 +3482,7 @@ mod tests {
             cmd.arg("-c").arg(script).arg("sh").arg(&pid_file);
             let started = Instant::now();
             let err = run_command_with_timeout(cmd, None, Duration::from_millis(timeout_ms))
-                .expect_err("grandchild holding pipe must time out");
+                .expect_err("grandchild or hung leader must time out");
             assert!(err.contains("timeout"), "{name}: unexpected error: {err}");
             assert!(
                 started.elapsed() < Duration::from_secs(1),
@@ -3465,13 +3494,10 @@ mod tests {
                 .parse()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_millis(500);
-            while Path::new(&format!("/proc/{gpid}")).exists() && Instant::now() < deadline {
+            while process_alive(gpid) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(
-                !Path::new(&format!("/proc/{gpid}")).exists(),
-                "{name}: grandchild {gpid} survived"
-            );
+            assert!(!process_alive(gpid), "{name}: grandchild {gpid} survived");
             let _ = fs::remove_dir_all(&dir);
         }
     }
