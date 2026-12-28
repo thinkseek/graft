@@ -22,6 +22,7 @@ use graft_core::wire::{
 };
 
 pub type UpdateRefHook = Arc<dyn Fn(&UpdateRefRequest) + Send + Sync>;
+pub type LandHook = Arc<dyn Fn(&LandRequest) + Send + Sync>;
 
 #[derive(Default)]
 pub struct MockDp {
@@ -34,6 +35,9 @@ pub struct MockDp {
     pub fail_staging_delete: Mutex<bool>,
     pub stale_epoch_failures: Mutex<VecDeque<u64>>,
     pub on_update_ref: Mutex<Option<UpdateRefHook>>,
+    pub on_land: Mutex<Option<LandHook>>,
+    pub read_blobs: Mutex<HashMap<String, String>>,
+    pub fail_failover: Mutex<Option<String>>,
 }
 
 impl MockDp {
@@ -113,8 +117,14 @@ impl DataPlaneClient for MockDp {
         })
     }
 
-    fn read_blob(&self, _req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
+    fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
         self.record("read_blob");
+        if let Some(content) = self.read_blobs.lock().unwrap().get(&req.path).cloned() {
+            return Ok(ReadBlobResponse {
+                content,
+                found: true,
+            });
+        }
         Ok(ReadBlobResponse {
             content: String::new(),
             found: false,
@@ -262,8 +272,11 @@ impl DataPlaneClient for MockDp {
         })
     }
 
-    fn land(&self, _req: LandRequest) -> Result<LandResponse, RpcError> {
+    fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
         self.record("land");
+        if let Some(cb) = self.on_land.lock().unwrap().clone() {
+            cb(&req);
+        }
         Ok(LandResponse {
             clean: true,
             commit_oid: "c".repeat(40),
@@ -346,10 +359,13 @@ impl DataPlaneClient for MockDp {
         })
     }
 
-    fn apply_failover(&self, _req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
+    fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
         self.record("failover");
+        if let Some(msg) = self.fail_failover.lock().unwrap().clone() {
+            return Err(RpcError::Internal(msg));
+        }
         Ok(FailoverResponse {
-            persisted_term: 7,
+            persisted_term: req.cert.term.max(7),
             node_id: "node".to_string(),
             boot_id: "boot".to_string(),
             leader_pub_key: "k".to_string(),

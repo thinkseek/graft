@@ -126,11 +126,17 @@ enum Ast {
 
 const MAX_REPEAT: u32 = 256;
 const MAX_PROGRAM: usize = 8192;
+/// Maximum nesting depth of groups/quantifiers accepted by the parser.
+const MAX_DEPTH: usize = 64;
+/// Maximum number of AST nodes accepted by the parser.
+const MAX_NODES: usize = 4096;
 
 struct Parser<'a> {
     pattern: &'a str,
     b: &'a [u8],
     pos: usize,
+    depth: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -139,7 +145,20 @@ impl<'a> Parser<'a> {
             pattern,
             b: pattern.as_bytes(),
             pos: 0,
+            depth: 0,
+            nodes: 0,
         }
+    }
+
+    fn count_node(&mut self) -> Result<(), PatternError> {
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > MAX_NODES {
+            return Err(PatternError::new(
+                self.pattern,
+                format!("pattern has too many AST nodes (max {MAX_NODES})"),
+            ));
+        }
+        Ok(())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -198,14 +217,17 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(b'*') => {
                 self.bump();
+                self.count_node()?;
                 Ok(Ast::Star(Box::new(atom)))
             }
             Some(b'+') => {
                 self.bump();
+                self.count_node()?;
                 Ok(Ast::Plus(Box::new(atom)))
             }
             Some(b'?') => {
                 self.bump();
+                self.count_node()?;
                 Ok(Ast::Optional(Box::new(atom)))
             }
             Some(b'{') => self.parse_repeat_on(atom),
@@ -231,6 +253,7 @@ impl<'a> Parser<'a> {
             return Ok(Ast::Concat(vec![atom, Ast::Char(CharSet::literal(b'{'))]));
         }
         self.bump();
+        self.count_node()?;
         Ok(Ast::Repeat {
             node: Box::new(atom),
             min,
@@ -260,12 +283,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Result<Ast, PatternError> {
+        self.count_node()?;
         let Some(c) = self.bump() else {
             return Ok(Ast::Empty);
         };
         match c {
             b'(' => {
-                let ast = self.parse_alt()?;
+                if self.depth >= MAX_DEPTH {
+                    return Err(PatternError::new(
+                        self.pattern,
+                        format!("group nesting too deep (max {MAX_DEPTH})"),
+                    ));
+                }
+                self.depth += 1;
+                let ast = self.parse_alt();
+                self.depth -= 1;
+                let ast = ast?;
                 if self.bump() != Some(b')') {
                     return Err(PatternError::new(
                         self.pattern,
@@ -415,27 +448,21 @@ impl Compiler {
                 Ok(c)
             }
             Ast::Alt(branches) => {
-                if branches.len() == 2 {
+                // Build the branch chain iteratively so long alternations never
+                // recurse deeply during compilation.
+                let mut second_cont = cont;
+                for branch in branches.iter().rev() {
                     let split = self.emit(Inst::Split {
                         first: 0,
-                        second: 0,
+                        second: second_cont,
                     });
-                    let first = self.compile(&branches[0], cont)?;
-                    let second = self.compile(&branches[1], cont)?;
-                    if let Inst::Split {
-                        first: f,
-                        second: s,
-                    } = &mut self.prog[split]
-                    {
+                    let first = self.compile(branch, cont)?;
+                    if let Inst::Split { first: f, .. } = &mut self.prog[split] {
                         *f = first;
-                        *s = second;
                     }
-                    Ok(split)
-                } else {
-                    let rest = Ast::Alt(branches[1..].to_vec());
-                    let nested = Ast::Alt(vec![branches[0].clone(), rest]);
-                    self.compile(&nested, cont)
+                    second_cont = split;
                 }
+                Ok(second_cont)
             }
             Ast::Star(node) => {
                 let split = self.emit(Inst::Split {
@@ -765,6 +792,19 @@ mod tests {
         assert!(!r.is_match(&text));
         let r2 = Regex::compile("(a|a)*$").unwrap();
         assert!(r2.is_match(&"a".repeat(60)));
+    }
+
+    #[test]
+    fn regex_rejects_excessive_nesting() {
+        let deep = format!("{}a{}", "(".repeat(5000), ")".repeat(5000));
+        let err = Regex::compile(&deep).unwrap_err();
+        assert!(err.detail.contains("too deep"), "unexpected error: {err}");
+        let many = "a".repeat(5000);
+        let err2 = Regex::compile(&many).unwrap_err();
+        assert!(
+            err2.detail.contains("too many AST nodes"),
+            "unexpected error: {err2}"
+        );
     }
 
     #[test]

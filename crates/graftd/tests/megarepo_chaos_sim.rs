@@ -2135,15 +2135,17 @@ fn test_issue44_megarepo_multinode_decentralized_chaos_simulation() {
     assert_eq!(c, 409, "stale epoch must be hard-fenced 409: {stale}");
     let split_brain_409 = 1;
 
-    // Replay the same term-2 cert against B -> DP rejects stale term (409).
-    let (c, _) = api_json(
+    // Replaying the exact same already-applied term-2 cert against B is
+    // idempotent (retry heals cleanly) rather than failing the caller.
+    let (c, replay) = api_json(
         b_addr,
         "POST",
         "/api/v1/repos/nwverse/mega-quorum/federation/failover",
         Some(&tokens.admin),
         Some(&serde_json::to_value(&cert).unwrap()),
     );
-    assert_eq!(c, 409, "duplicate/stale failover term must be 409");
+    assert_eq!(c, 200, "idempotent same-cert failover retry: {replay}");
+    assert_eq!(replay["failover"]["persisted_term"].as_u64(), Some(2));
 
     // Restart stale A (it is now a fenced stale sequencer).
     node_a.restart();

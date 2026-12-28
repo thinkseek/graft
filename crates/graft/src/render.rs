@@ -8,6 +8,7 @@
 use serde_json::Value;
 
 use crate::args::Command;
+use graft_core::text::short_oid;
 
 /// Pretty-print a JSON body with two-space indentation, mirroring Go's
 /// `json.Indent`; non-JSON bodies are returned verbatim.
@@ -51,14 +52,6 @@ fn as_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
         .get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
-}
-
-fn short_oid(oid: &str) -> String {
-    if oid.len() > 12 {
-        oid.chars().take(12).collect()
-    } else {
-        oid.to_owned()
-    }
 }
 
 /// Render a successful response for the given command.

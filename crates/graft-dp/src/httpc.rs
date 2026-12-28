@@ -149,20 +149,3 @@ fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
         body,
     })
 }
-
-/// Convenience JSON POST that decodes into `T` when `out` is requested.
-pub fn post_json(
-    url: &str,
-    token: &str,
-    payload: &serde_json::Value,
-) -> Result<HttpResponse, String> {
-    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
-    if !token.is_empty() {
-        headers.push((
-            graft_core::wire::INTERNAL_TOKEN_HEADER.to_string(),
-            token.to_string(),
-        ));
-    }
-    request("POST", url, &headers, Some(&body), 300)
-}

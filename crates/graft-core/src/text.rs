@@ -73,3 +73,14 @@ pub fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
     haystack.windows(needle.len()).position(|w| w == needle)
 }
+
+/// Shorten an OID string to at most 12 Unicode scalar values for concise
+/// display. Character-safe for arbitrary UTF-8 input.
+#[must_use]
+pub fn short_oid(oid: &str) -> String {
+    if oid.chars().count() > 12 {
+        oid.chars().take(12).collect()
+    } else {
+        oid.to_owned()
+    }
+}

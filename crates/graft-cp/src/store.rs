@@ -79,6 +79,11 @@ pub struct RepoState {
     /// start from zero regardless of the DP `ref_epoch` sequence.
     #[serde(default)]
     pub spawn_task_epochs: std::collections::BTreeMap<String, u64>,
+    /// Canonical SHA-256 of the bundle accepted at the task's latest
+    /// `spawn_task_epochs` entry, used to allow idempotent equal-epoch exact
+    /// replays while rejecting conflicting replays.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub spawn_task_bundle_hashes: std::collections::BTreeMap<String, String>,
     /// Monotonic generation bumped on every full JSON snapshot rewrite. WAL
     /// records in `<repo>.changes.jsonl` carry this generation so a crash
     /// between snapshot rename and WAL deletion can never replay stale entries.
@@ -423,6 +428,7 @@ impl Store {
             metrics: RepoMetrics::default(),
             spawn_quorum_term: 0,
             spawn_task_epochs: std::collections::BTreeMap::new(),
+            spawn_task_bundle_hashes: std::collections::BTreeMap::new(),
             journal_gen: 0,
             webhooks: Vec::new(),
             reviews: Vec::new(),
@@ -820,6 +826,26 @@ impl Store {
             .max(st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0)))
     }
 
+    /// Read the per-task recorded epoch and accepted bundle SHA-256.
+    pub fn spawn_task_bundle_fencing(
+        &self,
+        owner: &str,
+        name: &str,
+        task_slug: &str,
+    ) -> CpResult<(u64, String)> {
+        validate_spawn_task_slug(task_slug)?;
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner.repos.get(&key).ok_or(CpError::NotFound(key))?;
+        Ok((
+            st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0),
+            st.spawn_task_bundle_hashes
+                .get(task_slug)
+                .cloned()
+                .unwrap_or_default(),
+        ))
+    }
+
     /// Record `epoch` as the highest accepted lease epoch for `task_slug`.
     /// Lower replays are ignored; the map only ever moves forward. The slug
     /// length is bounded and the map is evicted past its high-water cap so a
@@ -850,6 +876,72 @@ impl Store {
                 ) {
                     dirty = true;
                 }
+                st.spawn_task_bundle_hashes
+                    .retain(|slug, _| st.spawn_task_epochs.contains_key(slug));
+            }
+            Ok((prev.max(epoch), dirty, Vec::new()))
+        })
+    }
+
+    /// Durably record the accepted `(epoch, bundle_sha256)` watermark for one
+    /// Spawn task. Conflicting equal-epoch replays are rejected; an identical
+    /// replay at the same epoch is a no-op.
+    pub fn record_spawn_task_bundle_epoch(
+        &self,
+        owner: &str,
+        name: &str,
+        task_slug: &str,
+        epoch: u64,
+        bundle_sha256: &str,
+    ) -> CpResult<u64> {
+        validate_spawn_task_slug(task_slug)?;
+        let key = repo_key(owner, name);
+        let hash = bundle_sha256.trim().to_ascii_lowercase();
+        self.commit_repo_mutation(&key, |st| {
+            let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
+            if epoch < prev {
+                return Err(CpError::Invalid(format!(
+                    "stale spawn bundle replay epoch {epoch} < recorded {prev}"
+                )));
+            }
+            let prev_hash = st
+                .spawn_task_bundle_hashes
+                .get(task_slug)
+                .cloned()
+                .unwrap_or_default();
+            if epoch == prev && !prev_hash.is_empty() && prev_hash != hash {
+                return Err(CpError::Invalid(format!(
+                    "conflicting spawn bundle replay at epoch {epoch}"
+                )));
+            }
+            let mut dirty = false;
+            if epoch > prev {
+                st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
+                dirty = true;
+            }
+            if !hash.is_empty()
+                && st
+                    .spawn_task_bundle_hashes
+                    .get(task_slug)
+                    .map(String::as_str)
+                    != Some(hash.as_str())
+            {
+                st.spawn_task_bundle_hashes
+                    .insert(task_slug.to_string(), hash.clone());
+                dirty = true;
+            }
+            if st.spawn_task_epochs.len() > MAX_SPAWN_TASK_EPOCHS_PER_REPO {
+                let mut protected = protected_spawn_task_slugs(&st.changes);
+                protected.insert(task_slug.to_string());
+                if bound_spawn_task_epochs(
+                    &mut st.spawn_task_epochs,
+                    &protected,
+                    MAX_SPAWN_TASK_EPOCHS_PER_REPO,
+                ) {
+                    dirty = true;
+                }
+                st.spawn_task_bundle_hashes
+                    .retain(|slug, _| st.spawn_task_epochs.contains_key(slug));
             }
             Ok((prev.max(epoch), dirty, Vec::new()))
         })
@@ -1044,9 +1136,11 @@ impl Store {
                 for (idx, existing) in st.changes.iter_mut().enumerate() {
                     if existing.state == ChangeStateKind::Open
                         && existing.change_id.starts_with("gh-pr-")
-                        && !open_nums.contains(&existing.number)
+                        && gh_pr_number(&existing.change_id).is_none_or(|n| !open_nums.contains(&n))
                     {
-                        if evicted_gh_pr_nums.is_some_and(|s| s.contains(&existing.number)) {
+                        if evicted_gh_pr_nums.is_some_and(|s| {
+                            gh_pr_number(&existing.change_id).is_some_and(|n| s.contains(&n))
+                        }) {
                             archived_for_leases.push(existing.clone());
                             evicted_indices.push(idx);
                             dirty = true;
@@ -2455,6 +2549,8 @@ fn prune_spawn_task_epochs(st: &mut RepoState, max_entries: usize) -> usize {
     let before = st.spawn_task_epochs.len();
     let protected = protected_spawn_task_slugs(&st.changes);
     bound_spawn_task_epochs(&mut st.spawn_task_epochs, &protected, max_entries);
+    st.spawn_task_bundle_hashes
+        .retain(|slug, _| st.spawn_task_epochs.contains_key(slug));
     before.saturating_sub(st.spawn_task_epochs.len())
 }
 
@@ -2651,6 +2747,11 @@ fn apply_change_upsert_if_changed_locked(
     }
     let (saved, _, kind) = apply_change_upsert_locked(st, c)?;
     Ok((saved, kind, true))
+}
+
+/// Extract the GitHub PR number embedded in a `gh-pr-<n>` change id.
+fn gh_pr_number(change_id: &str) -> Option<i64> {
+    change_id.strip_prefix("gh-pr-")?.parse::<i64>().ok()
 }
 
 fn find_matching_change_idx(changes: &[Change], c: &Change) -> Option<usize> {

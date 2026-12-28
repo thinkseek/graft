@@ -20,9 +20,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use graft_core::http_body::{
-    BodyFraming, BoundedLineErr, ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES,
-    MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES, constant_time_eq_secret, finish_chunked,
-    max_git_body_bytes, read_bounded_line, write_chunk,
+    BODY_BUDGET_EXHAUSTED_MSG, BodyFraming, BoundedLineErr, BufferedBodyReservation,
+    ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES,
+    constant_time_eq_secret, finish_chunked, max_git_body_bytes, read_bounded_line,
+    try_acquire_buffered_body, write_chunk,
 };
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, MergeabilityKind, Principal, RepoModeKind,
@@ -456,11 +457,17 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
             break;
         }
 
-        let body = match read_buffered_body(&mut reader, head.framing, head.expect) {
+        let (body, _body_budget) = match read_buffered_body(&mut reader, head.framing, head.expect)
+        {
             Ok(b) => b,
             Err(BufferedBodyErr::TooLarge {}) => {
                 set_conn_ctx(ConnCtx::default());
                 send_error(reader.get_mut(), 413, "request body too large");
+                break;
+            }
+            Err(BufferedBodyErr::OverBudget {}) => {
+                set_conn_ctx(ConnCtx::default());
+                send_error(reader.get_mut(), 503, BODY_BUDGET_EXHAUSTED_MSG);
                 break;
             }
             Err(BufferedBodyErr::Io {}) => break,
@@ -602,11 +609,6 @@ fn is_git_bundle_path_decoded(path: &str) -> bool {
 
 /// Recognize standard Git LFS Batch API v1 and object transfer paths:
 /// `/{owner}/{repo}[.git]/info/lfs/{objects/batch,objects/{oid},verify}`.
-#[must_use]
-pub fn is_git_lfs_path(path: &str) -> bool {
-    is_git_lfs_path_decoded(&percent_decode(path))
-}
-
 fn is_git_lfs_path_decoded(path: &str) -> bool {
     let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.first().is_some_and(|s| *s == "all") {
@@ -702,6 +704,41 @@ fn cp_public_origin_for_proxy(
     Some(format!("{scheme}://{host}{prefix}"))
 }
 
+/// Validate a client request target for split-role DP proxying and rebuild it
+/// strictly from the origin-form path + query. Returns `(forward_target,
+/// decoded_path)` or `None` when the target is unsafe/not a proxyable route.
+fn validated_proxy_target(head: &RawHttpHead) -> Option<(String, String)> {
+    let (path, query) = split_target(&head.target);
+    if !path.starts_with('/')
+        || path.contains("://")
+        || path.contains('\\')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || query.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let decoded = percent_decode(path);
+    if decoded.starts_with("/internal/dp")
+        || decoded.contains("://")
+        || decoded.contains('\\')
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if !(is_git_smart_http_path_decoded(&decoded)
+        || is_git_bundle_path_decoded(&decoded)
+        || is_git_lfs_path_decoded(&decoded))
+    {
+        return None;
+    }
+    let target = if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    };
+    Some((target, decoded))
+}
+
 /// Stream a Git Smart HTTP, LFS, or bundle request to the configured Data Plane
 /// base in split control-plane role without buffering packfiles or clone responses.
 fn proxy_git_smart_http_stream(
@@ -711,6 +748,11 @@ fn proxy_git_smart_http_stream(
     is_tls: bool,
 ) {
     mark_stream_must_close();
+    let Some((forward_target, decoded_path)) = validated_proxy_target(head) else {
+        set_conn_ctx(ConnCtx::default());
+        send_error(reader.get_mut(), 400, "invalid git proxy target");
+        return;
+    };
     let max_bytes = max_git_body_bytes();
     if let BodyFraming::ContentLength(n) = head.framing
         && n > max_bytes
@@ -747,14 +789,19 @@ fn proxy_git_smart_http_stream(
 
     let mut req_head = format!(
         "{} {} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n",
-        head.method, head.target
+        head.method, forward_target
     );
     match head.framing {
         BodyFraming::Empty {} => req_head.push_str("Content-Length: 0\r\n"),
         BodyFraming::ContentLength(n) => req_head.push_str(&format!("Content-Length: {n}\r\n")),
         BodyFraming::Chunked {} => req_head.push_str("Transfer-Encoding: chunked\r\n"),
     }
-    if !cp.internal_token.is_empty()
+    // Only DP LFS routes consume the internal token (to trust the
+    // CP-validated public origin). Git Smart HTTP / bundle auth is performed
+    // from the client's Authorization header via CP authorize_git, so never
+    // hand the internal token to client-proxied git endpoints.
+    if is_git_lfs_path_decoded(&decoded_path)
+        && !cp.internal_token.is_empty()
         && let Some(public_origin) = cp_public_origin_for_proxy(cp, head, is_tls)
     {
         req_head.push_str(&format!(
@@ -855,10 +902,12 @@ fn send_proxy_bad_gateway(stream: &mut TransportStream, err: &str) {
 // HTTP parsing
 // ---------------------------------------------------------------------------
 
-const MAX_BODY: usize = 64 << 20;
+/// Maximum buffered (non-Git-streaming, non-artifact-streaming) API body.
+const MAX_BODY: usize = 16 << 20;
 
 enum BufferedBodyErr {
     TooLarge {},
+    OverBudget {},
     Io {},
 }
 
@@ -1001,7 +1050,7 @@ fn read_buffered_body(
     reader: &mut BufReader<TransportStream>,
     framing: BodyFraming,
     expect: ExpectContinue,
-) -> Result<Vec<u8>, BufferedBodyErr> {
+) -> Result<(Vec<u8>, BufferedBodyReservation<'static>), BufferedBodyErr> {
     if let BodyFraming::ContentLength(len) = framing
         && len > MAX_BODY as u64
     {
@@ -1012,18 +1061,37 @@ fn read_buffered_body(
         let _ = reader.get_mut().flush();
     }
     if framing == (BodyFraming::Empty {}) {
-        return Ok(Vec::new());
+        let budget = try_acquire_buffered_body(0).ok_or(BufferedBodyErr::OverBudget {})?;
+        return Ok((Vec::new(), budget));
     }
+    let initial = match framing {
+        BodyFraming::ContentLength(len) => len,
+        BodyFraming::Chunked {} => 0,
+        BodyFraming::Empty {} => 0,
+    };
+    let mut budget = try_acquire_buffered_body(initial).ok_or(BufferedBodyErr::OverBudget {})?;
     let mut body = Vec::new();
     let mut body_reader = FramedBodyReader::new(reader, framing, MAX_BODY as u64);
-    if body_reader.read_to_end(&mut body).is_err() {
-        return Err(if body_reader.exceeded_limit() {
-            BufferedBodyErr::TooLarge {}
-        } else {
-            BufferedBodyErr::Io {}
-        });
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        match body_reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if framing == (BodyFraming::Chunked {}) && !budget.try_reserve(n as u64) {
+                    return Err(BufferedBodyErr::OverBudget {});
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => {
+                return Err(if body_reader.exceeded_limit() {
+                    BufferedBodyErr::TooLarge {}
+                } else {
+                    BufferedBodyErr::Io {}
+                });
+            }
+        }
     }
-    Ok(body)
+    Ok((body, budget))
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,8 +1431,8 @@ fn is_form_content_type(raw: &str) -> bool {
     )
 }
 
-fn authorization_is_basic(req: &RawHttpRequest) -> bool {
-    header(req, "Authorization").is_some_and(|raw| {
+fn authorization_is_basic_value(raw: Option<&str>) -> bool {
+    raw.is_some_and(|raw| {
         raw.split_whitespace()
             .next()
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case("basic"))
@@ -1434,28 +1502,45 @@ fn normalize_authority_token(raw: &str, default_port: &str) -> Option<String> {
 /// Bearer-token CLI/SPA calls and same-origin requests remain unaffected.
 fn csrf_rejection(
     cp: &ControlPlane,
-    req: &RawHttpRequest,
+    method: &str,
+    headers: &[(String, String)],
     segs: &[String],
 ) -> Option<(u16, &'static str)> {
-    if !matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+    csrf_rejection_with_form(cp, method, headers, segs, true)
+}
+
+fn csrf_rejection_with_form(
+    cp: &ControlPlane,
+    method: &str,
+    headers: &[(String, String)],
+    segs: &[String],
+    enforce_form: bool,
+) -> Option<(u16, &'static str)> {
+    let hdr = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
         return None;
     }
     if segs.first().is_none_or(|s| s != "api") {
         return None;
     }
-    if header(req, "Content-Type").is_some_and(is_form_content_type) {
+    if enforce_form && hdr("Content-Type").is_some_and(is_form_content_type) {
         return Some((
             415,
             "form content types are not allowed on JSON API mutation routes",
         ));
     }
-    if !authorization_is_basic(req) {
+    if !authorization_is_basic_value(hdr("Authorization")) {
         return None;
     }
-    if header(req, "Sec-Fetch-Site").is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site")) {
+    if hdr("Sec-Fetch-Site").is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site")) {
         return Some((403, "cross-site request rejected for HTTP Basic session"));
     }
-    if let Some(origin_raw) = header(req, "Origin") {
+    if let Some(origin_raw) = hdr("Origin") {
         let origin = origin_raw.trim();
         if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
             return Some((403, "cross-origin request rejected for HTTP Basic session"));
@@ -1468,13 +1553,13 @@ fn csrf_rejection(
             return Some((403, "cross-origin request rejected for HTTP Basic session"));
         };
         let host_raw = if cp.trust_proxy {
-            header(req, "X-Forwarded-Host")
+            hdr("X-Forwarded-Host")
                 .and_then(|v| v.split(',').next())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| header(req, "Host"))
+                .or_else(|| hdr("Host"))
         } else {
-            header(req, "Host")
+            hdr("Host")
         };
         let Some(host_auth) = host_raw.and_then(|h| normalize_authority_token(h, default_port))
         else {
@@ -1612,7 +1697,7 @@ fn dispatch(
     }
 
     // -- CSRF hardening for mutating API routes -----------------------------
-    if let Some((status, msg)) = csrf_rejection(cp, req, &segs) {
+    if let Some((status, msg)) = csrf_rejection(cp, &req.method, &req.headers, &segs) {
         cp.record_auth_denied(status, m, path);
         send_error(stream, status, msg);
         return DispatchOutcome::Handled {};
@@ -4579,6 +4664,20 @@ fn handle_list_changes(
     }
 }
 
+fn target_branch_is_hidden(branch: &str, hide_prefixes: &[String]) -> bool {
+    let trimmed = branch.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let full = if trimmed.starts_with("refs/") {
+        trimmed.to_string()
+    } else {
+        format!("refs/heads/{trimmed}")
+    };
+    crate::controlplane::is_hidden_ref(&full, hide_prefixes)
+        || crate::controlplane::is_hidden_revision(trimmed, hide_prefixes)
+}
+
 fn handle_create_change(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -4641,6 +4740,21 @@ fn handle_create_change(
     }
     c.number = 0;
     c.state = graft_core::model::ChangeStateKind::Open;
+    let hide_prefixes = cp
+        .store
+        .get_repo(owner, repo)
+        .map(|cfg| cfg.hide_ref_prefixes)
+        .unwrap_or_default();
+    if !c.source_ref.is_empty()
+        && crate::controlplane::is_hidden_revision(&c.source_ref, &hide_prefixes)
+    {
+        send_error(stream, 400, "source_ref refers to a hidden ref");
+        return;
+    }
+    if !c.target_branch.is_empty() && target_branch_is_hidden(&c.target_branch, &hide_prefixes) {
+        send_error(stream, 400, "target_branch refers to a hidden ref");
+        return;
+    }
     // Server-bound identity wins over any body/X-Graft-Actor spoofing.
     if let Some(p) = token_principal {
         c.author = p.clone();
@@ -4798,6 +4912,15 @@ fn handle_patch_change(
         let trimmed = target.trim();
         if trimmed.is_empty() {
             send_error(stream, 400, "target_branch cannot be empty");
+            return;
+        }
+        let hide_prefixes = cp
+            .store
+            .get_repo(owner, repo)
+            .map(|cfg| cfg.hide_ref_prefixes)
+            .unwrap_or_default();
+        if target_branch_is_hidden(trimmed, &hide_prefixes) {
+            send_error(stream, 400, "target_branch refers to a hidden ref");
             return;
         }
         let resolved = match cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
@@ -5527,14 +5650,26 @@ fn dispatch_auth_tokens(
                     return true;
                 }
             };
-            let repos = body["repos"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let repos: Vec<String> = match body.get("repos") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item.as_str() {
+                            Some(s) => out.push(s.to_string()),
+                            None => {
+                                send_error(stream, 400, "repos must be an array of strings");
+                                return true;
+                            }
+                        }
+                    }
+                    out
+                }
+                Some(_) => {
+                    send_error(stream, 400, "repos must be an array of strings");
+                    return true;
+                }
+            };
             let kind = if body["kind"].as_str() == Some("agent") {
                 graft_core::model::PrincipalKind::Agent
             } else {
@@ -5581,6 +5716,15 @@ fn resolve_commit_ref_for_status(
     }
     if is_full_hex_oid(trimmed) {
         return Some(trimmed.to_ascii_lowercase());
+    }
+    let hide_prefixes = cp
+        .store
+        .get_repo(owner, repo)
+        .map(|cfg| cfg.hide_ref_prefixes)
+        .unwrap_or_default();
+    if crate::controlplane::is_hidden_revision(trimmed, &hide_prefixes) {
+        send_error(stream, 404, &format!("ref {trimmed:?} not found"));
+        return None;
     }
     match cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
         owner: owner.to_string(),
@@ -6203,6 +6347,16 @@ fn try_handle_streaming_artifact(
             reader.get_mut(),
             &CpError::NotFound(format!("{owner}/{repo}")),
         );
+        return true;
+    }
+
+    // Raw artifact uploads legitimately carry arbitrary content types, so only
+    // the Basic cross-site/origin CSRF checks apply (not JSON form-type bans).
+    if let Some((status, msg)) =
+        csrf_rejection_with_form(cp, &head.method, &head.headers, &segs, false)
+    {
+        cp.record_auth_denied(status, &head.method, path);
+        send_error(reader.get_mut(), status, msg);
         return true;
     }
 
