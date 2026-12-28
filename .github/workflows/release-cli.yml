@@ -1,0 +1,70 @@
+name: Release CLI (darwin-arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or immutable verified/* tag to build (defaults to selected branch/tag)"
+        required: false
+        type: string
+  push:
+    tags:
+      - "verified/*"
+
+permissions:
+  contents: read
+
+jobs:
+  darwin-arm64-cli:
+    name: "Build graft & graft-git (darwin-arm64)"
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build graft and graft-git (release, locked)
+        run: cargo build --release --locked -p graft -p graft-git
+
+      - name: Stage tarball and SHA256SUMS
+        run: |
+          set -euo pipefail
+          STAGE="dist/graft-cli-darwin-arm64"
+          mkdir -p "$STAGE"
+          cp target/release/graft target/release/graft-git "$STAGE/"
+          chmod 0755 "$STAGE/graft" "$STAGE/graft-git"
+          tar -C dist -czf dist/graft-cli-darwin-arm64.tar.gz graft-cli-darwin-arm64
+          (
+            cd "$STAGE"
+            shasum -a 256 graft graft-git
+          ) > dist/SHA256SUMS
+          (
+            cd dist
+            shasum -a 256 graft-cli-darwin-arm64.tar.gz
+          ) >> dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          (
+            cd "$STAGE"
+            grep -E '  (graft|graft-git)$' ../SHA256SUMS | shasum -a 256 -c -
+          )
+          (
+            cd dist
+            grep -E '  graft-cli-darwin-arm64\.tar\.gz$' SHA256SUMS | shasum -a 256 -c -
+          )
+
+      - name: Upload darwin-arm64 CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: graft-cli-darwin-arm64
+          path: |
+            dist/graft-cli-darwin-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
