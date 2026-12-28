@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use graft_core::http_body::{
     BODY_BUDGET_EXHAUSTED_MSG, BodyFraming, BoundedLineErr, BufferedBodyReservation,
     ExpectContinue, FramedBodyReader, MAX_HTTP_HEAD_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_LINE_BYTES,
-    constant_time_eq_secret, read_bounded_line, try_acquire_buffered_body,
+    constant_time_eq_secret, query_value, read_bounded_line, try_acquire_buffered_body,
 };
 use graft_core::model::ArtifactMeta;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
@@ -1702,19 +1702,6 @@ pub(crate) fn actor_from_request(req: &HttpRequest) -> String {
         return "token-auth".to_string();
     }
     "anonymous".to_string()
-}
-
-fn query_value<'a>(raw_query: &'a str, key: &str) -> Option<&'a str> {
-    for pair in raw_query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
-        } else if pair == key {
-            return Some("");
-        }
-    }
-    None
 }
 
 #[cfg(test)]

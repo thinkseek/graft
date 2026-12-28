@@ -56,7 +56,9 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn hex_val(b: u8) -> Option<u8> {
+/// Decode one ASCII hex digit into its 0..=15 value.
+#[must_use]
+pub fn hex_val(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),

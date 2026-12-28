@@ -1046,3 +1046,131 @@ fn streaming_artifact_upload_enforces_basic_csrf() {
         "same-origin Basic artifact upload must succeed: {body}"
     );
 }
+
+#[test]
+fn privileged_repo_create_fields_require_maintainer_and_local_upstreams_are_blocked() {
+    let srv = TestServer::start(AuthMode::Strict {});
+
+    // Plain primary repo remains creatable by a Write token.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("writer-secret"),
+        Some(&serde_json::json!({"owner": "o", "name": "plain-write", "mode": "primary"})),
+    );
+    assert_eq!(code, 201, "Write may create a plain repo: {body}");
+
+    // Any privileged upstream/mode/security field requires Maintainer+.
+    for (name, extra) in [
+        (
+            "priv-upstream",
+            serde_json::json!({"mode": "shadow_read_only", "upstream_url": "https://github.com/o/r.git"}),
+        ),
+        (
+            "priv-mirror",
+            serde_json::json!({"mirror_url": "https://example.com/m.git"}),
+        ),
+        ("priv-mode", serde_json::json!({"mode": "shadow_read_only"})),
+        (
+            "priv-protected",
+            serde_json::json!({"protected_paths": ["docs/"]}),
+        ),
+        (
+            "priv-exclude",
+            serde_json::json!({"scan_exclude_globs": ["vendor/**"]}),
+        ),
+        (
+            "priv-rules",
+            serde_json::json!({"custom_rules": [{"id": "r", "pattern": "SECRET[0-9]+"}]}),
+        ),
+        (
+            "priv-hide",
+            serde_json::json!({"hide_ref_prefixes": ["refs/heads/secret/"]}),
+        ),
+        ("priv-github", serde_json::json!({"github_repo": "o/r"})),
+    ] {
+        let mut body = serde_json::json!({"owner": "o", "name": name});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (code, resp) = srv.call("POST", "/api/v1/repos", Some("writer-secret"), Some(&body));
+        assert_eq!(
+            code, 403,
+            "Write must not set {name} privileged fields: {resp}"
+        );
+        assert!(
+            srv.store.get_repo("o", name).is_err(),
+            "rejected repo {name} must not be persisted"
+        );
+    }
+
+    // Admin create with local/file/ssh/git upstream transports is rejected by default.
+    for (idx, bad) in [
+        "file:///tmp/upstream.git",
+        "/tmp/upstream.git",
+        "./upstream.git",
+        "ssh://git@example.com/o/r.git",
+        "git://example.com/o/r.git",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("local-up-{idx}");
+        let (code, resp) = srv.call(
+            "POST",
+            "/api/v1/repos",
+            Some("admin-secret"),
+            Some(&serde_json::json!({
+                "owner": "o",
+                "name": name,
+                "mode": "shadow_read_only",
+                "upstream_url": bad,
+            })),
+        );
+        assert_eq!(code, 400, "must reject upstream_url {bad:?}: {resp}");
+        assert!(srv.store.get_repo("o", &name).is_err());
+    }
+    let (code, resp) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/plain-write",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "mode": "shadow_read_only",
+            "upstream_url": "file:///tmp/upstream.git",
+        })),
+    );
+    assert_eq!(code, 400, "PATCH must reject local upstream_url: {resp}");
+}
+
+#[test]
+fn create_repo_rolls_back_cp_state_when_dp_ensure_repo_fails() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    *srv.dp.fail_ensure_repo.lock().unwrap() = true;
+    let err = srv
+        .cp
+        .create_repo(RepoConfig::new("o", "rollback", None))
+        .expect_err("ensure_repo failure must fail create_repo");
+    assert!(
+        err.to_string().contains("ensure_repo"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        srv.store.get_repo("o", "rollback").is_err(),
+        "CP state must be rolled back after ensure_repo failure"
+    );
+    assert!(
+        srv.dp
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "ensure_repo")
+    );
+    // Once the DP recovers, the same coordinate can be created cleanly.
+    *srv.dp.fail_ensure_repo.lock().unwrap() = false;
+    let saved = srv
+        .cp
+        .create_repo(RepoConfig::new("o", "rollback", None))
+        .unwrap();
+    assert_eq!(saved.full_name(), "o/rollback");
+}

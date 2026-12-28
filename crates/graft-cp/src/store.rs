@@ -2486,13 +2486,26 @@ fn bound_tail<T>(vec: &mut Vec<T>, max_len: usize) {
     }
 }
 
-/// Validate a canonical Spawn task slug (bounded to 256 bytes).
+/// Validate a canonical Spawn task slug: bounded to 256 bytes, `[A-Za-z0-9._-]`
+/// only, no leading/trailing dot, and no `..` traversal segment.
 pub(crate) fn validate_spawn_task_slug(task_slug: &str) -> CpResult<()> {
     if task_slug.len() > MAX_SPAWN_TASK_SLUG_LEN {
         return Err(CpError::invalid(format!(
             "spawn task slug must be at most {MAX_SPAWN_TASK_SLUG_LEN} bytes (got {})",
             task_slug.len()
         )));
+    }
+    if task_slug.is_empty()
+        || task_slug.starts_with('.')
+        || task_slug.ends_with('.')
+        || task_slug.contains("..")
+        || !task_slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CpError::invalid(
+            "spawn task slug must match [A-Za-z0-9._-] with no '..' or leading/trailing '.'",
+        ));
     }
     Ok(())
 }

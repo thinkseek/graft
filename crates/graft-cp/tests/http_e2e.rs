@@ -13,6 +13,7 @@ use common::MockDp;
 struct Harness {
     addr: SocketAddr,
     _server: graft_cp::BoundServer,
+    cp: Arc<ControlPlane>,
     dp: Arc<MockDp>,
     dir: PathBuf,
 }
@@ -29,11 +30,12 @@ impl Harness {
         let store = Arc::new(Store::open(&dir).unwrap());
         let dp = MockDp::new();
         let cp = Arc::new(ControlPlane::new(store, dp.clone(), token, "control-plane"));
-        let server = serve(cp, "127.0.0.1:0", fallback).unwrap();
+        let server = serve(cp.clone(), "127.0.0.1:0", fallback).unwrap();
         let addr = server.addr;
         Self {
             addr,
             _server: server,
+            cp,
             dp,
             dir,
         }
@@ -408,13 +410,28 @@ fn artifact_put_get_and_attestation() {
 
 #[test]
 fn shadow_sync_status_report_and_maintenance() {
+    use graft_core::model::{PrincipalKind, Role};
     let h = Harness::start("", None);
-    h.request(
+    h.cp.tokens
+        .try_register_raw(
+            "tok-admin",
+            "admin-e2e",
+            "admin",
+            PrincipalKind::Human,
+            Role::Admin,
+            Vec::new(),
+        )
+        .unwrap();
+    let r = h.request(
         "POST",
         "/api/v1/repos",
-        &[("Content-Type", "application/json")],
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer admin-e2e"),
+        ],
         br#"{"owner":"o","name":"r","upstream_url":"https://github.com/o/r.git","mode":"shadow_read_only"}"#,
     );
+    assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
     let r = h.request(
         "POST",
         "/api/v1/repos/o/r/shadow/sync",

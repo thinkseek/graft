@@ -746,9 +746,16 @@ fn render_peer_status(value: &Value) -> String {
         failures
     ));
     out.push('\n');
-    out.push_str(&format!("  local : {}\n", short(local)));
-    out.push_str(&format!("  peer  : {}\n", short(peer)));
-    out.push_str(&format!("  synced: {}\n", short(synced)));
+    let fmt_oid = |oid: &str| -> String {
+        if oid.is_empty() {
+            "-".to_string()
+        } else {
+            short_oid(oid)
+        }
+    };
+    out.push_str(&format!("  local : {}\n", fmt_oid(local)));
+    out.push_str(&format!("  peer  : {}\n", fmt_oid(peer)));
+    out.push_str(&format!("  synced: {}\n", fmt_oid(synced)));
     let last_sync = as_str(value, "last_sync_at");
     if !last_sync.is_empty() {
         out.push_str(&format!("  at    : {last_sync}\n"));
@@ -757,11 +764,11 @@ fn render_peer_status(value: &Value) -> String {
     if !staged.is_empty() {
         let staged_at = as_str(value, "staged_at");
         if staged_at.is_empty() {
-            out.push_str(&format!("  staged: {}\n", short(staged)));
+            out.push_str(&format!("  staged: {}\n", fmt_oid(staged)));
         } else {
             out.push_str(&format!(
                 "  staged: {} (since {staged_at})\n",
-                short(staged)
+                fmt_oid(staged)
             ));
         }
     }
@@ -778,16 +785,6 @@ fn render_peer_status(value: &Value) -> String {
         out.push_str(&format!("  error : {error}\n"));
     }
     out
-}
-
-fn short(oid: &str) -> String {
-    if oid.is_empty() {
-        "-".to_string()
-    } else if oid.len() > 12 {
-        oid[..12].to_string()
-    } else {
-        oid.to_string()
-    }
 }
 
 fn render_shadow_report(value: &Value) -> String {
@@ -1008,6 +1005,20 @@ mod tests {
         // OIDs are compacted to 12 chars.
         assert!(out.contains(&"a".repeat(12)));
         assert!(!out.contains(&"a".repeat(40)));
+    }
+
+    #[test]
+    fn render_peer_status_handles_multibyte_utf8_oids_without_panic() {
+        let oid = format!("a{}", "あ".repeat(15));
+        let body = serde_json::json!({
+            "repo": "o/r",
+            "local_oid": oid,
+            "peer_oid": "b".repeat(40),
+            "last_synced_oid": oid,
+        });
+        let out = render_peer_status(&body);
+        assert!(out.contains(&short_oid(&oid)));
+        assert!(out.contains(&"b".repeat(12)));
     }
 
     #[test]

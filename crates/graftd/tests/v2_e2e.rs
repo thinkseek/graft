@@ -297,6 +297,27 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
     let kp3 = KeyPair::from_seed([0x33; 32]).unwrap();
     let rogue = KeyPair::from_seed([0x99; 32]).unwrap();
 
+    // Security-gate config (protected_paths) requires Maintainer+, so create
+    // this repo with an admin bearer token even though the daemon runs in
+    // dev-open for the federation flows below.
+    let admin_token = "v2-fed-admin-token-0001";
+    let tokens_path = scratch.path().join("tokens.json");
+    let token_sha = hex_lower(&Sha256::digest(admin_token.as_bytes()));
+    fs::write(
+        &tokens_path,
+        serde_json::to_vec_pretty(&json!([{
+            "id": "tok-admin",
+            "token_sha256": token_sha,
+            "principal": {"kind": "human", "login": "fed-admin", "role": "admin"},
+            "role": "admin",
+            "repos": [],
+            "status": "active",
+            "created_at": "2026-01-01T00:00:00Z"
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+
     let mut node = DaemonGuard::spawn(
         &[
             "--role",
@@ -307,25 +328,41 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
             data_dir.to_str().unwrap(),
             "--auth-mode",
             "dev-open",
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
             "--maintenance-interval",
             "0",
         ],
         addr,
     );
 
-    let (code, _) = post_json(
+    let create_body = serde_json::to_vec(&json!({
+        "owner": "nwverse", "name": "fed-demo", "default_branch": "main", "mode": "primary",
+        // This dev-open federation test bootstraps the `.graft/delegates.json`
+        // trust root itself; opt out of the generic `.graft/` protected default
+        // via an explicit set (the federation/quorum behaviour under test is
+        // independent of RBAC).
+        "protected_paths": ["docs/SUPER_RULES.md"]
+    }))
+    .unwrap();
+    let auth_header = format!("Bearer {admin_token}");
+    let (code, create_raw) = http_call(
         addr,
+        "POST",
         "/api/v1/repos",
-        &json!({
-            "owner": "nwverse", "name": "fed-demo", "default_branch": "main", "mode": "primary",
-            // This dev-open federation test bootstraps the `.graft/delegates.json`
-            // trust root itself as the bounded Write principal; opt out of the
-            // generic `.graft/` protected default via an explicit set (the
-            // federation/quorum behaviour under test is independent of RBAC).
-            "protected_paths": ["docs/SUPER_RULES.md"]
-        }),
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", auth_header.as_str()),
+        ],
+        &create_body,
+    )
+    .expect("create fed-demo");
+    assert_eq!(
+        code,
+        201,
+        "create fed-demo: {}",
+        String::from_utf8_lossy(&create_raw)
     );
-    assert_eq!(code, 201);
 
     let work = scratch.path().join("work");
     fs::create_dir_all(work.join(".graft")).unwrap();

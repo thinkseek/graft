@@ -22,6 +22,8 @@ pub enum ModelError {
     InvalidTimestamp(String),
     #[error("invalid upstream url {0:?}")]
     InvalidUpstreamUrl(String),
+    #[error("invalid default branch {0:?}")]
+    InvalidDefaultBranch(String),
     #[error("invalid custom scan rule: {0}")]
     InvalidCustomRule(String),
 }
@@ -1358,6 +1360,37 @@ pub fn valid_segment(s: &str) -> bool {
     !s.starts_with('.') && !s.ends_with(".git")
 }
 
+/// Validate a Git branch name (`refs/heads/<branch>` path component sequence).
+///
+/// Rejects traversal/expression syntax, control or whitespace bytes, and
+/// malformed dotted components so a repo's default branch can never escape
+/// `refs/heads/` or inject Git revision operators.
+#[must_use]
+pub fn valid_branch_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with('-') || name == "@" {
+        return false;
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.ends_with('.') {
+        return false;
+    }
+    if name.ends_with(".lock")
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name.contains('\\')
+    {
+        return false;
+    }
+    if name
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'['))
+    {
+        return false;
+    }
+    name.split('/')
+        .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
+}
+
 /// True when `s` is a full lowercase/uppercase hex SHA-1 (40) or SHA-256 (64) OID.
 #[must_use]
 pub fn is_hex_oid(s: &str) -> bool {
@@ -1437,6 +1470,35 @@ pub fn validate_git_remote_url(raw: &str) -> Result<(), String> {
                 return Err("git remote url has an invalid authority".to_string());
             }
         }
+    }
+    Ok(())
+}
+
+/// True when the local/non-HTTP upstream opt-in env flag is explicitly set.
+/// Defaults to false so production deployments only allow HTTP(S) upstreams.
+fn local_upstream_allowed() -> bool {
+    std::env::var("GRAFT_ALLOW_LOCAL_UPSTREAM")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Validate a repository `upstream_url`: generic Git remote URL syntax PLUS a
+/// transport policy that rejects `file://`, bare local paths, `ssh://`, and
+/// `git://` by default unless `GRAFT_ALLOW_LOCAL_UPSTREAM=1` is set.
+pub fn validate_repo_upstream_url(raw: &str) -> Result<(), String> {
+    validate_git_remote_url(raw)?;
+    let lower = raw.to_ascii_lowercase();
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    if !is_http && !local_upstream_allowed() {
+        return Err(
+            "upstream_url must use http:// or https:// (set GRAFT_ALLOW_LOCAL_UPSTREAM=1 to allow local/ssh/git upstreams)"
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -1581,6 +1643,11 @@ impl RepoConfig {
         if self.default_branch.is_empty() {
             self.default_branch = "main".to_string();
         }
+        if !valid_branch_name(&self.default_branch) {
+            return Err(ModelError::InvalidDefaultBranch(
+                self.default_branch.clone(),
+            ));
+        }
         // Go treats the zero Mode string specially before validation; the Rust
         // enum cannot represent the empty string, so callers construct via
         // `with_default_mode` when the mode is genuinely unset.
@@ -1588,7 +1655,7 @@ impl RepoConfig {
             return Err(ModelError::InvalidRepoMode(self.mode.as_str().to_string()));
         }
         if !self.upstream_url.is_empty() {
-            validate_git_remote_url(&self.upstream_url)
+            validate_repo_upstream_url(&self.upstream_url)
                 .map_err(|_| ModelError::InvalidUpstreamUrl(self.upstream_url.clone()))?;
         }
         if self.hide_ref_prefixes.is_empty() {
@@ -2725,5 +2792,60 @@ mod tests {
             description: String::new(),
         }];
         assert!(cfg2.normalize().is_ok());
+    }
+
+    #[test]
+    fn repo_config_normalize_validates_default_branch_syntax() {
+        assert!(valid_branch_name("main"));
+        assert!(valid_branch_name("release/v1.2"));
+        assert!(valid_branch_name("feat_api-1"));
+        assert!(!valid_branch_name(""));
+        for bad in [
+            "-option",
+            "..",
+            "a..b",
+            "a//b",
+            "a/",
+            "a.",
+            "a/.hidden",
+            "a/b.lock",
+            "a@{0}",
+            "a b",
+            "a:b",
+            "x\ny",
+        ] {
+            assert!(!valid_branch_name(bad), "must reject branch {bad:?}");
+            let mut cfg = RepoConfig::new("o", "r", None);
+            cfg.default_branch = bad.to_string();
+            assert!(
+                matches!(cfg.normalize(), Err(ModelError::InvalidDefaultBranch(_))),
+                "normalize must reject default_branch {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_config_normalize_restricts_upstream_transports_by_default() {
+        for allowed in [
+            "https://github.com/o/r.git",
+            "http://127.0.0.1:9000/o/r.git",
+        ] {
+            let mut cfg = RepoConfig::new("o", "r", Some(allowed.to_string()));
+            assert!(cfg.normalize().is_ok(), "must allow {allowed}");
+        }
+        for blocked in [
+            "file:///tmp/r.git",
+            "/tmp/r.git",
+            "./r.git",
+            "git@github.com:o/r.git",
+            "ssh://git@example.com/o/r.git",
+            "git://example.com/o/r.git",
+        ] {
+            let mut cfg = RepoConfig::new("o", "r", Some(blocked.to_string()));
+            assert!(
+                matches!(cfg.normalize(), Err(ModelError::InvalidUpstreamUrl(_))),
+                "must reject {blocked} unless GRAFT_ALLOW_LOCAL_UPSTREAM=1"
+            );
+        }
     }
 }

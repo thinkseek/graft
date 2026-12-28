@@ -14,6 +14,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -65,6 +67,17 @@ impl DaemonGuard {
             .args(args)
             // Verify the compiled-in CLI default rather than a host env override.
             .env_remove("GRAFT_AUTH_MODE")
+            .env_remove("GRAFT_UPSTREAM_TOKEN")
+            .env_remove("GRAFT_UPSTREAM_ALLOWED_HOSTS")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1")
+            // Synthetic token used to prove push_upstream never leaks it to an
+            // arbitrary non-allowlisted HTTP host.
+            .env("GITHUB_TOKEN", "ghp_E2E_EXFIL_PROBE_TOKEN")
             .stdout(Stdio::from(log_file.try_clone().unwrap()))
             .stderr(Stdio::from(log_file))
             .spawn()
@@ -859,4 +872,242 @@ fn test_issue30_quarantine_full_commit_scan_and_binary_size_guard() {
         !excl_err.contains("REJECT"),
         "pattern under scan_exclude_globs must be allowed: {excl_err}"
     );
+
+    // Quoted Git diff headers must be unquoted before exclude matching: the
+    // excluded vendor path followed by a C-quoted evil filename must NOT
+    // inherit the excluded path and must be rejected by the custom rule.
+    git_ok(&cwork, &["checkout", "main"]);
+    git_ok(&cwork, &["checkout", "-b", "rule/quoted"]);
+    fs::create_dir_all(cwork.join("vendor")).unwrap();
+    fs::write(
+        cwork.join("vendor/whitelisted.txt"),
+        "token=CUSTOMSECRET-ABCD1234\n",
+    )
+    .unwrap();
+    fs::write(cwork.join("zz\"evil.txt"), "token=CUSTOMSECRET-ABCD1234\n").unwrap();
+    git_ok(&cwork, &["add", "."]);
+    git_ok(&cwork, &["commit", "-m", "quoted filename bypass attempt"]);
+    let quoted_err = git_stderr(&cwork, &["push", curl.as_str(), "rule/quoted"]);
+    assert!(
+        quoted_err.contains("custom_rule") && quoted_err.contains("custom-secret"),
+        "C-quoted diff header must not bypass scan_exclude_globs: {quoted_err}"
+    );
+}
+
+#[test]
+fn test_audit40_write_token_privileged_create_and_upstream_token_not_exfiltrated() {
+    let scratch = ScratchDir::new("audit40-token");
+    let tokens = TokenSet {
+        reader: "a40-reader-token-0001".into(),
+        writer: "a40-writer-token-0002".into(),
+        maintainer: "a40-maint-token-0003".into(),
+        admin: "a40-admin-token-0004".into(),
+    };
+    let (addr, _guard, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    // Plain primary repo creation remains allowed for Write.
+    let plain = serde_json::json!({
+        "owner": "nwverse", "name": "a40-plain", "default_branch": "main", "mode": "primary"
+    });
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.writer),
+        Some(&plain),
+    );
+    assert_eq!(code, 201, "Write may create plain repo: {body}");
+
+    // Supplying upstream_url requires Maintainer+; Write gets 403.
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.writer),
+        Some(&json!({
+            "owner": "nwverse",
+            "name": "a40-write-upstream",
+            "mode": "shadow_read_only",
+            "upstream_url": "https://github.com/nwverse/nope.git"
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "Write must not create repo with upstream_url: {body}"
+    );
+    assert!(
+        body.to_string().contains("maintainer"),
+        "403 body must mention maintainer gate: {body}"
+    );
+
+    // Local transports are rejected by default for Admin too (daemon has no
+    // GRAFT_ALLOW_LOCAL_UPSTREAM opt-in).
+    let (code, body, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({
+            "owner": "nwverse",
+            "name": "a40-local-upstream",
+            "mode": "shadow_read_only",
+            "upstream_url": "file:///tmp/upstream.git"
+        })),
+    );
+    assert_eq!(
+        code, 400,
+        "file:// upstream must be rejected by default: {body}"
+    );
+
+    // Arbitrary HTTP listener that captures whatever push_upstream sends.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let laddr = listener.local_addr().expect("listener addr");
+    let captured = Arc::new(Mutex::new(String::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let captured = Arc::clone(&captured);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push_str(&String::from_utf8_lossy(&buf));
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+
+    let upstream_url = format!("http://{laddr}/upstream.git");
+    create_repo(
+        addr,
+        &tokens.admin,
+        "nwverse",
+        "a40-exfil",
+        Some(json!({
+            "mode": "shadow_write_through",
+            "upstream_url": upstream_url,
+        })),
+    );
+    let work = init_work(&scratch.path().join("exfil-work"));
+    let url = auth_url(addr, "nwverse", "a40-exfil", &tokens.writer);
+    git_ok(&work, &["checkout", "-b", "feat/exfil"]);
+    fs::write(work.join("probe.txt"), "hello\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "probe upstream push"]);
+    let push_stderr = git_stderr(&work, &["push", url.as_str(), "feat/exfil"]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && captured.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::SeqCst);
+    let raw = captured.lock().unwrap().clone();
+    assert!(
+        !raw.is_empty(),
+        "expected upstream git client to contact listener; push stderr: {push_stderr}"
+    );
+    assert!(
+        raw.contains("GET /upstream.git/info/refs"),
+        "unexpected listener request: {raw}"
+    );
+    assert!(
+        !raw.to_ascii_lowercase().contains("authorization"),
+        "server bearer token leaked to arbitrary upstream host: {raw}"
+    );
+    assert!(
+        !raw.contains("ghp_E2E_EXFIL_PROBE_TOKEN"),
+        "GITHUB_TOKEN leaked to arbitrary upstream host: {raw}"
+    );
+}
+
+#[test]
+fn test_audit40_reserved_refs_and_default_branch_delete_are_rejected() {
+    let scratch = ScratchDir::new("audit40-refs");
+    let tokens = TokenSet {
+        reader: "a40r-reader-token-0001".into(),
+        writer: "a40r-writer-token-0002".into(),
+        maintainer: "a40r-maint-token-0003".into(),
+        admin: "a40r-admin-token-0004".into(),
+    };
+    let (addr, _guard, data_dir) = spawn_strict(&scratch, &tokens);
+    create_repo(addr, &tokens.admin, "nwverse", "refguard", None);
+    let work = init_work(&scratch.path().join("refs-work"));
+    let url = auth_url(addr, "nwverse", "refguard", &tokens.writer);
+    seed_main(&work, &url);
+    let main_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+
+    for reserved in [
+        "refs/graft/cob/quorum_cert/term-1",
+        "refs/changes/1/head",
+        "refs/pull/1/head",
+    ] {
+        let err = git_stderr(&work, &["push", url.as_str(), &format!("HEAD:{reserved}")]);
+        assert!(
+            err.contains("REJECT"),
+            "push to reserved ref {reserved} must be rejected: {err}"
+        );
+    }
+
+    let del_err = git_stderr(&work, &["push", url.as_str(), "--delete", "main"]);
+    assert!(
+        del_err.contains("REJECT") && del_err.contains("maintainer"),
+        "Write delete of default branch must be rejected: {del_err}"
+    );
+
+    let bare = bare_repo(&data_dir, "nwverse", "refguard");
+    let main_check = Command::new("git")
+        .arg("--git-dir")
+        .arg(&bare)
+        .args(["rev-parse", "--verify", "refs/heads/main"])
+        .output()
+        .unwrap();
+    assert!(
+        main_check.status.success(),
+        "default branch must survive delete"
+    );
+    assert_eq!(String::from_utf8_lossy(&main_check.stdout).trim(), main_oid);
+    for reserved in [
+        "refs/graft/cob/quorum_cert/term-1",
+        "refs/changes/1/head",
+        "refs/pull/1/head",
+    ] {
+        let check = Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare)
+            .args(["rev-parse", "--verify", "--quiet", reserved])
+            .output()
+            .unwrap();
+        assert!(
+            !check.status.success(),
+            "reserved ref {reserved} must not exist in bare ODB"
+        );
+    }
 }

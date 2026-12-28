@@ -1322,6 +1322,19 @@ pub fn write_blob_ref(git_dir: &str, ref_name: &str, data: &[u8]) -> Result<Stri
     Ok(blob_oid)
 }
 
+/// Write raw bytes as a Git blob and create `ref_name` only if it does not
+/// already exist (compare-and-swap against the zero OID). An existing ref is
+/// never clobbered.
+pub fn write_blob_ref_create_only(
+    git_dir: &str,
+    ref_name: &str,
+    data: &[u8],
+) -> Result<String, String> {
+    let blob_oid = hash_object(git_dir, data)?;
+    update_ref(git_dir, ref_name, &blob_oid, ZERO_OID)?;
+    Ok(blob_oid)
+}
+
 // ---------------------------------------------------------------------------
 // Merge trees
 // ---------------------------------------------------------------------------
@@ -1814,6 +1827,43 @@ pub fn valid_push_ref(ref_name: &str) -> bool {
     true
 }
 
+/// Extract a normalized lowercase hostname from an HTTP(S) URL for upstream
+/// token-allowlist matching. Returns `None` for non-HTTP(S) or malformed URLs.
+fn upstream_url_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if scheme_lower != "http" && scheme_lower != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        host_port.split(':').next()?
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// True when `upstream_url`'s host is github.com, a `*.github.com` subdomain,
+/// or listed in `GRAFT_UPSTREAM_ALLOWED_HOSTS` (comma-separated).
+fn upstream_token_allowed_for_url(url: &str) -> bool {
+    let Some(host) = upstream_url_host(url) else {
+        return false;
+    };
+    if host == "github.com" || host.ends_with(".github.com") {
+        return true;
+    }
+    std::env::var("GRAFT_UPSTREAM_ALLOWED_HOSTS").is_ok_and(|raw| {
+        raw.split(',')
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .any(|h| !h.is_empty() && h == host)
+    })
+}
+
 /// Push `source_ref` to `dest_ref` on `upstream_url` using the isolated bare
 /// repo as the source. Never uses `--force`; rejects force refspecs and direct
 /// pushes to the protected default branch unless `policy` is
@@ -1869,13 +1919,20 @@ pub fn push_upstream(
     let token = std::env::var("GRAFT_UPSTREAM_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
         .unwrap_or_default();
-    let http_url = upstream_url.starts_with("http://") || upstream_url.starts_with("https://");
+    let lower_url = upstream_url.to_ascii_lowercase();
+    let http_url = lower_url.starts_with("http://") || lower_url.starts_with("https://");
+
+    // Never attach a server bearer token to an arbitrary host: only exact
+    // github.com / *.github.com hosts or explicitly allowlisted hosts receive
+    // GRAFT_UPSTREAM_TOKEN/GITHUB_TOKEN.
+    let may_send_token =
+        http_url && !token.is_empty() && upstream_token_allowed_for_url(upstream_url);
 
     // When no token is configured we pass an empty extra-env list; the child
     // inherits the full process environment (credential helpers, SSH agents,
     // proxies) exactly as launched.
     let mut env: Vec<String> = Vec::new();
-    if http_url && !token.is_empty() {
+    if may_send_token {
         env.push("GIT_CONFIG_COUNT=1".to_string());
         env.push("GIT_CONFIG_KEY_0=http.extraHeader".to_string());
         env.push(format!("GIT_CONFIG_VALUE_0=Authorization: Bearer {token}"));
@@ -3829,6 +3886,60 @@ mod tests {
             "rename paths must be preserved: {rds:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upstream_token_allowlist_only_matches_github_or_configured_hosts() {
+        assert!(upstream_token_allowed_for_url("https://github.com/o/r.git"));
+        assert!(upstream_token_allowed_for_url(
+            "https://api.github.com/o/r.git"
+        ));
+        assert!(upstream_token_allowed_for_url(
+            "https://GITHUB.COM:443/o/r.git"
+        ));
+        assert!(!upstream_token_allowed_for_url(
+            "http://127.0.0.1:9000/o/r.git"
+        ));
+        assert!(!upstream_token_allowed_for_url(
+            "https://github.com.evil.example/o/r.git"
+        ));
+        assert!(!upstream_token_allowed_for_url(
+            "https://evilgithub.com/o/r.git"
+        ));
+        assert!(!upstream_token_allowed_for_url(
+            "https://user@evil.example/github.com"
+        ));
+        assert!(!upstream_token_allowed_for_url("file:///tmp/upstream.git"));
+        assert_eq!(
+            upstream_url_host("https://User:Pass@GitHub.com:8443/o/r.git?x=1"),
+            Some("github.com".to_string())
+        );
+        assert_eq!(
+            upstream_url_host("http://[::1]:9000/r.git"),
+            Some("::1".to_string())
+        );
+    }
+
+    #[test]
+    fn write_blob_ref_create_only_never_clobbers_existing_ref() {
+        let dir = mk_tmp("blob-cas");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let git_dir = bare.to_str().unwrap();
+        let first =
+            write_blob_ref_create_only(git_dir, "refs/graft/cob/change/x", b"first").unwrap();
+        let err = write_blob_ref_create_only(git_dir, "refs/graft/cob/change/x", b"second")
+            .expect_err("existing COB ref must not be clobbered");
+        assert!(
+            err.contains("already exists") || err.contains("cannot lock ref"),
+            "unexpected error: {err}"
+        );
+        let oid = read_blob_by_oid(git_dir, &first).unwrap();
+        assert_eq!(oid, b"first");
+        let (resolved, found) = resolve_ref(git_dir, &[], "refs/graft/cob/change/x").unwrap();
+        assert!(found);
+        assert_eq!(resolved, first);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn write_blob_tree(git_dir: &str) -> String {

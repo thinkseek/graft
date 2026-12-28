@@ -1792,7 +1792,7 @@ fn dispatch(
                     );
                     return DispatchOutcome::Handled {};
                 }
-                let cfg = match repo_config_from_value(raw_body) {
+                let cfg = match repo_config_from_value(raw_body.clone()) {
                     Ok(c) => c,
                     Err(e) => {
                         send_cp_error(stream, &e);
@@ -1807,6 +1807,16 @@ fn dispatch(
                             "token is not authorized for repository {}/{}",
                             cfg.owner, cfg.name
                         ),
+                    );
+                    return DispatchOutcome::Handled {};
+                }
+                if let Some(field) = privileged_repo_create_field(&raw_body, &cfg)
+                    && caller_role(&auth) < Role::Maintainer
+                {
+                    send_error(
+                        stream,
+                        403,
+                        &format!("repository create configuring {field} requires maintainer role"),
                     );
                     return DispatchOutcome::Handled {};
                 }
@@ -2442,6 +2452,59 @@ struct BulkOrgReposBody {
 }
 
 const MAX_BULK_ONBOARD_REPOS: usize = 100;
+
+/// True when a create-repo JSON body explicitly supplies a non-empty value
+/// for `key` (arrays/maps must be non-empty; bools must be true).
+fn raw_body_field_supplied(raw: &serde_json::Value, key: &str) -> bool {
+    raw.get(key).is_some_and(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(_) => true,
+    })
+}
+
+/// Return the first privileged repository-config field supplied by a create
+/// request. Plain `primary` repos with no security/upstream overrides stay
+/// writable by `Write`; anything that can redirect Git/HTTP traffic or relax
+/// scanning requires Maintainer+.
+fn privileged_repo_create_field(
+    raw: &serde_json::Value,
+    cfg: &graft_core::model::RepoConfig,
+) -> Option<&'static str> {
+    if !cfg.upstream_url.is_empty() || raw_body_field_supplied(raw, "upstream_url") {
+        return Some("upstream_url");
+    }
+    if !cfg.mirror_url.is_empty() || raw_body_field_supplied(raw, "mirror_url") {
+        return Some("mirror_url");
+    }
+    if cfg.mode != RepoModeKind::Primary {
+        return Some("mode");
+    }
+    for (key, label) in [
+        ("protected_paths", "protected_paths"),
+        ("scan_exclude_globs", "scan_exclude_globs"),
+        ("custom_rules", "custom_rules"),
+        ("hide_ref_prefixes", "hide_ref_prefixes"),
+        ("github_repo", "github_repo"),
+        ("github_api_base", "github_api_base"),
+        ("privacy_literals", "privacy_literals"),
+        ("required_checks", "required_checks"),
+        ("hotspot_paths", "hotspot_paths"),
+        ("reject_ai_trailer", "reject_ai_trailer"),
+        ("max_blob_bytes", "max_blob_bytes"),
+        ("max_scan_bytes", "max_scan_bytes"),
+        ("lease_enforcement", "lease_enforcement"),
+        ("bundle_uri", "bundle_uri"),
+    ] {
+        if raw_body_field_supplied(raw, key) {
+            return Some(label);
+        }
+    }
+    None
+}
 
 fn is_valid_repo_slug(s: &str) -> bool {
     !s.is_empty()

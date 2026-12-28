@@ -52,21 +52,14 @@ pub fn hex_decode(s: &str) -> Result<Vec<u8>, FedError> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let hi = hex_val(bytes[i])?;
-        let lo = hex_val(bytes[i + 1])?;
+        let hi = crate::text::hex_val(bytes[i])
+            .ok_or_else(|| FedError::InvalidSignature("non-hex byte".into()))?;
+        let lo = crate::text::hex_val(bytes[i + 1])
+            .ok_or_else(|| FedError::InvalidSignature("non-hex byte".into()))?;
         out.push((hi << 4) | lo);
         i += 2;
     }
     Ok(out)
-}
-
-fn hex_val(c: u8) -> Result<u8, FedError> {
-    match c {
-        b'0'..=b'9' => Ok(c - b'0'),
-        b'a'..=b'f' => Ok(c - b'a' + 10),
-        b'A'..=b'F' => Ok(c - b'A' + 10),
-        _ => Err(FedError::InvalidSignature("non-hex byte".into())),
-    }
 }
 
 /// `ed25519:` + first 8 bytes of `sha256(lower(trim(pub_hex)))` as hex.
@@ -451,6 +444,20 @@ impl COBKind {
     }
 }
 
+/// True when `id` is a single safe Git ref path segment usable in
+/// `refs/graft/cob/<kind>/<id>` (no traversal, slashes, or ref operators).
+#[must_use]
+pub fn valid_cob_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.starts_with('.') || id.ends_with('.') {
+        return false;
+    }
+    if id.contains("..") || id.ends_with(".lock") {
+        return false;
+    }
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// A deterministic, self-verifying collaborative metadata object.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignedCOB {
@@ -517,7 +524,7 @@ impl SignedCOB {
 
     /// Verify metadata + Ed25519 signature.
     pub fn verify(&self) -> Result<(), FedError> {
-        if !self.kind.is_valid() || !valid_id(&self.id) || self.repo.is_empty() {
+        if !self.kind.is_valid() || !valid_cob_id(&self.id) || self.repo.is_empty() {
             return Err(FedError::InvalidSignature("invalid COB metadata".into()));
         }
         let msg = self.signing_bytes();

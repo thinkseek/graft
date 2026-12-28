@@ -38,6 +38,10 @@ pub struct MockDp {
     pub on_land: Mutex<Option<LandHook>>,
     pub read_blobs: Mutex<HashMap<String, String>>,
     pub fail_failover: Mutex<Option<String>>,
+    pub fail_ensure_repo: Mutex<bool>,
+    pub extra_refs: Mutex<Vec<Ref>>,
+    pub git_blobs: Mutex<HashMap<String, Vec<u8>>>,
+    pub failover_stale: Mutex<Option<String>>,
 }
 
 impl MockDp {
@@ -57,15 +61,22 @@ fn rpc_not_found() -> RpcError {
 impl DataPlaneClient for MockDp {
     fn ensure_repo(&self, _req: EnsureRepoRequest) -> Result<(), RpcError> {
         self.record("ensure_repo");
+        if *self.fail_ensure_repo.lock().unwrap() {
+            return Err(RpcError::Internal(
+                "injected ensure_repo failure".to_string(),
+            ));
+        }
         Ok(())
     }
 
     fn list_refs(&self, key: graft_core::wire::RepoKey) -> Result<Vec<Ref>, RpcError> {
         self.record("list_refs");
-        Ok(vec![Ref {
+        let mut refs = vec![Ref {
             name: format!("refs/heads/{}", key.name),
             oid: "a".repeat(40),
-        }])
+        }];
+        refs.extend(self.extra_refs.lock().unwrap().iter().cloned());
+        Ok(refs)
     }
 
     fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
@@ -158,9 +169,19 @@ impl DataPlaneClient for MockDp {
 
     fn read_git_blob(
         &self,
-        _req: graft_core::wire::ReadGitBlobRequest,
+        req: graft_core::wire::ReadGitBlobRequest,
     ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
         self.record("read_git_blob");
+        if let graft_core::wire::BlobLookup::Oid { oid } = &req.lookup
+            && let Some(bytes) = self.git_blobs.lock().unwrap().get(oid).cloned()
+        {
+            return Ok(graft_core::wire::ReadGitBlobResponse {
+                oid: oid.clone(),
+                size: bytes.len() as u64,
+                content_base64: graft_core::wire::encode_base64(&bytes),
+                truncated: false,
+            });
+        }
         Ok(graft_core::wire::ReadGitBlobResponse {
             oid: "b".repeat(40),
             size: 0,
@@ -361,6 +382,9 @@ impl DataPlaneClient for MockDp {
 
     fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
         self.record("failover");
+        if let Some(msg) = self.failover_stale.lock().unwrap().clone() {
+            return Err(RpcError::StaleEpoch(msg));
+        }
         if let Some(msg) = self.fail_failover.lock().unwrap().clone() {
             return Err(RpcError::Internal(msg));
         }

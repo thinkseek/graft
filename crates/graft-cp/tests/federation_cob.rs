@@ -4,7 +4,7 @@ use base64::Engine;
 use std::sync::Arc;
 
 use graft_core::federation::{
-    COBKind, FencingToken, FencingVerdict, KeyPair, QuorumCert, SignedCOB,
+    COBKind, FencingToken, FencingVerdict, KeyPair, QuorumCert, SignedCOB, fingerprint_hex,
 };
 use graft_core::wire::SpawnBundleIngestRequest;
 use graft_cp::{ControlPlane, CpError, Store};
@@ -471,5 +471,254 @@ fn spawn_bundle_conflicting_equal_epoch_replay_rejected() {
         .ingest_spawn_bundle("o", "r", spawn_req_bytes("task-eq", 4, b"bundle-a"))
         .expect_err("stale replay must be rejected");
     assert!(stale.fencing_verdict().is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn change_cob_author_is_derived_from_verified_signature_never_payload() {
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([41u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate"]);
+
+    let mut forged = graft_cp::controlplane::zero_change();
+    forged.change_id = "cob-author-1".into();
+    forged.title = "author spoof".into();
+    forged.source_ref = "refs/heads/spoof".into();
+    forged.author = graft_core::model::Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: "attacker".into(),
+        role: Some(graft_core::model::Role::Admin),
+        ..graft_cp::controlplane::zero_principal()
+    };
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "cob-author-1".to_string(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "verified-agent".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::to_value(forged).unwrap(),
+        signature: String::new(),
+    };
+    cob.sign(&kp).unwrap();
+    cp.record_signed_cob("o", "r", cob.clone()).unwrap();
+
+    let changes = store.list_changes("o", "r", None).unwrap();
+    assert_eq!(changes.len(), 1);
+    let author = &changes[0].author;
+    assert_eq!(author.login, fingerprint_hex(&cob.author_pub_key));
+    assert_eq!(author.login, fingerprint_hex(&kp.pub_key_hex()));
+    assert_eq!(author.agent_id, "verified-agent");
+    assert_eq!(author.kind, graft_core::model::PrincipalKind::Agent);
+    assert!(author.role.is_none(), "payload role must never be trusted");
+    assert_ne!(author.login, "attacker");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn projected_cob_rejects_unsupported_kinds_and_unsafe_ids() {
+    let (_store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([42u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "attester"]);
+
+    for kind in [COBKind::Review, COBKind::QuorumCert] {
+        let mut cob = SignedCOB {
+            version: 1,
+            kind,
+            repo: "o/r".to_string(),
+            id: format!("unsupported-{}", kind.as_str()),
+            seq: 1,
+            author_pub_key: String::new(),
+            author_id: "delegate".to_string(),
+            timestamp: graft_core::model::Timestamp::now_utc(),
+            payload: serde_json::json!({"note": "not projectable"}),
+            signature: String::new(),
+        };
+        cob.sign(&kp).unwrap();
+        let before = dp
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "write_cob")
+            .count();
+        let err = cp.record_signed_cob("o", "r", cob).unwrap_err();
+        assert!(
+            matches!(err, CpError::Federation(_)),
+            "unsupported kind must fail closed: {err:?}"
+        );
+        let after = dp
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| *c == "write_cob")
+            .count();
+        assert_eq!(after, before, "rejected COB must not reach DP write_cob");
+    }
+
+    for bad_id in ["../evil", "a/b", ".hidden", "a..b", "x.lock"] {
+        let mut cob = SignedCOB {
+            version: 1,
+            kind: COBKind::Change,
+            repo: "o/r".to_string(),
+            id: bad_id.to_string(),
+            seq: 1,
+            author_pub_key: String::new(),
+            author_id: "delegate".to_string(),
+            timestamp: graft_core::model::Timestamp::now_utc(),
+            payload: serde_json::json!({"change_id": bad_id}),
+            signature: String::new(),
+        };
+        cob.sign(&kp).unwrap();
+        let err = cp.record_signed_cob("o", "r", cob).unwrap_err();
+        assert!(
+            matches!(err, CpError::Federation(_)),
+            "unsafe COB id {bad_id:?} must be rejected: {err:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_bundle_ingest_rejects_unsafe_task_slugs_before_state_or_dp_mutation() {
+    let (store, cp, dp, dir) = harness();
+    for bad in [
+        "a/b",
+        "../x",
+        ".hidden",
+        "a..b",
+        "bad slug",
+        "trailing.",
+        "colon:slug",
+        "semi;slug",
+    ] {
+        let err = cp
+            .ingest_spawn_bundle("o", "r", spawn_req(bad, 1))
+            .expect_err("unsafe task slug must be rejected");
+        assert!(
+            matches!(err, CpError::Invalid(_)),
+            "slug {bad:?} should be Invalid, got {err:?}"
+        );
+        assert_eq!(store.spawn_fencing_floor("o", "r", bad).unwrap(), 0);
+        assert!(
+            store.list_changes("o", "r", None).unwrap().is_empty(),
+            "invalid slug {bad:?} must not create a change"
+        );
+    }
+    let ingest_calls = dp
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| *c == "ingest_bundle")
+        .count();
+    assert_eq!(ingest_calls, 0, "invalid slugs must fail before DP ingest");
+    // A safe dotted slug still works.
+    cp.ingest_spawn_bundle("o", "r", spawn_req("task-1.2_ok", 1))
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconstruct_restores_verified_archived_quorum_term_and_ref_epoch() {
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([51u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "sequencer", "attester"]);
+    let mk_cert = |signer: &KeyPair, term: u64| {
+        let mut c = QuorumCert {
+            repo: "o/r".to_string(),
+            term,
+            node_id: "node-1".to_string(),
+            boot_id: "boot-1".to_string(),
+            leader_pub_key: signer.pub_key_hex(),
+            issued_at: graft_core::model::Timestamp::now_utc(),
+            signatures: std::collections::BTreeMap::new(),
+        };
+        c.sign(signer);
+        c
+    };
+    let good = mk_cert(&kp, 5);
+    let good_oid = "5".repeat(40);
+    dp.git_blobs
+        .lock()
+        .unwrap()
+        .insert(good_oid.clone(), serde_json::to_vec(&good).unwrap());
+    dp.extra_refs.lock().unwrap().push(graft_core::wire::Ref {
+        name: "refs/graft/cob/quorum_cert/term-5".to_string(),
+        oid: good_oid,
+    });
+
+    // A rogue-signed higher term must be ignored by trusted-delegate verification.
+    let rogue = KeyPair::from_seed([52u8; 32]).unwrap();
+    let bad = mk_cert(&rogue, 9);
+    let bad_oid = "9".repeat(40);
+    dp.git_blobs
+        .lock()
+        .unwrap()
+        .insert(bad_oid.clone(), serde_json::to_vec(&bad).unwrap());
+    dp.extra_refs.lock().unwrap().push(graft_core::wire::Ref {
+        name: "refs/graft/cob/quorum_cert/term-9".to_string(),
+        oid: bad_oid,
+    });
+
+    assert_eq!(store.spawn_fencing_floor("o", "r", "fresh").unwrap(), 0);
+    assert_eq!(store.current_ref_epoch("o", "r").unwrap(), 1);
+    cp.reconstruct_from_cobs("o", "r").unwrap();
+    assert_eq!(store.spawn_fencing_floor("o", "r", "fresh").unwrap(), 5);
+    assert_eq!(store.current_ref_epoch("o", "r").unwrap(), 5);
+    // Restored spawn quorum term actively fences stale task epochs.
+    assert!(
+        cp.ingest_spawn_bundle("o", "r", spawn_req("task-after-dr", 4))
+            .expect_err("epoch 4 must be stale after term 5 restore")
+            .fencing_verdict()
+            .is_some()
+    );
+    cp.ingest_spawn_bundle("o", "r", spawn_req("task-after-dr", 5))
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failover_stale_epoch_syncs_cp_spawn_term_to_dp_persisted_term() {
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([61u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "sequencer", "attester"]);
+    let mut cert = QuorumCert {
+        repo: "o/r".to_string(),
+        term: 3,
+        node_id: "node-1".to_string(),
+        boot_id: "boot-1".to_string(),
+        leader_pub_key: kp.pub_key_hex(),
+        issued_at: graft_core::model::Timestamp::now_utc(),
+        signatures: std::collections::BTreeMap::new(),
+    };
+    cert.sign(&kp);
+    *dp.failover_stale.lock().unwrap() = Some("failover term 3 <= current persisted 9".to_string());
+    let err = cp.failover_sequencer("o", "r", cert).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CpError::Rpc(graft_core::traits::RpcError::StaleEpoch(_))
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        store.spawn_fencing_floor("o", "r", "fresh").unwrap(),
+        9,
+        "CP spawn_quorum_term must advance to DP persisted term"
+    );
+    assert!(
+        store.current_ref_epoch("o", "r").unwrap() >= 9,
+        "CP ref_epoch must not trail DP persisted failover term"
+    );
+    assert!(
+        cp.ingest_spawn_bundle("o", "r", spawn_req("task-stale", 8))
+            .expect_err("epoch 8 must be fenced by synced term 9")
+            .fencing_verdict()
+            .is_some()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

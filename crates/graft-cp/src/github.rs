@@ -347,43 +347,22 @@ const MAX_GH_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_GH_HEADER_COUNT: usize = 128;
 
 /// Read one LF-terminated line with a hard byte cap so a hostile or broken
-/// upstream cannot allocate an unbounded header/status line.
+/// upstream cannot allocate an unbounded header/status line. Delegates the
+/// bounded read to `graft_core::http_body` and maps errors to the upstream
+/// error surface with the caller's label.
 fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
     cap: usize,
     label: &str,
 ) -> CpResult<Option<String>> {
-    let mut buf: Vec<u8> = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|e| CpError::Upstream(format!("read {label}: {e}")))?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(pos) = available.iter().position(|b| *b == b'\n') {
-            if buf.len() + pos + 1 > cap {
-                return Err(CpError::Upstream(format!(
-                    "{label} line exceeds {cap} byte limit"
-                )));
-            }
-            buf.extend_from_slice(&available[..=pos]);
-            reader.consume(pos + 1);
-            break;
-        }
-        let len = available.len();
-        if buf.len() + len > cap {
-            return Err(CpError::Upstream(format!(
-                "{label} line exceeds {cap} byte limit"
-            )));
-        }
-        buf.extend_from_slice(available);
-        reader.consume(len);
+    use graft_core::http_body::{BoundedLineErr, read_bounded_line as read_line_bounded};
+    match read_line_bounded(reader, cap) {
+        Ok(line) => Ok(line),
+        Err(BoundedLineErr::TooLong {}) => Err(CpError::Upstream(format!(
+            "{label} line exceeds {cap} byte limit"
+        ))),
+        Err(BoundedLineErr::Io(err)) => Err(CpError::Upstream(format!("read {label}: {err}"))),
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn read_body_bounded<R: std::io::BufRead>(
