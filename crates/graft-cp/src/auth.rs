@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use sha2::{Digest, Sha256};
 
 use graft_core::model::{Principal, PrincipalKind, Role, Timestamp, TokenRecord, TokenStatus};
+use graft_core::text::{base64_decode, hex_encode};
 
 /// Hash a raw token to its lowercase hex SHA-256 digest.
 #[must_use]
@@ -21,16 +22,6 @@ pub fn hash_token(raw: &str) -> String {
     let mut h = Sha256::new();
     h.update(raw.as_bytes());
     hex_encode(&h.finalize())
-}
-
-/// Hex-encode bytes.
-#[must_use]
-pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
 }
 
 /// Constant-time equality of two equal-length 32-byte digests.
@@ -118,14 +109,6 @@ pub fn parse_authorization(header: Option<&str>) -> Option<String> {
     } else {
         None
     }
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(input.trim())
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(input.trim()))
-        .ok()
 }
 
 /// Whether a token record's repo scope matches `owner/name`.
@@ -294,51 +277,6 @@ impl TokenRegistry {
             return Err(e);
         }
         Ok(record)
-    }
-
-    /// Register a raw token, hashing it immediately (best-effort persistence
-    /// for programmatic/test callers).
-    pub fn register_raw(
-        &self,
-        id: impl Into<String>,
-        raw_token: &str,
-        login: impl Into<String>,
-        kind: PrincipalKind,
-        role: Role,
-        repos: Vec<String>,
-    ) -> TokenRecord {
-        let id = id.into();
-        let login = login.into();
-        match self.try_register_raw(
-            id.clone(),
-            raw_token,
-            login.clone(),
-            kind,
-            role,
-            repos.clone(),
-        ) {
-            Ok(rec) => rec,
-            Err(_) => {
-                let record = TokenRecord {
-                    id,
-                    token_sha256: hash_token(raw_token),
-                    principal: Principal {
-                        kind,
-                        login,
-                        agent_id: String::new(),
-                        machine_id: String::new(),
-                        session_id: String::new(),
-                        role: Some(role),
-                    },
-                    role,
-                    repos,
-                    status: TokenStatus::Active {},
-                    created_at: Timestamp::now_utc(),
-                };
-                self.add(record.clone());
-                record
-            }
-        }
     }
 
     /// Revoke an active token by id and persist the revocation if bound.

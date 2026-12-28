@@ -835,60 +835,6 @@ pub fn diff_stat(
     Ok(ds)
 }
 
-/// Raw added-line unified diff for quarantine scanning.
-pub fn added_lines(
-    git_dir: &str,
-    extra_env: &[String],
-    base: &str,
-    head: &str,
-) -> Result<String, String> {
-    if base.is_empty() || base == ZERO_OID {
-        must_run(
-            git_dir,
-            extra_env,
-            &[
-                "diff-tree".into(),
-                "-p".into(),
-                "-U0".into(),
-                "--no-color".into(),
-                "--root".into(),
-                head.into(),
-            ],
-        )
-    } else {
-        must_run(
-            git_dir,
-            extra_env,
-            &[
-                "diff".into(),
-                "-U0".into(),
-                "--no-color".into(),
-                base.into(),
-                head.into(),
-            ],
-        )
-    }
-}
-
-/// Commit messages in `base..head` (or all of head for root).
-pub fn commit_messages_in_range(
-    git_dir: &str,
-    extra_env: &[String],
-    base: &str,
-    head: &str,
-) -> Result<String, String> {
-    let spec = if base.is_empty() || base == ZERO_OID {
-        head.to_string()
-    } else {
-        format!("{base}..{head}")
-    };
-    must_run(
-        git_dir,
-        extra_env,
-        &["log".into(), "--format=%B\x1e".into(), spec],
-    )
-}
-
 fn range_spec(base: &str, head: &str) -> String {
     if base.is_empty() || base == ZERO_OID {
         head.to_string()
@@ -1371,16 +1317,6 @@ pub fn batch_merge_tree(
         apply_job_resolutions(git_dir, extra_env, job, result);
     }
     Ok(results)
-}
-
-/// Single merge-tree job. This is the name used by the `gitexec` surface; it
-/// delegates to [`merge_tree_single`].
-pub fn merge_tree(
-    git_dir: &str,
-    extra_env: &[String],
-    job: &MergeTreeJob,
-) -> Result<MergeTreeResult, String> {
-    merge_tree_single(git_dir, extra_env, job)
 }
 
 /// Single merge-tree invocation. Exit 0 = clean, exit 1 = conflicts.
@@ -2483,33 +2419,6 @@ pub fn unbundle_to_ref(
 
     let _ = fs::remove_file(&tmp_path);
     result
-}
-
-/// Read up to `limit` bytes from a file (used by HTTP handlers).
-pub fn read_file_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
-    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut chunk).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        if buf.len() + n > limit {
-            buf.extend_from_slice(&chunk[..limit.saturating_sub(buf.len())]);
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok(buf)
-}
-
-/// Ensure a path's parent directory exists.
-pub fn ensure_parent(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    Ok(())
 }
 
 /// Shell-quote a path for embedding in a POSIX `sh -c` wrapper.

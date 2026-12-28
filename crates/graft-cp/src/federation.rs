@@ -9,6 +9,7 @@ use graft_core::federation::{
     parse_delegates_config, state_digest, verify_cob, verify_cob_authorized, verify_quorum_cert,
 };
 use graft_core::model::{Attestation, Change, Principal, PrincipalKind, RepoConfig};
+use graft_core::text::base64_decode;
 use graft_core::wire::{
     COBListRequest, COBWriteRequest, FailoverRequest, PeerSyncRequest, SpawnBundleIngestDPRequest,
     SpawnBundleIngestRequest, SpawnBundleIngestResponse,
@@ -328,7 +329,8 @@ impl ControlPlane {
                 ),
             });
         }
-        let raw_bundle = base64_decode_trimmed(req.bundle_base64.trim())?;
+        let raw_bundle = base64_decode(req.bundle_base64.trim())
+            .ok_or_else(|| CpError::invalid("invalid base64 bundle payload"))?;
         if raw_bundle.is_empty() {
             return Err(CpError::invalid("invalid base64 bundle payload"));
         }
@@ -408,11 +410,4 @@ impl ControlPlane {
     ) -> CpResult<graft_core::wire::COBWriteResponse> {
         self.record_signed_cob(owner, name, cob)
     }
-}
-
-fn base64_decode_trimmed(input: &str) -> CpResult<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(input)
-        .map_err(|e| CpError::invalid(format!("invalid base64 bundle payload: {e}")))
 }

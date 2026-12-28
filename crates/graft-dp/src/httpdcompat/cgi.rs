@@ -5,6 +5,8 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use graft_core::text::find_subslice;
+
 use crate::httpmod::Request;
 use crate::reply::{Reply, h};
 
@@ -161,11 +163,4 @@ fn find_separator(out: &[u8]) -> Option<(usize, usize)> {
         return Some((idx, 2));
     }
     None
-}
-
-fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
 }

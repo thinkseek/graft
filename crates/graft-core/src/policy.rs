@@ -507,82 +507,6 @@ pub fn build_trusted_policy(
     tp
 }
 
-/// Build a policy directly from a parsed `.graft/policy.json` plus config.
-#[must_use]
-pub fn trusted_policy_from_file(cfg: &RepoConfig, file: &PolicyFile) -> TrustedPolicy {
-    let mut tp = TrustedPolicy {
-        core_paths: file.core_paths.clone(),
-        protected_paths: {
-            let mut v = cfg.protected_paths.clone();
-            v.extend(file.protected_paths.iter().cloned());
-            v
-        },
-        hotspot_paths: {
-            let mut v = cfg.hotspot_paths.clone();
-            v.extend(file.hotspot_paths.iter().cloned());
-            v
-        },
-        privacy_literals: {
-            let mut v = cfg.privacy_literals.clone();
-            v.extend(file.privacy_literals.iter().cloned());
-            v
-        },
-        reject_ai_trailer: cfg.reject_ai_trailer,
-        generated_globs: {
-            let mut v = vec![
-                "*_gen.go".to_string(),
-                "*.pb.go".to_string(),
-                "package-lock.json".to_string(),
-                "pnpm-lock.yaml".to_string(),
-                "Cargo.lock".to_string(),
-                "*_baseline.json".to_string(),
-            ];
-            v.extend(file.generated_globs.iter().cloned());
-            v
-        },
-        policy_hash: String::new(),
-        max_blob_bytes: if file.max_blob_bytes > 0 {
-            file.max_blob_bytes
-        } else {
-            cfg.max_blob_bytes
-        },
-        max_scan_bytes: if file.max_scan_bytes > 0 {
-            file.max_scan_bytes
-        } else {
-            cfg.max_scan_bytes
-        },
-        custom_rules: {
-            let mut v = cfg.custom_rules.clone();
-            v.extend(file.custom_rules.iter().cloned());
-            v
-        },
-        scan_exclude_globs: {
-            let mut v = cfg.scan_exclude_globs.clone();
-            v.extend(file.scan_exclude_globs.iter().cloned());
-            v
-        },
-        required_checks: {
-            let mut v = cfg.required_checks.clone();
-            v.extend(file.required_checks.iter().cloned());
-            v
-        },
-        union_sorted_manifests: file.union_sorted_manifests.clone(),
-        generated_conflict_policy: file.generated_conflict_policy,
-        budget_thresholds: file.budget_thresholds,
-    };
-    tp.core_paths = dedup_sort(tp.core_paths);
-    tp.protected_paths = dedup_sort(tp.protected_paths);
-    tp.hotspot_paths = dedup_sort(tp.hotspot_paths);
-    tp.generated_globs = dedup_sort(tp.generated_globs);
-    tp.privacy_literals = dedup_sort(tp.privacy_literals);
-    tp.scan_exclude_globs = dedup_sort(tp.scan_exclude_globs);
-    tp.required_checks = dedup_sort(tp.required_checks);
-    tp.union_sorted_manifests = dedup_sort(tp.union_sorted_manifests);
-    tp.policy_hash = hash_policy(&tp);
-    tp.normalize_budgets();
-    tp
-}
-
 /// Exact Go `json.Marshal(TrustedPolicy)` preimage then SHA-256[:16].
 #[must_use]
 pub fn hash_policy(tp: &TrustedPolicy) -> String {
@@ -1305,7 +1229,12 @@ mod tests {
         assert_eq!(pf.protected_paths, vec!["a.md".to_string()]);
 
         let c = cfg();
-        let tp = trusted_policy_from_file(&c, &pf);
+        let tp = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"protected_paths":["a.md"],"hotspots":["h.ts"],"core_paths":["c.txt"]}"#,
+        );
         assert!(tp.core_paths.contains(&"c.txt".to_string()));
         assert!(tp.hotspot_paths.contains(&"h.ts".to_string()));
         assert_eq!(tp.policy_hash.len(), 16);

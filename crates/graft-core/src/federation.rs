@@ -40,15 +40,7 @@ pub enum FedError {
 // Hex helpers
 // ---------------------------------------------------------------------------
 
-/// Lowercase hex encoding.
-#[must_use]
-pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
+pub use crate::text::hex_encode;
 
 /// Hex decoding accepting upper/lower case; mirrors `hex.DecodeString`.
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, FedError> {
@@ -112,15 +104,6 @@ impl KeyPair {
         })
     }
 
-    /// Build from a 64-char hex seed.
-    pub fn from_seed_hex(hex: &str) -> Result<Self, FedError> {
-        let raw = hex_decode(hex)?;
-        let seed: [u8; 32] = raw
-            .try_into()
-            .map_err(|_| FedError::InvalidSignature("seed must be 32 bytes".into()))?;
-        Self::from_seed(seed)
-    }
-
     /// Generate a fresh identity using ring's OS-backed RNG.
     pub fn generate() -> Result<Self, FedError> {
         use ring::rand::SecureRandom;
@@ -132,18 +115,8 @@ impl KeyPair {
     }
 
     #[must_use]
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.public
-    }
-
-    #[must_use]
     pub fn pub_key_hex(&self) -> String {
         hex_encode(&self.public)
-    }
-
-    #[must_use]
-    pub fn fingerprint(&self) -> String {
-        fingerprint_hex(&self.pub_key_hex())
     }
 
     /// Sign a message and return the raw 64-byte signature.
@@ -701,6 +674,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_keypair(seed_hex: &str) -> Result<KeyPair, FedError> {
+        let raw = hex_decode(seed_hex)?;
+        let seed: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| FedError::InvalidSignature("seed must be 32 bytes".into()))?;
+        KeyPair::from_seed(seed)
+    }
+
     // Golden vectors produced by the REAL Go reference packages
     // (/tmp/graft-govec/cmd/gen, verbatim copies of internal/{model,policy,
     // federation}). Regenerate with the Go harness if the reference changes.
@@ -722,14 +703,14 @@ b3eb623d8bc5c7d36f113a58083e3b88d4b1ec6552c64425b084bbfa6694b6a04";
     const GO_DIGEST: &str = "ea40e50a0f0c4d0fe8832c2f85d80a67a48ca66b1dabfcad2070b7b604db44b9";
 
     fn kp1() -> KeyPair {
-        KeyPair::from_seed_hex(SEED1).unwrap()
+        test_keypair(SEED1).unwrap()
     }
 
     #[test]
     fn seed_derives_same_public_key_as_go() {
         assert_eq!(kp1().pub_key_hex(), PUB1);
         // Fingerprint shape.
-        let fp = kp1().fingerprint();
+        let fp = fingerprint_hex(&kp1().pub_key_hex());
         assert!(fp.starts_with("ed25519:"));
         assert_eq!(fp.len(), "ed25519:".len() + 16);
     }
@@ -976,15 +957,11 @@ b3eb623d8bc5c7d36f113a58083e3b88d4b1ec6552c64425b084bbfa6694b6a04";
     }
 
     fn three_delegate_config() -> DelegatesConfig {
-        let k1 = KeyPair::from_seed_hex(SEED1).unwrap();
-        let k2 = KeyPair::from_seed_hex(
-            "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
-        )
-        .unwrap();
-        let k3 = KeyPair::from_seed_hex(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )
-        .unwrap();
+        let k1 = test_keypair(SEED1).unwrap();
+        let k2 = test_keypair("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")
+            .unwrap();
+        let k3 = test_keypair("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .unwrap();
         assert_eq!(k2.pub_key_hex(), PUB2);
         assert_eq!(k3.pub_key_hex(), PUB3);
         DelegatesConfig {
@@ -1014,14 +991,10 @@ b3eb623d8bc5c7d36f113a58083e3b88d4b1ec6552c64425b084bbfa6694b6a04";
     #[test]
     fn quorum_2_of_3_passes_and_1_of_3_fails() {
         let cfg = three_delegate_config();
-        let k2 = KeyPair::from_seed_hex(
-            "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
-        )
-        .unwrap();
-        let k3 = KeyPair::from_seed_hex(
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        )
-        .unwrap();
+        let k2 = test_keypair("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")
+            .unwrap();
+        let k3 = test_keypair("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .unwrap();
 
         let mut good = QuorumCert {
             repo: "nwverse/failover".into(),
@@ -1066,10 +1039,8 @@ b3eb623d8bc5c7d36f113a58083e3b88d4b1ec6552c64425b084bbfa6694b6a04";
         cert.verify(&cfg).unwrap();
 
         // Rust-generated signatures are byte-identical to Go's.
-        let k2 = KeyPair::from_seed_hex(
-            "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
-        )
-        .unwrap();
+        let k2 = test_keypair("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")
+            .unwrap();
         let mut mine = cert.clone();
         mine.signatures.clear();
         mine.sign(&k2);

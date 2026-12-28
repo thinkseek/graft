@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use graft_core::model::Timestamp;
+use graft_core::text::find_subslice;
 
 use crate::error::{CpError, CpResult};
 
@@ -144,10 +145,6 @@ pub fn parse_raw_http_response(raw: &[u8]) -> Option<RawHttpResponse> {
         link,
         body: body.to_vec(),
     })
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// Default wall-clock limit for a single `gh api` invocation.

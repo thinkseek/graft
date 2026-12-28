@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::federation::{FencingToken, FencingVerdict, QuorumCert, SignedCOB};
 use crate::mechanical::PathResolution;
-use crate::model::{ArtifactMeta, Change, CustomScanRule, Principal, RepoModeKind, Timestamp};
+use crate::model::{Change, CustomScanRule, Principal, RepoModeKind, Timestamp};
 
 /// Shared internal token header name.
 pub const INTERNAL_TOKEN_HEADER: &str = "X-Graft-Internal-Token";
@@ -106,12 +106,6 @@ impl PushOption {
             }
             _ => None,
         }
-    }
-
-    /// True when this option is the lease fence carrying a non-empty id.
-    #[must_use]
-    pub fn is_lease(&self) -> bool {
-        matches!(self, Self::Lease(id) if !id.is_empty())
     }
 }
 
@@ -1122,10 +1116,6 @@ pub struct FederationSyncResponse {
     pub projected_attest: i64,
     pub state_digest: String,
 }
-
-/// Artifact put/get signatures retained as metadata for parity; the byte
-/// payload itself stays outside the JSON wire structs.
-pub type ArtifactPutMeta = ArtifactMeta;
 
 #[cfg(test)]
 mod tests {

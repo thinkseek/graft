@@ -529,15 +529,6 @@ impl PeerRelation {
             Self::Diverged { .. } => "diverged",
         }
     }
-
-    /// True when the two tips are already aligned.
-    #[must_use]
-    pub fn is_aligned(&self) -> bool {
-        matches!(
-            self,
-            Self::EmptyBoth {} | Self::Equal {} | Self::LocalAhead {} | Self::PeerAhead {}
-        )
-    }
 }
 
 /// Durable convergence state of one Primary repository's peer relationship.
