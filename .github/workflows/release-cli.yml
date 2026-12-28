@@ -17,7 +17,7 @@ permissions:
 jobs:
   darwin-arm64-cli:
     name: "Build graft & graft-git (darwin-arm64)"
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -32,7 +32,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build graft and graft-git (release, locked)
-        run: cargo build --release --locked -p graft -p graft-git
+        run: |
+          set -euo pipefail
+          [ "$(uname -m)" = "arm64" ] || { echo "expected arm64 runner, got $(uname -m)" >&2; exit 1; }
+          cargo build --release --locked -p graft -p graft-git
 
       - name: Stage tarball and SHA256SUMS
         run: |
