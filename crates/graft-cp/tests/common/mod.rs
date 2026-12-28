@@ -2,7 +2,7 @@
 //! touches git; every RPC returns deterministic canned values.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sha2::Digest;
 
@@ -21,6 +21,8 @@ use graft_core::wire::{
     UpstreamPushRequest, UpstreamPushResponse,
 };
 
+pub type UpdateRefHook = Arc<dyn Fn(&UpdateRefRequest) + Send + Sync>;
+
 #[derive(Default)]
 pub struct MockDp {
     pub calls: Mutex<Vec<String>>,
@@ -30,6 +32,8 @@ pub struct MockDp {
     pub update_ref_requests: Mutex<Vec<UpdateRefRequest>>,
     pub update_ref_failures: Mutex<usize>,
     pub fail_staging_delete: Mutex<bool>,
+    pub stale_epoch_failures: Mutex<VecDeque<u64>>,
+    pub on_update_ref: Mutex<Option<UpdateRefHook>>,
 }
 
 impl MockDp {
@@ -213,7 +217,19 @@ impl DataPlaneClient for MockDp {
 
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
         self.record("update_ref");
+        let epoch = req.fencing_epoch;
+        let owner = req.owner.clone();
+        let name = req.name.clone();
+        let hook = self.on_update_ref.lock().unwrap().clone();
+        if let Some(cb) = hook {
+            cb(&req);
+        }
         self.update_ref_requests.lock().unwrap().push(req);
+        if let Some(current) = self.stale_epoch_failures.lock().unwrap().pop_front() {
+            return Err(RpcError::StaleEpoch(format!(
+                "got {epoch} < current {current} for {owner}/{name}"
+            )));
+        }
         let mut failures = self.update_ref_failures.lock().unwrap();
         if *failures > 0 {
             *failures -= 1;

@@ -194,7 +194,20 @@ fn zero_timestamp() -> Value {
 ///
 /// Go decodes into a zero `model.Change`; the required fields of the Rust
 /// ADT are filled with zero values first and the request overlay wins.
-pub fn change_from_value(body: Value) -> CpResult<Change> {
+pub fn change_from_value(mut body: Value) -> CpResult<Change> {
+    // Strip server-managed fields so a request body can never forge train,
+    // merge, or speculative state.
+    if let Some(obj) = body.as_object_mut() {
+        for key in [
+            "merged_commit_oid",
+            "speculative_tree_oid",
+            "speculative_commit_oid",
+            "train_position",
+            "train_evicted_head_oid",
+        ] {
+            obj.remove(key);
+        }
+    }
     let mut skeleton = json!({
         "number": 0,
         "change_id": "",
@@ -236,8 +249,12 @@ pub fn change_from_value(body: Value) -> CpResult<Change> {
     });
     deep_merge(&mut skeleton, body);
     normalize_go_json(&mut skeleton);
-    serde_json::from_value::<Change>(skeleton)
-        .map_err(|e| CpError::Invalid(format!("invalid change body: {e}")))
+    let mut change: Change = serde_json::from_value(skeleton)
+        .map_err(|e| CpError::Invalid(format!("invalid change body: {e}")))?;
+    // Callers of this constructor create fresh changes; state transitions go
+    // through PATCH or the land/train controllers.
+    change.state = graft_core::model::ChangeStateKind::Open;
+    Ok(change)
 }
 
 /// Build a [`RepoConfig`] from a possibly-partial create-repo body.
@@ -300,8 +317,12 @@ pub fn attestation_from_value(body: Value) -> CpResult<graft_core::model::Attest
     });
     deep_merge(&mut skeleton, body);
     normalize_go_json(&mut skeleton);
-    serde_json::from_value(skeleton)
-        .map_err(|e| CpError::Invalid(format!("invalid attestation body: {e}")))
+    let mut att: graft_core::model::Attestation = serde_json::from_value(skeleton)
+        .map_err(|e| CpError::Invalid(format!("invalid attestation body: {e}")))?;
+    // The server owns `recorded_at`; a client-supplied (possibly future)
+    // timestamp must not pin the latest-verdict selection.
+    att.recorded_at = Timestamp::now_utc();
+    Ok(att)
 }
 
 #[cfg(test)]

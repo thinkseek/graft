@@ -1072,19 +1072,23 @@ pub(crate) fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
 }
 
 /// Resolve a repo-relative path to a git directory, matching resolveGitDir.
-pub fn resolve_git_dir(www_dir: &Path, repo_rel: &str) -> PathBuf {
+/// Returns `None` when the path escapes `www_dir` or contains traversal.
+pub fn resolve_git_dir(www_dir: &Path, repo_rel: &str) -> Option<PathBuf> {
     let trimmed = repo_rel.trim_matches('/');
-    let cand = www_dir.join(Path::new(trimmed));
-    if cand.join("HEAD").exists() {
-        return cand;
+    if trimmed.is_empty() || !crate::httpmod::is_safe_rel_path(trimmed) {
+        return None;
     }
+    let root_canon = std::fs::canonicalize(www_dir).ok()?;
+    let cand = crate::httpmod::resolve_under_dir(www_dir, trimmed)?;
     let cand_git = PathBuf::from(format!("{}.git", cand.display()));
-    if cand_git.join("HEAD").exists() {
-        return cand_git;
-    }
     let cand_dotgit = cand.join(".git");
-    if cand_dotgit.join("HEAD").exists() {
-        return cand_dotgit;
+    for candidate in [&cand, &cand_git, &cand_dotgit] {
+        if candidate.join("HEAD").exists() {
+            let canon = std::fs::canonicalize(candidate).ok()?;
+            if canon.starts_with(&root_canon) {
+                return Some(candidate.clone());
+            }
+        }
     }
-    cand
+    Some(cand)
 }

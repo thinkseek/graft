@@ -117,6 +117,9 @@ pub fn dispatch(state: &State, req: &Request) -> Reply {
     // Absolute-form requests are rewritten to origin form by split_target.
 
     let mut p = req.path.clone();
+    if crate::httpmod::has_unsafe_path_segments(&p) {
+        return http_error(400, "Bad Request");
+    }
 
     // Redirect rules from t/lib-httpd/apache.conf.
     if let Some(rest) = p.strip_prefix("/dumb-redir/") {
@@ -177,7 +180,9 @@ pub fn dispatch(state: &State, req: &Request) -> Reply {
         if p.starts_with("/auth/dumb/") {
             // Alias /auth/dumb/ -> www/auth/dumb/ (preserve /auth/dumb/ path).
             let rel = p.trim_start_matches('/');
-            let file_path = state.www_dir.join(Path::new(rel));
+            let Some(file_path) = crate::httpmod::resolve_under_dir(&state.www_dir, rel) else {
+                return http_error(400, "Bad Request");
+            };
             return serve_dumb_or_dav(state, req, &file_path);
         }
         p = format!("/{rest}");
@@ -265,7 +270,9 @@ pub fn dispatch(state: &State, req: &Request) -> Reply {
     }
 
     if let Some(rest) = p.strip_prefix("/dumb/") {
-        let file_path = state.www_dir.join(Path::new(rest));
+        let Some(file_path) = crate::httpmod::resolve_under_dir(&state.www_dir, rest) else {
+            return http_error(400, "Bad Request");
+        };
         return serve_dumb_or_dav(state, req, &file_path);
     }
 
@@ -320,34 +327,57 @@ pub fn dispatch(state: &State, req: &Request) -> Reply {
 
     // Generic static file under www/.
     let rel = p.trim_start_matches('/');
-    let file_path = state.www_dir.join(Path::new(rel));
+    let Some(file_path) = crate::httpmod::resolve_under_dir(&state.www_dir, rel) else {
+        return http_error(400, "Bad Request");
+    };
     serve_file(req, &file_path, &p)
 }
 
 fn serve_smart_path(state: &State, req: &Request, rel: &str, opts: &SmartGitOptions) -> Reply {
+    let resolve_repo = |repo: &str| -> Result<PathBuf, Reply> {
+        resolve_git_dir(&state.www_dir, repo).ok_or_else(|| http_error(400, "Bad Request"))
+    };
     if let Some(repo) = rel.strip_suffix("/info/refs") {
-        let git_dir = resolve_git_dir(&state.www_dir, repo);
+        let git_dir = match resolve_repo(repo) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         return serve_info_refs(req, &git_dir, opts);
     }
     if let Some(repo) = rel.strip_suffix("/git-upload-pack") {
-        let git_dir = resolve_git_dir(&state.www_dir, repo);
+        let git_dir = match resolve_repo(repo) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         return serve_rpc(req, &git_dir, "git-upload-pack", opts);
     }
     if let Some(repo) = rel.strip_suffix("/git-receive-pack") {
-        let git_dir = resolve_git_dir(&state.www_dir, repo);
+        let git_dir = match resolve_repo(repo) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         return serve_rpc(req, &git_dir, "git-receive-pack", opts);
     }
     if let Some(repo) = rel.strip_suffix("/git-upload-archive") {
-        let git_dir = resolve_git_dir(&state.www_dir, repo);
+        let git_dir = match resolve_repo(repo) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         return serve_rpc(req, &git_dir, "git-upload-archive", opts);
     }
     if let Some(repo) = rel.strip_suffix("/HEAD") {
-        let git_dir = resolve_git_dir(&state.www_dir, repo);
+        let git_dir = match resolve_repo(repo) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         return serve_dumb_head(req, &git_dir, opts);
     }
     if let Some(idx) = rel.find("/objects/") {
         let repo = &rel[..idx];
-        let git_dir = resolve_git_dir(&state.www_dir, repo);
+        let git_dir = match resolve_repo(repo) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
         if !smart::repo_accessible(&git_dir, opts.flags.has(SmartFlags::ENFORCE_EXPORT_OK)) {
             return Reply::buf(404, smart::no_cache_headers(), Vec::new());
         }
@@ -365,7 +395,9 @@ fn serve_smart_path(state: &State, req: &Request, rel: &str, opts: &SmartGitOpti
             ct = "text/plain";
             cache = false;
         }
-        let file_path = git_dir.join(Path::new(sub));
+        let Some(file_path) = crate::httpmod::resolve_under_dir(&git_dir, sub) else {
+            return http_error(400, "Bad Request");
+        };
         return serve_dumb_file(req, &file_path, ct, cache);
     }
 
@@ -480,10 +512,155 @@ fn map_dumb_destination(state: &State, dest_raw: &str) -> Option<PathBuf> {
     } else {
         dest_raw
     };
-    if let Some(rest) = path.strip_prefix("/auth/dumb/") {
-        Some(state.www_dir.join(format!("auth/dumb/{rest}")))
+    let path_only = path.split('?').next().unwrap_or(path);
+    let decoded = crate::httpmod::percent_decode(path_only);
+    if crate::httpmod::has_unsafe_path_segments(&decoded) {
+        return None;
+    }
+    if let Some(rest) = decoded.strip_prefix("/auth/dumb/") {
+        crate::httpmod::resolve_under_dir(&state.www_dir, &format!("auth/dumb/{rest}"))
     } else {
-        path.strip_prefix("/dumb/")
-            .map(|rest| state.www_dir.join(rest))
+        decoded
+            .strip_prefix("/dumb/")
+            .and_then(|rest| crate::httpmod::resolve_under_dir(&state.www_dir, rest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::httpdcompat::state::{CompatFeature, State};
+    use crate::httpmod::{Request, percent_decode, split_target};
+    use crate::reply::Kind;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "graft-httpd-p01-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("www")).unwrap();
+        root
+    }
+
+    fn make_request(
+        method: &str,
+        target: &str,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> Request {
+        let (raw_path, raw_query) = split_target(target);
+        Request {
+            method: method.to_string(),
+            target: target.to_string(),
+            path: percent_decode(&raw_path),
+            raw_path,
+            raw_query,
+            proto: "HTTP/1.1".to_string(),
+            headers,
+            body: body.to_vec(),
+            remote: "127.0.0.1:0".to_string(),
+        }
+    }
+
+    fn reply_status_body(reply: &Reply) -> (u16, Vec<u8>) {
+        match &reply.kind {
+            Kind::Buf(b) => (b.status, b.body.clone()),
+            Kind::Raw(bytes) => (0, bytes.clone()),
+        }
+    }
+
+    #[test]
+    fn get_path_traversal_rejected_and_normal_file_served() {
+        let root = temp_root("get");
+        let www = root.join("www");
+        std::fs::write(www.join("secret.txt"), "safe-content").unwrap();
+        let state = State::new(root.clone(), std::collections::BTreeSet::new());
+
+        for path in [
+            "/dumb/../../../../etc/passwd",
+            "/../../etc/passwd",
+            "/dumb/%2e%2e/%2e%2e/etc/passwd",
+            "/../secret.txt",
+            "/dumb/..%2fsecret.txt",
+            "/dumb/%5c..%5csecret.txt",
+        ] {
+            let req = make_request("GET", path, Vec::new(), b"");
+            let reply = dispatch(&state, &req);
+            let (status, body) = reply_status_body(&reply);
+            assert_eq!(status, 400, "traversal path {path} must be rejected");
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("root:"), "leaked /etc/passwd for {path}");
+            assert!(!text.contains("safe-content"), "escaped www for {path}");
+        }
+
+        let req = make_request("GET", "/dumb/secret.txt", Vec::new(), b"");
+        let reply = dispatch(&state, &req);
+        let (status, body) = reply_status_body(&reply);
+        assert_eq!(status, 200);
+        assert_eq!(body, b"safe-content");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dav_put_and_move_with_traversal_destination_rejected() {
+        let root = temp_root("dav");
+        let www = root.join("www");
+        std::fs::write(www.join("src.txt"), "source").unwrap();
+        let mut features = std::collections::BTreeSet::new();
+        features.insert(CompatFeature::Dav);
+        let state = State::new(root.clone(), features);
+
+        // PUT traversal path must never create a file outside www/.
+        for path in ["/dumb/../escaped.txt", "/dumb/%2e%2e/escaped.txt"] {
+            let req = make_request("PUT", path, Vec::new(), b"pwned");
+            let (status, _) = reply_status_body(&dispatch(&state, &req));
+            assert_eq!(status, 400, "PUT traversal {path} must be rejected");
+            assert!(!root.join("escaped.txt").exists());
+            assert!(!www.join("escaped.txt").exists());
+        }
+
+        // MOVE traversal Destination must be rejected and leave source intact.
+        for dest in [
+            "http://localhost/dumb/../escaped.txt",
+            "http://localhost/dumb/%2e%2e/escaped.txt",
+            "http://localhost/auth/dumb/../../escaped.txt",
+        ] {
+            let req = make_request(
+                "MOVE",
+                "/dumb/src.txt",
+                vec![("Destination".to_string(), dest.to_string())],
+                b"",
+            );
+            let (status, _) = reply_status_body(&dispatch(&state, &req));
+            assert!(
+                status == 400 || status == 403,
+                "MOVE traversal Destination {dest} must be rejected, got {status}"
+            );
+            assert!(!root.join("escaped.txt").exists());
+            assert_eq!(
+                std::fs::read_to_string(www.join("src.txt")).unwrap(),
+                "source"
+            );
+        }
+
+        // A legitimate MOVE inside www still works.
+        let req = make_request(
+            "MOVE",
+            "/dumb/src.txt",
+            vec![(
+                "Destination".to_string(),
+                "http://localhost/dumb/moved.txt".to_string(),
+            )],
+            b"",
+        );
+        let (status, _) = reply_status_body(&dispatch(&state, &req));
+        assert_eq!(status, 201);
+        assert!(www.join("moved.txt").is_file());
+        assert!(!www.join("src.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

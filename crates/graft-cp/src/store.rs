@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock, atomic};
@@ -389,11 +389,9 @@ impl Store {
         sidecar: &RuntimeSidecar,
     ) -> CpResult<()> {
         let rp = self.runtime_path(owner, name);
-        // Runtime sidecar caches telemetry counters and peer heartbeats; the
-        // authoritative fencing epoch is fsynced by the Data Plane in
-        // `epoch.meta`, so atomic rename without per-tick fsync avoids
-        // serializing concurrent push storms on disk barriers.
-        self.write_json_atomic(&rp, sidecar, false)
+        // The sidecar carries fencing epochs, peer heartbeats, and durable
+        // counters; fsync file + directory so a crash cannot regress them.
+        self.write_json_atomic(&rp, sidecar, true)
     }
 
     // -- repos -------------------------------------------------------------
@@ -568,7 +566,7 @@ impl Store {
             let st = inner
                 .repos
                 .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+                .ok_or_else(|| CpError::NotFound(key.to_string()))?;
             let mut m = st.metrics.clone();
             apply(&mut m);
             let sc = RuntimeSidecar {
@@ -759,7 +757,7 @@ impl Store {
             let st = inner
                 .repos
                 .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+                .ok_or_else(|| CpError::NotFound(key.to_string()))?;
             let next = st.ref_epoch + 1;
             let sc = RuntimeSidecar {
                 ref_epoch: next,
@@ -894,11 +892,53 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
+        self.upsert_change_locked(&key, c)
+    }
+
+    /// Atomically update an existing change only when `guard` still holds for
+    /// the latest persisted snapshot. Prevents stale-snapshot train/land
+    /// upserts from resurrecting a concurrently Closed/Merged change.
+    pub fn update_change_if<G, M>(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+        guard: G,
+        mutate: M,
+    ) -> CpResult<Option<Change>>
+    where
+        G: FnOnce(&Change) -> bool,
+        M: FnOnce(&mut Change),
+    {
+        let key = repo_key(owner, name);
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let updated = {
+            let inner = self.inner.read().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            let Some(existing) = st.changes.iter().find(|c| c.number == number) else {
+                return Ok(None);
+            };
+            if !guard(existing) {
+                return Ok(None);
+            }
+            let mut next = existing.clone();
+            mutate(&mut next);
+            next
+        };
+        let saved = self.upsert_change_locked(&key, updated)?;
+        Ok(Some(saved))
+    }
+
+    fn upsert_change_locked(&self, key: &str, c: Change) -> CpResult<Change> {
         let pending_wal = self
             .journal_counts
             .lock()
             .expect("journal_counts poisoned")
-            .get(&key)
+            .get(key)
             .copied()
             .unwrap_or(0);
         let should_compact = pending_wal + 1 >= JOURNAL_COMPACT_THRESHOLD;
@@ -908,8 +948,8 @@ impl Store {
                 let inner = self.inner.read().expect("store lock poisoned");
                 inner
                     .repos
-                    .get(&key)
-                    .ok_or_else(|| CpError::NotFound(key.clone()))?
+                    .get(key)
+                    .ok_or_else(|| CpError::NotFound(key.to_string()))?
                     .clone()
             };
             let (saved, _, event_kind) = apply_change_upsert_locked(&mut candidate, c)?;
@@ -919,8 +959,8 @@ impl Store {
             let snap = take_state_snapshot(&mut candidate);
             self.write_state_file(&snap)?;
             let mut inner = self.inner.write().expect("store lock poisoned");
-            inner.repos.insert(key.clone(), snap.0);
-            self.publish_locked(&mut inner, &key, event_kind, payload);
+            inner.repos.insert(key.to_string(), snap.0);
+            self.publish_locked(&mut inner, key, event_kind, payload);
             return Ok(saved);
         }
 
@@ -930,8 +970,8 @@ impl Store {
             let inner = self.inner.read().expect("store lock poisoned");
             let st = inner
                 .repos
-                .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+                .get(key)
+                .ok_or_else(|| CpError::NotFound(key.to_string()))?;
             let (returned, stored, next_num, event_kind) = prepare_change_upsert(st, c)?;
             let entry = ChangeWalEntry {
                 r#gen: st.journal_gen,
@@ -950,16 +990,16 @@ impl Store {
         self.append_change_wal(&plan_owner, &plan_name, &entry)?;
         {
             let mut inner = self.inner.write().expect("store lock poisoned");
-            if let Some(st) = inner.repos.get_mut(&key) {
+            if let Some(st) = inner.repos.get_mut(key) {
                 let _ = apply_change_upsert_locked(st, prepared.clone());
                 st.next_change_number = st.next_change_number.max(entry.next_change_number);
             }
-            self.publish_locked(&mut inner, &key, event_kind, payload);
+            self.publish_locked(&mut inner, key, event_kind, payload);
         }
         self.journal_counts
             .lock()
             .expect("journal_counts poisoned")
-            .insert(key, pending_wal + 1);
+            .insert(key.to_string(), pending_wal + 1);
         Ok(prepared)
     }
 
@@ -1496,9 +1536,9 @@ impl Store {
         }
         let key = repo_key(owner, name);
         self.commit_repo_mutation(&key, |st| {
-            if att.recorded_at.is_zero() {
-                att.recorded_at = timex::now();
-            }
+            // Server-side authority: never trust a client-supplied timestamp
+            // (especially future-dated values pinning the latest verdict).
+            att.recorded_at = timex::now();
             if att.id.is_empty() {
                 let preimage = format!(
                     "{}|{}|{}|{}|{}",
@@ -1610,7 +1650,9 @@ impl Store {
                 continue;
             }
             match by_check.get(&a.check_id) {
-                Some(prev) if timex::after(&prev.recorded_at, &a.recorded_at) => {}
+                Some(prev)
+                    if timex::cmp(&prev.recorded_at, &a.recorded_at)
+                        == std::cmp::Ordering::Greater => {}
                 _ => {
                     by_check.insert(a.check_id.clone(), a.clone());
                 }
@@ -1654,7 +1696,9 @@ impl Store {
                 continue;
             }
             match by_check.get(&a.check_id) {
-                Some(prev) if timex::after(&prev.recorded_at, &a.recorded_at) => {}
+                Some(prev)
+                    if timex::cmp(&prev.recorded_at, &a.recorded_at)
+                        == std::cmp::Ordering::Greater => {}
                 _ => {
                     by_check.insert(a.check_id.clone(), a.clone());
                 }
@@ -2890,7 +2934,9 @@ fn latest_attestation_locked(
         }
         let replace = match &best {
             None => true,
-            Some(b) => timex::after(&a.recorded_at, &b.recorded_at),
+            // Later-write wins on equal timestamps so a newer Fail always
+            // supersedes an equal-timestamp older Pass.
+            Some(b) => timex::cmp(&a.recorded_at, &b.recorded_at) != std::cmp::Ordering::Less,
         };
         if replace {
             best = Some(a.clone());
@@ -2926,8 +2972,13 @@ fn lease_matches_change(
     }
     match lease.scope_kind {
         LeaseScopeKind::Issue => {
+            let scope = lease.scope_value.trim().trim_start_matches('#');
             let num = change.number.to_string();
-            lease.scope_value == num || lease.scope_value == format!("#{num}")
+            if scope == num {
+                return true;
+            }
+            let claim = change.claim_issue.trim().trim_start_matches('#');
+            !claim.is_empty() && scope == claim
         }
         LeaseScopeKind::PathPrefix => change
             .touched_paths
@@ -2949,38 +3000,60 @@ pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {
 }
 
 fn replay_change_wal(jp: &Path, st: &mut RepoState) -> usize {
-    let Ok(file) = fs::File::open(jp) else {
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(jp) else {
         return 0;
     };
-    let mut reader = BufReader::new(file);
     let mut replayed = 0usize;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let Ok(n) = reader.read_line(&mut line) else {
-            break;
-        };
-        if n == 0 {
-            break;
+    let mut valid_offset: u64 = 0;
+    let mut consumed_offset: u64 = 0;
+    let mut corrupt_tail = false;
+    {
+        let mut reader = BufReader::new(&file);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(n) = std::io::BufRead::read_until(&mut reader, b'\n', &mut buf) else {
+                corrupt_tail = true;
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            consumed_offset = consumed_offset.saturating_add(n as u64);
+            // Only apply complete newline-terminated lines so a crash-truncated
+            // trailing record is cleanly discarded without affecting prior writes.
+            if !buf.ends_with(b"\n") {
+                corrupt_tail = true;
+                break;
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                corrupt_tail = true;
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                valid_offset = consumed_offset;
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<ChangeWalEntry>(trimmed) else {
+                corrupt_tail = true;
+                break;
+            };
+            valid_offset = consumed_offset;
+            if rec.r#gen != st.journal_gen {
+                continue;
+            }
+            let _ = apply_change_upsert_locked(st, rec.change);
+            st.next_change_number = st.next_change_number.max(rec.next_change_number);
+            replayed += 1;
         }
-        // Only apply complete newline-terminated lines so a crash-truncated
-        // trailing record is cleanly discarded without affecting prior writes.
-        if !line.ends_with('\n') {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(rec) = serde_json::from_str::<ChangeWalEntry>(trimmed) else {
-            continue;
-        };
-        if rec.r#gen != st.journal_gen {
-            continue;
-        }
-        let _ = apply_change_upsert_locked(st, rec.change);
-        st.next_change_number = st.next_change_number.max(rec.next_change_number);
-        replayed += 1;
+    }
+    let file_len = fs::metadata(jp).map(|m| m.len()).unwrap_or(valid_offset);
+    if (corrupt_tail || file_len > valid_offset)
+        && let Ok(f) = fs::OpenOptions::new().write(true).open(jp)
+        && f.set_len(valid_offset).is_ok()
+    {
+        let _ = f.sync_all();
     }
     replayed
 }
@@ -3058,8 +3131,14 @@ fn load_all(
                 && let Ok(sidecar) = serde_json::from_slice::<RuntimeSidecar>(&rraw)
             {
                 merge_monotonic_metrics(&mut st.metrics, &sidecar.metrics);
-                if sidecar.peer.is_some() {
-                    st.peer = sidecar.peer;
+                if let Some(sc_peer) = sidecar.peer.as_ref() {
+                    let newer = st
+                        .peer
+                        .as_ref()
+                        .is_none_or(|cur| timex::after(&sc_peer.last_sync_at, &cur.last_sync_at));
+                    if newer {
+                        st.peer = Some(sc_peer.clone());
+                    }
                 }
                 st.ref_epoch = st.ref_epoch.max(sidecar.ref_epoch);
             }
@@ -4109,6 +4188,258 @@ mod tests {
             st.spawn_task_epochs
                 .contains_key(&format!("old-{:05}", max + 24))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn attestation_recorded_at_stamped_server_side_and_equal_timestamp_later_wins() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "att", None))
+            .unwrap();
+        let head = "h".repeat(40);
+        let base = "b".repeat(40);
+        let future = graft_core::model::Timestamp::parse("9999-01-01T00:00:00Z").unwrap();
+        let pass = Attestation {
+            id: String::new(),
+            check_id: "ci".to_string(),
+            base_oid: base.clone(),
+            head_oid: head.clone(),
+            policy_hash: "p".to_string(),
+            verdict: AttestationVerdictKind::Pass,
+            base_also_failed: false,
+            duration_ms: 0,
+            summary: String::new(),
+            artifact_digest: String::new(),
+            recorded_at: future.clone(),
+        };
+        let saved_pass = store.add_attestation("o", "att", pass).unwrap();
+        assert_eq!(
+            timex::cmp(&saved_pass.recorded_at, &future),
+            std::cmp::Ordering::Less,
+            "server must ignore client-supplied future recorded_at"
+        );
+        let mut fail = saved_pass.clone();
+        fail.id.clear();
+        fail.verdict = AttestationVerdictKind::Fail;
+        fail.recorded_at = graft_core::model::Timestamp::default();
+        let saved_fail = store.add_attestation("o", "att", fail).unwrap();
+        assert_eq!(
+            timex::cmp(&saved_fail.recorded_at, &future),
+            std::cmp::Ordering::Less
+        );
+        let latest = store.list_attestations("o", "att", &head, &base).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].verdict, AttestationVerdictKind::Fail);
+        let exact = store
+            .latest_attestations_exact("o", "att", &head, &base, "p")
+            .unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].verdict, AttestationVerdictKind::Fail);
+
+        // Equal timestamps: later append wins deterministically.
+        let ts = graft_core::model::Timestamp::parse("2030-01-01T00:00:00Z").unwrap();
+        {
+            let mut inner = store.inner.write().unwrap();
+            let st = inner.repos.get_mut("o/att").unwrap();
+            st.attestations.clear();
+            let mut old_pass = saved_pass.clone();
+            old_pass.id = "att-pass".into();
+            old_pass.recorded_at = ts.clone();
+            old_pass.verdict = AttestationVerdictKind::Pass;
+            let mut new_fail = saved_pass.clone();
+            new_fail.id = "att-fail".into();
+            new_fail.recorded_at = ts.clone();
+            new_fail.verdict = AttestationVerdictKind::Fail;
+            st.attestations.push(old_pass);
+            st.attestations.push(new_fail);
+        }
+        let latest = store.list_attestations("o", "att", &head, &base).unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].verdict, AttestationVerdictKind::Fail);
+        let exact = store
+            .latest_attestations_exact("o", "att", &head, &base, "p")
+            .unwrap();
+        assert_eq!(exact[0].verdict, AttestationVerdictKind::Fail);
+        {
+            let inner = store.inner.read().unwrap();
+            let st = inner.repos.get("o/att").unwrap();
+            let latest_locked = latest_attestation_locked(&st.attestations, &head, "ci").unwrap();
+            assert_eq!(latest_locked.verdict, AttestationVerdictKind::Fail);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_partial_tail_truncated_before_next_append_survives_double_crash() {
+        let dir = temp_dir();
+        {
+            let store = Store::open(&dir).unwrap();
+            store
+                .create_repo(RepoConfig::new("o", "wal-crash", None))
+                .unwrap();
+            let mut c = crate::controlplane::zero_change();
+            c.title = "before".into();
+            c.source_ref = "refs/heads/a".into();
+            store.upsert_change("o", "wal-crash", c).unwrap();
+            assert!(
+                dir.join("cp-state/o/wal-crash.changes.jsonl").is_file(),
+                "first change must be appended to the WAL"
+            );
+        }
+        let jp = dir.join("cp-state/o/wal-crash.changes.jsonl");
+        let mut raw = fs::read(&jp).unwrap();
+        raw.extend_from_slice(br#"{"gen":0,"next_change_number":9,"change":{"truncated"#);
+        fs::write(&jp, raw).unwrap();
+
+        let reopened = Store::open(&dir).unwrap();
+        let list = reopened.list_changes("o", "wal-crash", None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "before");
+        let after_truncate = fs::read(&jp).unwrap();
+        assert_eq!(
+            after_truncate.last(),
+            Some(&b'\n'),
+            "partial WAL tail must be truncated back to a complete line"
+        );
+
+        // One single append (no compaction) after restart.
+        let mut updated = list[0].clone();
+        updated.title = "after-restart".into();
+        reopened.upsert_change("o", "wal-crash", updated).unwrap();
+        assert!(jp.is_file(), "append must not trigger compaction");
+        drop(reopened);
+
+        // Second crash + replay: the post-restart append must survive.
+        let reopened2 = Store::open(&dir).unwrap();
+        let list2 = reopened2.list_changes("o", "wal-crash", None).unwrap();
+        assert_eq!(list2.len(), 1);
+        assert_eq!(
+            list2[0].title, "after-restart",
+            "append glued onto a partial tail would be lost on the second crash"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_runtime_sidecar_cannot_revert_newer_cp_state_peer_status() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "peer", None))
+            .unwrap();
+        let older_ts = graft_core::model::Timestamp::parse("2030-01-01T00:00:00Z").unwrap();
+        let newer_ts = graft_core::model::Timestamp::parse("2030-01-02T00:00:00Z").unwrap();
+        let older = PeerStatus {
+            repo: "o/peer".into(),
+            branch: "main".into(),
+            state: graft_core::model::PeerSyncState::Failed {},
+            last_sync_at: older_ts,
+            consecutive_failures: 3,
+            ..PeerStatus::default()
+        };
+        let newer = PeerStatus {
+            repo: "o/peer".into(),
+            branch: "main".into(),
+            state: graft_core::model::PeerSyncState::Synced {},
+            last_sync_at: newer_ts,
+            consecutive_failures: 0,
+            ..PeerStatus::default()
+        };
+        store.update_peer_status("o", "peer", older).unwrap();
+        let rp = store.runtime_path("o", "peer");
+        let stale_sidecar = fs::read(&rp).unwrap();
+        store
+            .update_peer_status("o", "peer", newer.clone())
+            .unwrap();
+        // Any full state mutation snapshots the newer peer status into cp-state.
+        store
+            .add_artifact(
+                "o",
+                "peer",
+                ArtifactMeta {
+                    digest: format!("{:064x}", 1),
+                    filename: "f.bin".into(),
+                    content_type: "application/octet-stream".into(),
+                    size_bytes: 1,
+                    change_number: 0,
+                    created_at: timex::now(),
+                },
+            )
+            .unwrap();
+        // Simulate a stale sidecar left behind by an older process.
+        fs::write(&rp, &stale_sidecar).unwrap();
+
+        let reopened = Store::open(&dir).unwrap();
+        let got = reopened.get_peer_status("o", "peer").unwrap().unwrap();
+        assert_eq!(got.state, newer.state);
+        assert_eq!(
+            timex::cmp(&got.last_sync_at, &newer.last_sync_at),
+            std::cmp::Ordering::Equal,
+            "stale sidecar reverted newer cp-state peer status"
+        );
+        assert_eq!(got.consecutive_failures, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_lease_matches_change_claim_issue_with_optional_hash() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "claim", None))
+            .unwrap();
+        let holder = Principal {
+            kind: graft_core::model::PrincipalKind::Human,
+            login: "alice".into(),
+            agent_id: String::new(),
+            machine_id: String::new(),
+            session_id: String::new(),
+            role: None,
+        };
+        store
+            .claim_lease(
+                "o",
+                "claim",
+                Lease {
+                    id: String::new(),
+                    scope_kind: LeaseScopeKind::Issue,
+                    scope_value: "42".into(),
+                    holder: holder.clone(),
+                    acquired_at: graft_core::model::Timestamp::default(),
+                    expires_at: graft_core::model::Timestamp::default(),
+                },
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        let mut change = crate::controlplane::zero_change();
+        change.number = 7;
+        change.claim_issue = "42".into();
+        change.author = holder.clone();
+        let released = store
+            .auto_release_for_change("o", "claim", &change)
+            .unwrap();
+        assert_eq!(
+            released.len(),
+            1,
+            "lease scope 42 must auto-release for change #7 claiming issue 42"
+        );
+        assert!(store.list_leases("o", "claim").unwrap().is_empty());
+
+        let now = timex::now();
+        let make_lease = |value: &str| Lease {
+            id: "l".into(),
+            scope_kind: LeaseScopeKind::Issue,
+            scope_value: value.into(),
+            holder: holder.clone(),
+            acquired_at: now.clone(),
+            expires_at: expiry(Duration::from_secs(3600)),
+        };
+        let mut other = change.clone();
+        other.claim_issue = "#42".into();
+        assert!(lease_matches_change(&make_lease("42"), &other, &now));
+        assert!(lease_matches_change(&make_lease("#42"), &change, &now));
+        assert!(!lease_matches_change(&make_lease("99"), &change, &now));
         let _ = fs::remove_dir_all(&dir);
     }
 }
