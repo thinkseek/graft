@@ -4151,9 +4151,13 @@ impl ControlPlane {
             }
         };
         let opts = parse_push_options(&req.push_options);
+        // Identity is server-bound: prefer the DP-forwarded verified
+        // principal; never trust the client `actor`/push-option identity.
+        let principal = principal_for_hook(req, &opts);
+        let principal_role = principal.role.unwrap_or(Role::Write);
         if opts
             .get("change-id")
-            .is_some_and(|id| is_reserved_change_id(id))
+            .is_some_and(|id| is_reserved_change_id_for_hook(id, principal_role))
         {
             return HookResponse {
                 allowed: false,
@@ -4163,10 +4167,6 @@ impl ControlPlane {
                 results: Vec::new(),
             };
         }
-        // Identity is server-bound: prefer the DP-forwarded verified
-        // principal; never trust the client `actor`/push-option identity.
-        let principal = principal_for_hook(req, &opts);
-        let principal_role = principal.role.unwrap_or(Role::Write);
         // Canonical lease fence (#13): missing/expired/wrong-holder leases
         // hard-reject before any diff/scan work.
         if let Some(reject) = self.reject_on_invalid_lease(owner, name, req, &principal) {
@@ -4542,6 +4542,7 @@ impl ControlPlane {
     fn eval_proc_receive(&self, owner: &str, name: &str, req: &HookRequest) -> HookResponse {
         let opts = parse_push_options(&req.push_options);
         let principal = principal_for_hook(req, &opts);
+        let principal_role = principal.role.unwrap_or(Role::Write);
         if let Some(reject) = self.reject_on_invalid_lease(owner, name, req, &principal) {
             return reject;
         }
@@ -4563,7 +4564,7 @@ impl ControlPlane {
         for u in &req.updates {
             if opts
                 .get("change-id")
-                .is_some_and(|id| is_reserved_change_id(id))
+                .is_some_and(|id| is_reserved_change_id_for_hook(id, principal_role))
             {
                 results.push(HookRefResult {
                     ref_name: u.ref_name.clone(),
@@ -4685,7 +4686,7 @@ impl ControlPlane {
             {
                 change_id = extract_trailer(&m.body, "Change-Id:");
             }
-            if is_reserved_change_id(&change_id) {
+            if is_reserved_change_id_for_hook(&change_id, principal_role) {
                 results.push(HookRefResult {
                     ref_name: u.ref_name.clone(),
                     ok: false,
@@ -4864,6 +4865,7 @@ impl ControlPlane {
         };
         let opts = parse_push_options(&req.push_options);
         let principal = principal_for_hook(req, &opts);
+        let principal_role = principal.role.unwrap_or(Role::Write);
         let mutation_auth = hook_change_mutation_auth(&principal);
         let mut msgs: Vec<String> = Vec::new();
         for u in &req.updates {
@@ -4893,10 +4895,13 @@ impl ControlPlane {
                 title = m.subject.clone();
             }
             let change_id = opts.get("change-id").cloned().unwrap_or_default();
-            if is_reserved_change_id(&change_id)
-                || meta
-                    .as_ref()
-                    .is_some_and(|m| is_reserved_change_id(&extract_trailer(&m.body, "Change-Id:")))
+            if is_reserved_change_id_for_hook(&change_id, principal_role)
+                || meta.as_ref().is_some_and(|m| {
+                    is_reserved_change_id_for_hook(
+                        &extract_trailer(&m.body, "Change-Id:"),
+                        principal_role,
+                    )
+                })
             {
                 msgs.push(
                     "[graft] change rejected: reserved change-id namespace is server-managed"
@@ -6725,6 +6730,16 @@ pub fn is_reserved_change_id(change_id: &str) -> bool {
         .any(|prefix| change_id.starts_with(prefix))
 }
 
+/// True when `change_id` is forbidden for `role` on Git hook pushes.
+/// `spawn-` remains reserved against ordinary `Write` pushers, while
+/// `Maintainer`/`Admin` controllers (such as `spawn integrate`) may push
+/// `change-id=spawn-<task_id>` to update and land Spawn-ingested changes.
+#[must_use]
+pub fn is_reserved_change_id_for_hook(change_id: &str, role: Role) -> bool {
+    is_reserved_change_id(change_id)
+        && !(role.at_least(Role::Maintainer) && change_id.starts_with("spawn-"))
+}
+
 #[must_use]
 pub fn extract_trailer(body: &str, prefix: &str) -> String {
     for line in body.split('\n') {
@@ -8491,6 +8506,75 @@ mod wave1_tests {
         assert!(
             cp.store.list_changes("o", "r", None).unwrap().is_empty(),
             "rejected reserved change-id must not create changes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maintainer_hook_push_allows_spawn_prefix_only() {
+        assert!(is_reserved_change_id_for_hook("spawn-77", Role::Write));
+        assert!(!is_reserved_change_id_for_hook(
+            "spawn-77",
+            Role::Maintainer
+        ));
+        assert!(!is_reserved_change_id_for_hook("spawn-77", Role::Admin));
+        assert!(is_reserved_change_id_for_hook("gh-pr-1", Role::Admin));
+        assert!(is_reserved_change_id_for_hook(
+            "peer-diverged-1",
+            Role::Admin
+        ));
+        assert!(is_reserved_change_id_for_hook("chg-1", Role::Admin));
+
+        let (dir, cp) = temp_cp("maintainer-spawn-change-id");
+        cp.create_repo(RepoConfig::new("o", "r", None)).unwrap();
+        let make_req = |kind: &str, ref_name: &str, cid: &str, role: Role| HookRequest {
+            kind: kind.into(),
+            repo: "o/r".into(),
+            actor: "ctrl".into(),
+            updates: vec![graft_core::wire::HookRefUpdate {
+                old_oid: ZERO_OID.into(),
+                new_oid: "1".repeat(40),
+                ref_name: ref_name.into(),
+            }],
+            push_options: vec![format!("change-id={cid}")],
+            git_env: Vec::new(),
+            principal: Some(Principal {
+                kind: PrincipalKind::Human,
+                login: "ctrl".into(),
+                role: Some(role),
+                ..zero_principal()
+            }),
+        };
+        let is_reserved_reject = |resp: &HookResponse| {
+            resp.messages.iter().any(|m| m.contains("reserved"))
+                || resp
+                    .results
+                    .iter()
+                    .any(|r| !r.ok && r.reason.contains("reserved"))
+        };
+        for (kind, ref_name, cid, role) in [
+            ("pre-receive", "refs/heads/feature", "spawn-77", Role::Write),
+            ("proc-receive", "refs/for/main", "spawn-77", Role::Write),
+            ("pre-receive", "refs/heads/feature", "gh-pr-1", Role::Admin),
+            ("proc-receive", "refs/for/main", "gh-pr-1", Role::Admin),
+        ] {
+            let resp = cp.handle_hook(make_req(kind, ref_name, cid, role)).unwrap();
+            assert!(
+                is_reserved_reject(&resp),
+                "{kind} {role:?} {cid} must be rejected: {resp:?}"
+            );
+        }
+        let allowed = cp
+            .handle_hook(make_req(
+                "pre-receive",
+                "refs/heads/feature",
+                "spawn-77",
+                Role::Admin,
+            ))
+            .unwrap();
+        assert!(
+            !allowed.messages.iter().any(|m| m.contains("reserved")),
+            "Admin pre-receive must allow spawn-* change-id: {allowed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
