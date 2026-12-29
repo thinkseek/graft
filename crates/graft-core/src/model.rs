@@ -1620,6 +1620,83 @@ fn scp_like_host_port(raw: &str) -> Option<(String, u16)> {
     parse_host_port(host, 22)
 }
 
+/// True when `raw` is a syntactically safe HTTP `Host`/authority value:
+/// hostname or bracketed IPv6 literal plus optional numeric port.
+#[must_use]
+pub fn is_safe_host_authority(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return false;
+        }
+        return match after {
+            "" => true,
+            p => p
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
+        };
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Lowercase and canonicalize an HTTP authority (`host[:port]`), dropping a
+/// trailing port that equals `default_port` and rejecting userinfo/path junk.
+#[must_use]
+pub fn normalize_authority(raw: &str, default_port: &str) -> Option<String> {
+    let auth = raw.trim().to_ascii_lowercase();
+    if auth.is_empty() || auth.contains('@') || auth.contains('/') || auth.contains('\\') {
+        return None;
+    }
+    if let Some(rest) = auth.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if tail.is_empty() {
+            return Some(format!("[{host}]"));
+        }
+        let port = tail.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if port == default_port {
+            return Some(format!("[{host}]"));
+        }
+        return Some(format!("[{host}]:{port}"));
+    }
+    let (host, port) = match auth.rsplit_once(':') {
+        Some((h, p)) => {
+            if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h.to_string(), Some(p.to_string()))
+        }
+        None => (auth.clone(), None),
+    };
+    if host.contains(':') {
+        return None;
+    }
+    match port {
+        Some(p) if p == default_port => Some(host),
+        Some(p) => Some(format!("{host}:{p}")),
+        None => Some(host),
+    }
+}
+
 /// Validate a Git remote URL/path before invoking `git fetch` / `ls-remote` /
 /// `push`.
 ///

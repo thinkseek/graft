@@ -27,7 +27,8 @@ use graft_core::http_body::{
 };
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, MergeabilityKind, Principal, RepoModeKind,
-    Role, Timestamp, is_valid_github_repo_slug, is_valid_repo_slug,
+    Role, Timestamp, is_safe_host_authority, is_valid_github_repo_slug, is_valid_repo_slug,
+    normalize_authority,
 };
 use graft_core::text::percent_decode;
 use graft_core::tls::{HttpTimeouts, TransportStream};
@@ -696,36 +697,6 @@ fn head_header<'a>(head: &'a RawHttpHead, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
-}
-
-fn is_safe_host_authority(raw: &str) -> bool {
-    let host = raw.trim();
-    if host.is_empty() || host.len() > 255 {
-        return false;
-    }
-    if let Some(rest) = host.strip_prefix('[') {
-        let Some((addr, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return false;
-        }
-        return match after {
-            "" => true,
-            p => p
-                .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
-        };
-    }
-    let (name, port) = match host.split_once(':') {
-        Some((n, p)) => (n, Some(p)),
-        None => (host, None),
-    };
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        && port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn cp_public_origin_for_proxy(
@@ -1470,47 +1441,6 @@ fn parse_origin_authority(origin: &str) -> Option<(String, String)> {
     Some((scheme_lower, authority.to_string()))
 }
 
-fn normalize_authority_token(raw: &str, default_port: &str) -> Option<String> {
-    let auth = raw.trim().to_ascii_lowercase();
-    if auth.is_empty() || auth.contains('@') || auth.contains('/') || auth.contains('\\') {
-        return None;
-    }
-    if let Some(rest) = auth.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        if host.is_empty() {
-            return None;
-        }
-        if tail.is_empty() {
-            return Some(format!("[{host}]"));
-        }
-        let port = tail.strip_prefix(':')?;
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        if port == default_port {
-            return Some(format!("[{host}]"));
-        }
-        return Some(format!("[{host}]:{port}"));
-    }
-    let (host, port) = match auth.rsplit_once(':') {
-        Some((h, p)) => {
-            if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (h.to_string(), Some(p.to_string()))
-        }
-        None => (auth.clone(), None),
-    };
-    if host.contains(':') {
-        return None;
-    }
-    match port {
-        Some(p) if p == default_port => Some(host),
-        Some(p) => Some(format!("{host}:{p}")),
-        None => Some(host),
-    }
-}
-
 /// CSRF defense for mutating `/api/*` routes:
 /// * reject HTML form content types (browser simple-request CSRF vectors) on
 ///   JSON API mutations, and
@@ -1567,7 +1497,7 @@ fn csrf_rejection_with_form(
             return Some((403, "cross-origin request rejected for HTTP Basic session"));
         };
         let default_port = if scheme == "https" { "443" } else { "80" };
-        let Some(origin_auth) = normalize_authority_token(&authority, default_port) else {
+        let Some(origin_auth) = normalize_authority(&authority, default_port) else {
             return Some((403, "cross-origin request rejected for HTTP Basic session"));
         };
         let host_raw = if cp.trust_proxy {
@@ -1579,8 +1509,7 @@ fn csrf_rejection_with_form(
         } else {
             hdr("Host")
         };
-        let Some(host_auth) = host_raw.and_then(|h| normalize_authority_token(h, default_port))
-        else {
+        let Some(host_auth) = host_raw.and_then(|h| normalize_authority(h, default_port)) else {
             return Some((403, "cross-origin request rejected for HTTP Basic session"));
         };
         if origin_auth != host_auth {

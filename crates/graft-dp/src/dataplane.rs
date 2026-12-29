@@ -1145,7 +1145,7 @@ impl DataPlaneClient for DataPlane {
                 "peer probe requires branch and peer_url".into(),
             ));
         }
-        graft_core::model::validate_repo_upstream_url_resolved(&req.peer_url)
+        graft_core::model::validate_repo_upstream_url(&req.peer_url)
             .map_err(RpcError::BadRequest)?;
         // Ensure the local bare repo exists (idempotent).
         self.ensure_repo(EnsureRepoRequest {
@@ -1546,7 +1546,7 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
-        graft_core::model::validate_repo_upstream_url_resolved(&req.peer_git_url)
+        graft_core::model::validate_repo_upstream_url(&req.peer_git_url)
             .map_err(RpcError::BadRequest)?;
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
         gitexec::fetch_peer_cobs(&git_dir, &req.peer_git_url).map_err(internal_err)?;

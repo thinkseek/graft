@@ -224,9 +224,17 @@ pub fn must_run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<
 
 /// Validate an upstream URL, resolve its hostname against the SSRF denylist,
 /// and return the `-c` Git prefix disabling redirects and pinning DNS.
+/// When a hostname pin is emitted, inherited proxy settings are neutralized
+/// (unless `GRAFT_ALLOW_PROXY_UPSTREAM=1`) so a proxy cannot bypass the pin.
 pub fn network_git_prefix(upstream_url: &str) -> Result<Vec<String>, String> {
     let pins = graft_core::model::validate_repo_upstream_url_resolved_pins(upstream_url)?;
     let mut args = vec!["-c".to_string(), "http.followRedirects=false".to_string()];
+    if !pins.is_empty() && std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() != Ok("1") {
+        for kv in ["http.proxy=", "https.proxy="] {
+            args.push("-c".to_string());
+            args.push(kv.to_string());
+        }
+    }
     for pin in pins {
         args.push("-c".to_string());
         args.push(format!("http.curloptResolve={pin}"));
@@ -2815,6 +2823,14 @@ fn upstream_token_allowed_for_url(url: &str) -> bool {
     })
 }
 
+/// A configured bearer token may only be attached to allowlisted hosts over
+/// HTTPS; plaintext `http://` never receives it.
+fn token_may_be_sent(url: &str, token: &str) -> bool {
+    !token.is_empty()
+        && url.to_ascii_lowercase().starts_with("https://")
+        && upstream_token_allowed_for_url(url)
+}
+
 /// Push `source_ref` to `dest_ref` on `upstream_url` using the isolated bare
 /// repo as the source. Never uses `--force`; rejects force refspecs and direct
 /// pushes to the protected default branch unless `policy` is
@@ -2823,7 +2839,7 @@ fn upstream_token_allowed_for_url(url: &str) -> bool {
 ///
 /// Bearer auth is attached via `-c http.extraHeader=...` (never embedded in
 /// the URL or logged) when `GRAFT_UPSTREAM_TOKEN`/`GITHUB_TOKEN` is present
-/// and the URL is plain HTTP(S). When neither token is set the process
+/// and the URL is HTTPS. When neither token is set the process
 /// environment is inherited untouched so host `~/.gitconfig` credential
 /// helpers work naturally.
 pub fn push_upstream(
@@ -2870,14 +2886,10 @@ pub fn push_upstream(
     let token = std::env::var("GRAFT_UPSTREAM_TOKEN")
         .or_else(|_| std::env::var("GITHUB_TOKEN"))
         .unwrap_or_default();
-    let lower_url = upstream_url.to_ascii_lowercase();
-    let http_url = lower_url.starts_with("http://") || lower_url.starts_with("https://");
-
-    // Never attach a server bearer token to an arbitrary host: only exact
-    // github.com / *.github.com hosts or explicitly allowlisted hosts receive
-    // GRAFT_UPSTREAM_TOKEN/GITHUB_TOKEN.
-    let may_send_token =
-        http_url && !token.is_empty() && upstream_token_allowed_for_url(upstream_url);
+    // Never attach a server bearer token over plaintext HTTP or to an
+    // arbitrary host: only exact github.com / *.github.com hosts (or
+    // explicitly allowlisted hosts) over HTTPS receive GRAFT_UPSTREAM_TOKEN.
+    let may_send_token = token_may_be_sent(upstream_url, &token);
 
     // When no token is configured we pass an empty extra-env list; the child
     // inherits the full process environment (credential helpers, SSH agents,
@@ -4457,6 +4469,40 @@ mod tests {
         false
     }
 
+    /// Spawn a one-shot local HTTP listener that records whether it was hit,
+    /// consumes one request, and replies with `response`.
+    fn one_shot_http_server(
+        response: impl Into<Vec<u8>> + Send + 'static,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hit = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&hit);
+        let response = response.into();
+        let handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    flag.store(true, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let _ = conn.read(&mut buf);
+                    let _ = conn.write_all(&response);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        (port, hit, handle)
+    }
+
     #[test]
     fn clean_stale_locks_removes_old_lock_and_preserves_fresh_lock() {
         let dir = mk_tmp("locks");
@@ -5019,6 +5065,39 @@ mod tests {
         git_in(&work, &["commit", "-m", "add missing lfs pointer"]);
         let missing_head = git_in(&work, &["rev-parse", "HEAD"]);
 
+        let mut variant_heads: Vec<(&str, String)> = Vec::new();
+        let pointer_body = format!("oid sha256:{secret_oid}\nsize {}\n", secret.len());
+        for (branch, prefix) in [
+            ("lfs-hawser", "version https://hawser.github.com/spec/v1\n"),
+            ("lfs-gitmedia", "version http://git-media.io/v/2\n"),
+            (
+                "lfs-ws",
+                "\n\n  version https://git-lfs.github.com/spec/v1\n",
+            ),
+            (
+                "lfs-extfirst",
+                "ext-0-foo bar\nversion https://git-lfs.github.com/spec/v1\n",
+            ),
+        ] {
+            git_in(&work, &["checkout", "-b", branch, &base]);
+            fs::write(work.join("assets.bin"), format!("{prefix}{pointer_body}")).unwrap();
+            git_in(&work, &["add", "assets.bin"]);
+            git_in(&work, &["commit", "-m", branch]);
+            variant_heads.push((branch, git_in(&work, &["rev-parse", "HEAD"])));
+        }
+        git_in(&work, &["checkout", "-b", "lfs-large", &base]);
+        fs::write(
+            work.join("assets.bin"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\n{pointer_body}{}",
+                "a".repeat(1100)
+            ),
+        )
+        .unwrap();
+        git_in(&work, &["add", "assets.bin"]);
+        git_in(&work, &["commit", "-m", "large ordinary file"]);
+        let large_head = git_in(&work, &["rev-parse", "HEAD"]);
+
         let bare = root.join("dp-repos").join("o").join("r").join("repo.git");
         init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
         let bare_str = bare.to_str().unwrap().to_string();
@@ -5032,6 +5111,11 @@ mod tests {
                 "lfs-secret".into(),
                 "lfs-ext".into(),
                 "lfs-missing".into(),
+                "lfs-hawser".into(),
+                "lfs-gitmedia".into(),
+                "lfs-ws".into(),
+                "lfs-extfirst".into(),
+                "lfs-large".into(),
             ],
         )
         .unwrap();
@@ -5078,6 +5162,21 @@ mod tests {
         assert!(
             !missing_finding.allowed && missing_finding.code == "lfs_object_missing",
             "missing LFS object must fail closed: {missing_finding:?}"
+        );
+
+        for (branch, head) in variant_heads {
+            let variant_finding =
+                streaming_quarantine_scan(&base_params(&bare_str, &base_s, &head)).unwrap();
+            assert!(
+                !variant_finding.allowed && variant_finding.code == "privacy_violation",
+                "{branch} pointer must dereference and reject the secret object: {variant_finding:?}"
+            );
+        }
+        let large_finding =
+            streaming_quarantine_scan(&base_params(&bare_str, &base_s, &large_head)).unwrap();
+        assert!(
+            large_finding.allowed,
+            ">= 1024-byte ordinary file must not be misclassified as an LFS pointer: {large_finding:?}"
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -5354,6 +5453,10 @@ mod tests {
             "https://user@evil.example/github.com"
         ));
         assert!(!upstream_token_allowed_for_url("file:///tmp/upstream.git"));
+        assert!(token_may_be_sent("https://github.com/o/r.git", "tok"));
+        assert!(!token_may_be_sent("http://github.com/o/r.git", "tok"));
+        assert!(!token_may_be_sent("http://127.0.0.1:9000/o/r.git", "tok"));
+        assert!(!token_may_be_sent("https://github.com/o/r.git", ""));
         assert_eq!(
             upstream_url_host("https://User:Pass@GitHub.com:8443/o/r.git?x=1"),
             Some("github.com".to_string())
@@ -5749,37 +5852,14 @@ mod tests {
         ) {
             return;
         }
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::Ordering;
 
-        let target = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target_port = target.local_addr().unwrap().port();
-        let target_hit = std::sync::Arc::new(AtomicBool::new(false));
-        let hit_flag = std::sync::Arc::clone(&target_hit);
-        let target_thread = std::thread::spawn(move || {
-            let _ = target.set_nonblocking(true);
-            let deadline = Instant::now() + Duration::from_millis(800);
-            while Instant::now() < deadline {
-                if let Ok((mut conn, _)) = target.accept() {
-                    hit_flag.store(true, Ordering::SeqCst);
-                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
-        let redirect_port = redirector.local_addr().unwrap().port();
-        let redirect_thread = std::thread::spawn(move || {
-            let (mut conn, _) = redirector.accept().expect("redirect accept");
-            let mut buf = [0u8; 2048];
-            let _ = conn.read(&mut buf);
-            let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/o/r.git\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-            let _ = conn.write_all(resp.as_bytes());
-        });
+        let (target_port, _target_hit, target_thread) = one_shot_http_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+        );
+        let (redirect_port, _, redirect_thread) = one_shot_http_server(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/o/r.git\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
         let url = format!("http://localhost:{redirect_port}/o/r.git");
         let err = ls_remote_heads(&url).expect_err("302 redirect must not be followed");
         assert!(
@@ -5789,17 +5869,150 @@ mod tests {
         redirect_thread.join().unwrap();
         target_thread.join().unwrap();
         assert!(
-            !target_hit.load(Ordering::SeqCst),
+            !_target_hit.load(Ordering::SeqCst),
             "redirect target must never receive a connection"
         );
         let prefix = network_git_prefix(&url).unwrap();
         assert!(prefix.iter().any(|a| a == "http.followRedirects=false"));
+        assert!(prefix.iter().any(|a| a == "http.proxy="));
+        assert!(prefix.iter().any(|a| a == "https.proxy="));
         assert!(
             prefix
                 .iter()
                 .any(|a| a.starts_with("http.curloptResolve=localhost:")),
             "hostname URL must carry a pinned resolve entry: {prefix:?}"
         );
+    }
+
+    #[test]
+    fn network_git_prefix_proxy_env_cannot_bypass_dns_pin() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::network_git_prefix_proxy_env_cannot_bypass_dns_pin",
+        ) {
+            return;
+        }
+        if std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() == Ok("1") {
+            return;
+        }
+        use std::sync::atomic::Ordering;
+
+        let (target_port, target_hit, target_thread) = one_shot_http_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+        );
+        let (proxy_port, proxy_hit, proxy_thread) = one_shot_http_server(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .as_slice(),
+        );
+        let url = format!("http://localhost:{target_port}/o/r.git");
+        let prefix = network_git_prefix(&url).unwrap();
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let out = Command::new("git")
+            .args(&prefix)
+            .args(["ls-remote", "--", &url])
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .envs(
+                [
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                ]
+                .map(|k| (k, proxy_url.as_str())),
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "pinned git ls-remote failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        target_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+        assert!(
+            target_hit.load(Ordering::SeqCst),
+            "pinned target must receive the request"
+        );
+        assert!(
+            !proxy_hit.load(Ordering::SeqCst),
+            "HTTP_PROXY must not bypass the DNS pin"
+        );
+    }
+
+    #[test]
+    fn push_upstream_never_sends_token_over_plaintext_http() {
+        if std::env::var_os("GRAFT_TEST_CHILD_REEXEC").is_none() {
+            let out = Command::new(std::env::current_exe().expect("current test exe"))
+                .arg("--exact")
+                .arg("gitexec::tests::push_upstream_never_sends_token_over_plaintext_http")
+                .env("GRAFT_TEST_CHILD_REEXEC", "1")
+                .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+                .env("GRAFT_UPSTREAM_TOKEN", "ghp_PLAINTEXT_LEAK_PROBE")
+                .env("GRAFT_UPSTREAM_ALLOWED_HOSTS", "127.0.0.1")
+                .output()
+                .expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let (root, work) = work_repo("push-http-token");
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let request = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&request);
+        let handle = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    *captured.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/o/r.git");
+        let git_dir = work.join(".git");
+        let err = push_upstream(
+            git_dir.to_str().unwrap(),
+            &url,
+            "refs/heads/main",
+            "refs/heads/feat",
+            "main",
+            UpstreamPushPolicy::FeatureBranchOnly {},
+        )
+        .expect_err("403 push must fail");
+        handle.join().unwrap();
+        let head = request.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            !head.is_empty(),
+            "git push never reached the fake server (err={err})"
+        );
+        assert!(
+            !head.contains("authorization:"),
+            "plaintext http push leaked bearer token (err={err}): {head}"
+        );
+        assert!(!head.contains("ghp_plaintext_leak_probe"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

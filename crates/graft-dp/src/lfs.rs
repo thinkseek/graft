@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use graft_core::http_body::{
     BodyFraming, ExpectContinue, FramedBodyReader, constant_time_eq_secret,
 };
-use graft_core::model::valid_segment;
+use graft_core::model::{is_safe_host_authority, valid_segment};
 use graft_core::wire::INTERNAL_TOKEN_HEADER;
 
 use crate::dataplane::DataPlane;
@@ -142,8 +142,13 @@ pub fn is_valid_lfs_oid(oid: &str) -> bool {
     oid.len() == 64 && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-const LFS_POINTER_VERSION: &str = "version https://git-lfs.github.com/spec/v1";
-const MAX_LFS_POINTER_BYTES: usize = 4096;
+const LFS_POINTER_VERSIONS: [&str; 3] = [
+    "https://git-lfs.github.com/spec/v1",
+    "https://hawser.github.com/spec/v1",
+    "http://git-media.io/v/2",
+];
+/// git-lfs `BlobSizeCutoff`: blobs of this size or larger are never pointers.
+const MAX_LFS_POINTER_BYTES: usize = 1024;
 
 /// Parsed canonical Git LFS pointer (`oid sha256:<hex>` + `size <n>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,29 +157,43 @@ pub struct LfsPointer {
     pub size: u64,
 }
 
+fn is_lfs_version_value(value: &str) -> bool {
+    LFS_POINTER_VERSIONS.contains(&value)
+}
+
+fn is_lfs_version_line(line: &[u8]) -> bool {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.strip_prefix(b"version ")
+        .and_then(|v| std::str::from_utf8(v).ok())
+        .is_some_and(is_lfs_version_value)
+}
+
 /// Parse a canonical Git LFS v1 pointer blob. Returns `None` for anything
 /// that is not an exact pointer (so ordinary files containing the marker are
 /// still scanned as blob content).
 #[must_use]
 pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
-    if data.is_empty() || data.len() > MAX_LFS_POINTER_BYTES {
+    if data.is_empty() || data.len() >= MAX_LFS_POINTER_BYTES {
         return None;
     }
-    let text = std::str::from_utf8(data).ok()?;
-    let mut lines = text.lines();
-    if lines.next()? != LFS_POINTER_VERSION {
-        return None;
-    }
+    let text = std::str::from_utf8(data.trim_ascii()).ok()?;
+    let mut saw_version = false;
     let mut oid: Option<String> = None;
     let mut size: Option<u64> = None;
-    for line in lines {
+    for line in text.lines() {
         if line.is_empty() {
             continue;
         }
         let (key, value) = line.split_once(' ')?;
         match key {
+            "version" => {
+                if saw_version || oid.is_some() || size.is_some() || !is_lfs_version_value(value) {
+                    return None;
+                }
+                saw_version = true;
+            }
             "oid" => {
-                if oid.is_some() {
+                if !saw_version || oid.is_some() {
                     return None;
                 }
                 let hex = value.strip_prefix("sha256:")?;
@@ -184,7 +203,11 @@ pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
                 oid = Some(hex.to_string());
             }
             "size" => {
-                if size.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit())
+                if !saw_version
+                    || oid.is_none()
+                    || size.is_some()
+                    || value.is_empty()
+                    || !value.bytes().all(|b| b.is_ascii_digit())
                 {
                     return None;
                 }
@@ -204,20 +227,36 @@ pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
             _ => return None,
         }
     }
+    if !saw_version {
+        return None;
+    }
     Some(LfsPointer {
         oid: oid?,
         size: size?,
     })
 }
 
-/// True when a small blob begins with the canonical Git LFS v1 pointer version
-/// line. Used by quarantine to fail closed on pointers that fail strict
-/// parsing instead of silently scanning them as ordinary file content.
+/// True when a small blob begins with a known Git LFS pointer version line
+/// (optionally preceded by `ext-` lines). Used by quarantine to fail closed on
+/// pointers that fail strict parsing instead of silently scanning them as
+/// ordinary file content.
 #[must_use]
 pub fn looks_like_lfs_pointer(data: &[u8]) -> bool {
-    data.len() <= MAX_LFS_POINTER_BYTES
-        && (data.starts_with(b"version https://git-lfs.github.com/spec/v1\n")
-            || data.starts_with(b"version https://git-lfs.github.com/spec/v1\r\n"))
+    if data.len() >= MAX_LFS_POINTER_BYTES {
+        return false;
+    }
+    for line in data.trim_ascii().split(|&b| b == b'\n') {
+        if is_lfs_version_line(line) {
+            return true;
+        }
+        let is_ext = line
+            .strip_prefix(b"ext-")
+            .is_some_and(|rest| rest.contains(&b' '));
+        if !is_ext {
+            return false;
+        }
+    }
+    false
 }
 
 /// Validated `<data_dir>/dp-lfs/<owner>/<repo>` directory for LFS objects.
@@ -286,39 +325,6 @@ fn lfs_error_reply(status: u16, message: &str) -> Reply {
 
 const LFS_PUBLIC_ORIGIN_HEADER: &str = "X-Graft-Public-Origin";
 
-fn is_valid_host_authority(raw: &str) -> bool {
-    let host = raw.trim();
-    if host.is_empty() || host.len() > 255 {
-        return false;
-    }
-    if let Some(rest) = host.strip_prefix('[') {
-        let Some((addr, after)) = rest.split_once(']') else {
-            return false;
-        };
-        if addr.is_empty() || !addr.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return false;
-        }
-        return match after {
-            "" => true,
-            p => p
-                .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())),
-        };
-    }
-    let (name, port) = match host.split_once(':') {
-        Some((n, p)) => (n, Some(p)),
-        None => (host, None),
-    };
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        return false;
-    }
-    port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn is_valid_forwarded_prefix(raw: &str) -> bool {
     let p = raw.trim().trim_end_matches('/');
     !p.is_empty()
@@ -339,7 +345,7 @@ fn is_valid_origin_url(raw: &str) -> bool {
         Some((h, p)) => (h, Some(format!("/{p}"))),
         None => (rest, None),
     };
-    is_valid_host_authority(host) && prefix.as_deref().is_none_or(is_valid_forwarded_prefix)
+    is_safe_host_authority(host) && prefix.as_deref().is_none_or(is_valid_forwarded_prefix)
 }
 
 fn derive_origin(dp: &DataPlane, req: &HttpRequest) -> String {
@@ -363,7 +369,7 @@ fn derive_origin(dp: &DataPlane, req: &HttpRequest) -> String {
     let valid_host = req
         .header("Host")
         .map(str::trim)
-        .filter(|h| is_valid_host_authority(h));
+        .filter(|h| is_safe_host_authority(h));
 
     if !dp.trust_proxy() {
         return match valid_host {
@@ -389,7 +395,7 @@ fn derive_origin(dp: &DataPlane, req: &HttpRequest) -> String {
         .header("X-Forwarded-Host")
         .and_then(|v| v.split(',').next())
         .map(str::trim)
-        .filter(|h| is_valid_host_authority(h))
+        .filter(|h| is_safe_host_authority(h))
         .or(valid_host);
     let prefix = req
         .header("X-Forwarded-Prefix")
@@ -984,44 +990,82 @@ mod tests {
     #[test]
     fn parses_only_strict_lfs_pointers() {
         let oid = "b".repeat(64);
+        let parse = |s: &str| parse_lfs_pointer(s.as_bytes());
         let valid =
             format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12345\n");
         assert_eq!(
-            parse_lfs_pointer(valid.as_bytes()),
+            parse(&valid),
             Some(LfsPointer {
                 oid: oid.clone(),
-                size: 12345,
+                size: 12345
             })
         );
         let traversal =
             "version https://git-lfs.github.com/spec/v1\noid sha256:../../etc/passwd\nsize 1\n";
-        assert!(parse_lfs_pointer(traversal.as_bytes()).is_none());
+        assert!(parse(traversal).is_none());
         let uppercase = format!(
             "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1\n",
             "B".repeat(64)
         );
-        assert!(parse_lfs_pointer(uppercase.as_bytes()).is_none());
+        assert!(parse(&uppercase).is_none());
         let missing_size =
             format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\n");
-        assert!(parse_lfs_pointer(missing_size.as_bytes()).is_none());
+        assert!(parse(&missing_size).is_none());
         let extra = format!(
             "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\nextra value\n"
         );
-        assert!(parse_lfs_pointer(extra.as_bytes()).is_none());
+        assert!(parse(&extra).is_none());
         let with_ext = format!(
             "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\next-0-foo bar\n"
         );
         assert_eq!(
-            parse_lfs_pointer(with_ext.as_bytes()),
+            parse(&with_ext),
             Some(LfsPointer {
                 oid: oid.clone(),
-                size: 1,
+                size: 1
             })
         );
         assert!(looks_like_lfs_pointer(with_ext.as_bytes()));
         assert!(!looks_like_lfs_pointer(b"ordinary file\n"));
-        assert!(parse_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\n").is_none());
-        assert!(parse_lfs_pointer(b"ordinary file\n").is_none());
+        assert!(parse("version https://git-lfs.github.com/spec/v1\n").is_none());
+        assert!(parse("ordinary file\n").is_none());
+
+        for version in [
+            "https://git-lfs.github.com/spec/v1",
+            "https://hawser.github.com/spec/v1",
+            "http://git-media.io/v/2",
+        ] {
+            let p = format!("version {version}\noid sha256:{oid}\nsize 1\n");
+            let ws = format!("\r\n  {p}\t\n");
+            let want = Some(LfsPointer {
+                oid: oid.clone(),
+                size: 1,
+            });
+            assert_eq!(parse(&p), want, "version {version}");
+            assert_eq!(parse(&ws), want, "whitespace-wrapped version {version}");
+        }
+        let ext_first = format!(
+            "\n ext-0-foo bar\nversion https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\n"
+        );
+        assert_eq!(
+            parse(&ext_first),
+            Some(LfsPointer {
+                oid: oid.clone(),
+                size: 1
+            })
+        );
+        assert!(looks_like_lfs_pointer(ext_first.as_bytes()));
+        assert!(looks_like_lfs_pointer(
+            b"ext-0-foo bar\nversion http://git-media.io/v/2\nwrong\n"
+        ));
+        // git-lfs BlobSizeCutoff is strict: >= 1024 bytes is never a pointer.
+        let large = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\n{}",
+            "a".repeat(1024)
+        );
+        assert!(large.len() >= 1024);
+        assert!(parse(&large).is_none());
+        assert!(!looks_like_lfs_pointer(large.as_bytes()));
     }
 
     #[test]
