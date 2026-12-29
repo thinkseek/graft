@@ -1798,6 +1798,9 @@ pub fn validate_repo_upstream_url_with_local_opt_in(
     validate_git_remote_url_with_local_opt_in(raw, allow_local)?;
     let lower = raw.to_ascii_lowercase();
     let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    if is_http {
+        validate_http_upstream_path(raw)?;
+    }
     if !is_http && !allow_local {
         return Err(
             "upstream_url must use http:// or https:// (set GRAFT_ALLOW_LOCAL_UPSTREAM=1 to allow local/ssh/git upstreams)"
@@ -1807,16 +1810,39 @@ pub fn validate_repo_upstream_url_with_local_opt_in(
     Ok(())
 }
 
-/// Validate a repository upstream URL and additionally resolve any hostname,
-/// rejecting every resolved socket address covered by the SSRF denylist. Call
-/// immediately before spawning `git ls-remote`/`fetch`/`push` so loopback or
-/// private DNS answers cannot bypass the literal-host check.
-pub fn validate_repo_upstream_url_resolved(raw: &str) -> Result<(), String> {
-    validate_repo_upstream_url_resolved_with_local_opt_in(raw, local_upstream_allowed())
+/// Reject non-canonical HTTP(S) URL paths (query, fragment, backslash,
+/// percent-encoding, empty/duplicate segments, `.` and `..`) so Git's `urlmatch`
+/// scoping can never diverge from the `http.<scoped>.*` overrides emitted by
+/// the data plane.
+fn validate_http_upstream_path(raw: &str) -> Result<(), String> {
+    let Some((_, rest)) = raw.split_once("://") else {
+        return Ok(());
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let tail = &rest[auth_end..];
+    if tail.contains(['?', '#', '\\', '%']) {
+        return Err(
+            "upstream_url path must not contain query, fragment, backslash or percent-encoding"
+                .to_string(),
+        );
+    }
+    let trimmed = tail.strip_suffix('/').unwrap_or(tail);
+    if trimmed
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(
+            "upstream_url path must use canonical segments (no empty, '.', or '..' segments)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
-/// Deterministic variant of [`validate_repo_upstream_url_resolved`] with an
-/// explicit loopback/local opt-in flag.
+/// Deterministic variant of [`validate_repo_upstream_url`] with an explicit
+/// loopback/local opt-in flag. Also resolves the hostname and rejects resolved
+/// addresses covered by the SSRF denylist.
 pub fn validate_repo_upstream_url_resolved_with_local_opt_in(
     raw: &str,
     allow_local: bool,
@@ -3382,6 +3408,37 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn upstream_url_rejects_non_canonical_http_paths() {
+        for ok in [
+            "https://example.com/o/r.git",
+            "https://example.com/o/r.git/",
+            "http://127.0.0.1:8080/o/r.git",
+        ] {
+            assert!(
+                validate_repo_upstream_url_with_local_opt_in(ok, true).is_ok(),
+                "canonical URL must pass: {ok}"
+            );
+        }
+        for bad in [
+            "https://example.com/o/r.git?x=1",
+            "https://example.com/o/r.git#frag",
+            "https://example.com/o/../r.git",
+            "https://example.com/o/./r.git",
+            "https://example.com//o/r.git",
+            "https://example.com/o//r.git",
+            "https://example.com/o/r.git//",
+            "https://example.com/%2e%2e/r.git",
+            "https://example.com/o%2fr.git",
+            "https://example.com/o\\r.git",
+        ] {
+            assert!(
+                validate_repo_upstream_url_with_local_opt_in(bad, true).is_err(),
+                "non-canonical URL must be rejected: {bad}"
+            );
+        }
     }
 
     #[test]

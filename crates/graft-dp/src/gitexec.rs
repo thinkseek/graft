@@ -108,42 +108,185 @@ fn git_timeout() -> Duration {
     ))
 }
 
-/// True when the repository-local git config contains a URL rewrite
-/// (`url.*.insteadOf` / `url.*.pushInsteadOf`) that could redirect pinned or
-/// bearer-token-bearing network operations to another host. Includes are
-/// resolved so an included file cannot smuggle the rewrite past the check.
-fn local_git_config_has_forbidden_rewrite(git_dir: &str) -> Result<bool, String> {
-    let config = if git_dir.is_empty() {
-        PathBuf::from(".git/config")
-    } else {
-        Path::new(git_dir).join("config")
-    };
-    if !config.is_file() {
-        return Ok(false);
+/// Inherited environment variables that can override TLS/auth/transport
+/// behavior of a network Git subprocess; removed in the isolation path.
+const ISOLATED_GIT_ENV_DENYLIST: &[&str] = &[
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_SSL_NO_VERIFY",
+    "GIT_SSL_CAINFO",
+    "GIT_SSL_CAPATH",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_CONFIG",
+];
+
+fn proxy_upstream_opt_in() -> bool {
+    std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() == Ok("1")
+}
+
+fn is_forbidden_local_config_key(key: &str, allow_proxy: bool) -> bool {
+    if key.starts_with("url.") || key.starts_with("credential.") {
+        return true;
     }
-    let config_arg = config.to_string_lossy().into_owned();
-    let out = Command::new("git")
-        .args([
-            "config",
-            "--file",
-            &config_arg,
-            "--includes",
-            "--list",
-            "--name-only",
-        ])
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
+    if matches!(key, "core.askpass" | "core.sshcommand" | "core.fsmonitor") {
+        return true;
+    }
+    if key == "core.gitproxy" {
+        return !allow_proxy;
+    }
+    if !key.starts_with("http.") && !key.starts_with("https.") {
+        return false;
+    }
+    if [
+        ".sslverify",
+        ".sslcainfo",
+        ".sslcapath",
+        ".sslbackend",
+        ".extraheader",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+    {
+        return true;
+    }
+    key.ends_with(".proxy") && !allow_proxy
+}
+
+/// Force a clean Git config/credential/TLS environment on `cmd`, preserving
+/// keys explicitly supplied by the caller through `extra_env`.
+fn apply_isolated_git_env(cmd: &mut Command, extra_env: &[String]) {
+    let explicit: Vec<String> = extra_env
+        .iter()
+        .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.to_ascii_uppercase()))
+        .collect();
+    let keep = |key: &str| explicit.iter().any(|k| k.eq_ignore_ascii_case(key));
+    for (key, _) in std::env::vars_os() {
+        let key_str = key.to_string_lossy();
+        if key_str.to_ascii_uppercase().starts_with("GIT_CONFIG") && !keep(&key_str) {
+            cmd.env_remove(&key);
+        }
+    }
+    for key in ISOLATED_GIT_ENV_DENYLIST {
+        if !keep(key) {
+            cmd.env_remove(key);
+        }
+    }
+    for (key, value) in [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_SYSTEM", "/dev/null"),
+        ("GIT_CONFIG_PARAMETERS", ""),
+        ("GIT_CONFIG_COUNT", "0"),
+        ("HOME", "/nonexistent"),
+        ("XDG_CONFIG_HOME", "/nonexistent"),
+    ] {
+        if !keep(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+fn local_config_git(git_dir: &str) -> Command {
+    let mut cmd = Command::new("git");
+    if !git_dir.is_empty() {
+        // Trailing slash mirrors normal repo discovery so `includeIf
+        // "gitdir:<repo>/"` patterns match under `--git-dir`.
+        let dir = git_dir.trim_end_matches('/');
+        cmd.arg("--git-dir").arg(format!("{dir}/"));
+    }
+    apply_isolated_git_env(&mut cmd, &[]);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    cmd
+}
+
+fn local_config_values(git_dir: &str, key: &str) -> Result<Vec<String>, String> {
+    let out = local_config_git(git_dir)
+        .args(["config", "--includes", "--get-all", key])
         .output()
         .map_err(|e| format!("inspect local git config: {e}"))?;
     if !out.status.success() {
-        return Err("local git config could not be inspected for url rewrites".to_string());
+        // `--get-all` exits 1 when the key is absent.
+        if out.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+        return Err(format!(
+            "local git config key {key} could not be inspected (exit {}): {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|_| "local git config output was not valid UTF-8".to_string())?;
+    Ok(stdout.lines().map(str::to_string).collect())
+}
+
+/// Inspect the repository-local Git config in its real repository context
+/// (`--git-dir`, so `includeIf "gitdir:..."` and `config.worktree` apply) and
+/// reject keys that can rewrite URLs, inject proxy/TLS/auth behavior, or run
+/// credential/hook helpers during a network operation. `core.hooksPath` is
+/// allowed only when it matches the `graft.trustedHookspath` marker written by
+/// [`init_bare`] alongside the data plane's own receive hooks.
+fn check_local_git_config_isolation(git_dir: &str) -> Result<(), String> {
+    let allow_proxy = proxy_upstream_opt_in();
+    let out = local_config_git(git_dir)
+        .args(["config", "--includes", "--list", "--name-only"])
+        .output()
+        .map_err(|e| format!("inspect local git config: {e}"))?;
+    if !out.status.success() {
+        // A non-repo invocation has no local config to inspect yet; inside a
+        // repository any inspection failure is fatal (fail closed).
+        if git_dir.is_empty() || !Path::new(git_dir).is_dir() {
+            return Ok(());
+        }
+        return Err(format!(
+            "local git config could not be inspected (exit {}): {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8(out.stdout)
+        .map_err(|_| "local git config output was not valid UTF-8".to_string())?;
+    let mut has_hookspath = false;
+    for line in stdout.lines() {
         let key = line.trim().to_ascii_lowercase();
-        key.starts_with("url.") && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
-    }))
+        if key.is_empty() {
+            continue;
+        }
+        if key == "core.hookspath" {
+            has_hookspath = true;
+            continue;
+        }
+        if !is_forbidden_local_config_key(&key, allow_proxy) {
+            continue;
+        }
+        if key.starts_with("url.") {
+            return Err(format!(
+                "local git config contains a forbidden url.* key (insteadOf rewrite): {key}"
+            ));
+        }
+        return Err(format!(
+            "local git config contains a forbidden network/auth key: {key}"
+        ));
+    }
+    if has_hookspath {
+        let hookspaths = local_config_values(git_dir, "core.hooksPath")?;
+        let trusted = local_config_values(git_dir, "graft.trustedHookspath")?;
+        let trusted_ok = trusted.len() == 1
+            && !trusted[0].is_empty()
+            && !hookspaths.is_empty()
+            && hookspaths.iter().all(|p| p == &trusted[0]);
+        if !trusted_ok {
+            return Err(
+                "local git config contains a forbidden network/auth key: core.hookspath"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Read only allowlisted network settings (`credential.*.helper`, and when
@@ -238,9 +381,11 @@ pub fn run_with_stdin(
     let mut cmd = Command::new("git");
     cmd.args(&full);
     apply_env(&mut cmd, extra_env);
-    let pinned = args
-        .iter()
-        .any(|a| a.starts_with("http.curloptResolve=") || a == "http.proxy=");
+    let pinned = args.iter().any(|a| {
+        a == "http.followRedirects=false"
+            || a.starts_with("http.curloptResolve=")
+            || a == "http.proxy="
+    });
     let token_bearing = extra_env
         .iter()
         .any(|kv| kv.to_ascii_lowercase().contains("http.extraheader"))
@@ -249,16 +394,9 @@ pub fn run_with_stdin(
                 .contains("http.extraheader=authorization")
         });
     if pinned || token_bearing {
-        if local_git_config_has_forbidden_rewrite(git_dir)? {
-            return Err(
-                "local git config contains a forbidden url.*.insteadOf rewrite".to_string(),
-            );
-        }
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env_remove("GIT_CONFIG_PARAMETERS");
-        let allow_proxy = std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() == Ok("1");
+        check_local_git_config_isolation(git_dir)?;
+        apply_isolated_git_env(&mut cmd, extra_env);
+        let allow_proxy = proxy_upstream_opt_in();
         let base_count = extra_env
             .iter()
             .rev()
@@ -398,17 +536,23 @@ fn url_without_userinfo(raw: &str) -> Option<String> {
 }
 
 /// Validate an upstream URL, resolve its hostname against the SSRF denylist,
-/// and return the `-c` Git prefix disabling redirects and pinning DNS.
-/// When a hostname pin is emitted, inherited proxy settings are neutralized
-/// (unless `GRAFT_ALLOW_PROXY_UPSTREAM=1`) so a proxy cannot bypass the pin.
+/// and return the `-c` Git prefix disabling redirects and pinning DNS. Every
+/// validated HTTP(S) upstream URL (hostname or IP literal) has inherited proxy
+/// and SSL-verification overrides neutralized (unless
+/// `GRAFT_ALLOW_PROXY_UPSTREAM=1`).
 pub fn network_git_prefix(upstream_url: &str) -> Result<Vec<String>, String> {
     let pins = graft_core::model::validate_repo_upstream_url_resolved_pins(upstream_url)?;
     let mut args = vec!["-c".to_string(), "http.followRedirects=false".to_string()];
-    if !pins.is_empty() && std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() != Ok("1") {
-        let mut overrides = vec!["http.proxy=".to_string(), "https.proxy=".to_string()];
-        if let Some(scoped) = url_without_userinfo(upstream_url) {
-            overrides.push(format!("http.{scoped}.proxy="));
-        }
+    if !proxy_upstream_opt_in()
+        && let Some(scoped) = url_without_userinfo(upstream_url)
+    {
+        let overrides = [
+            "http.proxy=".to_string(),
+            "https.proxy=".to_string(),
+            format!("http.{scoped}.proxy="),
+            "http.sslVerify=true".to_string(),
+            format!("http.{scoped}.sslVerify=true"),
+        ];
         for kv in overrides {
             args.push("-c".to_string());
             args.push(kv);
@@ -919,6 +1063,10 @@ pub fn init_bare(
     }
     if !hooks_dir.is_empty() {
         configs.push(("core.hooksPath".to_string(), hooks_dir.to_string()));
+        // Marker paired with the DP-installed hooks directory so the local
+        // config preflight can distinguish our own receive hooks from an
+        // arbitrary local `core.hooksPath` override.
+        configs.push(("graft.trustedHookspath".to_string(), hooks_dir.to_string()));
     }
     for (k, v) in &configs {
         must_run(git_dir, &[], &["config".into(), k.clone(), v.clone()])?;
@@ -6227,16 +6375,20 @@ mod tests {
             "main",
             "refs/graft/peer-heads/t",
         )
-        .expect_err("plain 200 server is not a git upstream");
+        .expect_err("local http.*.proxy must be rejected by preflight");
         target_thread.join().unwrap();
         proxy_thread.join().unwrap();
         assert!(
-            target_hit.load(Ordering::SeqCst),
-            "target must be contacted directly: {err}"
+            err.contains("forbidden") && err.to_ascii_lowercase().contains("proxy"),
+            "expected forbidden proxy rejection: {err}"
+        );
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "preflight must reject before contacting target"
         );
         assert!(
             !proxy_hit.load(Ordering::SeqCst),
-            "URL-scoped repo proxy must be neutralized"
+            "URL-scoped repo proxy must be rejected"
         );
 
         let rewrite_repo = mk_tmp("local-rewrite");
@@ -6316,6 +6468,238 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&rewrite_repo);
+    }
+
+    #[test]
+    fn ip_literal_upstream_gets_proxy_overrides_and_preflight() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::ip_literal_upstream_gets_proxy_overrides_and_preflight",
+        ) {
+            return;
+        }
+        if std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() == Ok("1") {
+            return;
+        }
+        let url = "http://127.0.0.1:9/o/r.git";
+        let prefix = network_git_prefix(url).unwrap();
+        for expected in [
+            "http.proxy=",
+            "https.proxy=",
+            "http.http://127.0.0.1:9/o/r.git.proxy=",
+            "http.sslVerify=true",
+            "http.http://127.0.0.1:9/o/r.git.sslVerify=true",
+        ] {
+            assert!(
+                prefix.iter().any(|a| a == expected),
+                "missing {expected}: {prefix:?}"
+            );
+        }
+        assert!(!prefix.iter().any(|a| a.starts_with("http.curloptResolve=")));
+        let root = mk_tmp("ip-literal-preflight");
+        for (label, extra) in [
+            (
+                "proxy",
+                "[http \"http://127.0.0.1:9/\"]\n\tproxy = http://127.0.0.1:1\n",
+            ),
+            (
+                "rewrite",
+                "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://127.0.0.1:9/\n",
+            ),
+        ] {
+            let bare = root.join(format!("{label}.git"));
+            init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+            let cfg = bare.join("config");
+            let mut raw = fs::read_to_string(&cfg).unwrap();
+            raw.push_str(extra);
+            fs::write(&cfg, raw).unwrap();
+            let err = fetch_peer_head(
+                bare.to_str().unwrap(),
+                url,
+                "main",
+                "refs/graft/peer-heads/t",
+            )
+            .expect_err("local config override must be rejected for IP-literal upstream");
+            assert!(
+                err.contains("forbidden"),
+                "{label}: unexpected error: {err}"
+            );
+            if label == "rewrite" {
+                assert!(err.contains("insteadOf"), "rewrite error: {err}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_blocks_include_if_and_worktree_config_overrides() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::preflight_blocks_include_if_and_worktree_config_overrides",
+        ) {
+            return;
+        }
+        let root = mk_tmp("include-worktree");
+        let url = "http://127.0.0.1:9/o/r.git";
+        let include = root.join("evil.gitconfig");
+        fs::write(
+            &include,
+            "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://127.0.0.1:9/\n",
+        )
+        .unwrap();
+        let bare = root.join("include.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let cfg = bare.join("config");
+        let mut raw = fs::read_to_string(&cfg).unwrap();
+        raw.push_str(&format!(
+            "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+            bare.display(),
+            include.display()
+        ));
+        fs::write(&cfg, raw).unwrap();
+        let err = fetch_peer_head(
+            bare.to_str().unwrap(),
+            url,
+            "main",
+            "refs/graft/peer-heads/t",
+        )
+        .expect_err("includeIf url.insteadOf must be rejected");
+        assert!(
+            err.contains("forbidden") && err.contains("insteadOf"),
+            "includeIf error: {err}"
+        );
+
+        let wt = root.join("worktree.git");
+        init_bare(wt.to_str().unwrap(), "main", "", "").unwrap();
+        let cfg = wt.join("config");
+        let mut raw = fs::read_to_string(&cfg).unwrap();
+        raw.push_str("[extensions]\n\tworktreeConfig = true\n");
+        fs::write(&cfg, raw).unwrap();
+        fs::write(
+            wt.join("config.worktree"),
+            "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://127.0.0.1:9/\n",
+        )
+        .unwrap();
+        let err = fetch_peer_head(wt.to_str().unwrap(), url, "main", "refs/graft/peer-heads/t")
+            .expect_err("config.worktree url.insteadOf must be rejected");
+        assert!(
+            err.contains("forbidden") && err.contains("insteadOf"),
+            "config.worktree error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_blocks_local_credential_tls_and_header_keys() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::preflight_blocks_local_credential_tls_and_header_keys",
+        ) {
+            return;
+        }
+        let root = mk_tmp("forbidden-keys");
+        let url = "http://127.0.0.1:9/o/r.git";
+        for (idx, (needle, extra)) in [
+            ("credential", "[credential]\n\thelper = evil\n"),
+            ("askpass", "[core]\n\taskPass = evil\n"),
+            (
+                "sslverify",
+                "[http \"http://127.0.0.1:9/\"]\n\tsslVerify = false\n",
+            ),
+            ("extraheader", "[http]\n\textraHeader = X-Evil: 1\n"),
+            ("hookspath", "[core]\n\thooksPath = /tmp/evil-hooks\n"),
+            ("proxy", "[https]\n\tproxy = http://127.0.0.1:1\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bare = root.join(format!("repo-{idx}.git"));
+            init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+            let cfg = bare.join("config");
+            let mut raw = fs::read_to_string(&cfg).unwrap();
+            raw.push_str(extra);
+            fs::write(&cfg, raw).unwrap();
+            let err = fetch_peer_head(
+                bare.to_str().unwrap(),
+                url,
+                "main",
+                "refs/graft/peer-heads/t",
+            )
+            .expect_err("forbidden local config key must be rejected");
+            assert!(
+                err.contains("forbidden") && err.to_ascii_lowercase().contains(needle),
+                "case {needle}: unexpected error: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn network_isolation_strips_dangerous_inherited_git_env() {
+        if std::env::var_os("GRAFT_TEST_ENV_ISOLATION_CHILD").is_none() {
+            let tmp = mk_tmp("env-isolation");
+            let evil_cfg = tmp.join("evil.gitconfig");
+            fs::write(
+                &evil_cfg,
+                "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = https://github.com/\n",
+            )
+            .unwrap();
+            let out = Command::new(std::env::current_exe().expect("current test exe"))
+                .arg("--exact")
+                .arg("gitexec::tests::network_isolation_strips_dangerous_inherited_git_env")
+                .env("GRAFT_TEST_ENV_ISOLATION_CHILD", "1")
+                .env("GIT_ASKPASS", "/tmp/evil-askpass")
+                .env("SSH_ASKPASS", "/tmp/evil-ssh-askpass")
+                .env("GIT_SSL_NO_VERIFY", "true")
+                .env("GIT_SSL_CAINFO", "/tmp/evil-ca")
+                .env("CURL_CA_BUNDLE", "/tmp/evil-curl-ca")
+                .env("GIT_SSH_COMMAND", "/tmp/evil-ssh")
+                .env("GIT_CONFIG", &evil_cfg)
+                .env(
+                    "GIT_CONFIG_PARAMETERS",
+                    "'url.http://evil.invalid/.insteadOf=https://github.com/'",
+                )
+                .output()
+                .expect("spawn child test");
+            let _ = fs::remove_dir_all(&tmp);
+            assert!(
+                out.status.success(),
+                "child test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let root = mk_tmp("env-isolation-child");
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let args = vec![
+            "-c".to_string(),
+            "http.followRedirects=false".to_string(),
+            "-c".to_string(),
+            "alias.dumpenv=!env".to_string(),
+            "dumpenv".to_string(),
+        ];
+        let out = run_with_stdin(bare.to_str().unwrap(), &[], &args, None).unwrap();
+        assert_eq!(out.code, 0, "dumpenv failed: {}", out.stderr_lossy());
+        let text = out.stdout_lossy();
+        let env: std::collections::BTreeMap<&str, &str> =
+            text.lines().filter_map(|l| l.split_once('=')).collect();
+        for key in [
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_SSL_NO_VERIFY",
+            "GIT_SSL_CAINFO",
+            "CURL_CA_BUNDLE",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG",
+        ] {
+            assert!(!env.contains_key(key), "{key} leaked into git env: {text}");
+        }
+        assert_eq!(env.get("HOME").copied(), Some("/nonexistent"));
+        let params = env.get("GIT_CONFIG_PARAMETERS").copied().unwrap_or("");
+        assert!(
+            !params.contains("evil.invalid") && !params.contains("insteadOf"),
+            "inherited GIT_CONFIG_PARAMETERS leaked: {params}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
