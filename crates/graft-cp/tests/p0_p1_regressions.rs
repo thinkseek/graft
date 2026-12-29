@@ -3669,3 +3669,50 @@ fn slowloris_cp_head_and_body_tricklers_timeout_within_aggregate_deadline() {
     srv.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reserved_change_id_is_ignored_by_http_create_change() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "reserved-id");
+    for (idx, reserved) in ["gh-pr-7", "peer-diverged-abc", "chg-99"]
+        .iter()
+        .enumerate()
+    {
+        let (code, body) = srv.call(
+            "POST",
+            "/api/v1/repos/o/reserved-id/changes",
+            Some("writer-secret"),
+            Some(&serde_json::json!({
+                "change_id": reserved,
+                "title": format!("change {idx}"),
+                "source_ref": format!("refs/heads/r{idx}"),
+                "head_oid": "1".repeat(40)
+            })),
+        );
+        assert_eq!(code, 201, "create change {reserved}: {body}");
+        let assigned = body["change_id"].as_str().unwrap_or("");
+        assert_ne!(
+            assigned, *reserved,
+            "caller must not be able to claim reserved change_id {reserved}"
+        );
+        assert!(
+            assigned.starts_with("chg-"),
+            "store must assign a generated change_id, got {assigned:?}"
+        );
+    }
+
+    // Non-reserved caller change ids remain supported and unique.
+    let (code, created) = srv.call(
+        "POST",
+        "/api/v1/repos/o/reserved-id/changes",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "change_id": "Icustom-42",
+            "title": "custom id",
+            "source_ref": "refs/heads/custom",
+            "head_oid": "2".repeat(40)
+        })),
+    );
+    assert_eq!(code, 201, "custom change id create: {created}");
+    assert_eq!(created["change_id"], "Icustom-42");
+}

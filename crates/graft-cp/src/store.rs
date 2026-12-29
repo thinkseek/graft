@@ -3068,6 +3068,17 @@ fn plan_change_upsert(st: &RepoState, mut c: Change) -> CpResult<ChangeUpsertPla
         c.number = st.changes[i].number;
         if c.change_id.is_empty() {
             c.change_id = st.changes[i].change_id.clone();
+        } else if c.change_id != st.changes[i].change_id
+            && st
+                .changes
+                .iter()
+                .enumerate()
+                .any(|(j, e)| j != i && e.change_id == c.change_id)
+        {
+            return Err(CpError::invalid(format!(
+                "change_id {:?} is already in use by another change",
+                c.change_id
+            )));
         }
         let mut stored = c.clone();
         compact_archived_change(&mut stored);
@@ -3087,7 +3098,25 @@ fn plan_change_upsert(st: &RepoState, mut c: Change) -> CpResult<ChangeUpsertPla
         next_num = c.number + 1;
     }
     if c.change_id.is_empty() {
-        c.change_id = format!("chg-{}", c.number);
+        loop {
+            let candidate = format!("chg-{}", c.number);
+            if !st.changes.iter().any(|e| e.change_id == candidate) {
+                c.change_id = candidate;
+                break;
+            }
+            if c.number == i64::MAX {
+                return Err(CpError::invalid("unable to allocate a unique change_id"));
+            }
+            c.number += 1;
+            if c.number >= next_num {
+                next_num = c.number.saturating_add(1);
+            }
+        }
+    } else if st.changes.iter().any(|e| e.change_id == c.change_id) {
+        return Err(CpError::invalid(format!(
+            "change_id {:?} is already in use by another change",
+            c.change_id
+        )));
     }
     let mut stored = c.clone();
     compact_archived_change(&mut stored);
@@ -3157,20 +3186,23 @@ fn gh_pr_number(change_id: &str) -> Option<i64> {
 }
 
 fn find_matching_change_idx(changes: &[Change], c: &Change) -> Option<usize> {
-    for (i, existing) in changes.iter().enumerate() {
-        let match_num = c.number > 0 && existing.number == c.number;
-        let match_id = !c.change_id.is_empty() && existing.change_id == c.change_id;
-        let match_ref = c.number == 0
-            && c.change_id.is_empty()
-            && !c.source_ref.is_empty()
-            && existing.source_ref == c.source_ref
-            && matches!(
-                existing.state,
-                ChangeStateKind::Open | ChangeStateKind::Queued
-            );
-        if match_num || match_id || match_ref {
-            return Some(i);
-        }
+    // Prefer the authoritative server-assigned number; a caller-supplied
+    // change_id must never redirect an update onto a different change.
+    if c.number > 0
+        && let Some(i) = changes.iter().position(|e| e.number == c.number)
+    {
+        return Some(i);
+    }
+    if !c.change_id.is_empty()
+        && let Some(i) = changes.iter().position(|e| e.change_id == c.change_id)
+    {
+        return Some(i);
+    }
+    if c.number == 0 && c.change_id.is_empty() && !c.source_ref.is_empty() {
+        return changes.iter().position(|e| {
+            e.source_ref == c.source_ref
+                && matches!(e.state, ChangeStateKind::Open | ChangeStateKind::Queued)
+        });
     }
     None
 }
@@ -3583,7 +3615,7 @@ fn load_all(
             if st.next_change_number <= 0 {
                 st.next_change_number = 1;
             }
-            let stem = name.trim_end_matches(".json");
+            let stem = name.strip_suffix(".json").unwrap_or(name.as_ref());
             let jp = owner_dir.join(format!("{stem}.changes.jsonl"));
             let replayed = if jp.is_file() {
                 replay_change_wal(&jp, &mut st)
@@ -5257,6 +5289,98 @@ mod tests {
             "runtime sidecar json must be 0600"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_path_isolated_for_json_suffixed_repo_names() {
+        let dir = temp_dir();
+        {
+            let store = Store::open(&dir).unwrap();
+            store
+                .create_repo(RepoConfig::new("o", "app", None))
+                .unwrap();
+            store
+                .create_repo(RepoConfig::new("o", "app.json", None))
+                .unwrap();
+            let mut plain = crate::controlplane::zero_change();
+            plain.title = "plain app".into();
+            plain.source_ref = "refs/heads/a".into();
+            let plain_saved = store.upsert_change("o", "app", plain).unwrap();
+            let mut json_repo = crate::controlplane::zero_change();
+            json_repo.title = "json app".into();
+            json_repo.source_ref = "refs/heads/b".into();
+            let json_saved = store.upsert_change("o", "app.json", json_repo).unwrap();
+            assert_eq!(plain_saved.change_id, "chg-1");
+            assert_eq!(json_saved.change_id, "chg-1");
+            assert!(dir.join("cp-state/o/app.changes.jsonl").is_file());
+            assert!(dir.join("cp-state/o/app.json.changes.jsonl").is_file());
+        }
+        let reopened = Store::open(&dir).unwrap();
+        let plain = reopened.list_changes("o", "app", None).unwrap();
+        let json_repo = reopened.list_changes("o", "app.json", None).unwrap();
+        assert_eq!(
+            plain.len(),
+            1,
+            "plain repo WAL must replay only its own changes"
+        );
+        assert_eq!(plain[0].title, "plain app");
+        assert_eq!(
+            json_repo.len(),
+            1,
+            "app.json repo must replay app.json.changes.jsonl, not sibling app WAL"
+        );
+        assert_eq!(json_repo[0].title, "json app");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_id_uniqueness_and_number_preference_on_upsert() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "uid", None))
+            .unwrap();
+        let make = |number: i64, change_id: &str, title: &str, source_ref: &str| {
+            let mut c = crate::controlplane::zero_change();
+            c.number = number;
+            c.change_id = change_id.into();
+            c.title = title.into();
+            c.source_ref = source_ref.into();
+            c
+        };
+        let first = store
+            .upsert_change("o", "uid", make(0, "gh-pr-7", "first", "refs/heads/a"))
+            .unwrap();
+        let second = store
+            .upsert_change("o", "uid", make(0, "Igerrit-id", "second", "refs/heads/b"))
+            .unwrap();
+        assert_ne!(first.number, second.number);
+
+        // Number match wins over a conflicting caller change_id, and the
+        // colliding change_id is rejected instead of overwriting `first`.
+        let clash = make(second.number, "gh-pr-7", "clash", "refs/heads/c");
+        assert!(
+            store.upsert_change("o", "uid", clash).is_err(),
+            "conflicting change_id on number-matched upsert must be rejected"
+        );
+        let after = store.get_change("o", "uid", first.number).unwrap();
+        assert_eq!(after.title, "first");
+        assert_eq!(after.change_id, "gh-pr-7");
+
+        // New changes still accept unique non-reserved ids and auto-assign
+        // unique generated ids otherwise.
+        let third = store
+            .upsert_change("o", "uid", make(0, "Iunique-3", "third", "refs/heads/d"))
+            .unwrap();
+        assert_eq!(third.change_id, "Iunique-3");
+        let fourth = store
+            .upsert_change("o", "uid", make(0, "", "fourth", "refs/heads/e"))
+            .unwrap();
+        assert_eq!(fourth.change_id, format!("chg-{}", fourth.number));
+        let all = store.list_changes("o", "uid", None).unwrap();
+        let ids: HashSet<String> = all.into_iter().map(|c| c.change_id).collect();
+        assert_eq!(ids.len(), 4, "all change ids must be unique");
         let _ = fs::remove_dir_all(&dir);
     }
 }

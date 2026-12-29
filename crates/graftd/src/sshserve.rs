@@ -183,17 +183,12 @@ fn authorize_and_prepare(
             tokens.add(rec);
         }
     }
-    // A per-process loopback secret when none was supplied so the ephemeral
-    // bridge is never unauthenticated.
+    // A per-process CSPRNG loopback secret when none was supplied so the
+    // ephemeral bridge is never unauthenticated; fail closed if /dev/urandom
+    // is unavailable.
     let bridge_token = if cfg.internal_token.is_empty() {
-        format!(
-            "ssh-bridge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )
+        graft_cp::try_generate_raw_token()
+            .map_err(|e| format!("generate loopback hook bridge token: {e}"))?
     } else {
         cfg.internal_token.clone()
     };
