@@ -245,8 +245,10 @@ fn is_local_odb_read(git_dir: &str, extra_env: &[String], args: &[String]) -> bo
             i += 2;
             continue;
         }
-        return matches!(arg.as_str(), "rev-parse" | "show" | "diff" | "diff-tree")
-            || matches!(arg.as_str(), "merge-base" | "ls-tree" | "log" | "cat-file");
+        return matches!(
+            arg.as_str(),
+            "rev-parse" | "rev-list" | "show" | "diff" | "diff-tree"
+        ) || matches!(arg.as_str(), "merge-base" | "ls-tree" | "log" | "cat-file");
     }
     false
 }
@@ -4445,6 +4447,9 @@ fn cat_file_batch_blob(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     apply_env(&mut cmd, extra_env);
+    if extra_env.is_empty() && !git_dir.is_empty() {
+        apply_isolated_git_env(&mut cmd, extra_env);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| BrowseError::internal(format!("spawn git cat-file --batch: {e}")))?;

@@ -85,6 +85,7 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
             "external",
             "command",
             "attr.tree",
+            "[attr]",
         ];
         if bad.iter().any(|n| lower.contains(n))
             || lower.contains("[filter ")
