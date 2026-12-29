@@ -169,6 +169,32 @@ enum RepoWalOp {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         bundle_sha256: String,
     },
+    SyncChangesBatch {
+        next_change_number: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upserts: Vec<Change>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        close_gh_pr_nums: Vec<i64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        evicted_gh_pr_nums: Vec<i64>,
+        #[serde(default, skip_serializing_if = "graft_core::model::Timestamp::is_zero")]
+        closed_at: graft_core::model::Timestamp,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        released_lease_ids: Vec<String>,
+    },
+    UpdateShadow {
+        status: Box<ShadowStatus>,
+    },
+    FinalizeShadowSync {
+        status: Box<ShadowStatus>,
+        snap: ShadowSnapshot,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        active_alerts: Vec<(i64, Vec<String>)>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        evicted_open_prs: Vec<i64>,
+        #[serde(default)]
+        drained_metrics: RepoMetrics,
+    },
 }
 
 enum WalDecision {
@@ -200,6 +226,14 @@ const MAX_LEASE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 pub(crate) const MAX_SPAWN_TASK_SLUG_LEN: usize = 256;
 /// Maximum per-repo `spawn_task_epochs` fencing entries retained (P1 #7).
 const MAX_SPAWN_TASK_EPOCHS_PER_REPO: usize = 4_096;
+
+/// Targeted read-only view of repository changes needed by GitHub shadow sync
+/// without cloning archived or unrelated change records.
+pub struct GithubSyncView {
+    pub existing_by_change_id: HashMap<String, Change>,
+    pub existing_by_num: HashMap<i64, Change>,
+    pub occupied_numbers: HashSet<i64>,
+}
 
 /// Partial mutation applied to an existing attestation / check-run (#23).
 #[derive(Debug, Default, Clone)]
@@ -1512,6 +1546,9 @@ impl Store {
     /// (`close_gh_pr_nums` for 404/deleted PRs and `evicted_gh_pr_nums` for
     /// still-open PRs evicted from the bounded page) in one atomic
     /// persist-before-commit state write. Leases belonging to newly closed,
+    /// Apply a batch of change upserts (typically from shadow sync) in a single
+    /// persist-first WAL append, avoiding a full-snapshot rewrite and emitting
+    /// events only for actually modified records. Leases covering closed,
     /// merged, or window-evicted PRs are released atomically before closed
     /// changes are compacted. Any open `gh-pr-*` change not explicitly closed
     /// or evicted remains `Open` with its leases intact.
@@ -1523,81 +1560,91 @@ impl Store {
         close_gh_pr_nums: Option<&HashSet<i64>>,
         evicted_gh_pr_nums: Option<&HashSet<i64>>,
     ) -> CpResult<()> {
+        self.sync_changes_batch_inner(
+            owner,
+            name,
+            upserts,
+            close_gh_pr_nums,
+            evicted_gh_pr_nums,
+            false,
+        )
+    }
+
+    /// Like [`Store::sync_changes_batch`], reconciling GitHub-sync change
+    /// numbers against the latest committed store state in-place under the
+    /// persist lock without cloning the full change history.
+    pub fn sync_changes_batch_github(
+        &self,
+        owner: &str,
+        name: &str,
+        upserts: Vec<Change>,
+        close_gh_pr_nums: Option<&HashSet<i64>>,
+        evicted_gh_pr_nums: Option<&HashSet<i64>>,
+    ) -> CpResult<()> {
+        self.sync_changes_batch_inner(
+            owner,
+            name,
+            upserts,
+            close_gh_pr_nums,
+            evicted_gh_pr_nums,
+            true,
+        )
+    }
+
+    fn sync_changes_batch_inner(
+        &self,
+        owner: &str,
+        name: &str,
+        mut upserts: Vec<Change>,
+        close_gh_pr_nums: Option<&HashSet<i64>>,
+        evicted_gh_pr_nums: Option<&HashSet<i64>>,
+        reconcile_github: bool,
+    ) -> CpResult<()> {
         let key = repo_key(owner, name);
-        self.commit_repo_mutation(&key, |st| {
-            let now = timex::now();
-            let mut events: Vec<(&'static str, serde_json::Value)> = Vec::new();
-            let mut archived_for_leases: Vec<Change> = Vec::new();
-            let mut dirty = false;
-            for c in upserts {
-                let was_active = find_matching_change_idx(&st.changes, &c).is_some_and(|i| {
-                    matches!(
-                        st.changes[i].state,
-                        ChangeStateKind::Open | ChangeStateKind::Queued
-                    )
-                });
-                let (saved, event_kind, changed) = apply_change_upsert_if_changed_locked(st, c)?;
-                if changed {
-                    dirty = true;
-                    events.push((event_kind, serde_json::to_value(&saved)?));
-                    if was_active
-                        && matches!(
-                            saved.state,
-                            ChangeStateKind::Closed | ChangeStateKind::Merged
-                        )
-                    {
-                        archived_for_leases.push(saved);
-                    }
-                }
+        self.commit_wal_op(&key, |st| {
+            if reconcile_github {
+                reconcile_github_sync_numbers(&st.changes, &mut upserts);
             }
-            if close_gh_pr_nums.is_some() || evicted_gh_pr_nums.is_some() {
-                let mut closed_full: Vec<Change> = Vec::new();
-                let mut evicted_indices: Vec<usize> = Vec::new();
-                for (idx, existing) in st.changes.iter_mut().enumerate() {
-                    if existing.state != ChangeStateKind::Open
-                        || !existing.change_id.starts_with("gh-pr-")
-                    {
-                        continue;
-                    }
-                    let Some(pr_num) = gh_pr_number(&existing.change_id) else {
-                        continue;
-                    };
-                    if evicted_gh_pr_nums.is_some_and(|s| s.contains(&pr_num)) {
-                        archived_for_leases.push(existing.clone());
-                        evicted_indices.push(idx);
-                        dirty = true;
-                    } else if close_gh_pr_nums.is_some_and(|s| s.contains(&pr_num)) {
-                        existing.state = ChangeStateKind::Closed;
-                        existing.updated_at = now.clone();
-                        closed_full.push(existing.clone());
-                        compact_archived_change(existing);
-                        dirty = true;
-                    }
-                }
-                for idx in evicted_indices.into_iter().rev() {
-                    st.changes.remove(idx);
-                }
-                for closed in &closed_full {
-                    events.push(("change.updated", serde_json::to_value(closed)?));
-                    archived_for_leases.push(closed.clone());
-                }
+            let (decision, events) =
+                plan_sync_changes_batch(st, upserts, close_gh_pr_nums, evicted_gh_pr_nums)?;
+            Ok(((), decision, events))
+        })
+    }
+
+    /// Snapshot only the open `gh-pr-*` changes, existing changes matching
+    /// `open_pr_nums`, and the set of occupied change numbers under a single
+    /// read lock, avoiding cloning thousands of archived historical changes.
+    pub fn github_sync_view(
+        &self,
+        owner: &str,
+        name: &str,
+        open_pr_nums: &HashSet<i64>,
+    ) -> CpResult<GithubSyncView> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let mut existing_by_change_id = HashMap::with_capacity(open_pr_nums.len());
+        let mut existing_by_num = HashMap::with_capacity(open_pr_nums.len());
+        let mut occupied_numbers = HashSet::with_capacity(st.changes.len());
+        for c in &st.changes {
+            occupied_numbers.insert(c.number);
+            let pr_num = gh_pr_number(&c.change_id);
+            if pr_num.is_some_and(|n| open_pr_nums.contains(&n)) {
+                existing_by_change_id.insert(c.change_id.clone(), c.clone());
             }
-            for archived in &archived_for_leases {
-                let matching: Vec<Lease> = st
-                    .leases
-                    .iter()
-                    .filter(|l| lease_matches_change(l, archived, &now))
-                    .cloned()
-                    .collect();
-                if !matching.is_empty() {
-                    let ids: HashSet<&str> = matching.iter().map(|l| l.id.as_str()).collect();
-                    st.leases.retain(|l| !ids.contains(l.id.as_str()));
-                    for lease in &matching {
-                        events.push(("lease.released", serde_json::to_value(lease)?));
-                    }
-                }
+            if c.state == ChangeStateKind::Open
+                && let Some(n) = pr_num
+            {
+                existing_by_num.insert(n, c.clone());
             }
-            Ok(((), dirty, events))
+        }
+        Ok(GithubSyncView {
+            existing_by_change_id,
+            existing_by_num,
+            occupied_numbers,
         })
     }
 
@@ -2331,13 +2378,20 @@ impl Store {
 
     // -- shadow ------------------------------------------------------------
 
-    /// Replace the current shadow status.
+    /// Replace the current shadow status via O(1) WAL append.
     pub fn update_shadow(&self, owner: &str, name: &str, status: ShadowStatus) -> CpResult<()> {
         let key = repo_key(owner, name);
-        self.commit_repo_mutation(&key, |st| {
+        self.commit_wal_op(&key, |_st| {
             let payload = serde_json::to_value(&status)?;
-            st.shadow = Some(status);
-            Ok(((), true, vec![("shadow.synced", payload)]))
+            Ok((
+                (),
+                WalDecision::Append {
+                    op: RepoWalOp::UpdateShadow {
+                        status: Box::new(status),
+                    },
+                },
+                vec![("shadow.synced", payload)],
+            ))
         })
     }
 
@@ -2406,7 +2460,8 @@ impl Store {
     }
 
     /// Atomically commit the end-of-tick shadow status, rolling snapshot,
-    /// bounded drift ledger, and `shadow_sync_ok` counter BEFORE updating RAM.
+    /// bounded drift ledger, and `shadow_sync_ok` counter via O(1) WAL append
+    /// BEFORE updating RAM, avoiding full-state snapshot rewrites every tick.
     pub fn finalize_shadow_sync(
         &self,
         owner: &str,
@@ -2417,38 +2472,39 @@ impl Store {
         evicted_open_prs: &HashSet<i64>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
+        self.ensure_repo_exists(&key)?;
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         let payload = serde_json::to_value(&status)?;
-        let mut candidate = {
-            let inner = self.inner.read().expect("store lock poisoned");
-            inner
-                .repos
-                .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?
-                .clone()
-        };
         let drained = self.take_pending_metrics(&key);
-        add_metrics(&mut candidate.metrics, &drained);
-        candidate.shadow = Some(status);
-        apply_shadow_snapshot_locked(&mut candidate, snap, active_alerts, evicted_open_prs);
-        candidate.metrics.shadow_sync_ok += 1;
-        let sidecar = RuntimeSidecar::from_state(&candidate);
-        let snapshot = take_state_snapshot(candidate);
-        if let Err(e) = self.write_state_file(&snapshot) {
+        let op = RepoWalOp::FinalizeShadowSync {
+            status: Box::new(status),
+            snap,
+            active_alerts: active_alerts.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            evicted_open_prs: evicted_open_prs.iter().copied().collect(),
+            drained_metrics: drained.clone(),
+        };
+        if let Err(e) = self.commit_wal_op_locked(&key, |_st| {
+            Ok((
+                (),
+                WalDecision::Append { op },
+                vec![("shadow.synced", payload)],
+            ))
+        }) {
             self.restore_pending_metrics(&key, drained);
             return Err(e);
         }
+        // The authoritative WAL record (or compacted snapshot) is already
+        // durable and committed in RAM; mirror into the non-authoritative
+        // runtime sidecar best-effort so a sidecar fault can never leave RAM
+        // stale relative to `cp-state`.
+        let sidecar = {
+            let inner = self.inner.read().expect("store lock poisoned");
+            inner.repos.get(&key).map(RuntimeSidecar::from_state)
+        };
+        if let Some(sidecar) = sidecar
+            && let Err(e) = self.write_runtime_file(owner, name, &sidecar)
         {
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            inner.repos.insert(key.clone(), snapshot.0);
-            self.publish_locked(&mut inner, &key, "shadow.synced", payload);
-        }
-        // The authoritative snapshot (including `shadow` and `metrics`) is
-        // already durable and committed in RAM; mirror into the non-authoritative
-        // runtime sidecar best-effort so a sidecar fault can never leave RAM stale
-        // relative to `cp-state`.
-        if let Err(e) = self.write_runtime_file(owner, name, &sidecar) {
             timex::log_line(format!("runtime sidecar write {owner}/{name} failed: {e}"));
         }
         Ok(())
@@ -3298,26 +3354,303 @@ fn apply_change_upsert_locked(
     Ok((plan.returned, plan.stored, plan.event_kind))
 }
 
-fn apply_change_upsert_if_changed_locked(
-    st: &mut RepoState,
-    c: Change,
-) -> CpResult<(Change, &'static str, bool)> {
-    let plan = plan_change_upsert(st, c)?;
-    match plan.matched_index {
-        Some(i) => {
-            if st.changes[i] == plan.stored {
-                Ok((plan.returned, plan.event_kind, false))
-            } else {
-                st.changes[i] = plan.stored;
-                Ok((plan.returned, plan.event_kind, true))
-            }
-        }
-        None => {
-            st.changes.push(plan.stored);
-            st.next_change_number = st.next_change_number.max(plan.next_change_number);
-            Ok((plan.returned, plan.event_kind, true))
+/// Reconcile GitHub-sync `change_id`s and server change numbers against the
+/// committed store slice in O(N + U) time using a single borrowed index.
+pub(crate) fn reconcile_github_sync_numbers(current: &[Change], upserts: &mut [Change]) {
+    let mut by_change_id: HashMap<&str, i64> = HashMap::with_capacity(current.len());
+    let mut used: HashSet<i64> = HashSet::with_capacity(current.len());
+    let mut max_num: i64 = 0;
+    for c in current {
+        if !c.change_id.is_empty() {
+            by_change_id.entry(c.change_id.as_str()).or_insert(c.number);
+            used.insert(c.number);
+            max_num = max_num.max(c.number);
         }
     }
+    let mut assigned: HashSet<i64> = HashSet::with_capacity(upserts.len());
+    let mut next_number = max_num.saturating_add(1).max(1);
+    for c in upserts {
+        if !c.change_id.is_empty()
+            && let Some(&existing_num) = by_change_id.get(c.change_id.as_str())
+        {
+            c.number = existing_num;
+            assigned.insert(c.number);
+            continue;
+        }
+        if c.number <= 0 || used.contains(&c.number) || !assigned.insert(c.number) {
+            while used.contains(&next_number) || assigned.contains(&next_number) {
+                next_number = next_number.saturating_add(1);
+            }
+            c.number = next_number;
+            assigned.insert(next_number);
+            used.insert(next_number);
+            next_number = next_number.saturating_add(1);
+        } else {
+            used.insert(c.number);
+        }
+    }
+}
+
+/// Borrowed overlay over `&[Change]` used to plan a `SyncChangesBatch` WAL op
+/// under a read lock without cloning untouched historical changes.
+struct BatchOverlay<'a> {
+    base: &'a [Change],
+    default_branch: &'a str,
+    by_num: HashMap<i64, usize>,
+    base_by_cid: HashMap<&'a str, usize>,
+    overlay_by_cid: HashMap<String, usize>,
+    modified: HashMap<usize, Change>,
+    appended: Vec<Change>,
+    next_change_number: i64,
+}
+
+impl<'a> BatchOverlay<'a> {
+    fn new(st: &'a RepoState) -> Self {
+        let mut by_num = HashMap::with_capacity(st.changes.len());
+        let mut base_by_cid = HashMap::with_capacity(st.changes.len());
+        for (idx, c) in st.changes.iter().enumerate() {
+            by_num.entry(c.number).or_insert(idx);
+            if !c.change_id.is_empty() {
+                base_by_cid.entry(c.change_id.as_str()).or_insert(idx);
+            }
+        }
+        Self {
+            base: &st.changes,
+            default_branch: &st.config.default_branch,
+            by_num,
+            base_by_cid,
+            overlay_by_cid: HashMap::new(),
+            modified: HashMap::new(),
+            appended: Vec::new(),
+            next_change_number: st.next_change_number,
+        }
+    }
+
+    fn total_len(&self) -> usize {
+        self.base.len() + self.appended.len()
+    }
+
+    fn get(&self, idx: usize) -> &Change {
+        if let Some(m) = self.modified.get(&idx) {
+            m
+        } else if idx < self.base.len() {
+            &self.base[idx]
+        } else {
+            &self.appended[idx - self.base.len()]
+        }
+    }
+
+    fn find_matching(&self, c: &Change) -> Option<usize> {
+        if c.number > 0
+            && let Some(&i) = self.by_num.get(&c.number)
+        {
+            return Some(i);
+        }
+        if !c.change_id.is_empty() {
+            if let Some(&i) = self.overlay_by_cid.get(&c.change_id) {
+                return Some(i);
+            }
+            if let Some(&i) = self.base_by_cid.get(c.change_id.as_str()) {
+                return Some(i);
+            }
+        }
+        if c.number == 0 && c.change_id.is_empty() && !c.source_ref.is_empty() {
+            return (0..self.total_len()).find(|&i| {
+                let e = self.get(i);
+                e.source_ref == c.source_ref
+                    && matches!(e.state, ChangeStateKind::Open | ChangeStateKind::Queued)
+            });
+        }
+        None
+    }
+
+    fn cid_in_use(&self, cid: &str, skip_idx: Option<usize>) -> bool {
+        if let Some(&i) = self.overlay_by_cid.get(cid)
+            && Some(i) != skip_idx
+            && self.get(i).change_id == cid
+        {
+            return true;
+        }
+        if let Some(&i) = self.base_by_cid.get(cid)
+            && Some(i) != skip_idx
+            && self.get(i).change_id == cid
+        {
+            return true;
+        }
+        false
+    }
+
+    fn plan_upsert(
+        &mut self,
+        mut c: Change,
+        now: &graft_core::model::Timestamp,
+    ) -> CpResult<(Change, Option<Change>, &'static str, bool)> {
+        if c.updated_at.is_zero() {
+            c.updated_at = now.clone();
+        }
+        if c.target_branch.is_empty() {
+            c.target_branch = self.default_branch.to_string();
+        }
+        if let Some(i) = self.find_matching(&c) {
+            let existing = self.get(i).clone();
+            let was_active = matches!(
+                existing.state,
+                ChangeStateKind::Open | ChangeStateKind::Queued
+            );
+            validate_change_transition(&existing, &c)?;
+            c.number = existing.number;
+            if c.change_id.is_empty() {
+                c.change_id = existing.change_id.clone();
+            } else if !existing.change_id.is_empty() && c.change_id != existing.change_id {
+                return Err(CpError::invalid(format!(
+                    "conflicting change_id/number identity for change #{}: existing {:?}, incoming {:?}",
+                    existing.number, existing.change_id, c.change_id
+                )));
+            } else if c.change_id != existing.change_id && self.cid_in_use(&c.change_id, Some(i)) {
+                return Err(CpError::invalid(format!(
+                    "change_id {:?} is already in use by another change",
+                    c.change_id
+                )));
+            }
+            let mut stored = c.clone();
+            compact_archived_change(&mut stored);
+            if stored == existing {
+                return Ok((c, None, "change.updated", was_active));
+            }
+            if !stored.change_id.is_empty() {
+                self.overlay_by_cid.insert(stored.change_id.clone(), i);
+            }
+            self.modified.insert(i, stored.clone());
+            return Ok((c, Some(stored), "change.updated", was_active));
+        }
+        if c.number <= 0 {
+            c.number = self.next_change_number;
+            self.next_change_number += 1;
+        } else if c.number >= self.next_change_number {
+            self.next_change_number = c.number + 1;
+        }
+        if c.change_id.is_empty() {
+            loop {
+                let candidate = format!("chg-{}", c.number);
+                if !self.cid_in_use(&candidate, None) {
+                    c.change_id = candidate;
+                    break;
+                }
+                if c.number == i64::MAX {
+                    return Err(CpError::invalid("unable to allocate a unique change_id"));
+                }
+                c.number += 1;
+                if c.number >= self.next_change_number {
+                    self.next_change_number = c.number.saturating_add(1);
+                }
+            }
+        } else if self.cid_in_use(&c.change_id, None) {
+            return Err(CpError::invalid(format!(
+                "change_id {:?} is already in use by another change",
+                c.change_id
+            )));
+        }
+        let mut stored = c.clone();
+        compact_archived_change(&mut stored);
+        let idx = self.total_len();
+        self.by_num.insert(stored.number, idx);
+        if !stored.change_id.is_empty() {
+            self.overlay_by_cid.insert(stored.change_id.clone(), idx);
+        }
+        self.appended.push(stored.clone());
+        Ok((c, Some(stored), "change.created", false))
+    }
+}
+
+type BatchEvents = Vec<(&'static str, serde_json::Value)>;
+
+fn plan_sync_changes_batch(
+    st: &RepoState,
+    upserts: Vec<Change>,
+    close_gh_pr_nums: Option<&HashSet<i64>>,
+    evicted_gh_pr_nums: Option<&HashSet<i64>>,
+) -> CpResult<(WalDecision, BatchEvents)> {
+    let now = timex::now();
+    let mut overlay = BatchOverlay::new(st);
+    let mut events: BatchEvents = Vec::new();
+    let mut archived_for_leases: Vec<Change> = Vec::new();
+    let mut wal_upserts: Vec<Change> = Vec::new();
+    for c in upserts {
+        let (saved, changed_stored, event_kind, was_active) = overlay.plan_upsert(c, &now)?;
+        if let Some(stored) = changed_stored {
+            wal_upserts.push(stored);
+            events.push((event_kind, serde_json::to_value(&saved)?));
+            if was_active
+                && matches!(
+                    saved.state,
+                    ChangeStateKind::Closed | ChangeStateKind::Merged
+                )
+            {
+                archived_for_leases.push(saved);
+            }
+        }
+    }
+    let mut wal_closed_prs: Vec<i64> = Vec::new();
+    let mut wal_evicted_prs: Vec<i64> = Vec::new();
+    if close_gh_pr_nums.is_some() || evicted_gh_pr_nums.is_some() {
+        for idx in 0..overlay.total_len() {
+            let existing = overlay.get(idx);
+            if existing.state != ChangeStateKind::Open || !existing.change_id.starts_with("gh-pr-")
+            {
+                continue;
+            }
+            let Some(pr_num) = gh_pr_number(&existing.change_id) else {
+                continue;
+            };
+            if evicted_gh_pr_nums.is_some_and(|s| s.contains(&pr_num)) {
+                archived_for_leases.push(existing.clone());
+                wal_evicted_prs.push(pr_num);
+            } else if close_gh_pr_nums.is_some_and(|s| s.contains(&pr_num)) {
+                let mut closed = existing.clone();
+                closed.state = ChangeStateKind::Closed;
+                closed.updated_at = now.clone();
+                events.push(("change.updated", serde_json::to_value(&closed)?));
+                archived_for_leases.push(closed);
+                wal_closed_prs.push(pr_num);
+            }
+        }
+    }
+    let mut released_lease_ids: Vec<String> = Vec::new();
+    let mut seen_lease_ids: HashSet<String> = HashSet::new();
+    for archived in &archived_for_leases {
+        for lease in &st.leases {
+            if !seen_lease_ids.contains(&lease.id) && lease_matches_change(lease, archived, &now) {
+                seen_lease_ids.insert(lease.id.clone());
+                released_lease_ids.push(lease.id.clone());
+                events.push(("lease.released", serde_json::to_value(lease)?));
+            }
+        }
+    }
+    if wal_upserts.is_empty()
+        && wal_closed_prs.is_empty()
+        && wal_evicted_prs.is_empty()
+        && released_lease_ids.is_empty()
+    {
+        return Ok((WalDecision::Noop {}, Vec::new()));
+    }
+    let closed_at = if wal_closed_prs.is_empty() {
+        graft_core::model::Timestamp::default()
+    } else {
+        now
+    };
+    Ok((
+        WalDecision::Append {
+            op: RepoWalOp::SyncChangesBatch {
+                next_change_number: overlay.next_change_number,
+                upserts: wal_upserts,
+                close_gh_pr_nums: wal_closed_prs,
+                evicted_gh_pr_nums: wal_evicted_prs,
+                closed_at,
+                released_lease_ids,
+            },
+        },
+        events,
+    ))
 }
 
 /// Extract the GitHub PR number embedded in a `gh-pr-<n>` change id.
@@ -3720,6 +4053,65 @@ fn apply_wal_op(st: &mut RepoState, op: RepoWalOp) -> CpResult<()> {
                 let _ =
                     prune_spawn_task_epochs(st, MAX_SPAWN_TASK_EPOCHS_PER_REPO, Some(&task_slug));
             }
+        }
+        RepoWalOp::SyncChangesBatch {
+            next_change_number,
+            upserts,
+            close_gh_pr_nums,
+            evicted_gh_pr_nums,
+            closed_at,
+            released_lease_ids,
+        } => {
+            for c in upserts {
+                apply_change_upsert_locked(st, c)?;
+            }
+            st.next_change_number = st.next_change_number.max(next_change_number);
+            if !close_gh_pr_nums.is_empty() || !evicted_gh_pr_nums.is_empty() {
+                let close_set: HashSet<i64> = close_gh_pr_nums.into_iter().collect();
+                let evict_set: HashSet<i64> = evicted_gh_pr_nums.into_iter().collect();
+                let mut evicted_indices: Vec<usize> = Vec::new();
+                for (idx, existing) in st.changes.iter_mut().enumerate() {
+                    if existing.state != ChangeStateKind::Open
+                        || !existing.change_id.starts_with("gh-pr-")
+                    {
+                        continue;
+                    }
+                    let Some(pr_num) = gh_pr_number(&existing.change_id) else {
+                        continue;
+                    };
+                    if evict_set.contains(&pr_num) {
+                        evicted_indices.push(idx);
+                    } else if close_set.contains(&pr_num) {
+                        existing.state = ChangeStateKind::Closed;
+                        existing.updated_at = closed_at.clone();
+                        compact_archived_change(existing);
+                    }
+                }
+                for idx in evicted_indices.into_iter().rev() {
+                    st.changes.remove(idx);
+                }
+            }
+            if !released_lease_ids.is_empty() {
+                let rel: HashSet<&str> = released_lease_ids.iter().map(String::as_str).collect();
+                st.leases.retain(|l| !rel.contains(l.id.as_str()));
+            }
+        }
+        RepoWalOp::UpdateShadow { status } => {
+            st.shadow = Some(*status);
+        }
+        RepoWalOp::FinalizeShadowSync {
+            status,
+            snap,
+            active_alerts,
+            evicted_open_prs,
+            drained_metrics,
+        } => {
+            add_metrics(&mut st.metrics, &drained_metrics);
+            st.shadow = Some(*status);
+            let alerts_map: BTreeMap<i64, Vec<String>> = active_alerts.into_iter().collect();
+            let evicted_set: HashSet<i64> = evicted_open_prs.into_iter().collect();
+            apply_shadow_snapshot_locked(st, snap, &alerts_map, &evicted_set);
+            st.metrics.shadow_sync_ok += 1;
         }
     }
     Ok(())

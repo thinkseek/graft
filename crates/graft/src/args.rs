@@ -146,6 +146,12 @@ pub struct ChangesArgs {
     pub repo: RepoRef,
     /// Optional state filter (`open|queued|merged|closed`).
     pub state: String,
+    /// Optional page size (`--limit N`, clamped by server to 1..=500).
+    pub limit: Option<u64>,
+    /// Optional pagination offset (`--offset N`).
+    pub offset: u64,
+    /// Request compact projection (`--compact`, omitting large path arrays).
+    pub compact: bool,
 }
 
 /// `graft train` subcommand.
@@ -648,6 +654,8 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("dry-run", ValueKind::Boolean),
     ("since", ValueKind::Integer),
     ("limit", ValueKind::Integer),
+    ("offset", ValueKind::Integer),
+    ("compact", ValueKind::Boolean),
     ("timeout", ValueKind::Integer),
     ("title", ValueKind::String),
     ("source", ValueKind::String),
@@ -1424,11 +1432,29 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
         "events" => parse_events(&global, &bag, rest, &env)?,
         "radar" => Command::Radar(common_args(&global, &bag, rest, &env)?),
         "train" => parse_train(&global, &bag, rest, &env)?,
-        "changes" | "pulls" => Command::Changes(ChangesArgs {
-            global,
-            repo: resolve_repo(&bag, rest, &env)?,
-            state: bag.string("state").unwrap_or_default(),
-        }),
+        "changes" | "pulls" => {
+            let limit = if bag.values.contains_key("limit") {
+                let raw = bag.integer("limit", 0)?;
+                if raw <= 0 {
+                    return Err(ParseError::new("--limit must be a positive integer"));
+                }
+                Some(raw as u64)
+            } else {
+                None
+            };
+            let offset_raw = bag.integer("offset", 0)?;
+            if offset_raw < 0 {
+                return Err(ParseError::new("--offset must be non-negative"));
+            }
+            Command::Changes(ChangesArgs {
+                global,
+                repo: resolve_repo(&bag, rest, &env)?,
+                state: bag.string("state").unwrap_or_default(),
+                limit,
+                offset: offset_raw as u64,
+                compact: bag.boolean("compact", false)?,
+            })
+        }
         "change" => parse_change(&global, &bag, rest, &env)?,
         "review" => parse_review(&global, &bag, rest, &env)?,
         "approval" => parse_approval(&global, &bag, rest, &env)?,
@@ -1473,7 +1499,7 @@ Commands:
   graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool]
   graft repo delete   [owner/name] [--server URL] [--token TOKEN]   (Admin only; removes CP state only, keeps the bare ODB)
   graft metrics       [--server URL] [--format table|json]
-  graft changes       --server URL --repo owner/name [--state open|queued|merged|closed]
+  graft changes       --server URL --repo owner/name [--state open|queued|merged|closed] [--limit N] [--offset N] [--compact]
   graft change <num>  --server URL --repo owner/name
   graft change create [owner/name] --title T (--source REF | --head OID) [--target B] [--base OID] [--draft] [--claim-issue ID]
   graft change close  <num> [owner/name]

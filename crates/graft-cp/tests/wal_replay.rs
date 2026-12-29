@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -5,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use graft_core::model::{
     ArtifactMeta, Attestation, AttestationVerdictKind, Change, ChangeStateKind, Lease,
     LeaseScopeKind, Mergeability, MergeabilityKind, Principal, PrincipalKind, ProtectedApproval,
-    PullComment, PullReview, RepoConfig, ReviewStateKind, Timestamp,
+    PullComment, PullReview, RepoConfig, ReviewStateKind, ShadowSnapshot, ShadowStatus, Timestamp,
 };
 use graft_cp::error::CpError;
 use graft_cp::store::{AttestationPatch, LeaseReleaseAuth, Store};
@@ -410,5 +411,159 @@ fn wal_persist_failure_leaves_ram_and_sse_untouched() {
         );
     }
     store.unsubscribe("o", "ro", sub);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shadow_sync_batch_and_finalize_use_o1_wal_and_replay_equivalently() {
+    let dir = temp_dir("wal-shadow");
+    let store = Store::open(&dir).unwrap();
+    let cfg = RepoConfig::new("o", "shadow", None);
+    store.create_repo(cfg.clone()).unwrap();
+    let base = "a".repeat(40);
+    let head = "b".repeat(40);
+
+    let ts = Timestamp::utc(2026, 12, 29, 10, 0, 0, 0);
+    // Seed an open PR with a matching issue lease plus a second PR to evict.
+    let mut pr10 = blank_change("PR 10", &head, &base);
+    pr10.number = 10;
+    pr10.change_id = "gh-pr-10".into();
+    pr10.claim_issue = "10".into();
+    pr10.updated_at = ts.clone();
+    let mut pr11 = blank_change("PR 11", &head, &base);
+    pr11.number = 11;
+    pr11.change_id = "gh-pr-11".into();
+    pr11.updated_at = ts.clone();
+    let mut pr12 = blank_change("PR 12", &head, &base);
+    pr12.number = 12;
+    pr12.change_id = "gh-pr-12".into();
+    pr12.updated_at = ts;
+    store
+        .sync_changes_batch_github("o", "shadow", vec![pr10.clone(), pr11, pr12], None, None)
+        .unwrap();
+
+    let lease = store
+        .claim_lease(
+            "o",
+            "shadow",
+            Lease {
+                id: String::new(),
+                scope_kind: LeaseScopeKind::Issue,
+                scope_value: "10".into(),
+                holder: alice(),
+                acquired_at: Timestamp::default(),
+                expires_at: Timestamp::default(),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+    let sp = dir.join("cp-state/o/shadow.json");
+    let jp = dir.join("cp-state/o/shadow.changes.jsonl");
+    let snapshot_before = fs::read(&sp).unwrap();
+    let wal_before_noop = fs::metadata(&jp).unwrap().len();
+
+    // No-op batch must write zero additional WAL bytes.
+    store
+        .sync_changes_batch_github("o", "shadow", vec![pr10.clone()], None, None)
+        .unwrap();
+    assert_eq!(fs::metadata(&jp).unwrap().len(), wal_before_noop);
+
+    // Close PR #10 (must release its lease), evict PR #11, keep PR #12 open.
+    let close_set: HashSet<i64> = [10].into_iter().collect();
+    let evict_set: HashSet<i64> = [11].into_iter().collect();
+    store
+        .sync_changes_batch_github(
+            "o",
+            "shadow",
+            Vec::new(),
+            Some(&close_set),
+            Some(&evict_set),
+        )
+        .unwrap();
+    assert!(
+        store
+            .list_leases("o", "shadow")
+            .unwrap()
+            .iter()
+            .all(|l| l.id != lease.id),
+        "closing PR #10 via WAL batch must release its lease"
+    );
+
+    // Check github_sync_view returns only open/matching gh-pr-* records.
+    let open_nums: HashSet<i64> = [10, 12].into_iter().collect();
+    let view = store.github_sync_view("o", "shadow", &open_nums).unwrap();
+    assert!(view.existing_by_change_id.contains_key("gh-pr-10"));
+    assert!(view.existing_by_change_id.contains_key("gh-pr-12"));
+    assert!(!view.existing_by_num.contains_key(&10));
+    assert!(view.existing_by_num.contains_key(&12));
+    assert!(view.occupied_numbers.contains(&10));
+    assert!(view.occupied_numbers.contains(&12));
+
+    // Finalize shadow sync + pending metric via WAL without full snapshot rewrite.
+    store
+        .bump_metrics_deferred("o", "shadow", |m| m.git_fetches += 3)
+        .unwrap();
+    let mut status = ShadowStatus::empty_for(&cfg);
+    status.base_oid = base.clone();
+    status.open_pr_count = 1;
+    let snap = ShadowSnapshot {
+        synced_at: Timestamp::now_utc(),
+        base_oid: base.clone(),
+        open_pr_count: 1,
+        conflict_pr_count: 0,
+        overlap_pair_count: 0,
+        hotspot_contention: 0,
+        train_clean_count: 1,
+        train_blocked_count: 0,
+        repo_disk_bytes: 2048,
+        hidden_ref_count: 2,
+        pruned_pr_refs: 1,
+        etag_hit: true,
+        sync_duration_ms: 42,
+        alerted_prs: vec![12],
+    };
+    let mut alerts = BTreeMap::new();
+    alerts.insert(12, vec!["hotspot:core".to_string()]);
+    store
+        .finalize_shadow_sync("o", "shadow", status.clone(), snap, &alerts, &evict_set)
+        .unwrap();
+
+    // Update shadow via WAL (error tick path).
+    let mut err_status = status.clone();
+    err_status.last_error = "transient timeout".into();
+    store.update_shadow("o", "shadow", err_status).unwrap();
+
+    // Snapshot file must remain untouched (all ops stayed in O(1) WAL).
+    assert_eq!(fs::read(&sp).unwrap(), snapshot_before);
+    assert!(jp.is_file());
+
+    // Reopen and verify exact crash-replay equivalence.
+    let reopened = Store::open(&dir).unwrap();
+    let changes = reopened.list_changes("o", "shadow", None).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        reopened.get_change("o", "shadow", 10).unwrap().state,
+        ChangeStateKind::Closed
+    );
+    assert!(reopened.get_change("o", "shadow", 11).is_err());
+    assert_eq!(
+        reopened.get_change("o", "shadow", 12).unwrap().state,
+        ChangeStateKind::Open
+    );
+    assert!(reopened.list_leases("o", "shadow").unwrap().is_empty());
+    assert_eq!(
+        reopened
+            .stored_shadow("o", "shadow")
+            .unwrap()
+            .unwrap()
+            .last_error,
+        "transient timeout"
+    );
+    let rep = reopened.get_shadow_report("o", "shadow").unwrap();
+    assert_eq!(rep.samples_count, 1);
+    let metrics = reopened.metrics_rows();
+    assert_eq!(metrics[0].snapshot.counters.shadow_sync_ok, 1);
+    assert_eq!(metrics[0].snapshot.counters.git_fetches, 3);
     let _ = fs::remove_dir_all(&dir);
 }

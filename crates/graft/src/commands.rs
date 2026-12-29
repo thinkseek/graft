@@ -269,8 +269,21 @@ impl Api {
         command: &Command,
     ) -> Result<Outcome, CliError> {
         let mut path = repo_suffix(&args.repo, "/pulls");
+        let mut sep = '?';
         if !args.state.is_empty() {
-            let _ = write!(path, "?state={}", encode_query(&args.state));
+            let _ = write!(path, "{sep}state={}", encode_query(&args.state));
+            sep = '&';
+        }
+        if let Some(limit) = args.limit {
+            let _ = write!(path, "{sep}limit={limit}");
+            sep = '&';
+        }
+        if args.offset > 0 {
+            let _ = write!(path, "{sep}offset={}", args.offset);
+            sep = '&';
+        }
+        if args.compact || !global.json {
+            let _ = write!(path, "{sep}compact=1");
         }
         self.send_and_render("GET", &path, None, command, global)
     }
@@ -1361,7 +1374,7 @@ mod tests {
     fn changes_state_uses_keyed_query_and_check_record_sends_base_oid() {
         let mock = MockServer::start(|req| {
             if req.method == "GET" {
-                assert_eq!(req.target, "/api/v1/repos/o/r/pulls?state=open");
+                assert_eq!(req.target, "/api/v1/repos/o/r/pulls?state=open&compact=1");
                 return MockReply::json(200, "[]");
             }
             MockReply::json(
@@ -1483,5 +1496,55 @@ mod tests {
         ] {
             assert_eq!(recorded_json(&mock, idx), serde_json::from_str::<Value>(&exp).unwrap());
         }
+    }
+
+    #[test]
+    fn changes_supports_limit_offset_and_compact_query_modes() {
+        let mock = MockServer::start(|_| MockReply::json(200, "[]"));
+        let api = api_for(&mock);
+        for argv in [
+            vec![
+                "changes", "o/r", "--state", "open", "--limit", "20", "--offset", "40",
+            ],
+            vec!["changes", "o/r", "--json", "--limit", "10"],
+            vec!["changes", "o/r", "--json", "--compact", "--offset", "5"],
+        ] {
+            let out = api.execute(&parse_cmd(&argv, &mock.base_url)).unwrap();
+            assert!(out.ok);
+        }
+        let targets: Vec<String> = mock
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.target.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                "/api/v1/repos/o/r/pulls?state=open&limit=20&offset=40&compact=1",
+                "/api/v1/repos/o/r/pulls?limit=10",
+                "/api/v1/repos/o/r/pulls?offset=5&compact=1",
+            ]
+        );
+        assert!(
+            crate::args::parse(
+                &["changes".into(), "o/r".into(), "--limit".into(), "0".into()],
+                crate::args::Env::default()
+            )
+            .is_err()
+        );
+        assert!(
+            crate::args::parse(
+                &[
+                    "changes".into(),
+                    "o/r".into(),
+                    "--offset".into(),
+                    "-1".into()
+                ],
+                crate::args::Env::default()
+            )
+            .is_err()
+        );
     }
 }

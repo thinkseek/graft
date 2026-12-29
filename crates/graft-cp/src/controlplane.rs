@@ -5259,26 +5259,17 @@ impl ControlPlane {
         let mut evicted_open_prs_out: HashSet<i64> = HashSet::new();
         if is_github && opts.github_api == GitHubApiMode::Enabled {
             let open_nums: HashSet<i64> = prs.iter().map(|p| p.number).collect();
-            let all_changes = self
+            let view = self
                 .store
-                .list_changes(owner, name, None)
-                .unwrap_or_default();
-            let existing_by_change_id: HashMap<String, Change> = all_changes
-                .iter()
-                .cloned()
-                .map(|c| (c.change_id.clone(), c))
-                .collect();
-            let existing_by_num: HashMap<i64, Change> = all_changes
-                .iter()
-                .filter(|c| c.state == ChangeStateKind::Open && c.change_id.starts_with("gh-pr-"))
-                .filter_map(|c| {
-                    c.change_id
-                        .strip_prefix("gh-pr-")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .map(|n| (n, c.clone()))
-                })
-                .collect();
-            let occupied_numbers: HashSet<i64> = all_changes.iter().map(|c| c.number).collect();
+                .github_sync_view(owner, name, &open_nums)
+                .unwrap_or_else(|_| crate::store::GithubSyncView {
+                    existing_by_change_id: HashMap::new(),
+                    existing_by_num: HashMap::new(),
+                    occupied_numbers: HashSet::new(),
+                });
+            let existing_by_change_id = view.existing_by_change_id;
+            let existing_by_num = view.existing_by_num;
+            let occupied_numbers = view.occupied_numbers;
             // PR numbers that are free to be used directly as server change
             // numbers; colliding PR numbers fall back to a non-colliding slot.
             let preferred_pr_numbers: HashSet<i64> = prs
@@ -5545,12 +5536,7 @@ impl ControlPlane {
             let sync_res = {
                 let mutation_lock = self.repo_mutation_lock(owner, name);
                 let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let current = self
-                    .store
-                    .list_changes(owner, name, None)
-                    .unwrap_or_default();
-                reconcile_github_sync_numbers(&current, &mut upserts);
-                self.store.sync_changes_batch(
+                self.store.sync_changes_batch_github(
                     owner,
                     name,
                     upserts,
@@ -7590,51 +7576,10 @@ fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
     best
 }
 
-/// Reconcile GitHub-sync `change_id`s and server change numbers against the
-/// latest committed store state while the per-repo mutation lock is held.
-/// Concurrent local creations may have claimed a preferred PR number after
-/// the lock-free snapshot; renumber those upserts instead of failing the sync
-/// with a change_id/number identity conflict.
-fn reconcile_github_sync_numbers(current: &[Change], upserts: &mut [Change]) {
-    let mut used: HashSet<i64> = current
-        .iter()
-        .filter(|c| !c.change_id.is_empty())
-        .map(|c| c.number)
-        .collect();
-    let mut assigned: HashSet<i64> = HashSet::new();
-    let mut next_number = used
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-        .max(1);
-    for c in upserts {
-        if let Some(existing) = current
-            .iter()
-            .find(|e| !e.change_id.is_empty() && e.change_id == c.change_id)
-        {
-            c.number = existing.number;
-            assigned.insert(c.number);
-            continue;
-        }
-        if c.number <= 0 || used.contains(&c.number) || !assigned.insert(c.number) {
-            while used.contains(&next_number) || assigned.contains(&next_number) {
-                next_number = next_number.saturating_add(1);
-            }
-            c.number = next_number;
-            assigned.insert(next_number);
-            used.insert(next_number);
-            next_number = next_number.saturating_add(1);
-        } else {
-            used.insert(c.number);
-        }
-    }
-}
-
 #[cfg(test)]
 mod wave1_tests {
     use super::*;
+    use crate::store::reconcile_github_sync_numbers;
     use graft_core::wire::DiffResponse;
     use std::io::{Read, Write};
     use std::net::TcpListener;
