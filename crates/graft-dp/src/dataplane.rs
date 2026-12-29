@@ -199,7 +199,7 @@ impl DataPlane {
         }
         let val = compute()?;
         if let Some(k) = key
-            && read_cache::repo_env_stamp(k.git_dir()).as_ref() == Some(k.env_stamp())
+            && read_cache::repo_env_stamp(&k.0.git_dir).as_ref() == Some(&k.0)
         {
             self.read_cache.put(k, Arc::new(val.clone()), size_of(&val));
         }
@@ -1111,26 +1111,8 @@ impl DataPlaneClient for DataPlane {
         &self,
         req: graft_core::wire::ReadGitBlobRequest,
     ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
-        let path = self.git_dir(&req.owner, &req.name);
-        let dir = path.display().to_string();
-        let cap = req.max_bytes.clamp(1, 4 * 1024 * 1024);
-        let key = read_cache::repo_env_stamp(&path).and_then(|env| match &req.lookup {
-            graft_core::wire::BlobLookup::Oid { oid } if gitexec::is_hex_oid(oid) => Some(OdbKey(
-                env,
-                OdbOp::ReadGitBlob(oid.clone(), String::new(), cap),
-            )),
-            graft_core::wire::BlobLookup::Path { rev, path: p } => {
-                let clean = gitexec::validate_rel_path(p, false).ok()?;
-                let oid = resolve_cache_oid(&path, &dir, rev, RefKind::Commit {})?;
-                Some(OdbKey(env, OdbOp::ReadGitBlob(oid, clean, cap)))
-            }
-            _ => None,
-        });
-        self.odb_cached(
-            key,
-            |r: &graft_core::wire::ReadGitBlobResponse| r.oid.len() + r.content_base64.len() + 256,
-            || gitexec::read_git_blob(&dir, &[], &req).map_err(browse_err),
-        )
+        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        gitexec::read_git_blob(&git_dir, &[], &req).map_err(browse_err)
     }
 
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
@@ -1164,7 +1146,7 @@ impl DataPlaneClient for DataPlane {
                                 + c.author_email.len()
                                 + c.authored_at.len()
                                 + str_vec_bytes(&c.parents)
-                                + 256
+                                + 320
                         })
                         .sum::<usize>()
                     + 256
@@ -1715,7 +1697,7 @@ impl DataPlaneClient for DataPlane {
         let start = Instant::now();
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
-        self.read_cache.retain(|k| k.git_dir() != git_dir_path);
+        self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
         read_cache::invalidate_repo_refs(&git_dir_path);
         let repo_lock = {
             let mut map = self

@@ -16,10 +16,7 @@ pub(crate) struct RepoEnvStamp {
     pub(crate) git_dir: PathBuf,
     dir_id: (u64, u64),
     reftable: RefTableStamp,
-    shallow: Option<FileStamp>,
-    config: Option<FileStamp>,
-    info_attrs: Option<FileStamp>,
-    pack_dir: Option<FileStamp>,
+    files: [Option<FileStamp>; 6],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,30 +48,29 @@ pub(crate) fn shallow_stamp(git_dir: &Path) -> Option<FileStamp> {
     file_stamp(&git_dir.join("shallow"))
 }
 
-/// Only direct reftable-resident refs (`HEAD`, explicit `refs/...`, or plain
-/// branch/tag shorthands) are safe to cache under `tables.list`.
 pub(crate) fn is_cacheable_reftable_ref(rev: &str) -> bool {
     if rev == "HEAD" {
         return true;
     }
-    if rev.is_empty()
-        || rev.contains("..")
-        || rev.bytes().any(|b| {
-            b <= 0x20 || matches!(b, b'~' | b'^' | b':' | b'@' | b'\\' | b'*' | b'?' | b'[')
-        })
-    {
+    let bad =
+        |b: u8| b <= 0x20 || matches!(b, b'~' | b'^' | b':' | b'@' | b'\\' | b'*' | b'?' | b'[');
+    if rev.is_empty() || rev.contains("..") || rev.bytes().any(bad) {
         return false;
     }
     let pseudo = rev.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
-    let hex_abbrev = (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit());
-    rev.starts_with("refs/") || (!pseudo && !hex_abbrev)
+    let hex = (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    rev.starts_with("refs/") || (!pseudo && !hex)
 }
 
 /// Snapshot of repo-local inputs affecting isolated `gitexec` ODB reads.
-/// Returns `None` on legacy `files`-backend repos or external config/attributes.
+/// Returns `None` on legacy `files`-backend repos, worktree-config repos, or
+/// repo configs referencing external includes/attributes/filters/diff drivers.
 pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
     let dm = file_stamp(git_dir)?;
     let reftable = reftable_stamp(git_dir)?;
+    if file_stamp(&git_dir.join("config.worktree")).is_some() {
+        return None;
+    }
     let cfg_path = git_dir.join("config");
     let config = file_stamp(&cfg_path);
     if let Some(meta) = config {
@@ -82,9 +78,17 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
             return None;
         }
         let lower = String::from_utf8_lossy(&fs::read(&cfg_path).ok()?).to_ascii_lowercase();
-        if ["include", "attributesfile", "textconv", "external"]
-            .iter()
-            .any(|n| lower.contains(n))
+        let bad = [
+            "include",
+            "attributesfile",
+            "textconv",
+            "external",
+            "command",
+            "attr.tree",
+        ];
+        if bad.iter().any(|n| lower.contains(n))
+            || lower.contains("[filter ")
+            || lower.contains("filter.")
         {
             return None;
         }
@@ -93,10 +97,14 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
         git_dir: git_dir.to_path_buf(),
         dir_id: (dm.0, dm.1),
         reftable,
-        shallow: shallow_stamp(git_dir),
-        config,
-        info_attrs: file_stamp(&git_dir.join("info").join("attributes")),
-        pack_dir: file_stamp(&git_dir.join("objects").join("pack")),
+        files: [
+            shallow_stamp(git_dir),
+            config,
+            file_stamp(&git_dir.join("info/attributes")),
+            file_stamp(&git_dir.join("info/grafts")),
+            file_stamp(&git_dir.join("objects/info/alternates")),
+            file_stamp(&git_dir.join("objects/pack")),
+        ],
     })
 }
 
@@ -175,40 +183,27 @@ fn ref_cache() -> &'static BoundedCache<RefCacheKey, (RefTableStamp, String)> {
     C.get_or_init(|| BoundedCache::new(4_096, 2 * 1024 * 1024, 16 * 1024))
 }
 
-pub(crate) fn get_cached_ref(
-    dir: &Path,
-    rev: &str,
-    kind: RefKind,
-    stamp: &RefTableStamp,
-) -> Option<String> {
-    let (cached, oid) = ref_cache().get(&(dir.to_path_buf(), rev.to_string(), kind))?;
-    (cached == *stamp).then_some(oid)
+pub(crate) fn get_cached_ref(d: &Path, rev: &str, k: RefKind, s: &RefTableStamp) -> Option<String> {
+    let (cached, oid) = ref_cache().get(&(d.to_path_buf(), rev.to_string(), k))?;
+    (cached == *s).then_some(oid)
 }
 
-pub(crate) fn reftable_ref_stamp(
-    dir: &Path,
-    extra_env: &[String],
-    rev: &str,
-) -> Option<RefTableStamp> {
-    (extra_env.is_empty() && is_cacheable_reftable_ref(rev))
-        .then(|| reftable_stamp(dir))
+pub(crate) fn reftable_ref_stamp(d: &Path, env: &[String], rev: &str) -> Option<RefTableStamp> {
+    (env.is_empty() && is_cacheable_reftable_ref(rev))
+        .then(|| reftable_stamp(d))
         .flatten()
 }
 
 pub(crate) fn put_cached_ref_if_fresh(
-    dir: &Path,
+    d: &Path,
     rev: &str,
-    kind: RefKind,
-    stamp: RefTableStamp,
+    k: RefKind,
+    s: RefTableStamp,
     oid: String,
 ) {
-    if !oid.is_empty() && reftable_stamp(dir).as_ref() == Some(&stamp) {
-        let cost = stamp.1.len() + oid.len() + rev.len() + 128;
-        ref_cache().put(
-            (dir.to_path_buf(), rev.to_string(), kind),
-            (stamp, oid),
-            cost,
-        );
+    if !oid.is_empty() && reftable_stamp(d).as_ref() == Some(&s) {
+        let cost = s.1.len() + oid.len() + rev.len() + 128;
+        ref_cache().put((d.to_path_buf(), rev.to_string(), k), (s, oid), cost);
     }
 }
 
@@ -224,21 +219,11 @@ pub(crate) enum OdbOp {
     ListCommits(String, String, String, usize, usize),
     CommitInfo(String),
     ReadBlob(String, String),
-    ReadGitBlob(String, String, usize),
     DiffStat(String, String, u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct OdbKey(pub(crate) RepoEnvStamp, pub(crate) OdbOp);
-
-impl OdbKey {
-    pub(crate) fn env_stamp(&self) -> &RepoEnvStamp {
-        &self.0
-    }
-    pub(crate) fn git_dir(&self) -> &Path {
-        &self.0.git_dir
-    }
-}
 
 pub(crate) type OdbReadCache = BoundedCache<OdbKey, Arc<dyn Any + Send + Sync>>;
 

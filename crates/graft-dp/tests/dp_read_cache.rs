@@ -297,6 +297,29 @@ fn reftable_ref_odb_and_info_refs_caches_invalidate_atomically_and_accelerate() 
         .unwrap();
     assert_eq!(meta_restored.subject, "c2");
 
+    // Blocking #2 regression: `.git/info/grafts` changes invalidate `commit_info`.
+    let _ = fs::create_dir_all(git_dir.join("info"));
+    fs::write(git_dir.join("info/grafts"), format!("{c2}\n")).unwrap();
+    let meta_grafted = dp
+        .commit_info(CommitInfoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: c2.clone(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert!(meta_grafted.parents.is_empty());
+    fs::remove_file(git_dir.join("info/grafts")).unwrap();
+    let meta_ungrafted = dp
+        .commit_info(CommitInfoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: c2.clone(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(meta_ungrafted.parents, vec![c1.clone()]);
+
     // Config change invalidates info/refs cache immediately.
     git(
         &git_dir,

@@ -551,20 +551,14 @@ fn build_info_refs_cache_key(
     ))
 }
 
-fn reusable_watched_config_stamps(
-    git_dir: &Path,
-    base_paths: &[PathBuf],
-) -> Option<WatchedConfigStamps> {
-    if let Some(watched) = http_config_cache()
+fn reusable_watched_config_stamps(git_dir: &Path, bp: &[PathBuf]) -> Option<WatchedConfigStamps> {
+    http_config_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(git_dir)
-        .filter(|e| watched_stamps_match(&e.0, base_paths))
+        .filter(|e| watched_stamps_match(&e.0, bp))
         .map(|e| e.0.clone())
-    {
-        return Some(watched);
-    }
-    collect_watched_config_stamps(git_dir, base_paths)
+        .or_else(|| collect_watched_config_stamps(git_dir, bp))
 }
 
 /// GET /.../info/refs.

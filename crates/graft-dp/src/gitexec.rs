@@ -125,6 +125,11 @@ const ISOLATED_GIT_ENV_DENYLIST: &[&str] = &[
     "GIT_DIR",
     "GIT_COMMON_DIR",
     "GIT_WORK_TREE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 ];
 
 /// Private empty working directory (0700) used as cwd for standalone network
@@ -220,6 +225,7 @@ fn apply_isolated_git_env(cmd: &mut Command, extra_env: &[String]) {
         ("GIT_CONFIG_SYSTEM", "/dev/null"),
         ("GIT_CONFIG_PARAMETERS", ""),
         ("GIT_CONFIG_COUNT", "0"),
+        ("GIT_ATTR_NOSYSTEM", "1"),
         ("HOME", "/nonexistent"),
         ("XDG_CONFIG_HOME", "/nonexistent"),
     ] {
@@ -227,6 +233,22 @@ fn apply_isolated_git_env(cmd: &mut Command, extra_env: &[String]) {
             cmd.env(key, value);
         }
     }
+}
+
+fn is_local_odb_read(git_dir: &str, extra_env: &[String], args: &[String]) -> bool {
+    if git_dir.is_empty() || !extra_env.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if arg == "-c" {
+            i += 2;
+            continue;
+        }
+        return matches!(arg.as_str(), "rev-parse" | "show" | "diff" | "diff-tree")
+            || matches!(arg.as_str(), "merge-base" | "ls-tree" | "log" | "cat-file");
+    }
+    false
 }
 
 fn local_config_git(git_dir: &str) -> Command {
@@ -438,6 +460,9 @@ pub fn run_with_stdin(
                 .contains("http.extraheader=authorization")
         });
     let mut isolated_workdir: Option<IsolatedWorkDir> = None;
+    if !(pinned || token_bearing) && is_local_odb_read(git_dir, extra_env, args) {
+        apply_isolated_git_env(&mut cmd, extra_env);
+    }
     if pinned || token_bearing {
         check_local_git_config_isolation(git_dir)?;
         apply_isolated_git_env(&mut cmd, extra_env);
@@ -1752,6 +1777,9 @@ fn spawn_piped(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<C
     let mut cmd = Command::new("git");
     cmd.args(&full);
     apply_env(&mut cmd, extra_env);
+    if is_local_odb_read(git_dir, extra_env, args) {
+        apply_isolated_git_env(&mut cmd, extra_env);
+    }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.spawn().map_err(|e| format!("failed to spawn git: {e}"))
