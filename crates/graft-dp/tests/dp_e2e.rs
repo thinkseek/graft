@@ -217,6 +217,21 @@ fn failover_term_decoupled_from_ref_epoch_and_idempotent_retry() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn unbundle_to_ref_for_test(
+    git_dir: &str,
+    bundle_data: &[u8],
+    target_ref: &str,
+) -> Result<String, String> {
+    let quarantine = gitexec::BundleQuarantine::create()?;
+    let env = quarantine.extra_env(git_dir);
+    let head = gitexec::unbundle_objects_quarantined(git_dir, bundle_data, &quarantine, &env)?;
+    gitexec::migrate_quarantined_objects(git_dir, &env, "", &head)?;
+    if !target_ref.is_empty() {
+        gitexec::update_ref(git_dir, target_ref, &head, gitexec::ZERO_OID)?;
+    }
+    Ok(head)
+}
+
 #[test]
 fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
     let root = temp_root("gitexec");
@@ -340,7 +355,7 @@ fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
         "",
     )
     .unwrap();
-    let head = gitexec::unbundle_to_ref(
+    let head = unbundle_to_ref_for_test(
         &bare2.display().to_string(),
         &bundle_bytes,
         "refs/heads/main",
@@ -993,9 +1008,11 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
         (bytes, sha, head)
     };
 
-    // 1) Secret inside bundle blob is rejected before ref update.
+    // 1) Secret inside bundle blob is rejected before ref update, and the
+    // rejected blob must NEVER persist in the live repository ODB.
     let secret = format!("ghp_{}\n", "D".repeat(36));
     let (bytes, sha, _) = make_bundle("secret", "secret.txt", secret.as_bytes());
+    let secret_blob = git(&work, &["rev-parse", "HEAD:secret.txt"]);
     let target = "refs/changes/spawn-secret/head";
     let err = dp
         .ingest_bundle(SpawnBundleIngestDPRequest {
@@ -1005,6 +1022,7 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
             bundle_sha256: sha,
             bundle_bytes: bytes,
             fencing_epoch: 5,
+            expected_old_oid: String::new(),
             quarantine: Some(SpawnQuarantinePolicy::default()),
         })
         .expect_err("secret-bearing bundle must be rejected");
@@ -1016,9 +1034,20 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
         !gitexec::resolve_ref(&bare_s, &[], target).unwrap().1,
         "rejected bundle must not update the target ref"
     );
+    let live_secret = gitexec::run(
+        &bare_s,
+        &[],
+        &["cat-file".into(), "-e".into(), secret_blob.clone()],
+    )
+    .unwrap();
+    assert_ne!(
+        live_secret.code, 0,
+        "rejected secret blob {secret_blob} must not exist in the live ODB"
+    );
 
     // 2) Protected-path modification is rejected before ref update.
     let (bytes, sha, _) = make_bundle("protected", "protected.txt", b"gate\n");
+    let protected_blob = git(&work, &["rev-parse", "HEAD:protected.txt"]);
     let target_prot = "refs/changes/spawn-protected/head";
     let err = dp
         .ingest_bundle(SpawnBundleIngestDPRequest {
@@ -1028,6 +1057,7 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
             bundle_sha256: sha,
             bundle_bytes: bytes,
             fencing_epoch: 6,
+            expected_old_oid: String::new(),
             quarantine: Some(SpawnQuarantinePolicy {
                 protected_paths: vec!["protected.txt".into()],
                 ..SpawnQuarantinePolicy::default()
@@ -1039,6 +1069,16 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
         "unexpected error: {err}"
     );
     assert!(!gitexec::resolve_ref(&bare_s, &[], target_prot).unwrap().1);
+    let live_protected = gitexec::run(
+        &bare_s,
+        &[],
+        &["cat-file".into(), "-e".into(), protected_blob.clone()],
+    )
+    .unwrap();
+    assert_ne!(
+        live_protected.code, 0,
+        "rejected protected-path blob {protected_blob} must not exist in the live ODB"
+    );
 
     // 3) Clean bundle passes quarantine and updates the target ref.
     let (bytes, sha, clean_head) = make_bundle("clean", "clean.txt", b"clean\n");
@@ -1051,6 +1091,7 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
             bundle_sha256: sha,
             bundle_bytes: bytes,
             fencing_epoch: 7,
+            expected_old_oid: String::new(),
             quarantine: Some(SpawnQuarantinePolicy::default()),
         })
         .expect("clean bundle must ingest");
@@ -1069,6 +1110,7 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
         bundle_sha256: String::new(),
         bundle_bytes: bytes.clone(),
         fencing_epoch: 8,
+        expected_old_oid: String::new(),
         quarantine: Some(SpawnQuarantinePolicy::default()),
     });
     assert!(matches!(bad_sha, Err(RpcError::BadRequest(_))));
@@ -1079,9 +1121,49 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
         bundle_sha256: sha,
         bundle_bytes: bytes,
         fencing_epoch: u64::MAX,
+        expected_old_oid: String::new(),
         quarantine: Some(SpawnQuarantinePolicy::default()),
     });
     assert!(matches!(max_epoch, Err(RpcError::BadRequest(_))));
+
+    // 5) Target-ref update is compare-and-swap guarded by expected_old_oid.
+    let (bytes, sha, clean2_head) = make_bundle("clean-cas", "clean2-cas.txt", b"cas\n");
+    let cas_mismatch = dp.ingest_bundle(SpawnBundleIngestDPRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        target_ref: target_clean.to_string(),
+        bundle_sha256: sha.clone(),
+        bundle_bytes: bytes.clone(),
+        fencing_epoch: 9,
+        expected_old_oid: "0".repeat(40),
+        quarantine: Some(SpawnQuarantinePolicy::default()),
+    });
+    assert!(
+        matches!(cas_mismatch, Err(RpcError::Conflict(_))),
+        "stale expected_old_oid must fail CAS: {cas_mismatch:?}"
+    );
+    assert_eq!(
+        gitexec::resolve_ref(&bare_s, &[], target_clean).unwrap().0,
+        clean_head,
+        "failed CAS must not move the target ref"
+    );
+    let cas_ok = dp
+        .ingest_bundle(SpawnBundleIngestDPRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            target_ref: target_clean.to_string(),
+            bundle_sha256: sha,
+            bundle_bytes: bytes,
+            fencing_epoch: 9,
+            expected_old_oid: clean_head.clone(),
+            quarantine: Some(SpawnQuarantinePolicy::default()),
+        })
+        .expect("matching expected_old_oid must update the target ref");
+    assert_eq!(cas_ok.head_oid, clean2_head);
+    assert_eq!(
+        gitexec::resolve_ref(&bare_s, &[], target_clean).unwrap().0,
+        clean2_head
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

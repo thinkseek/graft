@@ -309,10 +309,6 @@ impl<S: Read> ConnReader<S> {
 
     /// Drain `Transfer-Encoding: chunked` body into a single buffer, bounded
     /// at [`MAX_BODY_BYTES`].
-    pub fn read_chunked(&mut self) -> io::Result<Vec<u8>> {
-        self.read_chunked_budgeted(None)
-    }
-
     fn read_chunked_budgeted(
         &mut self,
         mut budget: Option<&mut BufferedBodyReservation<'static>>,
@@ -747,7 +743,7 @@ mod tests {
         let mut raw = format!("{:x}\r\n", MAX_BODY_BYTES + 1).into_bytes();
         raw.extend_from_slice(b"never-read");
         let mut reader = ConnReader::new(std::io::Cursor::new(raw));
-        let err = reader.read_chunked().unwrap_err();
+        let err = reader.read_chunked_budgeted(None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

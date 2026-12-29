@@ -3382,14 +3382,7 @@ fn dispatch_persona(
             "GET" => handle_persona_list_pulls(cp, stream, req, owner, repo, q),
             "POST" => {
                 if ensure_persona_writable(cp, stream, owner, repo) {
-                    handle_persona_create_pull(
-                        cp,
-                        stream,
-                        req,
-                        owner,
-                        repo,
-                        token_principal.as_ref(),
-                    );
+                    handle_persona_create_pull(cp, stream, req, owner, repo, auth);
                 }
             }
             _ => send_error(stream, 405, "method not allowed"),
@@ -3564,7 +3557,7 @@ fn handle_persona_create_pull(
     req: &RawHttpRequest,
     owner: &str,
     repo: &str,
-    token_principal: Option<&Principal>,
+    auth: &HttpAuth,
 ) {
     let mutation_lock = cp.repo_mutation_lock(owner, repo);
     let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3652,7 +3645,7 @@ fn handle_persona_create_pull(
         send_error(stream, 400, &msg);
         return;
     }
-    let author = token_principal.cloned().unwrap_or_else(|| Principal {
+    let author = auth.principal().unwrap_or_else(|| Principal {
         kind: graft_core::model::PrincipalKind::Human,
         login: header(req, "X-Graft-Actor")
             .unwrap_or("anonymous")
@@ -3680,18 +3673,24 @@ fn handle_persona_create_pull(
     };
     c.author = author;
     let (scheme, host) = request_origin(cp, req);
+    let mutation_auth = change_mutation_auth(auth);
     match cp.evaluate_change(owner, repo, &[], c) {
-        Ok((evaluated, _)) => match cp.store.upsert_change(owner, repo, evaluated) {
-            Ok(saved) => {
-                let gate = cp.persona_gate(owner, repo, &saved).unwrap_or_default();
-                send_json(
-                    stream,
-                    201,
-                    &persona_status(&saved, &scheme, &host, owner, repo, &gate),
-                );
+        Ok((evaluated, _)) => {
+            match cp
+                .store
+                .upsert_change_authorized(owner, repo, evaluated, &mutation_auth)
+            {
+                Ok((saved, _)) => {
+                    let gate = cp.persona_gate(owner, repo, &saved).unwrap_or_default();
+                    send_json(
+                        stream,
+                        201,
+                        &persona_status(&saved, &scheme, &host, owner, repo, &gate),
+                    );
+                }
+                Err(e) => send_store_error(stream, &e),
             }
-            Err(e) => send_store_error(stream, &e),
-        },
+        }
         Err(e) => send_store_error(stream, &e),
     }
 }
@@ -4946,19 +4945,21 @@ fn target_branch_is_hidden(branch: &str, hide_prefixes: &[String]) -> bool {
         || crate::controlplane::is_hidden_revision(trimmed, hide_prefixes)
 }
 
-/// True when `auth` may mutate an existing change: its author principal (or
-/// legacy unowned rows) or a Maintainer/Admin.
-fn can_mutate_change(existing: &graft_core::model::Change, auth: &HttpAuth) -> bool {
-    let role = auth.role().unwrap_or(Role::Read);
-    if role >= Role::Maintainer {
-        return true;
-    }
-    if existing.author.login.is_empty() {
-        return true;
-    }
-    match auth.principal() {
-        Some(p) => crate::store::same_holder(&existing.author, &p),
-        None => false,
+/// Build the store-layer ownership context for an HTTP auth state. The
+/// authoritative check runs inside the persist-locked store mutation.
+fn change_mutation_auth(auth: &HttpAuth) -> crate::store::ChangeMutationAuth {
+    use crate::store::ChangeMutationAuth as A;
+    match auth {
+        HttpAuth::Token(rec) if rec.role >= Role::Maintainer => A::Maintainer {},
+        HttpAuth::Token(rec) => A::Principal {
+            principal: rec.principal.clone(),
+        },
+        HttpAuth::Anonymous { dev_role } if *dev_role >= Role::Maintainer => A::Maintainer {},
+        HttpAuth::Anonymous { .. } => match auth.principal() {
+            Some(principal) => A::Principal { principal },
+            None => A::Unbound {},
+        },
+        HttpAuth::Invalid => A::Unbound {},
     }
 }
 
@@ -5028,46 +5029,9 @@ fn handle_create_change(
     if let Some(p) = auth.principal() {
         c.author = p;
     }
-    // Resolve any existing change this POST would upsert (by change_id or by
-    // active source_ref) and enforce author/maintainer ownership before
-    // touching it (prevents cross-user overwrite / close / retarget IDOR).
-    let existing_match = if !c.change_id.is_empty() {
-        cp.store
-            .get_change_by_change_id(owner, repo, &c.change_id)
-            .ok()
-            .flatten()
-    } else if !c.source_ref.is_empty() {
-        cp.store
-            .list_changes(owner, repo, None)
-            .ok()
-            .and_then(|list| {
-                list.into_iter().find(|ex| {
-                    ex.source_ref == c.source_ref
-                        && matches!(
-                            ex.state,
-                            graft_core::model::ChangeStateKind::Open
-                                | graft_core::model::ChangeStateKind::Queued
-                        )
-                })
-            })
-    } else {
-        None
-    };
-    if let Some(existing) = &existing_match {
-        if !can_mutate_change(existing, auth) {
-            send_error(
-                stream,
-                403,
-                "change is owned by another principal; only its author or a maintainer may update it",
-            );
-            return;
-        }
-        // Updating an existing change must not transfer authorship.
-        c.author = existing.author.clone();
-        if c.number == 0 {
-            c.number = existing.number;
-        }
-    }
+    // Existing-change matching, ownership, and author preservation run
+    // atomically inside the persist-locked store mutation below (closes the
+    // check-then-upsert TOCTOU window).
     if c.head_oid.is_empty()
         && !c.source_ref.is_empty()
         && let Ok(res) = cp.dp.resolve_ref(graft_core::wire::ResolveRefRequest {
@@ -5080,23 +5044,29 @@ fn handle_create_change(
     {
         c.head_oid = res.oid;
     }
+    let mutation_auth = change_mutation_auth(auth);
     match cp.evaluate_change(owner, repo, &[], c) {
-        Ok((evaluated, _)) => match cp.store.upsert_change(owner, repo, evaluated) {
-            Ok(saved) => {
-                // #31: a direct state transition to Merged/Closed via the
-                // collection endpoint also releases the author's matching
-                // leases (the store broadcasts lease.released).
-                if matches!(
-                    saved.state,
-                    graft_core::model::ChangeStateKind::Merged
-                        | graft_core::model::ChangeStateKind::Closed
-                ) {
-                    let _ = cp.store.auto_release_for_change(owner, repo, &saved);
+        Ok((evaluated, _)) => {
+            match cp
+                .store
+                .upsert_change_authorized(owner, repo, evaluated, &mutation_auth)
+            {
+                Ok((saved, _)) => {
+                    // #31: a direct state transition to Merged/Closed via the
+                    // collection endpoint also releases the author's matching
+                    // leases (the store broadcasts lease.released).
+                    if matches!(
+                        saved.state,
+                        graft_core::model::ChangeStateKind::Merged
+                            | graft_core::model::ChangeStateKind::Closed
+                    ) {
+                        let _ = cp.store.auto_release_for_change(owner, repo, &saved);
+                    }
+                    send_json(stream, 201, &saved)
                 }
-                send_json(stream, 201, &saved)
+                Err(e) => send_store_error(stream, &e),
             }
-            Err(e) => send_store_error(stream, &e),
-        },
+        }
         Err(e) => send_store_error(stream, &e),
     }
 }
@@ -5179,7 +5149,8 @@ fn handle_patch_change(
             return;
         }
     };
-    if !can_mutate_change(&c, auth) {
+    let mutation_auth = change_mutation_auth(auth);
+    if !mutation_auth.can_mutate(&c) {
         send_error(
             stream,
             403,
@@ -5274,8 +5245,11 @@ fn handle_patch_change(
         c
     };
     c.updated_at = crate::timex::now();
-    match cp.store.upsert_change(owner, repo, c) {
-        Ok(saved) => {
+    match cp
+        .store
+        .upsert_change_authorized(owner, repo, c, &mutation_auth)
+    {
+        Ok((saved, _)) => {
             if saved.state == graft_core::model::ChangeStateKind::Closed {
                 let _ = cp.store.auto_release_for_change(owner, repo, &saved);
             }
@@ -6247,31 +6221,14 @@ fn handle_patch_check_run(
     };
     let role = caller_role(auth);
     let caller_login = auth.principal().map(|p| p.login).unwrap_or_default();
-    if let Ok(Some((check_id, created_by))) =
-        cp.store
-            .attestation_meta(owner, repo, id, resolved_head.as_deref())
-    {
-        let is_creator = !created_by.is_empty() && created_by == caller_login;
-        if role < Role::Maintainer && !is_creator {
-            send_error(
-                stream,
-                403,
-                "only the check-run creator or a maintainer may update this check-run",
-            );
-            return;
-        }
-        if role < Role::Maintainer
-            && verdict == Some(graft_core::model::AttestationVerdictKind::Pass)
-            && is_required_check(cp, owner, repo, &check_id)
-        {
-            send_error(
-                stream,
-                403,
-                "role insufficient to set a required check to pass",
-            );
-            return;
-        }
-    }
+    let required_checks: Vec<String> = match cp.live_policy(owner, repo) {
+        Ok((_, tp)) => tp.required_checks,
+        Err(_) => cp
+            .store
+            .get_repo(owner, repo)
+            .map(|cfg| cfg.required_checks)
+            .unwrap_or_default(),
+    };
     if let Some(ref ph) = body.policy_hash {
         if ph.trim().is_empty() {
             send_error(stream, 400, "policy_hash cannot be empty");
@@ -6288,10 +6245,31 @@ fn handle_patch_check_run(
         artifact_digest: body.artifact_digest,
         policy_hash: body.policy_hash,
     };
-    match cp
-        .store
-        .update_attestation(owner, repo, id, resolved_head.as_deref(), patch)
-    {
+    match cp.store.update_attestation_checked(
+        owner,
+        repo,
+        id,
+        resolved_head.as_deref(),
+        patch,
+        |att| {
+            let is_creator = !att.created_by.is_empty() && att.created_by == caller_login;
+            if role < Role::Maintainer && !is_creator {
+                return Err(CpError::Forbidden(
+                    "only the check-run creator or a maintainer may update this check-run"
+                        .to_string(),
+                ));
+            }
+            if role < Role::Maintainer
+                && verdict == Some(graft_core::model::AttestationVerdictKind::Pass)
+                && required_checks.iter().any(|c| c == &att.check_id)
+            {
+                return Err(CpError::Forbidden(
+                    "role insufficient to set a required check to pass".to_string(),
+                ));
+            }
+            Ok(())
+        },
+    ) {
         Ok(updated) => send_json(stream, 200, &updated),
         Err(e) => send_store_error(stream, &e),
     }

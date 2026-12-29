@@ -1109,6 +1109,10 @@ pub struct SpawnBundleIngestDPRequest {
     #[serde(with = "base64_bytes")]
     pub bundle_bytes: Vec<u8>,
     pub fencing_epoch: u64,
+    /// Compare-and-swap guard for the target ref update (hex OID; empty means
+    /// the ref must not exist yet, i.e. the all-zero OID).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_old_oid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantine: Option<SpawnQuarantinePolicy>,
 }
@@ -1195,6 +1199,7 @@ mod tests {
             bundle_bytes: vec![0x78, 0x79, 0x7a], // "xyz"
             quarantine: None,
             fencing_epoch: 7,
+            expected_old_oid: String::new(),
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["bundle_bytes"], "eHl6");

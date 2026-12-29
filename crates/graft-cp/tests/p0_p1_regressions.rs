@@ -3217,3 +3217,168 @@ fn create_repo_rollback_skips_concurrently_patched_config() {
         .expect("concurrently patched repo must survive");
     assert_eq!(kept.default_branch, "patched");
 }
+
+#[test]
+fn dev_open_with_tokens_anonymous_cannot_reach_maintainer_gated_handlers() {
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    srv.create_repo("o", "gates");
+
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/gates/ingest-bundle",
+        None,
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(
+        code, 401,
+        "anonymous DevOpen spawn ingest must be 401 when tokens exist: {resp}"
+    );
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/spawn/repos/o/gates/ingest-bundle",
+        Some("writer-secret"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(code, 403, "Write token spawn ingest must be 403: {resp}");
+
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/repos/o/gates/attestations",
+        None,
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(
+        code, 401,
+        "anonymous DevOpen attestation write must be 401 when tokens exist: {resp}"
+    );
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/repos/o/gates/attestations",
+        Some("writer-secret"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(code, 403, "Write token attestation must be 403: {resp}");
+}
+
+#[test]
+fn persona_and_post_receive_change_hijack_rejected() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    srv.create_repo("o", "own");
+    srv.cp
+        .tokens
+        .try_register_raw(
+            "tok-writer2",
+            "writer2-secret",
+            "writer2",
+            PrincipalKind::Human,
+            Role::Write,
+            Vec::new(),
+        )
+        .unwrap();
+
+    let (code, created) = srv.call(
+        "POST",
+        "/api/v1/repos/o/own/changes",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "change_id": "owned-hijack",
+            "title": "owner change",
+            "source_ref": "refs/heads/feature",
+            "head_oid": "1".repeat(40)
+        })),
+    );
+    assert_eq!(code, 201, "create change: {created}");
+    let num = created["number"].as_i64().unwrap();
+
+    // Persona create-pull by another Write principal on the same branch must
+    // not overwrite the existing owned change.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/persona/repos/o/own/pulls",
+        Some("writer2-secret"),
+        Some(&serde_json::json!({
+            "title": "persona hijack",
+            "head": "feature",
+            "base": "main"
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "cross-author persona pull hijack must fail: {body}"
+    );
+
+    let writer2 = Principal {
+        kind: PrincipalKind::Human,
+        login: "writer2".into(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: Some(Role::Write),
+    };
+    // Post-receive branch hijack (matched by active source_ref).
+    let branch_req = HookRequest {
+        kind: "post-receive".into(),
+        repo: "o/own".into(),
+        actor: "writer2".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: "0".repeat(40),
+            new_oid: "4".repeat(40),
+            ref_name: "refs/heads/feature".into(),
+        }],
+        push_options: Vec::new(),
+        git_env: Vec::new(),
+        principal: Some(writer2.clone()),
+    };
+    let resp = srv.cp.handle_hook(branch_req).unwrap();
+    assert!(
+        resp.messages
+            .iter()
+            .any(|m| m.contains("owned by another principal")),
+        "post-receive branch hijack must be rejected: {resp:?}"
+    );
+
+    // Post-receive change-id hijack pointed at a different branch ref.
+    let id_req = HookRequest {
+        kind: "post-receive".into(),
+        repo: "o/own".into(),
+        actor: "writer2".into(),
+        updates: vec![HookRefUpdate {
+            old_oid: "0".repeat(40),
+            new_oid: "5".repeat(40),
+            ref_name: "refs/heads/other".into(),
+        }],
+        push_options: vec!["change-id=owned-hijack".into()],
+        git_env: Vec::new(),
+        principal: Some(writer2),
+    };
+    let resp = srv.cp.handle_hook(id_req).unwrap();
+    assert!(
+        resp.messages
+            .iter()
+            .any(|m| m.contains("owned by another principal")),
+        "post-receive change-id hijack must be rejected: {resp:?}"
+    );
+
+    let current = srv.store.get_change("o", "own", num).unwrap();
+    assert_eq!(current.title, "owner change");
+    assert_eq!(current.head_oid, "1".repeat(40));
+    assert_eq!(current.author.login, "writer");
+
+    // The actual owner may still update via persona create-pull and retains
+    // authorship/number.
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/persona/repos/o/own/pulls",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "title": "owner rename",
+            "head": "feature",
+            "base": "main"
+        })),
+    );
+    assert_eq!(code, 201, "owner persona update: {body}");
+    let current = srv.store.get_change("o", "own", num).unwrap();
+    assert_eq!(current.title, "owner rename");
+    assert_eq!(current.author.login, "writer");
+    assert_eq!(current.number, num);
+}
