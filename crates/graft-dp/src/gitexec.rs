@@ -146,6 +146,79 @@ fn local_git_config_has_forbidden_rewrite(git_dir: &str) -> Result<bool, String>
     }))
 }
 
+/// Read only allowlisted network settings (`credential.*.helper`, and when
+/// `include_proxy` is true, `http/https` proxy and `sslcainfo` entries) from
+/// global git config (resolving `--includes`). This keeps host credential
+/// helpers (e.g. `gh auth git-credential`) and opt-in Keep egress proxies
+/// working while `GIT_CONFIG_GLOBAL=/dev/null` continues to block global
+/// `url.*.insteadOf`, `http.extraHeader`, redirects, and unrelated config.
+fn global_trusted_network_config(
+    include_cred_helpers: bool,
+    include_proxy: bool,
+) -> Vec<(String, String)> {
+    let pattern = match (include_cred_helpers, include_proxy) {
+        (false, false) => return Vec::new(),
+        (true, false) => r"^credential(\..+)?\.helper$",
+        (false, true) => r"^(https?\.proxy|http\..+\.proxy|http(\..+)?\.sslcainfo)$",
+        (true, true) => {
+            r"^(credential(\..+)?\.helper|https?\.proxy|http\..+\.proxy|http(\..+)?\.sslcainfo)$"
+        }
+    };
+    let Ok(out) = Command::new("git")
+        .args([
+            "config",
+            "--global",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            pattern,
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some(nl) = rec.iter().position(|&b| b == b'\n') else {
+            continue;
+        };
+        let Ok(key) = std::str::from_utf8(&rec[..nl]) else {
+            continue;
+        };
+        let Ok(val) = std::str::from_utf8(&rec[nl + 1..]) else {
+            continue;
+        };
+        if key.chars().any(char::is_control) {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        let allowed_cred = include_cred_helpers
+            && lower.starts_with("credential.")
+            && lower.ends_with(".helper")
+            && !val.chars().any(|c| c == '\0' || c == '\r');
+        let allowed_proxy = include_proxy
+            && !val.chars().any(char::is_control)
+            && (lower == "http.proxy"
+                || lower == "https.proxy"
+                || (lower.starts_with("http.") && lower.ends_with(".proxy"))
+                || lower == "http.sslcainfo"
+                || (lower.starts_with("http.") && lower.ends_with(".sslcainfo")));
+        if allowed_cred || allowed_proxy {
+            entries.push((key.to_string(), val.to_string()));
+        }
+    }
+    entries
+}
+
 /// Run git, feeding `stdin` bytes to the child. Enforces a wall-clock timeout
 /// (`GRAFT_GIT_TIMEOUT_SECS`, default 180s) while draining all pipes
 /// concurrently.
@@ -185,11 +258,23 @@ pub fn run_with_stdin(
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env_remove("GIT_CONFIG_PARAMETERS");
-        if !extra_env
+        let allow_proxy = std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() == Ok("1");
+        let base_count = extra_env
             .iter()
-            .any(|kv| kv.starts_with("GIT_CONFIG_COUNT="))
-        {
+            .rev()
+            .find_map(|kv| kv.strip_prefix("GIT_CONFIG_COUNT="))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let trusted = global_trusted_network_config(!token_bearing, allow_proxy);
+        if trusted.is_empty() && base_count == 0 {
             cmd.env_remove("GIT_CONFIG_COUNT");
+        } else if !trusted.is_empty() {
+            cmd.env("GIT_CONFIG_COUNT", (base_count + trusted.len()).to_string());
+            for (offset, (k, v)) in trusted.into_iter().enumerate() {
+                let idx = base_count + offset;
+                cmd.env(format!("GIT_CONFIG_KEY_{idx}"), k);
+                cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), v);
+            }
         }
     }
 
@@ -6871,6 +6956,205 @@ mod tests {
             full.join("objects/info/commit-graphs/commit-graph-chain")
                 .is_file(),
             "split commit-graph chain must exist on full repo"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pinned_git_forwards_trusted_cred_and_opt_in_proxy_while_blocking_rewrites() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        if let Ok(mode) = std::env::var("GRAFT_TEST_TRUSTED_NETCFG_MODE") {
+            let port = std::env::var("GRAFT_TEST_NETCFG_PORT").unwrap();
+            let _ = ls_remote_heads(&format!("http://localhost:{port}/o/r.git"));
+            assert!(
+                mode == "cred" || mode == "proxy",
+                "unexpected child mode {mode}"
+            );
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "graft-netcfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // Part A: default mode blocks global insteadOf & proxy while forwarding credential.*.helper.
+        let cred_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        cred_listener.set_nonblocking(true).unwrap();
+        let cred_port = cred_listener.local_addr().unwrap().port();
+        let got_auth = Arc::new(Mutex::new(String::new()));
+        let reqs = Arc::new(Mutex::new(0usize));
+        let got_auth_t = Arc::clone(&got_auth);
+        let reqs_t = Arc::clone(&reqs);
+        let cred_srv = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut handled = 0usize;
+            while handled < 2 && std::time::Instant::now() < deadline {
+                match cred_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let raw = String::from_utf8_lossy(&buf[..n]);
+                        *reqs_t.lock().unwrap() += 1;
+                        handled += 1;
+                        let auth = raw.lines().find_map(|ln| {
+                            let (k, v) = ln.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_ascii_lowercase())
+                        });
+                        if let Some(a) = auth {
+                            *got_auth_t.lock().unwrap() = a;
+                            let _ = s.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let helper_script = base.join("cred-helper.sh");
+        fs::write(
+            &helper_script,
+            "#!/bin/sh\ntest \"$1\" = get && printf 'username=grafttest\\npassword=cred-ok\\n'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&helper_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&helper_script, perms).unwrap();
+        }
+        let cred_cfg = base.join("cred.gitconfig");
+        fs::write(
+            &cred_cfg,
+            format!(
+                "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://localhost:\n\
+                 [http \"http://localhost:\"]\n\tproxy = http://127.0.0.1:1\n\
+                 [credential \"http://localhost:{cred_port}\"]\n\thelper =\n\
+                 \thelper = {}\n",
+                helper_script.display()
+            ),
+        )
+        .unwrap();
+        let out_a = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gitexec::tests::pinned_git_forwards_trusted_cred_and_opt_in_proxy_while_blocking_rewrites",
+                "--nocapture",
+            ])
+            .env("GRAFT_TEST_TRUSTED_NETCFG_MODE", "cred")
+            .env("GRAFT_TEST_NETCFG_PORT", cred_port.to_string())
+            .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+            .env("GIT_CONFIG_GLOBAL", &cred_cfg)
+            .env_remove("GRAFT_ALLOW_PROXY_UPSTREAM")
+            .output()
+            .unwrap();
+        cred_srv.join().unwrap();
+        assert!(
+            out_a.status.success(),
+            "cred child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out_a.stdout),
+            String::from_utf8_lossy(&out_a.stderr)
+        );
+        assert_eq!(
+            *reqs.lock().unwrap(),
+            2,
+            "both 401 and auth retry must hit direct server"
+        );
+        assert_eq!(
+            *got_auth.lock().unwrap(),
+            "basic z3jhznr0zxn0omnyzwqtb2s=",
+            "global credential helper must survive pinned isolation"
+        );
+
+        // Part B: GRAFT_ALLOW_PROXY_UPSTREAM=1 forwards included proxy config while blocking insteadOf.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let proxy_hit_t = Arc::clone(&proxy_hit);
+        let proxy_srv = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match proxy_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = s.read(&mut buf);
+                        proxy_hit_t.store(true, Ordering::SeqCst);
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let inc_cfg = base.join("egress-git.conf");
+        let proxy_cfg = base.join("proxy.gitconfig");
+        let target_port = 9u16;
+        fs::write(
+            &inc_cfg,
+            format!(
+                "[http \"http://localhost:{target_port}/\"]\n\tproxy = http://127.0.0.1:{proxy_port}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &proxy_cfg,
+            format!(
+                "[include]\n\tpath = {}\n\
+                 [url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://localhost:\n",
+                inc_cfg.display()
+            ),
+        )
+        .unwrap();
+        let out_b = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gitexec::tests::pinned_git_forwards_trusted_cred_and_opt_in_proxy_while_blocking_rewrites",
+                "--nocapture",
+            ])
+            .env("GRAFT_TEST_TRUSTED_NETCFG_MODE", "proxy")
+            .env("GRAFT_TEST_NETCFG_PORT", target_port.to_string())
+            .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+            .env("GRAFT_ALLOW_PROXY_UPSTREAM", "1")
+            .env("GIT_CONFIG_GLOBAL", &proxy_cfg)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        proxy_srv.join().unwrap();
+        assert!(
+            out_b.status.success(),
+            "proxy child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out_b.stdout),
+            String::from_utf8_lossy(&out_b.stderr)
+        );
+        assert!(
+            proxy_hit.load(Ordering::SeqCst),
+            "included egress proxy must be forwarded when GRAFT_ALLOW_PROXY_UPSTREAM=1"
         );
         let _ = fs::remove_dir_all(&base);
     }
