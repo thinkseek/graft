@@ -22,6 +22,30 @@ echo "==> [G1] cargo fmt + cargo clippy (--all-targets -D warnings)"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
+echo "==> [G1b] PR anti-bloat gate (in-memory rustfmt delta LOC + file caps)"
+python3 -I scripts/check-pr-bloat.py --self-test
+PR_BASE="${GRAFT_PR_BASE:-}"
+PR_HEAD=""
+if [ -z "$PR_BASE" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+  if [ -z "${GITHUB_BASE_REF:-}" ]; then
+    echo "PR BLOAT GATE ERROR: GITHUB_BASE_REF is empty for pull_request event" >&2
+    exit 1
+  fi
+  PR_BASE="origin/${GITHUB_BASE_REF}"
+  PR_HEAD="HEAD"
+  if [ "$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+    git fetch --no-tags --unshallow origin
+  fi
+  git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+fi
+if [ -n "$PR_BASE" ]; then
+  if [ -n "$PR_HEAD" ]; then
+    python3 -I scripts/check-pr-bloat.py --base "$PR_BASE" --head "$PR_HEAD"
+  else
+    python3 -I scripts/check-pr-bloat.py --base "$PR_BASE"
+  fi
+fi
+
 echo "==> [G2] ADT / zero-unsafe / CP-zero-DP compile-time architecture guard"
 python3 -I scripts/check-adt.py
 if cargo tree -p graft-cp -e normal | grep -q 'graft-dp'; then
