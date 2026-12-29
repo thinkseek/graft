@@ -176,13 +176,18 @@ main{flex:1 0 auto; padding:26px 0 70px}
 .repo-name{font-size:16.5px; font-weight:720; letter-spacing:-.015em; display:flex; align-items:center; gap:10px; flex-wrap:wrap}
 .repo-name a{max-width:100%; overflow-wrap:anywhere; text-decoration:none}
 .repo-name a:hover,.repo-name a:focus-visible{text-decoration:underline; text-underline-offset:.18em}
+.repo-desc{margin-top:4px; font-size:13px; color:var(--muted); overflow-wrap:anywhere; max-width:58ch}
 .repo-meta{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:7px; font-size:12.5px; color:var(--muted)}
 .repo-meta .mono{color:var(--faint)}
 .repo-status{margin-top:8px; font-size:13px; color:var(--muted); overflow-wrap:anywhere}
+.repo-head{display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:4px; font-size:13px; min-width:0}
+.repo-head-subj{color:var(--ink); font-weight:560; min-width:0; max-width:min(100%,46ch); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.repo-head-subj:hover,.repo-head-subj:focus-visible{color:var(--accent); text-decoration:underline}
+.repo-head-meta{color:var(--faint); font-size:12px; white-space:nowrap}
 .repo-activity{margin-top:3px; font-size:12px; color:var(--faint)}
 @media (min-width:1080px){
-  .repo-main{display:grid; grid-template-columns:minmax(0,clamp(240px,26vw,340px)) minmax(0,1fr); column-gap:18px}
-  .repo-status{grid-column:2; grid-row:1 / 3; align-self:center; margin:0}
+  .repo-main{display:grid; grid-template-columns:minmax(0,clamp(240px,24vw,320px)) minmax(0,1fr); column-gap:22px}
+  .repo-status{grid-column:2; grid-row:1 / 4; align-self:center; margin:0}
 }
 .repo-stats{display:flex; gap:18px; flex-wrap:wrap}
 .repo-stat{min-width:64px}
@@ -377,6 +382,11 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 /* empty / loading */
 .empty{text-align:center; padding:48px 20px; color:var(--faint)}
 .empty .big{font-size:34px; margin-bottom:10px; opacity:.7}
+.empty-guide{margin:18px auto 0; max-width:560px; display:flex; flex-direction:column; gap:12px; align-items:center}
+.empty-cmd{display:flex; align-items:center; gap:8px; width:100%; background:var(--code-bg); border:1px solid var(--code-border); border-radius:10px; padding:6px 8px 6px 14px; min-width:0}
+.empty-cmd code{flex:1; min-width:0; text-align:left; font-size:12.5px; color:var(--ink); overflow-x:auto; white-space:nowrap; scrollbar-width:none}
+.empty-cmd code::-webkit-scrollbar{display:none}
+.empty-actions{display:flex; flex-wrap:wrap; justify-content:center; gap:8px}
 .spinner{width:22px;height:22px;border:2.5px solid var(--border); border-top-color:var(--accent);
   border-radius:50%; animation:spin .8s linear infinite; margin:0 auto}
 @keyframes spin{to{transform:rotate(360deg)}}
@@ -740,6 +750,10 @@ function openCreateRepoModal(){
         '<div class="field-err" id="crNameErr" hidden></div>'+
       "</div>"+
       '<div class="field">'+
+        '<label for="crDesc">Description</label>'+
+        '<input class="input" id="crDesc" name="description" maxlength="240" placeholder="Short summary of what lives here" autocomplete="off">'+
+      "</div>"+
+      '<div class="field">'+
         '<label for="crBranch">Default branch</label>'+
         '<input class="input" id="crBranch" name="default_branch" value="main" maxlength="100" autocomplete="off" spellcheck="false">'+
       "</div>"+
@@ -766,6 +780,7 @@ function openCreateRepoModal(){
       var modal=sh.modal;
       var owner=$("#crOwner",modal).value.trim();
       var name=$("#crName",modal).value.trim();
+      var desc=$("#crDesc",modal).value.trim();
       var branch=$("#crBranch",modal).value.trim() || "main";
       var mode=$("#crMode",modal).value;
       var upstream=$("#crUpstream",modal).value.trim();
@@ -780,6 +795,7 @@ function openCreateRepoModal(){
 
       sh.setBusy(true, "Creating…");
       var payload={owner:owner, name:name, default_branch:branch, mode:mode};
+      if(desc) payload.description=desc;
       if(upstream) payload.upstream_url=upstream;
       var created;
       try{
@@ -926,7 +942,7 @@ if (BASE === "/") BASE = "";
 var state = {
   token: null, me:null,
   repos: [], metrics:null,
-  configs: {}, refs: {}, refsInflight: {}, peers: {},
+  configs: {}, refs: {}, refsInflight: {}, peers: {}, heads: {},
   commitPage: null,
   changesPage: null,
   changeCtx: null,
@@ -1204,6 +1220,20 @@ async function renderOverview(view, gen){
       }));
       if(gen===state.routeGen) paintRepos();
     }
+    var headTargets=state.repos.slice(0,24);
+    if(headTargets.length){
+      await Promise.all(headTargets.map(function(cfg){
+        var key=cfg.owner+"/"+cfg.name;
+        var ref=cfg.default_branch||"main";
+        return api("/api/v1/repos/"+enc(cfg.owner)+"/"+enc(cfg.name)+"/commits?ref="+enc(ref)+"&limit=1&skip=0")
+          .then(function(res){
+            var c=(res && Array.isArray(res.commits) && res.commits[0]) || null;
+            state.heads[key]=c ? c : {empty:true};
+          })
+          .catch(function(){});
+      }));
+      if(gen===state.routeGen) paintRepos();
+    }
   }catch(e){
     if(gen===state.routeGen) renderError(view,e,function(){route();});
   }
@@ -1259,7 +1289,7 @@ function paintRepos(){
   var q=($("#repoSearch")&&$("#repoSearch").value||"").trim().toLowerCase();
   var repos=state.repos.filter(function(c){
     if(!q) return true;
-    var hay=((c.owner||"")+"/"+(c.name||"")+" "+(c.mode||"")).toLowerCase();
+    var hay=((c.owner||"")+"/"+(c.name||"")+" "+(c.mode||"")+" "+(c.description||"")).toLowerCase();
     return hay.indexOf(q)>=0;
   });
   if(!state.repos.length){
@@ -1278,8 +1308,9 @@ function paintRepos(){
     var counters=(m && m.counters)||{};
     var hasActivity=(Number(counters.lands_ok)||0)>0 || (Number(counters.lands_failed)||0)>0 || (Number(counters.peer_pushes)||0)>0;
     var p=state.peers[key];
+    var h=state.heads[key];
     var pill=peerPill(p, c);
-    var localOid=p && p.local_oid;
+    var localOid=(h && h.oid) || (p && p.local_oid);
     var open=m && m.open_changes;
     var ref=c.default_branch||"main";
     var codeHref=repoHref(c.owner,c.name);
@@ -1289,6 +1320,17 @@ function paintRepos(){
       ? '<a class="pill warn" href="'+changesHref+'">'+esc(open)+' open change'+(open===1?'':'s')+' · review</a>'
       : open===0 ? 'No pending reviews'+(m.merged_changes>0?' · '+esc(m.merged_changes)+' merged':'') : 'Review status unavailable';
     var sync=repoSyncDetail(p,c.upstream_url);
+    var headHtml='';
+    if(h && h.oid){
+      var subj=(h.subject||"(no commit message)").trim();
+      var updated=h.authored_at && !isZeroTime(h.authored_at) ? 'updated '+fmtAgo(h.authored_at) : '';
+      headHtml='<div class="repo-head">'+
+        '<a class="repo-head-subj" href="#/repo/'+enc(c.owner)+'/'+enc(c.name)+'/commit/'+enc(h.oid)+'" title="'+esc(subj)+'">'+esc(subj)+'</a>'+
+        (updated?'<span class="repo-head-meta" title="'+esc(fmtTime(h.authored_at))+'">· '+esc(updated)+'</span>':'')+
+      '</div>';
+    } else if(h && h.empty){
+      headHtml='<div class="repo-head"><span class="repo-head-meta">Empty repository · push initial commit</span></div>';
+    }
     var idleNote=!hasActivity && m
       ? '<div class="repo-activity">'+(open>0?'No landings yet':'Idle · no landings yet')+'</div>'
       : '';
@@ -1301,12 +1343,13 @@ function paintRepos(){
       '<div class="repo-main">'+
         '<div class="repo-name"><a href="'+codeHref+'">'+esc(c.owner)+' / '+esc(c.name)+'</a>'+
           '<span class="mode-badge">'+esc(c.mode||"")+"</span></div>"+
+        (c.description?'<div class="repo-desc">'+esc(c.description)+'</div>':'')+
         '<div class="repo-meta">'+
           '<span>branch <span class="mono">'+esc(c.default_branch||"main")+'</span></span>'+
           '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+'</span>'+
-          (localOid?'<span class="mono" title="'+esc(localOid)+'">'+esc(shortOid(localOid))+'</span>':'')+
+          (localOid?'<span class="mono" title="'+esc(localOid)+'">'+esc((h&&h.short_oid)||shortOid(localOid))+'</span>':'')+
         '</div>'+
-        '<div class="repo-status"><div>'+status+(sync?' · '+esc(sync):'')+'</div>'+idleNote+'</div>'+
+        '<div class="repo-status">'+headHtml+'<div>'+status+(sync?' · '+esc(sync):'')+'</div>'+idleNote+'</div>'+
       '</div>'+
       statsHtml+
       '<div class="repo-actions">'+
@@ -2105,7 +2148,7 @@ async function renderChanges(view,o,r,cfg,query,gen){
     '<div class="filter-bar" id="stateFilter">'+["open","queued","merged","closed","all"].map(function(s){
       return '<button class="filter-chip'+(s===active?" active":"")+'" data-act="change-filter" data-state="'+s+'">'+s+"</button>";
     }).join("")+'</div><div id="changesBody"><div class="loading"><div class="spinner"></div></div></div>';
-  state.changesPage={o:o, r:r, st:active, offset:0, items:[], hasMore:false, loading:false, gen:gen};
+  state.changesPage={o:o, r:r, branch:cfg.default_branch||"main", st:active, offset:0, items:[], hasMore:false, loading:false, gen:gen};
   loadRiskStrip(o,r,gen);
   await loadChangesPage(true);
 }
@@ -2178,7 +2221,21 @@ async function loadChangesPage(reset){
 function paintChanges(pg){
   var body=$("#changesBody"); if(!body) return;
   if(!pg.items.length){
-    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>No '+esc(pg.st)+' changes.<div class="faint" style="margin-top:6px;font-size:13px">Push a branch to <code class="mono">refs/for/&lt;branch&gt;</code> or switch filter above.</div></div></div>';
+    var branch=pg.branch||"main";
+    var pushCmd="git push origin HEAD:refs/for/"+branch;
+    var codeHref=repoHref(pg.o,pg.r);
+    body.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">⎇</div>'+
+      '<div style="font-size:15.5px;font-weight:650;color:var(--ink)">No '+esc(pg.st)+' changes yet</div>'+
+      '<div class="faint" style="margin-top:6px;font-size:13.5px">Push a topic commit to open a reviewable change against <code class="mono">'+esc(branch)+'</code>.</div>'+
+      '<div class="empty-guide">'+
+        '<div class="empty-cmd" data-allow-x-scroll><code class="mono">'+esc(pushCmd)+'</code>'+
+          '<button class="btn btn-sm btn-primary" type="button" data-act="copy" data-copy="'+esc(pushCmd)+'">Copy command</button>'+
+        '</div>'+
+        '<div class="empty-actions">'+
+          '<a class="btn btn-sm" href="'+codeHref+'">Browse Code</a>'+
+          (pg.st!=="all"?'<button class="btn btn-sm" type="button" data-act="change-filter" data-state="all">Show all states</button>':'')+
+        '</div>'+
+      '</div></div></div>';
     return;
   }
   var html='<div class="card">'+pg.items.map(function(c){

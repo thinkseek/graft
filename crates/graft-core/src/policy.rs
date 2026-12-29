@@ -1334,6 +1334,7 @@ mod tests {
         RepoConfig {
             owner: "nwverse".into(),
             name: "graft".into(),
+            description: String::new(),
             data_plane_node_id: String::new(),
             default_branch: "main".into(),
             mode: RepoModeKind::Primary,

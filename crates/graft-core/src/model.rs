@@ -1975,6 +1975,8 @@ pub fn path_prefix_overlaps(a_raw: &str, b_raw: &str) -> bool {
 pub struct RepoConfig {
     pub owner: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     /// ID of the registered Data Plane node that owns this repository's ODB.
     /// Empty means the default Data Plane (`--dp-url` / the all-in-one local
     /// plane). Adding this field with `#[serde(default)]` keeps existing live
@@ -2064,6 +2066,7 @@ impl RepoConfig {
         if self.default_branch.is_empty() {
             self.default_branch = "main".to_string();
         }
+        self.description = self.description.trim().chars().take(240).collect();
         if !valid_branch_name(&self.default_branch) {
             return Err(ModelError::InvalidDefaultBranch(
                 self.default_branch.clone(),
@@ -2134,6 +2137,7 @@ impl RepoConfig {
         Self {
             owner: owner.into(),
             name: name.into(),
+            description: String::new(),
             data_plane_node_id: String::new(),
             default_branch: "main".to_string(),
             mode,
@@ -2174,6 +2178,8 @@ pub struct RepoPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<RepoModeKind>,
@@ -2204,6 +2210,7 @@ impl RepoPatch {
     pub fn is_empty(&self) -> bool {
         self.owner.is_none()
             && self.name.is_none()
+            && self.description.is_none()
             && self.default_branch.is_none()
             && self.mode.is_none()
             && self.upstream_url.is_none()
