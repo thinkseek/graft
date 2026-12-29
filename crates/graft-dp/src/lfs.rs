@@ -161,6 +161,54 @@ fn is_lfs_version_value(value: &str) -> bool {
     LFS_POINTER_VERSIONS.contains(&value)
 }
 
+fn go_space_prefix_len(b: &[u8]) -> usize {
+    match b {
+        [0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20, ..] => 1,
+        [0xc2, 0x85 | 0xa0, ..] => 2,
+        [0xe1, 0x9a, 0x80, ..] | [0xe2, 0x81, 0x9f, ..] | [0xe3, 0x80, 0x80, ..] => 3,
+        [0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf, ..] => 3,
+        _ => 0,
+    }
+}
+
+fn go_space_suffix_len(b: &[u8]) -> usize {
+    match b {
+        [.., 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20] => 1,
+        [.., 0xc2, 0x85 | 0xa0] => 2,
+        [.., 0xe1, 0x9a, 0x80] | [.., 0xe2, 0x81, 0x9f] | [.., 0xe3, 0x80, 0x80] => 3,
+        [.., 0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf] => 3,
+        _ => 0,
+    }
+}
+
+/// Strip all Go `bytes.TrimSpace` whitespace (ASCII + Unicode `IsSpace`)
+/// from both ends so LFS pointer detection matches `git-lfs` parity.
+#[must_use]
+pub fn trim_go_space(mut data: &[u8]) -> &[u8] {
+    loop {
+        let n = go_space_prefix_len(data);
+        if n == 0 {
+            break;
+        }
+        data = &data[n..];
+    }
+    loop {
+        let n = go_space_suffix_len(data);
+        if n == 0 {
+            break;
+        }
+        data = &data[..data.len() - n];
+    }
+    data
+}
+
+fn pointer_trimmed(data: &[u8]) -> Option<&[u8]> {
+    if data.len() >= MAX_LFS_POINTER_BYTES {
+        return None;
+    }
+    Some(trim_go_space(data))
+}
+
 fn is_lfs_version_line(line: &[u8]) -> bool {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     line.strip_prefix(b"version ")
@@ -173,10 +221,11 @@ fn is_lfs_version_line(line: &[u8]) -> bool {
 /// still scanned as blob content).
 #[must_use]
 pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
-    if data.is_empty() || data.len() >= MAX_LFS_POINTER_BYTES {
+    let body = pointer_trimmed(data)?;
+    if body.is_empty() {
         return None;
     }
-    let text = std::str::from_utf8(data.trim_ascii()).ok()?;
+    let text = std::str::from_utf8(body).ok()?;
     let mut saw_version = false;
     let mut oid: Option<String> = None;
     let mut size: Option<u64> = None;
@@ -242,10 +291,10 @@ pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
 /// ordinary file content.
 #[must_use]
 pub fn looks_like_lfs_pointer(data: &[u8]) -> bool {
-    if data.len() >= MAX_LFS_POINTER_BYTES {
+    let Some(body) = pointer_trimmed(data) else {
         return false;
-    }
-    for line in data.trim_ascii().split(|&b| b == b'\n') {
+    };
+    for line in body.split(|&b| b == b'\n') {
         if is_lfs_version_line(line) {
             return true;
         }
@@ -1066,6 +1115,34 @@ mod tests {
         assert!(large.len() >= 1024);
         assert!(parse(&large).is_none());
         assert!(!looks_like_lfs_pointer(large.as_bytes()));
+    }
+
+    #[test]
+    fn trims_go_unicode_space_around_lfs_pointers() {
+        let oid = "c".repeat(64);
+        let pointer =
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 7\n");
+        for prefix in [
+            "\x0b", "\x0c", "\u{00a0}", "\u{1680}", "\u{2000}", "\u{3000}",
+        ] {
+            let raw = format!("{prefix}{pointer}\u{202f}");
+            let bytes = raw.as_bytes();
+            assert_eq!(
+                trim_go_space(bytes),
+                pointer.trim_end().as_bytes(),
+                "prefix {prefix:?}"
+            );
+            assert_eq!(
+                parse_lfs_pointer(bytes),
+                Some(LfsPointer {
+                    oid: oid.clone(),
+                    size: 7
+                })
+            );
+            assert!(looks_like_lfs_pointer(bytes));
+        }
+        assert_eq!(trim_go_space(b" \t\n\x0b\x0c\r\xc2\xa0x\xe3\x80\x80"), b"x");
+        assert_eq!(trim_go_space(b"ordinary\xc2\xa0"), b"ordinary");
     }
 
     #[test]

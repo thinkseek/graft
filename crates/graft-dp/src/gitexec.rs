@@ -108,6 +108,44 @@ fn git_timeout() -> Duration {
     ))
 }
 
+/// True when the repository-local git config contains a URL rewrite
+/// (`url.*.insteadOf` / `url.*.pushInsteadOf`) that could redirect pinned or
+/// bearer-token-bearing network operations to another host. Includes are
+/// resolved so an included file cannot smuggle the rewrite past the check.
+fn local_git_config_has_forbidden_rewrite(git_dir: &str) -> Result<bool, String> {
+    let config = if git_dir.is_empty() {
+        PathBuf::from(".git/config")
+    } else {
+        Path::new(git_dir).join("config")
+    };
+    if !config.is_file() {
+        return Ok(false);
+    }
+    let config_arg = config.to_string_lossy().into_owned();
+    let out = Command::new("git")
+        .args([
+            "config",
+            "--file",
+            &config_arg,
+            "--includes",
+            "--list",
+            "--name-only",
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("inspect local git config: {e}"))?;
+    if !out.status.success() {
+        return Err("local git config could not be inspected for url rewrites".to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let key = line.trim().to_ascii_lowercase();
+        key.starts_with("url.") && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+    }))
+}
+
 /// Run git, feeding `stdin` bytes to the child. Enforces a wall-clock timeout
 /// (`GRAFT_GIT_TIMEOUT_SECS`, default 180s) while draining all pipes
 /// concurrently.
@@ -127,6 +165,33 @@ pub fn run_with_stdin(
     let mut cmd = Command::new("git");
     cmd.args(&full);
     apply_env(&mut cmd, extra_env);
+    let pinned = args
+        .iter()
+        .any(|a| a.starts_with("http.curloptResolve=") || a == "http.proxy=");
+    let token_bearing = extra_env
+        .iter()
+        .any(|kv| kv.to_ascii_lowercase().contains("http.extraheader"))
+        || args.iter().any(|a| {
+            a.to_ascii_lowercase()
+                .contains("http.extraheader=authorization")
+        });
+    if pinned || token_bearing {
+        if local_git_config_has_forbidden_rewrite(git_dir)? {
+            return Err(
+                "local git config contains a forbidden url.*.insteadOf rewrite".to_string(),
+            );
+        }
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        if !extra_env
+            .iter()
+            .any(|kv| kv.starts_with("GIT_CONFIG_COUNT="))
+        {
+            cmd.env_remove("GIT_CONFIG_COUNT");
+        }
+    }
 
     let output = run_command_with_timeout(cmd, stdin, git_timeout(), "git")?;
     let code = output.status.code().unwrap_or(-1);
@@ -222,6 +287,31 @@ pub fn must_run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<
     Ok(out.stdout_lossy())
 }
 
+/// Strip any `userinfo@` credentials from an HTTP(S) URL for use as a Git
+/// `http.<url>.proxy` config key (queries/fragments are dropped).
+fn url_without_userinfo(raw: &str) -> Option<String> {
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path_end = rest[auth_end..]
+        .find(['?', '#'])
+        .map_or(rest.len(), |i| auth_end + i);
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some(format!(
+        "{}://{host}{}",
+        scheme.to_ascii_lowercase(),
+        &rest[auth_end..path_end]
+    ))
+}
+
 /// Validate an upstream URL, resolve its hostname against the SSRF denylist,
 /// and return the `-c` Git prefix disabling redirects and pinning DNS.
 /// When a hostname pin is emitted, inherited proxy settings are neutralized
@@ -230,9 +320,13 @@ pub fn network_git_prefix(upstream_url: &str) -> Result<Vec<String>, String> {
     let pins = graft_core::model::validate_repo_upstream_url_resolved_pins(upstream_url)?;
     let mut args = vec!["-c".to_string(), "http.followRedirects=false".to_string()];
     if !pins.is_empty() && std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() != Ok("1") {
-        for kv in ["http.proxy=", "https.proxy="] {
+        let mut overrides = vec!["http.proxy=".to_string(), "https.proxy=".to_string()];
+        if let Some(scoped) = url_without_userinfo(upstream_url) {
+            overrides.push(format!("http.{scoped}.proxy="));
+        }
+        for kv in overrides {
             args.push("-c".to_string());
-            args.push(kv.to_string());
+            args.push(kv);
         }
     }
     for pin in pins {
@@ -848,6 +942,12 @@ pub fn update_ref(
 ) -> Result<(), String> {
     if !ref_name.starts_with("refs/") || ref_name.contains('\0') {
         return Err(format!("invalid ref name: {ref_name:?}"));
+    }
+    if !is_hex_oid(new_oid) {
+        return Err(format!("invalid new OID: {new_oid:?}"));
+    }
+    if !old_oid.is_empty() && !is_hex_oid(old_oid) {
+        return Err(format!("invalid old OID: {old_oid:?}"));
     }
     let zero_oid = "0000000000000000000000000000000000000000";
     let args = if new_oid == zero_oid {
@@ -5078,6 +5178,14 @@ mod tests {
                 "lfs-extfirst",
                 "ext-0-foo bar\nversion https://git-lfs.github.com/spec/v1\n",
             ),
+            (
+                "lfs-vtab",
+                "\x0bversion https://git-lfs.github.com/spec/v1\n",
+            ),
+            (
+                "lfs-nbsp",
+                "\u{00a0}version https://git-lfs.github.com/spec/v1\n",
+            ),
         ] {
             git_in(&work, &["checkout", "-b", branch, &base]);
             fs::write(work.join("assets.bin"), format!("{prefix}{pointer_body}")).unwrap();
@@ -5115,6 +5223,8 @@ mod tests {
                 "lfs-gitmedia".into(),
                 "lfs-ws".into(),
                 "lfs-extfirst".into(),
+                "lfs-vtab".into(),
+                "lfs-nbsp".into(),
                 "lfs-large".into(),
             ],
         )
@@ -5940,6 +6050,166 @@ mod tests {
             !proxy_hit.load(Ordering::SeqCst),
             "HTTP_PROXY must not bypass the DNS pin"
         );
+    }
+
+    #[test]
+    fn network_git_neutralizes_url_proxy_rewrites_and_token_redirects() {
+        if std::env::var_os("GRAFT_TEST_CHILD_REEXEC").is_none() {
+            let tmp = mk_tmp("net-isolation");
+            let global_cfg = tmp.join("global.gitconfig");
+            fs::write(&global_cfg, "").unwrap();
+            let mut cmd = Command::new(std::env::current_exe().expect("current test exe"));
+            cmd.arg("--exact")
+                .arg("gitexec::tests::network_git_neutralizes_url_proxy_rewrites_and_token_redirects")
+                .env("GRAFT_TEST_CHILD_REEXEC", "1")
+                .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+                .env("GIT_CONFIG_GLOBAL", &global_cfg)
+                .env("GRAFT_UPSTREAM_TOKEN", "ghp_AUDIT173_TOKEN_PROBE")
+                .env("GRAFT_UPSTREAM_ALLOWED_HOSTS", "127.0.0.1");
+            for k in [
+                "GRAFT_ALLOW_PROXY_UPSTREAM",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+                "NO_PROXY",
+                "no_proxy",
+            ] {
+                cmd.env_remove(k);
+            }
+            let out = cmd.output().expect("spawn child test");
+            let _ = fs::remove_dir_all(&tmp);
+            assert!(
+                out.status.success(),
+                "child test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::sync::atomic::Ordering;
+        let scoped = network_git_prefix("http://user:pass@localhost:9/o/r.git").unwrap();
+        assert!(
+            scoped
+                .iter()
+                .any(|a| a == "http.http://localhost:9/o/r.git.proxy="),
+            "missing URL-scoped proxy override: {scoped:?}"
+        );
+        assert!(!scoped.iter().any(|a| a.contains("user:pass")));
+
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice();
+        let (target_port, target_hit, target_thread) = one_shot_http_server(ok);
+        let (proxy_port, proxy_hit, proxy_thread) = one_shot_http_server(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .as_slice(),
+        );
+        let repo = mk_tmp("local-proxy");
+        let bare = repo.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let cfg = bare.join("config");
+        let mut raw = fs::read_to_string(&cfg).unwrap();
+        raw.push_str(&format!(
+            "[http \"http://localhost:{target_port}/\"]\n\tproxy = http://127.0.0.1:{proxy_port}\n"
+        ));
+        fs::write(&cfg, raw).unwrap();
+        let url = format!("http://localhost:{target_port}/o/r.git");
+        let err = fetch_peer_head(
+            bare.to_str().unwrap(),
+            &url,
+            "main",
+            "refs/graft/peer-heads/t",
+        )
+        .expect_err("plain 200 server is not a git upstream");
+        target_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+        assert!(
+            target_hit.load(Ordering::SeqCst),
+            "target must be contacted directly: {err}"
+        );
+        assert!(
+            !proxy_hit.load(Ordering::SeqCst),
+            "URL-scoped repo proxy must be neutralized"
+        );
+
+        let rewrite_repo = mk_tmp("local-rewrite");
+        let bare2 = rewrite_repo.join("repo.git");
+        init_bare(bare2.to_str().unwrap(), "main", "", "").unwrap();
+        let cfg2 = bare2.join("config");
+        let mut raw2 = fs::read_to_string(&cfg2).unwrap();
+        raw2.push_str(&format!(
+            "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://localhost:{target_port}/\n"
+        ));
+        fs::write(&cfg2, raw2).unwrap();
+        let err = fetch_peer_head(
+            bare2.to_str().unwrap(),
+            &url,
+            "main",
+            "refs/graft/peer-heads/t",
+        )
+        .expect_err("local url.insteadOf must be rejected");
+        assert!(
+            err.contains("insteadOf"),
+            "expected rewrite rejection: {err}"
+        );
+
+        let global = std::env::var("GIT_CONFIG_GLOBAL").unwrap();
+        fs::write(
+            &global,
+            "[url \"http://127.0.0.1:1/\"]\n\tinsteadOf = http://localhost:\n\
+             [http \"http://localhost:\"]\n\tproxy = http://127.0.0.1:1\n",
+        )
+        .unwrap();
+        let (t2_port, t2_hit, t2_thread) = one_shot_http_server(ok);
+        let _ = ls_remote_heads(&format!("http://localhost:{t2_port}/o/r.git"));
+        t2_thread.join().unwrap();
+        assert!(
+            t2_hit.load(Ordering::SeqCst),
+            "pinned target must be reached without global rewrites"
+        );
+
+        let (t3_port, t3_hit, t3_thread) = one_shot_http_server(ok);
+        let (evil_port, evil_hit, evil_thread) = one_shot_http_server(
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+        );
+        fs::write(
+            &global,
+            format!(
+                "[url \"http://127.0.0.1:{evil_port}/\"]\n\tinsteadOf = https://127.0.0.1:{t3_port}/\n"
+            ),
+        )
+        .unwrap();
+        let (root, work) = work_repo("global-token-isolation");
+        fs::write(work.join("a.txt"), "a\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let err = push_upstream(
+            work.join(".git").to_str().unwrap(),
+            &format!("https://127.0.0.1:{t3_port}/o/r.git"),
+            "refs/heads/main",
+            "refs/heads/feat",
+            "main",
+            UpstreamPushPolicy::FeatureBranchOnly {},
+        )
+        .expect_err("plain HTTP server cannot complete TLS push");
+        t3_thread.join().unwrap();
+        evil_thread.join().unwrap();
+        assert!(
+            t3_hit.load(Ordering::SeqCst),
+            "token-bearing push must connect to configured host: {err}"
+        );
+        assert!(
+            !evil_hit.load(Ordering::SeqCst),
+            "global url.insteadOf must not redirect token push"
+        );
+        assert!(
+            !err.contains("ghp_AUDIT173_TOKEN_PROBE"),
+            "token leaked in error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&rewrite_repo);
     }
 
     #[test]

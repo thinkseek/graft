@@ -7283,7 +7283,7 @@ pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
         .next()
         .unwrap_or(trimmed);
     if base.is_empty() {
-        return false;
+        return true;
     }
     if base.starts_with("refs/") {
         return is_hidden_ref(base, hide_prefixes);
@@ -7951,6 +7951,14 @@ mod wave1_tests {
             assert!(
                 is_hidden_revision(shorthand, &hide),
                 "upstream shorthand must fail closed: {shorthand:?}"
+            );
+        }
+        // Empty-base revision expressions (`:/regex`, `@`, `^0`, `:`) cannot
+        // prove visibility and must fail closed.
+        for expr in [":/HIDDENMARK", ":/refs/graft/audit", ":", "^0", "~1", "@"] {
+            assert!(
+                is_hidden_revision(expr, &hide),
+                "empty-base revision expression must fail closed: {expr:?}"
             );
         }
     }

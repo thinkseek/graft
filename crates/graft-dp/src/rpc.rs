@@ -20,7 +20,7 @@ use graft_core::http_body::{
     MAX_HTTP_LINE_BYTES, constant_time_eq_secret, query_value, read_bounded_line,
     try_acquire_buffered_body,
 };
-use graft_core::model::ArtifactMeta;
+use graft_core::model::{ArtifactMeta, valid_segment};
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
@@ -975,7 +975,7 @@ fn parse_owner_repo(prefix: &str) -> Option<(String, String)> {
     if let Some(stripped) = repo.strip_suffix(".git") {
         repo = stripped;
     }
-    if owner.is_empty() || repo.is_empty() {
+    if !valid_segment(owner) || !valid_segment(repo) {
         return None;
     }
     Some((owner.to_string(), repo.to_string()))
@@ -1864,6 +1864,21 @@ mod route_tests {
         assert!(classify_git_path("/healthz").is_none());
         assert!(parse_owner_repo("/o/r.git").is_some());
         assert!(parse_owner_repo("/o").is_none());
+        for bad in [
+            "/./r",
+            "/../r",
+            "/o/..",
+            "/o/.",
+            "/o/.hidden",
+            "/o/.git",
+            "/o/repo.git.git",
+            "/o/a b",
+        ] {
+            assert!(
+                parse_owner_repo(bad).is_none(),
+                "invalid segment must be rejected: {bad}"
+            );
+        }
     }
 
     #[test]
