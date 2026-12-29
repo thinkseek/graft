@@ -82,7 +82,7 @@ input::placeholder,textarea::placeholder{color:var(--muted); opacity:1}
   transition:transform .05s ease, background .15s, border-color .15s, opacity .15s; white-space:nowrap;}
 .btn:hover{border-color:var(--faint)} .btn:active{transform:translateY(1px)}
 .btn:disabled{opacity:.55; cursor:not-allowed}
-.btn-primary{background:var(--action); border-color:var(--action); color:var(--accent-ink); font-weight:700}
+.btn-primary,.btn-pending{background:var(--action); border-color:var(--action); color:var(--accent-ink); font-weight:700}
 .btn-primary:hover{filter:brightness(1.05)}
 .btn-danger{background:var(--red-soft); border-color:color-mix(in srgb,var(--red) 45%,transparent); color:var(--red)}
 .btn-ghost{background:transparent}
@@ -158,9 +158,12 @@ main{flex:1 0 auto; padding:26px 0 70px}
 .search-input{width:100%; padding:11px 38px 11px 37px; border-radius:11px; border:1px solid var(--border);
   background:var(--surface); color:var(--ink); font-size:14px}
 .search-input:focus{outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
-.kbd-hint{position:absolute; right:12px; top:50%; transform:translateY(-50%); pointer-events:none;
-  font-family:var(--mono); font-size:11px; color:var(--faint); border:1px solid var(--border); border-bottom-width:2px;
+.kbd-hint{display:none; position:absolute; right:12px; top:50%; transform:translateY(-50%); pointer-events:none;
+  font-family:var(--mono); font-size:12px; color:var(--muted); border:1px solid var(--border); border-bottom-width:2px;
   border-radius:6px; padding:1px 6px; background:var(--surface-2)}
+@media (min-width:768px) and (not (pointer:coarse)){
+  #repoSearch:placeholder-shown:not(:focus) + .kbd-hint{display:block}
+}
 #newRepoBtn{flex:0 0 auto; white-space:nowrap}
 @media (max-width:560px){ .search-wrap,#newRepoBtn{flex:1 1 100%} }
 
@@ -173,9 +176,16 @@ main{flex:1 0 auto; padding:26px 0 70px}
 .repo-name a:hover,.repo-name a:focus-visible{text-decoration-color:currentColor}
 .repo-meta{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:7px; font-size:12.5px; color:var(--muted)}
 .repo-meta .mono{color:var(--faint)}
+.repo-status{margin-top:8px; font-size:13px; color:var(--muted); overflow-wrap:anywhere}
+@media (min-width:1080px){
+  .repo-main{display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); column-gap:18px}
+  .repo-status{grid-column:2; grid-row:1 / 3; align-self:center; margin:0}
+}
 .repo-stats{display:flex; gap:18px; flex-wrap:wrap}
 .repo-stat{min-width:64px}
-.repo-stat .n{font-weight:720; font-size:15px; font-variant-numeric:tabular-nums}
+.repo-stat .n{color:var(--ink); font-weight:720; font-size:15px; font-variant-numeric:tabular-nums}
+.repo-stat.is-zero .n{color:var(--faint); font-weight:500}
+.repo-stat.has-failures .n{color:var(--red)}
 .repo-stat .l{font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--faint)}
 .repo-actions{display:flex; gap:7px; flex-wrap:wrap}
 .mode-badge{font-size:11px; font-weight:700; padding:2px 8px; border-radius:6px; background:var(--surface-2);
@@ -414,7 +424,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .filter-chip{display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 16px}
   .ref-select,.search-input,.input{min-height:44px}
   .topbar .brand{min-height:44px; min-width:44px}
-  .repo-name a,.commit-subject a,.change-title a,.sha-chip,.diff-jump-chip{display:inline-flex; align-items:center; min-height:44px; min-width:44px}
+  .repo-name a,.repo-status a,.commit-subject a,.change-title a,.sha-chip,.diff-jump-chip{display:inline-flex; align-items:center; min-height:44px; min-width:44px}
   .crumbs a,.path-crumbs a{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px; padding:0 4px}
   .tree-row{min-height:44px}
   .tree-name a{display:block; flex:1; min-width:0; line-height:44px; min-height:44px; max-width:100%}
@@ -451,9 +461,6 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .clone-box{flex:1 1 0; min-width:0; min-height:44px; padding:2px 2px 2px 10px; gap:6px}
   .clone-box .btn-sm{min-width:44px; min-height:44px; padding:0 10px}
   .clone-box code{font-size:12px}
-}
-@media (max-width:720px), (hover:none){
-  .kbd-hint{display:none}
 }
 @media (max-width:420px){
   .grid-stats{grid-template-columns:1fr 1fr}
@@ -1171,6 +1178,22 @@ function peerPill(p, cfg){
   return {cls:"", text:st||rel||"unknown"};
 }
 
+function repoSyncDetail(p, upstream){
+  if(p && !isZeroTime(p.last_sync_at)) return "Last sync: "+fmtTime(p.last_sync_at);
+  if(upstream){
+    try{
+      var host=new URL(upstream).hostname;
+      if(host) return "Upstream: "+host;
+    }catch(_){} // A non-URL remote has no hostname to show.
+  }
+  return "";
+}
+
+function repoStat(label, count, activeClass){
+  var cls=count===0?" is-zero":count>0 && activeClass?" "+activeClass:"";
+  return '<div class="repo-stat'+cls+'"><div class="n">'+(count==null?"—":esc(count))+'</div><div class="l">'+label+'</div></div>';
+}
+
 function paintRepos(){
   var host=$("#repoList"); if(!host) return;
   var q=($("#repoSearch")&&$("#repoSearch").value||"").trim().toLowerCase();
@@ -1186,21 +1209,25 @@ function paintRepos(){
   }
   if(!repos.length){ host.innerHTML='<div class="card card-pad"><div class="empty">No repositories match “'+esc(q)+'”.</div></div>'; return; }
 
-  // metrics counters keyed by owner/name
-  var metricByKey={};
-  ((state.metrics&&state.metrics.repos)||[]).forEach(function(s){ metricByKey[s.repo]=s; });
+  var metricsByRepo={};
+  ((state.metrics&&state.metrics.repos)||[]).forEach(function(s){ metricsByRepo[s.repo]=s; });
 
   host.innerHTML='<div class="repo-list">'+repos.map(function(c){
     var key=c.owner+"/"+c.name;
-    var snap=metricByKey[key]||{};
-    var counters=snap.counters||{};
-    var peer=state.peers[key]||snap.peer||null;
-    var pill=peerPill(peer, c);
-    var localOid=peer&&peer.local_oid?peer.local_oid:"";
+    var m=metricsByRepo[key];
+    var counters=(m && m.counters)||{};
+    var p=state.peers[key];
+    var pill=peerPill(p, c);
+    var localOid=p && p.local_oid;
+    var open=m && m.open_changes;
     var ref=c.default_branch||"main";
     var codeHref=repoHref(c.owner,c.name);
     var commitHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/commits/"+enc(ref);
     var changesHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/changes";
+    var status=open>0
+      ? '<a class="pill warn" href="'+changesHref+'">'+esc(open)+' open change'+(open===1?'':'s')+' · review</a>'
+      : open===0 ? 'No pending reviews'+(m.merged_changes>0?' · '+esc(m.merged_changes)+' merged':'') : 'Review status unavailable';
+    var sync=repoSyncDetail(p,c.upstream_url);
     return '<article class="card repo-card">'+
       '<div class="repo-main">'+
         '<div class="repo-name"><a href="'+codeHref+'">'+esc(c.owner)+' / '+esc(c.name)+'</a>'+
@@ -1210,16 +1237,15 @@ function paintRepos(){
           '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+'</span>'+
           (localOid?'<span class="mono" title="'+esc(localOid)+'">'+esc(shortOid(localOid))+'</span>':'')+
         '</div>'+
+        '<div class="repo-status">'+status+(sync?' · '+esc(sync):'')+'</div>'+
       '</div>'+
       '<div class="repo-stats">'+
-        '<div class="repo-stat"><div class="n">'+(counters.lands_ok||0)+"</div><div class=\"l\">lands ok</div></div>"+
-        '<div class="repo-stat"><div class="n" style="color:'+((counters.lands_failed||0)?"var(--red)":"inherit")+'">'+(counters.lands_failed||0)+"</div><div class=\"l\">failed</div></div>"+
-        '<div class="repo-stat"><div class="n">'+(counters.peer_pushes||0)+"</div><div class=\"l\">peer sync</div></div>"+
+        repoStat("lands ok",counters.lands_ok)+repoStat("failed",counters.lands_failed,"has-failures")+repoStat("peer sync",counters.peer_pushes)+
       '</div>'+
       '<div class="repo-actions">'+
         '<a class="btn btn-sm" href="'+codeHref+'">Code</a>'+
         '<a class="btn btn-sm" href="'+commitHref+'">Commits</a>'+
-        '<a class="btn btn-sm" href="'+changesHref+'">Changes</a>'+
+        '<a class="btn btn-sm'+(open>0?' btn-pending':'')+'" href="'+changesHref+'">Changes'+(open>0?' · '+esc(open):'')+'</a>'+
       '</div>'+
     "</article>";
   }).join("")+"</div>";
