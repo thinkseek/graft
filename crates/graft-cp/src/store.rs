@@ -359,12 +359,7 @@ impl Store {
         Arc::clone(&self.persist_locks[idx])
     }
 
-    fn write_json_atomic<T: serde::Serialize>(
-        &self,
-        path: &Path,
-        value: &T,
-        durable: bool,
-    ) -> CpResult<()> {
+    fn write_json_atomic<T: serde::Serialize>(&self, path: &Path, value: &T) -> CpResult<()> {
         let dir = path
             .parent()
             .ok_or_else(|| CpError::storage("state path has no parent"))?;
@@ -398,12 +393,10 @@ impl Store {
             let mut w = BufWriter::with_capacity(64 * 1024, f);
             serde_json::to_writer(&mut w, value)?;
             w.flush()?;
-            if durable {
-                let file = w
-                    .into_inner()
-                    .map_err(|e| CpError::storage(format!("flush buffer: {}", e.into_error())))?;
-                file.sync_all()?;
-            }
+            let file = w
+                .into_inner()
+                .map_err(|e| CpError::storage(format!("flush buffer: {}", e.into_error())))?;
+            file.sync_all()?;
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -414,9 +407,7 @@ impl Store {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
-        if durable {
-            sync_parent_dir(dir);
-        }
+        sync_parent_dir(dir);
         Ok(())
     }
 
@@ -455,7 +446,7 @@ impl Store {
     fn write_state_file(&self, snap: &StateSnapshot) -> CpResult<()> {
         let st = &snap.0;
         let sp = self.state_path(&st.config.owner, &st.config.name);
-        self.write_json_atomic(&sp, st, true)?;
+        self.write_json_atomic(&sp, st)?;
         let jp = self.journal_path(&st.config.owner, &st.config.name);
         if jp.is_file() {
             let _ = fs::remove_file(&jp);
@@ -479,7 +470,7 @@ impl Store {
         let rp = self.runtime_path(owner, name);
         // The sidecar carries fencing epochs, peer heartbeats, and durable
         // counters; fsync file + directory so a crash cannot regress them.
-        self.write_json_atomic(&rp, sidecar, true)
+        self.write_json_atomic(&rp, sidecar)
     }
 
     // -- repos -------------------------------------------------------------
@@ -3510,39 +3501,39 @@ fn replay_change_wal(jp: &Path, st: &mut RepoState) -> CpResult<usize> {
     let mut replayed = 0usize;
     let mut valid_offset: u64 = 0;
     let mut consumed_offset: u64 = 0;
-    let mut corrupt_tail = false;
+    let mut partial_tail = false;
     {
         let mut reader = BufReader::new(&file);
         let mut buf: Vec<u8> = Vec::new();
         loop {
             buf.clear();
-            let Ok(n) = std::io::BufRead::read_until(&mut reader, b'\n', &mut buf) else {
-                corrupt_tail = true;
-                break;
-            };
+            let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut buf).map_err(|e| {
+                CpError::Corrupt(format!("failed reading WAL {}: {e}", jp.display()))
+            })?;
             if n == 0 {
                 break;
             }
             consumed_offset = consumed_offset.saturating_add(n as u64);
-            // Only apply complete newline-terminated lines so a crash-truncated
-            // trailing record is cleanly discarded without affecting prior writes.
+            // A non-newline-terminated trailing line is a crash-truncated
+            // partial write and is safely discarded. A complete
+            // (newline-terminated) invalid UTF-8 or malformed JSON record is
+            // real corruption: fail closed instead of discarding it and any
+            // fsynced records that follow.
             if !buf.ends_with(b"\n") {
-                corrupt_tail = true;
+                partial_tail = true;
                 break;
             }
-            let Ok(line) = std::str::from_utf8(&buf) else {
-                corrupt_tail = true;
-                break;
-            };
+            let line = std::str::from_utf8(&buf).map_err(|e| {
+                CpError::Corrupt(format!("corrupt UTF-8 WAL record in {}: {e}", jp.display()))
+            })?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 valid_offset = consumed_offset;
                 continue;
             }
-            let Ok(rec) = serde_json::from_str::<ChangeWalEntry>(trimmed) else {
-                corrupt_tail = true;
-                break;
-            };
+            let rec = serde_json::from_str::<ChangeWalEntry>(trimmed).map_err(|e| {
+                CpError::Corrupt(format!("corrupt WAL record in {}: {e}", jp.display()))
+            })?;
             valid_offset = consumed_offset;
             if rec.r#gen != st.journal_gen {
                 continue;
@@ -3554,12 +3545,14 @@ fn replay_change_wal(jp: &Path, st: &mut RepoState) -> CpResult<usize> {
             replayed += 1;
         }
     }
-    let file_len = fs::metadata(jp).map(|m| m.len()).unwrap_or(valid_offset);
-    if (corrupt_tail || file_len > valid_offset)
-        && let Ok(f) = fs::OpenOptions::new().write(true).open(jp)
-        && f.set_len(valid_offset).is_ok()
-    {
-        let _ = f.sync_all();
+    if partial_tail {
+        let file_len = fs::metadata(jp).map(|m| m.len()).unwrap_or(valid_offset);
+        if file_len > valid_offset
+            && let Ok(f) = fs::OpenOptions::new().write(true).open(jp)
+            && f.set_len(valid_offset).is_ok()
+        {
+            let _ = f.sync_all();
+        }
     }
     Ok(replayed)
 }
@@ -3631,22 +3624,32 @@ fn load_all(
             };
             // Overlay crash-durable runtime sidecar (monotonic counters + peer
             // status + monotonic ref_epoch) if present in `cp-runtime/<owner>/<name>.json`.
+            // Fail closed on corrupt/unreadable sidecars so `ref_epoch` can never
+            // regress; only a missing sidecar (`NotFound`) is skipped.
             let rp = runtime_base.join(&owner_name).join(f.file_name());
-            if rp.is_file()
-                && let Ok(rraw) = fs::read(&rp)
-                && let Ok(sidecar) = serde_json::from_slice::<RuntimeSidecar>(&rraw)
-            {
-                merge_monotonic_metrics(&mut st.metrics, &sidecar.metrics);
-                if let Some(sc_peer) = sidecar.peer.as_ref() {
-                    let newer = st
-                        .peer
-                        .as_ref()
-                        .is_none_or(|cur| timex::after(&sc_peer.last_sync_at, &cur.last_sync_at));
-                    if newer {
-                        st.peer = Some(sc_peer.clone());
+            match fs::read(&rp) {
+                Ok(rraw) => {
+                    let sidecar = serde_json::from_slice::<RuntimeSidecar>(&rraw).map_err(|e| {
+                        CpError::Corrupt(format!("corrupt runtime sidecar {}: {e}", rp.display()))
+                    })?;
+                    merge_monotonic_metrics(&mut st.metrics, &sidecar.metrics);
+                    if let Some(sc_peer) = sidecar.peer.as_ref() {
+                        let newer = st.peer.as_ref().is_none_or(|cur| {
+                            timex::after(&sc_peer.last_sync_at, &cur.last_sync_at)
+                        });
+                        if newer {
+                            st.peer = Some(sc_peer.clone());
+                        }
                     }
+                    st.ref_epoch = st.ref_epoch.max(sidecar.ref_epoch);
                 }
-                st.ref_epoch = st.ref_epoch.max(sidecar.ref_epoch);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(CpError::Corrupt(format!(
+                        "unreadable runtime sidecar {}: {e}",
+                        rp.display()
+                    )));
+                }
             }
             compact_repo_state(&mut st);
             let key = st.config.full_name();
@@ -4873,6 +4876,84 @@ mod tests {
             list2[0].title, "after-restart",
             "append glued onto a partial tail would be lost on the second crash"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_newline_corrupt_records_fail_closed_without_discarding_tail() {
+        let dir = temp_dir();
+        {
+            let store = Store::open(&dir).unwrap();
+            store
+                .create_repo(RepoConfig::new("o", "walbad", None))
+                .unwrap();
+            let mut c = crate::controlplane::zero_change();
+            c.title = "before".into();
+            c.source_ref = "refs/heads/a".into();
+            store.upsert_change("o", "walbad", c).unwrap();
+        }
+        let jp = dir.join("cp-state/o/walbad.changes.jsonl");
+        let valid = fs::read(&jp).unwrap();
+        for corrupt in [b"not-json\n".as_slice(), b"\xff\xfe\n".as_slice()] {
+            let mut raw = valid.clone();
+            raw.extend_from_slice(corrupt);
+            raw.extend_from_slice(&valid);
+            fs::write(&jp, &raw).unwrap();
+            let err = Store::open(&dir)
+                .err()
+                .expect("newline-terminated corrupt WAL record must fail closed");
+            assert!(
+                matches!(err, CpError::Corrupt(_)),
+                "expected Corrupt, got {err}"
+            );
+            assert_eq!(
+                fs::read(&jp).unwrap(),
+                raw,
+                "corrupt WAL must not be truncated or have following records discarded"
+            );
+        }
+        // A non-newline-terminated trailing partial record is still a safe
+        // crash tail and truncates cleanly back to the last complete line.
+        let mut raw = valid.clone();
+        raw.extend_from_slice(br#"{"gen":0,"next_change_number":9,"change":{"trunc"#);
+        fs::write(&jp, &raw).unwrap();
+        let reopened = Store::open(&dir).unwrap();
+        assert_eq!(reopened.list_changes("o", "walbad", None).unwrap().len(), 1);
+        assert_eq!(fs::read(&jp).unwrap(), valid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_runtime_sidecar_fails_store_open_closed() {
+        let dir = temp_dir();
+        {
+            let store = Store::open(&dir).unwrap();
+            store
+                .create_repo(RepoConfig::new("o", "sidecar", None))
+                .unwrap();
+            let _ = store.next_ref_epoch("o", "sidecar").unwrap();
+        }
+        let rp = dir.join("cp-runtime/o/sidecar.json");
+        assert!(rp.is_file());
+        fs::write(&rp, b"{not-json").unwrap();
+        let err = Store::open(&dir)
+            .err()
+            .expect("corrupt sidecar JSON must fail closed");
+        assert!(
+            matches!(err, CpError::Corrupt(_)),
+            "expected Corrupt, got {err}"
+        );
+        fs::remove_file(&rp).unwrap();
+        fs::create_dir(&rp).unwrap();
+        let err = Store::open(&dir)
+            .err()
+            .expect("unreadable sidecar (dir) must fail closed");
+        assert!(
+            matches!(err, CpError::Corrupt(_)),
+            "expected Corrupt, got {err}"
+        );
+        fs::remove_dir(&rp).unwrap();
+        assert!(Store::open(&dir).is_ok(), "missing sidecar must be skipped");
         let _ = fs::remove_dir_all(&dir);
     }
 

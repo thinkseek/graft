@@ -986,6 +986,75 @@ fn hidden_refs_rejected_for_source_target_and_status() {
 }
 
 #[test]
+fn hidden_head_revisions_blocked_http_and_public_head_allowed() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "headhide", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    cfg.hide_ref_prefixes = vec!["refs/heads/artifacts/".into()];
+    srv.cp.create_repo(cfg).unwrap();
+    *srv.dp.resolve_ref_oid_override.lock().unwrap() = Some("b".repeat(40));
+    let git_dir = srv.dir.join("dp-repos/o/headhide/repo.git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    let head_file = git_dir.join("HEAD");
+    std::fs::write(&head_file, "ref: refs/heads/artifacts/secret\n").unwrap();
+
+    let mut paths = Vec::new();
+    for enc in ["HEAD", "HEAD%5E", "HEAD~1", "HEAD%40%7B0%7D"] {
+        paths.extend([
+            format!("/api/v1/repos/o/headhide/commits/{enc}/status"),
+            format!("/api/v1/repos/o/headhide/commits/{enc}/diff"),
+            format!("/api/v1/repos/o/headhide/git/commits/{enc}"),
+            format!("/api/v1/repos/o/headhide/git/trees/{enc}"),
+            format!("/api/v1/repos/o/headhide/git/blobs/{enc}"),
+            format!("/api/v1/repos/o/headhide/tree?ref={enc}"),
+            format!("/api/v1/repos/o/headhide/blob?ref={enc}&path=a"),
+            format!("/api/v1/repos/o/headhide/commits?ref={enc}"),
+            format!("/api/v1/repos/o/headhide/compare/{enc}...main"),
+        ]);
+    }
+    paths.push("/api/v1/repos/o/headhide/git/ref/HEAD".into());
+    for path in paths {
+        let (code, body) = srv.call("GET", &path, None, None);
+        assert_eq!(
+            code, 404,
+            "hidden HEAD-derived rev must be blocked at {path}: {body}"
+        );
+    }
+
+    // HEAD symref on a public branch is allowed again.
+    std::fs::write(&head_file, "ref: refs/heads/main\n").unwrap();
+    for path in [
+        "/api/v1/repos/o/headhide/commits/HEAD/status",
+        "/api/v1/repos/o/headhide/tree?ref=HEAD",
+        "/api/v1/repos/o/headhide/blob?ref=HEAD&path=a",
+        "/api/v1/repos/o/headhide/commits?ref=HEAD",
+        "/api/v1/repos/o/headhide/git/commits/HEAD",
+        "/api/v1/repos/o/headhide/git/trees/HEAD",
+        "/api/v1/repos/o/headhide/compare/HEAD...main",
+    ] {
+        let (code, body) = srv.call("GET", path, None, None);
+        assert_eq!(code, 200, "public HEAD must work at {path}: {body}");
+    }
+
+    // Without a HEAD file (or co-located repo) the default branch is used.
+    let mut fallback = RepoConfig::new("o", "headfallback", None);
+    fallback.mode = graft_core::model::RepoModeKind::Primary;
+    fallback.default_branch = "artifacts/secret".into();
+    fallback.hide_ref_prefixes = vec!["refs/heads/artifacts/".into()];
+    srv.cp.create_repo(fallback).unwrap();
+    let (code, body) = srv.call(
+        "GET",
+        "/api/v1/repos/o/headfallback/commits/HEAD/status",
+        None,
+        None,
+    );
+    assert_eq!(
+        code, 404,
+        "hidden default branch HEAD must fail closed: {body}"
+    );
+}
+
+#[test]
 fn token_creation_strictly_parses_repos_scope() {
     let srv = TestServer::start(AuthMode::Strict {});
     for (i, bad) in [

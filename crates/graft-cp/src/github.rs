@@ -208,26 +208,29 @@ fn http_base_allows_local_opt_in() -> bool {
 }
 
 /// Reject SSRF destinations for plaintext `http://` GitHub API bases. Loopback
-/// stays reachable for in-process mock servers on canonical `127.0.0.1`/`::1`
-/// literals (and any loopback with explicit `GRAFT_ALLOW_LOCAL_UPSTREAM=1`).
-fn check_http_ssrf(parsed: &ParsedUrl, addrs: &[SocketAddr]) -> CpResult<()> {
-    let allow_local = http_base_allows_local_opt_in();
-    let mock_loopback = matches!(parsed.host.as_str(), "127.0.0.1" | "::1");
+/// destinations require explicit `GRAFT_ALLOW_LOCAL_UPSTREAM=1` opt-in.
+fn check_http_ssrf_with_opt_in(
+    parsed: &ParsedUrl,
+    addrs: &[SocketAddr],
+    allow_local: bool,
+) -> CpResult<()> {
     for addr in addrs {
         let ip = addr.ip();
-        if is_forbidden_ip(ip) && !(ip.is_loopback() && (allow_local || mock_loopback)) {
+        if is_forbidden_ip(ip) && !(ip.is_loopback() && allow_local) {
             return Err(CpError::Upstream(format!(
-                "github api base destination {ip} is blocked by SSRF policy"
+                "github api base {} destination {ip} is blocked by SSRF policy",
+                parsed.host
             )));
         }
     }
     Ok(())
 }
 
-/// Only loopback plaintext HTTP bases may receive a GitHub bearer token;
-/// non-loopback `http://` URLs never carry `GITHUB_TOKEN`/`GH_TOKEN`.
-fn may_send_http_token(parsed: &ParsedUrl, token: &str) -> bool {
-    if token.is_empty() {
+/// Only loopback plaintext HTTP bases with explicit opt-in may receive a
+/// GitHub bearer token; non-loopback and non-opt-in `http://` URLs never
+/// carry `GITHUB_TOKEN`/`GH_TOKEN`.
+fn may_send_http_token_with_opt_in(parsed: &ParsedUrl, token: &str, allow_local: bool) -> bool {
+    if token.is_empty() || !allow_local {
         return false;
     }
     parsed
@@ -237,13 +240,21 @@ fn may_send_http_token(parsed: &ParsedUrl, token: &str) -> bool {
         || host_is_loopback_literal(&parsed.host)
 }
 
+fn may_send_http_token(parsed: &ParsedUrl, token: &str) -> bool {
+    may_send_http_token_with_opt_in(parsed, token, http_base_allows_local_opt_in())
+}
+
 /// Open an HTTP/1.1 TCP connection with a shared connect budget and I/O timeouts.
-fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
+fn connect_http_with_opt_in(
+    url: &str,
+    parsed: &ParsedUrl,
+    allow_local: bool,
+) -> CpResult<TcpStream> {
     let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|e| CpError::Upstream(format!("resolve {url}: {e}")))?
         .collect();
-    check_http_ssrf(parsed, &addrs)?;
+    check_http_ssrf_with_opt_in(parsed, &addrs, allow_local)?;
     let connect_deadline = Instant::now() + Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS);
     let mut last_err: Option<std::io::Error> = None;
     for addr in addrs {
@@ -269,6 +280,10 @@ fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
         "connect {url}: {}",
         last_err.map_or_else(|| "no addresses resolved".to_string(), |e| e.to_string())
     )))
+}
+
+fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
+    connect_http_with_opt_in(url, parsed, http_base_allows_local_opt_in())
 }
 
 const MAX_GH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -330,8 +345,22 @@ pub fn fetch_via_http(
     if_none_match: &str,
     auth_token: &str,
 ) -> CpResult<RawHttpResponse> {
+    fetch_via_http_with_opt_in(
+        url,
+        if_none_match,
+        auth_token,
+        http_base_allows_local_opt_in(),
+    )
+}
+
+fn fetch_via_http_with_opt_in(
+    url: &str,
+    if_none_match: &str,
+    auth_token: &str,
+    allow_local: bool,
+) -> CpResult<RawHttpResponse> {
     let parsed = parse_http_url(url)?;
-    let mut stream = connect_http(url, &parsed)?;
+    let mut stream = connect_http_with_opt_in(url, &parsed, allow_local)?;
 
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: application/vnd.github+json\r\nConnection: close\r\n",
@@ -340,7 +369,7 @@ pub fn fetch_via_http(
     if !if_none_match.is_empty() {
         req.push_str(&format!("If-None-Match: {if_none_match}\r\n"));
     }
-    if may_send_http_token(&parsed, auth_token) {
+    if may_send_http_token_with_opt_in(&parsed, auth_token, allow_local) {
         req.push_str(&format!("Authorization: Bearer {auth_token}\r\n"));
     }
     req.push_str("\r\n");
@@ -892,6 +921,34 @@ fn mutate_via_gh(
 }
 
 #[cfg(test)]
+pub(crate) fn test_require_local_upstream_opt_in() -> bool {
+    if http_base_allows_local_opt_in() {
+        return true;
+    }
+    let name = std::thread::current().name().map(str::to_string);
+    let (Some(name), Ok(exe)) = (name, std::env::current_exe()) else {
+        return true;
+    };
+    let out = Command::new(exe)
+        .arg("--exact")
+        .arg(&name)
+        .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+        .output();
+    match out {
+        Ok(out) => {
+            assert!(
+                out.status.success(),
+                "child test {name} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1120,15 +1177,57 @@ mod tests {
             assert!(err.to_string().contains("SSRF policy"), "{blocked}: {err}");
         }
         let remote = parse_http_url("http://93.184.216.34/x").unwrap();
-        assert!(!may_send_http_token(&remote, "secret"));
+        assert!(!may_send_http_token_with_opt_in(&remote, "secret", true));
         let loopback = parse_http_url("http://127.0.0.1:8080/x").unwrap();
-        assert!(may_send_http_token(&loopback, "secret"));
+        assert!(!may_send_http_token_with_opt_in(&loopback, "secret", false));
+        assert!(may_send_http_token_with_opt_in(&loopback, "secret", true));
         let v6 = parse_http_url("http://[::1]:8080/x").unwrap();
-        assert!(may_send_http_token(&v6, "secret"));
+        assert!(!may_send_http_token_with_opt_in(&v6, "secret", false));
+        assert!(may_send_http_token_with_opt_in(&v6, "secret", true));
+        let addrs = [SocketAddr::from(([127, 0, 0, 1], 9))];
+        let err = check_http_ssrf_with_opt_in(&loopback, &addrs, false).unwrap_err();
+        assert!(err.to_string().contains("SSRF policy"), "{err}");
+        assert!(check_http_ssrf_with_opt_in(&loopback, &addrs, true).is_ok());
+    }
+
+    #[test]
+    fn loopback_http_requires_opt_in_and_never_sends_token_by_default() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://127.0.0.1:{port}/repos/o/r/pulls");
+        let err = fetch_via_http_with_opt_in(&url, "", "secret-token", false).unwrap_err();
+        assert!(err.to_string().contains("SSRF policy"), "{err}");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            listener.accept().is_err(),
+            "rejected loopback URL must never connect"
+        );
+        drop(listener);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/repos/o/r/pulls");
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+            req
+        });
+        let resp = fetch_via_http_with_opt_in(&url, "", "secret-token", true).unwrap();
+        assert_eq!(resp.status, 200);
+        let req = srv.join().unwrap();
+        assert!(req.contains("Authorization: Bearer secret-token"), "{req}");
     }
 
     #[test]
     fn connect_http_applies_timeouts_and_resolves_local() {
+        if !test_require_local_upstream_opt_in() {
+            return;
+        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let parsed = parse_http_url(&format!("http://127.0.0.1:{}/x", addr.port())).unwrap();

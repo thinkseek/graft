@@ -4,8 +4,9 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub use graft_core::model::is_forbidden_ip as is_forbidden_webhook_ip;
@@ -20,7 +21,11 @@ use crate::error::{CpError, CpResult};
 pub const MAX_WEBHOOKS_PER_REPO: usize = 16;
 const MAX_WEBHOOK_URL_LEN: usize = 512;
 const WEBHOOK_QUEUE_CAPACITY: usize = 256;
+const WEBHOOK_WORKERS: usize = 4;
 const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const WEBHOOK_DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const WEBHOOK_MAX_HEAD_BYTES: usize = 1024;
+const WEBHOOK_CURL_MAX_FILESIZE: &str = "65536";
 
 /// Closed lifecycle state for a repository webhook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +202,25 @@ fn validate_webhook_url_with_opt_in(raw: &str, allow_loopback: bool) -> CpResult
 
 /// Resolve a webhook destination and enforce the SSRF policy against every
 /// resolved socket address. Returns the validated addresses for pinned connect.
+fn resolve_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, ()> {
+    let host = host.to_string();
+    let (tx, rx) = channel();
+    std::thread::Builder::new()
+        .name("graft-webhook-dns".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let res = (host.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|_| ())?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        _ => Err(()),
+    }
+}
+
 fn resolve_webhook_addrs(parsed: &ParsedWebhookUrl) -> Result<Vec<SocketAddr>, ()> {
     let allow_loopback = loopback_webhooks_allowed();
     let addrs: Vec<SocketAddr> = if let Ok(ip) = parsed.host.parse::<IpAddr>() {
@@ -205,10 +229,7 @@ fn resolve_webhook_addrs(parsed: &ParsedWebhookUrl) -> Result<Vec<SocketAddr>, (
         if host_is_loopback_literal(&parsed.host) && !allow_loopback {
             return Err(());
         }
-        (parsed.host.as_str(), parsed.port)
-            .to_socket_addrs()
-            .map_err(|_| ())?
-            .collect()
+        resolve_with_timeout(&parsed.host, parsed.port, WEBHOOK_DNS_TIMEOUT)?
     };
     if addrs.is_empty() {
         return Err(());
@@ -319,11 +340,13 @@ struct WebhookJob {
     event: Event,
 }
 
-/// Bounded asynchronous webhook delivery queue. Lazily spawns a single worker
-/// thread on first enqueue so repositories without webhooks spawn no threads.
+/// Bounded asynchronous webhook delivery queue with a small worker pool.
+/// Lazily spawns workers on first enqueue so repositories without webhooks
+/// spawn no threads; a slow target cannot head-of-line block other repos.
 #[derive(Default)]
 pub struct WebhookDispatcher {
     tx: OnceLock<SyncSender<WebhookJob>>,
+    dropped: AtomicU64,
 }
 
 impl WebhookDispatcher {
@@ -331,7 +354,14 @@ impl WebhookDispatcher {
     pub const fn new() -> Self {
         Self {
             tx: OnceLock::new(),
+            dropped: AtomicU64::new(0),
         }
+    }
+
+    /// Number of webhook deliveries dropped because the bounded queue was full.
+    #[must_use]
+    pub fn dropped_jobs(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Best-effort non-blocking enqueue for matching active webhooks.
@@ -346,21 +376,35 @@ impl WebhookDispatcher {
         }
         let sender = self.tx.get_or_init(|| {
             let (tx, rx) = sync_channel::<WebhookJob>(WEBHOOK_QUEUE_CAPACITY);
-            let _ = std::thread::Builder::new()
-                .name("graft-webhook-worker".into())
-                .stack_size(1024 * 1024)
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        deliver_with_retry(&job.target, &job.event);
-                    }
-                });
+            let rx = Arc::new(Mutex::new(rx));
+            for idx in 0..WEBHOOK_WORKERS {
+                let rx = Arc::clone(&rx);
+                let _ = std::thread::Builder::new()
+                    .name(format!("graft-webhook-worker-{idx}"))
+                    .stack_size(1024 * 1024)
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let Ok(guard) = rx.lock() else { break };
+                                guard.recv()
+                            };
+                            let Ok(job) = job else { break };
+                            deliver_with_retry(&job.target, &job.event);
+                        }
+                    });
+            }
             tx
         });
         for target in matching {
-            let _ = sender.try_send(WebhookJob {
-                target,
-                event: event.clone(),
-            });
+            if sender
+                .try_send(WebhookJob {
+                    target,
+                    event: event.clone(),
+                })
+                .is_err()
+            {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -409,47 +453,67 @@ fn deliver_http(
     body: &[u8],
     sig: Option<&str>,
 ) -> Result<(), ()> {
-    let addr = *addrs.first().ok_or(())?;
-    let mut stream = TcpStream::connect_timeout(&addr, WEBHOOK_IO_TIMEOUT).map_err(|_| ())?;
-    let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
-
+    if addrs.is_empty() {
+        return Err(());
+    }
     let safe_kind = sanitize_event_kind(&event.kind);
-    let mut head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: graft-webhook/1.0\r\nContent-Type: application/json\r\nX-Graft-Event: {}\r\nX-Graft-Delivery: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        parsed.path,
-        parsed.host_header,
-        safe_kind,
-        event.seq,
-        body.len(),
-    );
-    if let Some(s) = sig {
-        head.push_str(&format!(
-            "X-Hub-Signature-256: {s}\r\nX-Graft-Signature-256: {s}\r\n"
-        ));
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(addr, WEBHOOK_IO_TIMEOUT) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(WEBHOOK_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WEBHOOK_IO_TIMEOUT));
+        let mut head = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: graft-webhook/1.0\r\nContent-Type: application/json\r\nX-Graft-Event: {}\r\nX-Graft-Delivery: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            parsed.path,
+            parsed.host_header,
+            safe_kind,
+            event.seq,
+            body.len(),
+        );
+        if let Some(s) = sig {
+            head.push_str(&format!(
+                "X-Hub-Signature-256: {s}\r\nX-Graft-Signature-256: {s}\r\n"
+            ));
+        }
+        head.push_str("\r\n");
+        if stream.write_all(head.as_bytes()).is_err()
+            || stream.write_all(body).is_err()
+            || stream.flush().is_err()
+        {
+            continue;
+        }
+        // Read a complete status line even when the server splits TCP chunks.
+        let mut resp = Vec::new();
+        let mut chunk = [0_u8; 256];
+        while resp.len() < WEBHOOK_MAX_HEAD_BYTES {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    resp.extend_from_slice(&chunk[..n]);
+                    if resp.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let status_line = std::str::from_utf8(&resp)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        if (200..300).contains(&code) {
+            return Ok(());
+        }
     }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).map_err(|_| ())?;
-    stream.write_all(body).map_err(|_| ())?;
-    stream.flush().map_err(|_| ())?;
-
-    let mut resp_buf = [0_u8; 256];
-    let n = stream.read(&mut resp_buf).map_err(|_| ())?;
-    let status_line = std::str::from_utf8(&resp_buf[..n])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
-    let code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
-    if (200..300).contains(&code) {
-        Ok(())
-    } else {
-        Err(())
-    }
+    Err(())
 }
 
 fn deliver_https(
@@ -459,7 +523,9 @@ fn deliver_https(
     body: &[u8],
     sig: Option<&str>,
 ) -> Result<(), ()> {
-    let pinned = *addrs.first().ok_or(())?;
+    if addrs.is_empty() {
+        return Err(());
+    }
     let safe_kind = sanitize_event_kind(&event.kind);
     let mut cmd = Command::new("curl");
     cmd.args([
@@ -471,6 +537,10 @@ fn deliver_https(
         "*",
         "--max-time",
         "5",
+        "--connect-timeout",
+        "3",
+        "--max-filesize",
+        WEBHOOK_CURL_MAX_FILESIZE,
         "--max-redirs",
         "0",
         "-X",
@@ -489,14 +559,19 @@ fn deliver_https(
         &format!("X-Graft-Delivery: {}", event.seq),
     ]);
     if parsed.host.parse::<IpAddr>().is_err() {
-        let pin_ip = if pinned.is_ipv6() {
-            format!("[{}]", pinned.ip())
-        } else {
-            pinned.ip().to_string()
-        };
+        let pinned: Vec<String> = addrs
+            .iter()
+            .map(|a| {
+                if a.ip().is_ipv6() {
+                    format!("[{}]", a.ip())
+                } else {
+                    a.ip().to_string()
+                }
+            })
+            .collect();
         cmd.args([
             "--resolve",
-            &format!("{}:{}:{pin_ip}", parsed.host, parsed.port),
+            &format!("{}:{}:{}", parsed.host, parsed.port, pinned.join(",")),
         ]);
     }
     if let Some(s) = sig {
@@ -658,6 +733,119 @@ mod tests {
         assert!(!is_forbidden_webhook_ip(
             "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap()
         ));
+    }
+
+    fn test_event(seq: i64, kind: &str) -> Event {
+        Event {
+            seq,
+            kind: kind.to_string(),
+            repo: "o/r".to_string(),
+            at: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+            data: None,
+        }
+    }
+
+    fn test_webhook(url: &str) -> WebhookConfig {
+        WebhookConfig {
+            id: "wh-1".into(),
+            url: url.to_string(),
+            events: Vec::new(),
+            secret: String::new(),
+            state: WebhookState::Active {},
+            created_at: Timestamp::parse("2026-01-01T00:00:00Z").unwrap(),
+        }
+    }
+
+    #[test]
+    fn deliver_http_fails_over_multi_ip_and_reads_split_status_line() {
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = listener.local_addr().unwrap();
+        let dead = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), live.port());
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 ");
+            let _ = s.flush();
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = s.write_all(b"204 No Content\r\nContent-Length: 0\r\n\r\n");
+        });
+        let parsed =
+            validate_webhook_url_with_opt_in(&format!("http://127.0.0.1:{}/h", live.port()), true)
+                .unwrap();
+        let event = test_event(7, "change.opened");
+        let body = serde_json::to_vec(&event).unwrap();
+        deliver_http(&parsed, &[dead, live], &event, &body, None).unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn worker_pool_delivers_without_hol_blocking_and_tracks_drops() {
+        if std::env::var_os("GRAFT_ALLOW_LOOPBACK_WEBHOOKS").is_none() {
+            let name = std::thread::current().name().unwrap().to_string();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(&name)
+                .env("GRAFT_ALLOW_LOOPBACK_WEBHOOKS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child test failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::net::TcpListener;
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(800));
+            }
+        });
+        let fast_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_port = fast_listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = channel();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = fast_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = done_tx.send(());
+            }
+        });
+        let dispatcher = WebhookDispatcher::new();
+        let event = test_event(1, "change.opened");
+        dispatcher.enqueue(
+            &[test_webhook(&format!("http://127.0.0.1:{slow_port}/slow"))],
+            &event,
+        );
+        dispatcher.enqueue(
+            &[test_webhook(&format!("http://127.0.0.1:{fast_port}/fast"))],
+            &event,
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(400)).is_ok(),
+            "fast webhook must not be head-of-line blocked by a slow target"
+        );
+        assert_eq!(dispatcher.dropped_jobs(), 0);
+        let slow = test_webhook(&format!("http://127.0.0.1:{slow_port}/slow"));
+        for i in 0..300 {
+            dispatcher.enqueue(
+                std::slice::from_ref(&slow),
+                &test_event(i + 2, "change.opened"),
+            );
+        }
+        assert!(
+            dispatcher.dropped_jobs() > 0,
+            "full bounded queue must count dropped deliveries"
+        );
     }
 
     #[test]

@@ -8,6 +8,36 @@ use graft_cp::{ControlPlane, ShadowSyncOptions, Store};
 
 use common::MockDp;
 
+/// Re-exec this test in a child process with `GRAFT_ALLOW_LOCAL_UPSTREAM=1`
+/// so loopback mock GitHub fixtures opt in without racing on process env.
+fn allow_local_upstream() -> bool {
+    if std::env::var("GRAFT_ALLOW_LOCAL_UPSTREAM").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) {
+        return true;
+    }
+    let name = std::thread::current()
+        .name()
+        .expect("test thread name")
+        .to_string();
+    let out = std::process::Command::new(std::env::current_exe().expect("test exe"))
+        .arg("--exact")
+        .arg(&name)
+        .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+        .output()
+        .expect("spawn child test");
+    assert!(
+        out.status.success(),
+        "child test {name} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 fn pr_json(number: i64) -> String {
     format!(
         "{{\"number\":{number},\"title\":\"PR {number}\",\"draft\":false,\
@@ -81,6 +111,9 @@ fn start_fake_github() -> (String, std::thread::JoinHandle<()>) {
 
 #[test]
 fn paginates_beyond_100_and_honors_etag_304() {
+    if !allow_local_upstream() {
+        return;
+    }
     let (base, server) = start_fake_github();
 
     let mut dir = std::env::temp_dir();
@@ -125,6 +158,9 @@ fn paginates_beyond_100_and_honors_etag_304() {
 
 #[test]
 fn shadow_sync_matches_gh_pr_change_id_and_skips_terminal_prs() {
+    if !allow_local_upstream() {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
@@ -232,6 +268,9 @@ fn shadow_sync_matches_gh_pr_change_id_and_skips_terminal_prs() {
 
 #[test]
 fn shadow_sync_falls_back_to_cfg_github_repo_when_opts_empty() {
+    if !allow_local_upstream() {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
@@ -313,6 +352,9 @@ fn shadow_sync_falls_back_to_cfg_github_repo_when_opts_empty() {
 
 #[test]
 fn reconcile_disappeared_prs_preserves_truncated_and_transient_error_prs_and_leases() {
+    if !allow_local_upstream() {
+        return;
+    }
     use graft_core::model::{ChangeStateKind, Lease, LeaseScopeKind, Principal, PrincipalKind};
     use std::time::Duration;
 
@@ -524,6 +566,9 @@ fn reconcile_disappeared_prs_preserves_truncated_and_transient_error_prs_and_lea
 
 #[test]
 fn shadow_sync_reopens_unsynced_local_closed_gh_pr_change() {
+    if !allow_local_upstream() {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
@@ -605,6 +650,9 @@ fn shadow_sync_reopens_unsynced_local_closed_gh_pr_change() {
 
 #[test]
 fn shadow_sync_missing_non_default_target_skips_empty_tree_diff() {
+    if !allow_local_upstream() {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
