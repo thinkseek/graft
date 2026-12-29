@@ -881,8 +881,15 @@ impl DataPlaneClient for DataPlane {
                 all: Vec::new(),
             });
         }
-        let ds = gitexec::diff_stat(&git_dir, &req.git_env, &diff_base, &req.head)
-            .map_err(internal_err)?;
+        let ds = match req.mode {
+            DiffMode::RequireMergeBase {} => {
+                gitexec::diff_stat_endpoints(&git_dir, &req.git_env, &diff_base, &req.head)
+            }
+            DiffMode::FallbackTwoDot {} | DiffMode::MergeBaseOnly {} => {
+                gitexec::diff_stat(&git_dir, &req.git_env, &diff_base, &req.head)
+            }
+        }
+        .map_err(internal_err)?;
         Ok(DiffResponse {
             merge_base,
             has_merge_base,

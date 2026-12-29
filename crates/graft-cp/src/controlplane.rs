@@ -5242,6 +5242,7 @@ impl ControlPlane {
             let mut upserts: Vec<Change> = Vec::with_capacity(prs.len());
             let mut eval_indices: Vec<usize> = Vec::new();
             let mut merge_jobs: Vec<MergeTreeJob> = Vec::new();
+            let mut target_base_cache: HashMap<String, Option<String>> = HashMap::new();
             let base_ready = !fetched.base_oid.is_empty() && fetched.base_oid != ZERO_OID;
 
             for pr in &prs {
@@ -5273,6 +5274,7 @@ impl ControlPlane {
                 if let Some(prev) = existing_by_change_id.get(&change_id)
                     && prev.state == ChangeStateKind::Open
                     && base_ready
+                    && prev.target_branch == cfg.default_branch
                     && prev.base_oid == fetched.base_oid
                     && prev.head_oid == head_oid
                     && prev.target_branch == target_branch
@@ -5323,13 +5325,35 @@ impl ControlPlane {
                     assigned_numbers.insert(candidate);
                     candidate
                 };
+                let target_base_oid = if target_branch == cfg.default_branch {
+                    base_ready.then(|| fetched.base_oid.clone())
+                } else {
+                    target_base_cache
+                        .entry(target_branch.clone())
+                        .or_insert_with(|| {
+                            if is_hidden_target_branch(&target_branch, &cfg.hide_ref_prefixes) {
+                                return None;
+                            }
+                            self.dp
+                                .resolve_ref(ResolveRefRequest {
+                                    owner: owner.to_string(),
+                                    name: name.to_string(),
+                                    rev: format!("refs/heads/{target_branch}"),
+                                    git_env: Vec::new(),
+                                })
+                                .ok()
+                                .filter(|r| r.found && !r.oid.is_empty() && r.oid != ZERO_OID)
+                                .map(|r| r.oid)
+                        })
+                        .clone()
+                };
                 let mut c = Change {
                     number,
                     change_id,
                     title: pr.title.clone(),
                     source_ref: format!("refs/heads/{}", pr.head.ref_name),
                     target_branch: target_branch.clone(),
-                    base_oid: fetched.base_oid.clone(),
+                    base_oid: target_base_oid.clone().unwrap_or_default(),
                     head_oid: head_oid.clone(),
                     state: ChangeStateKind::Open,
                     draft: pr.draft,
@@ -5342,56 +5366,54 @@ impl ControlPlane {
                     updated_at: pr.updated_at.clone(),
                     ..zero_change()
                 };
-                if base_ready
-                    && target_branch == cfg.default_branch
-                    && !head_oid.is_empty()
-                    && head_oid != ZERO_OID
-                {
+                if head_oid.is_empty() || head_oid == ZERO_OID {
+                    c.mergeability = Mergeability {
+                        kind: MergeabilityKind::Unchecked,
+                        base_oid: c.base_oid.clone(),
+                        reason: "missing head commit".to_string(),
+                        ..zero_mergeability()
+                    };
+                } else if let Some(resolved_base) = target_base_oid {
                     let mut has_merge_base = false;
                     if let Ok(diff) = self.dp.diff(DiffRequest {
                         owner: owner.to_string(),
                         name: name.to_string(),
-                        base: fetched.base_oid.clone(),
+                        base: resolved_base.clone(),
                         head: head_oid.clone(),
                         git_env: Vec::new(),
                         mode: DiffMode::RequireMergeBase {},
                     }) && diff.has_merge_base
                     {
                         has_merge_base = true;
-                        let blast = analyze_blast(&tp, &diff.all);
-                        c.touched_paths = diff.all;
-                        c.deleted_paths = diff.deleted;
-                        c.blast_modules = blast.modules;
-                        c.core_paths = blast.core_paths;
-                        c.hotspot_hits = blast.hotspot_hits;
-                        c.protected_hits = blast.protected_paths;
+                        apply_diff_blast(&tp, &mut c, &diff.all, &diff.deleted);
                     }
                     if has_merge_base {
                         eval_indices.push(upserts.len());
                         merge_jobs.push(MergeTreeJob {
                             merge_base: String::new(),
-                            tree_a: fetched.base_oid.clone(),
+                            tree_a: resolved_base,
                             tree_b: head_oid,
                             resolutions: Vec::new(),
                         });
                     } else {
                         c.mergeability = Mergeability {
                             kind: MergeabilityKind::Unchecked,
-                            base_oid: fetched.base_oid.clone(),
+                            base_oid: resolved_base,
                             head_oid,
                             reason: "no common merge-base in local history (shallow or unrelated)"
                                 .to_string(),
                             ..zero_mergeability()
                         };
                     }
-                    upserts.push(c);
                 } else {
-                    let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
-                        Ok((ev, _)) => ev,
-                        Err(_) => c,
+                    c.mergeability = Mergeability {
+                        kind: MergeabilityKind::Unchecked,
+                        head_oid,
+                        reason: format!("target branch {target_branch} does not exist"),
+                        ..zero_mergeability()
                     };
-                    upserts.push(evaluated);
                 }
+                upserts.push(c);
             }
 
             if !merge_jobs.is_empty() {
@@ -5410,7 +5432,7 @@ impl ControlPlane {
                                 if mr.clean {
                                     c.mergeability = Mergeability {
                                         kind: MergeabilityKind::Clean,
-                                        base_oid: fetched.base_oid.clone(),
+                                        base_oid: c.base_oid.clone(),
                                         head_oid: c.head_oid.clone(),
                                         result_tree_oid: mr.tree_oid.clone(),
                                         ..zero_mergeability()
@@ -5419,7 +5441,7 @@ impl ControlPlane {
                                     let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
                                     c.mergeability = Mergeability {
                                         kind: MergeabilityKind::Conflict,
-                                        base_oid: fetched.base_oid.clone(),
+                                        base_oid: c.base_oid.clone(),
                                         head_oid: c.head_oid.clone(),
                                         result_tree_oid: mr.tree_oid.clone(),
                                         conflict_paths: mr.conflict_paths.clone(),
@@ -5435,7 +5457,7 @@ impl ControlPlane {
                                     .unwrap_or_default();
                                 c.mergeability = Mergeability {
                                     kind: MergeabilityKind::Unchecked,
-                                    base_oid: fetched.base_oid.clone(),
+                                    base_oid: c.base_oid.clone(),
                                     head_oid: c.head_oid.clone(),
                                     reason,
                                     ..zero_mergeability()
@@ -5449,7 +5471,7 @@ impl ControlPlane {
                             let c = &mut upserts[idx];
                             c.mergeability = Mergeability {
                                 kind: MergeabilityKind::Unchecked,
-                                base_oid: fetched.base_oid.clone(),
+                                base_oid: c.base_oid.clone(),
                                 head_oid: c.head_oid.clone(),
                                 reason: reason.clone(),
                                 ..zero_mergeability()
