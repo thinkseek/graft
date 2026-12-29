@@ -14,6 +14,12 @@ use sha2::{Digest, Sha256};
 pub(crate) type FileStamp = (u64, u64, u64, i64, i64);
 pub(crate) type RefTableStamp = (FileStamp, Vec<u8>);
 
+static MAINTAIN_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn bump_maintain_gen() {
+    MAINTAIN_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Digest of `refs/replace/*` (closed sum type; zero booleans). Cached by
 /// `reftable/tables.list` so normal pushes without replace-ref changes keep
 /// content-addressed ODB entries warm across every push and shadow sync.
@@ -27,6 +33,7 @@ pub(crate) enum ReplaceStamp {
 pub(crate) struct RepoEnvStamp {
     pub(crate) git_dir: PathBuf,
     dir_id: (u64, u64),
+    maintain_gen: u64,
     replace: ReplaceStamp,
     files: [Option<FileStamp>; 5],
 }
@@ -97,19 +104,19 @@ fn replace_refs_stamp(git_dir: &Path) -> Option<ReplaceStamp> {
     } else {
         ReplaceStamp::Digest(Sha256::digest(&raw).into())
     };
-    if reftable_stamp(git_dir).as_ref() == Some(&rt) {
-        let cost = rt.1.len() + 128;
-        replace_cache().put(key, (rt, stamp.clone()), cost);
+    if reftable_stamp(git_dir).as_ref() != Some(&rt) {
+        return None;
     }
+    let cost = rt.1.len() + 128;
+    replace_cache().put(key, (rt, stamp.clone()), cost);
     Some(stamp)
 }
 
 /// Snapshot of repo-local inputs affecting isolated `gitexec` ODB reads.
 /// Returns `None` on legacy `files`-backend repos, worktree-config repos, or
-/// repo configs referencing external includes/attributes/filters/diff drivers.
+/// repo configs referencing external includes/attributes/filters/merge/diff drivers.
 pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
     let dm = file_stamp(git_dir)?;
-    let replace = replace_refs_stamp(git_dir)?;
     if file_stamp(&git_dir.join("config.worktree")).is_some() {
         return None;
     }
@@ -128,6 +135,8 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
             "command",
             "attr.tree",
             "[attr]",
+            "[merge",
+            ".driver",
         ];
         if bad.iter().any(|n| lower.contains(n))
             || lower.contains("[filter ")
@@ -136,9 +145,12 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
             return None;
         }
     }
+    let maintain_gen = MAINTAIN_GEN.load(Ordering::Acquire);
+    let replace = replace_refs_stamp(git_dir)?;
     Some(RepoEnvStamp {
         git_dir: git_dir.to_path_buf(),
         dir_id: (dm.0, dm.1),
+        maintain_gen,
         replace,
         files: [
             shallow_stamp(git_dir),
@@ -281,14 +293,25 @@ pub(crate) fn invalidate_repo_refs(dir: &Path) {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum OdbOp {
-    PatchDiff(String, String, usize),
+    PatchDiff(String, String, usize, Option<FileStamp>),
     ListTree(String, String, u8),
     BlobPreview(String, String, usize),
     ListCommits(String, String, String, usize, usize, Option<FileStamp>),
     CommitInfo(String),
     ReadBlob(String, String),
     DiffStat(String, String, u8),
-    MergeTree(String, String, String),
+    MergeTree(String, String, String, Option<FileStamp>),
+}
+
+impl OdbOp {
+    pub(crate) fn pack_stamp_fresh(&self, git_dir: &Path) -> bool {
+        match self {
+            Self::PatchDiff(_, _, _, s)
+            | Self::ListCommits(_, _, _, _, _, s)
+            | Self::MergeTree(_, _, _, s) => pack_dir_stamp(git_dir) == *s,
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

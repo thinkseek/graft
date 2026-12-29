@@ -130,6 +130,7 @@ const ISOLATED_GIT_ENV_DENYLIST: &[&str] = &[
     "GIT_REPLACE_REF_BASE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
 ];
 
 /// Private empty working directory (0700) used as cwd for standalone network
@@ -1360,6 +1361,12 @@ pub(crate) fn list_replace_refs_raw(git_dir: &str) -> Result<Vec<u8>, String> {
         return Err(out.stderr_lossy());
     }
     Ok(out.stdout)
+}
+
+pub(crate) fn object_exists(git_dir: &str, oid: &str) -> bool {
+    is_hex_oid(oid)
+        && run(git_dir, &[], &["cat-file".into(), "-e".into(), oid.into()])
+            .is_ok_and(|o| o.code == 0)
 }
 
 pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
