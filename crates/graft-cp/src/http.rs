@@ -664,10 +664,6 @@ fn is_git_smart_http_rpc_path_decoded(path: &str) -> bool {
         )
 }
 
-pub fn is_git_bundle_path(path: &str) -> bool {
-    is_git_bundle_path_decoded(&percent_decode(path))
-}
-
 fn is_git_bundle_path_decoded(path: &str) -> bool {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     segs.len() == 4
@@ -1427,10 +1423,6 @@ fn query_map(query: &str) -> HashMap<String, String> {
         }
     }
     m
-}
-
-fn parse_i64(s: Option<&String>) -> Option<i64> {
-    s.and_then(|v| v.parse::<i64>().ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -2829,10 +2821,10 @@ fn rollback_bulk_created(
         // Serialize with create_repo/update_repo under the per-repo lock
         // hierarchy and only delete when the stored config is still the exact
         // snapshot we created; a concurrently patched repo must survive.
-        let mutation_lock = cp.repo_mutation_lock(&cfg.owner, &cfg.name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shadow_lock = cp.repo_shadow_lock(&cfg.full_name());
         let _shadow_guard = shadow_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mutation_lock = cp.repo_mutation_lock(&cfg.owner, &cfg.name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         match cp.store.get_repo(&cfg.owner, &cfg.name) {
             Ok(current) if current == *cfg => {
                 if let Err(rb) = cp.delete_repo(&cfg.owner, &cfg.name) {
@@ -3370,40 +3362,35 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
 
-    // artifacts (#40: supports optional ?change=<n> filter)
-    if tail[0] == "artifacts" {
-        if tail.len() == 1 {
-            match m {
-                "POST" => handle_put_artifact(cp, stream, req, owner, repo, q),
-                "GET" => {
-                    let change_filter = match q.get("change").map(String::as_str) {
-                        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
-                            Ok(n) if n > 0 => Some(n),
-                            _ => {
-                                send_error(stream, 400, "invalid change query parameter");
-                                return DispatchOutcome::Handled {};
-                            }
-                        },
-                        _ => None,
-                    };
-                    match cp.store.list_artifacts(owner, repo) {
-                        Ok(mut list) => {
-                            if let Some(n) = change_filter {
-                                list.retain(|a| a.change_number == n);
-                            }
-                            send_json(stream, 200, &list);
+    // artifacts metadata listing (#40: supports optional ?change=<n> filter).
+    // Raw artifact upload/download is intercepted earlier by
+    // `try_handle_streaming_artifact` before body buffering.
+    if tail.len() == 1 && tail[0] == "artifacts" {
+        match m {
+            "GET" => {
+                let change_filter = match q.get("change").map(String::as_str) {
+                    Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
+                        Ok(n) if n > 0 => Some(n),
+                        _ => {
+                            send_error(stream, 400, "invalid change query parameter");
+                            return DispatchOutcome::Handled {};
                         }
-                        Err(e) => send_store_error(stream, &e),
+                    },
+                    _ => None,
+                };
+                match cp.store.list_artifacts(owner, repo) {
+                    Ok(mut list) => {
+                        if let Some(n) = change_filter {
+                            list.retain(|a| a.change_number == n);
+                        }
+                        send_json(stream, 200, &list);
                     }
+                    Err(e) => send_store_error(stream, &e),
                 }
-                _ => send_error(stream, 405, "method not allowed"),
             }
-            return DispatchOutcome::Handled {};
+            _ => send_error(stream, 405, "method not allowed"),
         }
-        if tail.len() == 2 && m == "GET" {
-            handle_get_artifact(cp, stream, owner, repo, &tail[1]);
-            return DispatchOutcome::Handled {};
-        }
+        return DispatchOutcome::Handled {};
     }
 
     // events SSE: verify repo exists then upgrade onto dedicated SSE pool.
@@ -3631,21 +3618,18 @@ fn handle_persona_list_pulls(
         }
     };
     let (scheme, host) = request_origin(cp, req);
-    match cp.store.list_changes(owner, repo, None) {
+    let changes = match state_filter {
+        Some(ChangeStateKind::Open) => cp.store.list_active_changes(owner, repo),
+        Some(want) => cp.store.list_changes(owner, repo, Some(want)),
+        None => cp.store.list_changes(owner, repo, None),
+    };
+    match changes {
         Ok(changes) => {
+            let gates = cp.persona_gates_for_changes(owner, repo, &changes);
             let statuses: Vec<PersonaPRStatus> = changes
                 .iter()
-                .filter(|c| match state_filter {
-                    None => true,
-                    Some(ChangeStateKind::Open) => {
-                        matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued)
-                    }
-                    Some(want) => c.state == want,
-                })
-                .map(|c| {
-                    let gate = cp.persona_gate(owner, repo, c).unwrap_or_default();
-                    persona_status(c, &scheme, &host, owner, repo, &gate)
-                })
+                .zip(gates.iter())
+                .map(|(c, gate)| persona_status(c, &scheme, &host, owner, repo, gate))
                 .collect();
             send_json(stream, 200, &statuses);
         }
@@ -7108,48 +7092,6 @@ fn stream_get_artifact(
     }
 }
 
-fn handle_put_artifact(
-    cp: &ControlPlane,
-    stream: &mut TransportStream,
-    req: &RawHttpRequest,
-    owner: &str,
-    repo: &str,
-    q: &HashMap<String, String>,
-) {
-    if cp.store.get_repo(owner, repo).is_err() {
-        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
-        return;
-    }
-    let filename = q
-        .get("name")
-        .or_else(|| q.get("filename"))
-        .cloned()
-        .unwrap_or_else(|| "artifact.bin".to_string());
-    let change_num = parse_i64(q.get("change")).unwrap_or(0);
-    let ct = header(req, "Content-Type").unwrap_or("application/octet-stream");
-    match cp
-        .dp
-        .put_artifact(owner, repo, &filename, ct, change_num, &req.body)
-    {
-        Ok(meta) => {
-            if let Err(e) = cp.store.add_artifact(owner, repo, meta.clone()) {
-                crate::timex::log_line(format!(
-                    "ERROR: store.add_artifact {owner}/{repo} {} failed: {e}",
-                    meta.digest
-                ));
-                cp.record_http_5xx();
-                send_error(stream, 500, &format!("persist artifact metadata: {e}"));
-                return;
-            }
-            send_json(stream, 201, &meta);
-        }
-        Err(e) => {
-            cp.record_http_5xx();
-            send_error(stream, 502, &e.to_string());
-        }
-    }
-}
-
 fn safe_artifact_content_type(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
@@ -7188,49 +7130,6 @@ fn safe_attachment_filename(raw: &str) -> String {
         "artifact.bin".to_string()
     } else {
         cleaned
-    }
-}
-
-fn handle_get_artifact(
-    cp: &ControlPlane,
-    stream: &mut TransportStream,
-    owner: &str,
-    repo: &str,
-    digest: &str,
-) {
-    if cp.store.get_repo(owner, repo).is_err() {
-        send_store_error(stream, &CpError::NotFound(format!("{owner}/{repo}")));
-        return;
-    }
-    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        send_error(stream, 404, "artifact not found");
-        return;
-    }
-    match cp.dp.get_artifact(owner, repo, digest) {
-        Ok((data, meta)) => {
-            let ct = safe_artifact_content_type(&meta.content_type);
-            let fname = safe_attachment_filename(&meta.filename);
-            send_bytes(
-                stream,
-                200,
-                ct,
-                &[
-                    ("X-Graft-Digest".to_string(), meta.digest.clone()),
-                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
-                    (
-                        "Content-Security-Policy".to_string(),
-                        "default-src 'none'; sandbox".to_string(),
-                    ),
-                    (
-                        "Content-Disposition".to_string(),
-                        format!("attachment; filename=\"{fname}\""),
-                    ),
-                ],
-                &data,
-            );
-        }
-        Err(e) => send_error(stream, 404, &e.to_string()),
     }
 }
 
@@ -7661,7 +7560,9 @@ mod link1_route_tests {
         assert!(is_git_smart_http_path("/o/r/g%69t-upload-pack"));
         assert!(is_git_smart_http_path("/o/r/git-receive%2Dpack"));
         assert!(is_git_smart_http_path("/o/r/info/r%65fs"));
-        assert!(super::is_git_bundle_path("/o/r/bundles/base%2Ebundle"));
+        assert!(super::is_git_bundle_path_decoded(&super::percent_decode(
+            "/o/r/bundles/base%2Ebundle"
+        )));
     }
 
     #[test]

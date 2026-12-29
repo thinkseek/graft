@@ -28,11 +28,11 @@ use graft_core::text::short_oid;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
-    CommitTreeRequest, DiffMode, DiffRequest, EnsureRepoRequest, HookRefResult, HookRequest,
-    HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult, PeerProbeRequest,
-    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest,
-    UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options,
-    strict_lease_enabled,
+    CommitTreeRequest, DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult,
+    HookRequest, HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult,
+    PeerProbeRequest, ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest,
+    ShadowFetchRequest, UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest,
+    lease_id_from_push_options, strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -380,7 +380,7 @@ pub struct ControlPlane {
     /// collide on a shared stripe.
     ///
     /// LOCK HIERARCHY (strict; never acquire in reverse order):
-    /// `mutation_lock -> shadow_lock -> epoch_lock -> store persist lock`.
+    /// `shadow_lock -> mutation_lock -> epoch_lock -> store persist lock`.
     shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Exact per-repository lock map serializing (epoch assignment + DP apply)
     /// so monotonic fencing epochs reach the DP in order even under concurrent
@@ -595,10 +595,32 @@ impl ControlPlane {
     /// maps stay bounded by the live repository set.
     fn prune_repo_locks(&self, owner: &str, name: &str) {
         let key = format!("{owner}/{name}");
-        for table in [&self.mutation_locks, &self.shadow_locks, &self.epoch_locks] {
+        for table in [
+            &self.mutation_locks,
+            &self.shadow_locks,
+            &self.epoch_locks,
+            &self.radar_locks,
+            &self.train_locks,
+        ] {
             let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
             map.remove(&key);
         }
+        self.radar_cache
+            .write()
+            .expect("radar cache poisoned")
+            .remove(&key);
+        self.train_cache
+            .write()
+            .expect("train cache poisoned")
+            .remove(&key);
+        self.pr_cache
+            .lock()
+            .expect("pr cache poisoned")
+            .remove(&key);
+        self.policy_cache
+            .lock()
+            .expect("policy cache poisoned")
+            .retain(|k, _| k.repo != key);
     }
 
     /// Execute one DP mutation under the per-repo epoch lock: assign the next
@@ -651,7 +673,7 @@ impl ControlPlane {
     /// Create CP state and ensure the Data Plane repository exists.
     ///
     /// Serialized under the per-repo lock hierarchy
-    /// `mutation -> shadow -> epoch -> persist` so a concurrent `update_repo`
+    /// `shadow -> mutation -> epoch -> persist` so a concurrent `update_repo`
     /// or rollback cannot race the create/ensure/rollback sequence.
     pub fn create_repo(&self, cfg: RepoConfig) -> CpResult<RepoConfig> {
         // Validate/normalize before touching per-repo lock maps so malformed
@@ -667,10 +689,10 @@ impl ControlPlane {
             self.nodes.check_creatable(&cfg.data_plane_node_id)?;
         }
         let lock_key = format!("{}/{}", cfg.owner, cfg.name);
-        let mutation_lock = Self::per_repo_lock(&self.mutation_locks, &lock_key);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let shadow_lock = Self::per_repo_lock(&self.shadow_locks, &lock_key);
         let _shadow_guard = shadow_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mutation_lock = Self::per_repo_lock(&self.mutation_locks, &lock_key);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let created = self.store.create_repo(cfg)?;
         if let Err(err) = self.dp.ensure_repo(EnsureRepoRequest {
             owner: created.owner.clone(),
@@ -720,10 +742,10 @@ impl ControlPlane {
                 self.nodes.check_creatable(node_id)?;
             }
         }
-        let mutation_lock = self.repo_mutation_lock(owner, name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
         let _guard = lock.lock().expect("shadow lock poisoned");
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.store.get_repo(owner, name)?;
         let old_shadow = self.store.stored_shadow(owner, name).unwrap_or(None);
         let updated = self.store.update_repo(owner, name, patch)?;
@@ -887,6 +909,14 @@ impl ControlPlane {
         }
     }
 
+    /// Non-blocking counter increment for hot read-only authorization paths;
+    /// deltas stay in memory and piggyback on the next durable runtime write.
+    fn count_metric_deferred(&self, owner: &str, name: &str, apply: impl FnOnce(&mut RepoMetrics)) {
+        if let Err(e) = self.store.bump_metrics_deferred(owner, name, apply) {
+            timex::log_line(format!("metrics defer {owner}/{name} failed: {e}"));
+        }
+    }
+
     // -- multi-DP node registry admin (#17) --------------------------------
 
     /// Register or update a Data Plane node.
@@ -916,7 +946,7 @@ impl ControlPlane {
         base_oid: &str,
         git_env: &[String],
     ) -> TrustedPolicy {
-        let cacheable = git_env.is_empty() && !base_oid.is_empty() && base_oid != ZERO_OID;
+        let cacheable = !base_oid.is_empty() && base_oid != ZERO_OID;
         let cache_key = if cacheable {
             let key = PolicyCacheKey {
                 repo: cfg.full_name(),
@@ -1010,10 +1040,10 @@ impl ControlPlane {
         if resp.allowed {
             match req.service.as_str() {
                 "git-receive-pack" => {
-                    self.count_metric(&req.owner, &req.name, |m| m.git_pushes += 1);
+                    self.count_metric_deferred(&req.owner, &req.name, |m| m.git_pushes += 1);
                 }
                 "git-upload-pack" | "git-upload-archive" => {
-                    self.count_metric(&req.owner, &req.name, |m| m.git_fetches += 1);
+                    self.count_metric_deferred(&req.owner, &req.name, |m| m.git_fetches += 1);
                 }
                 _ => {}
             }
@@ -1181,7 +1211,7 @@ impl ControlPlane {
         }
         let raw = try_generate_raw_token().map_err(CpError::storage)?;
         let now = Timestamp::now_utc();
-        let expires = timestamp_from_unix(now.unix_seconds() + spec.ttl_secs.max(1));
+        let expires = Timestamp::from_unix_seconds(now.unix_seconds() + spec.ttl_secs.max(1));
         let id = format!("appr-{}-{}", std::process::id(), timex::unix_nanos());
         let approval = ProtectedApproval {
             id,
@@ -1237,14 +1267,10 @@ impl ControlPlane {
         owner: &str,
         name: &str,
         git_env: &[String],
-        mut c: Change,
+        c: Change,
     ) -> CpResult<(Change, TrustedPolicy)> {
         let cfg = self.store.get_repo(owner, name)?;
-        let target = if c.target_branch.is_empty() {
-            cfg.default_branch.clone()
-        } else {
-            c.target_branch.clone()
-        };
+        let target = change_target_branch(&c, &cfg).to_string();
         if is_hidden_target_branch(&target, &cfg.hide_ref_prefixes) {
             return Err(CpError::invalid(format!(
                 "target branch {target} is in a reserved or hidden namespace"
@@ -1257,14 +1283,21 @@ impl ControlPlane {
             git_env: git_env.to_vec(),
         })?;
         let tp = self.load_trusted_policy(&cfg, &base_res.oid, git_env);
-
         if c.head_oid.is_empty() || c.head_oid == ZERO_OID {
-            c.mergeability = Mergeability {
-                kind: MergeabilityKind::Unchecked,
-                reason: "missing head commit".to_string(),
-                ..zero_mergeability()
-            };
-            return Ok((c, tp));
+            let evaluated = self.finalize_evaluated_change(
+                EvalPrefetch {
+                    owner,
+                    name,
+                    git_env,
+                    target: &target,
+                    base_found: false,
+                    base_oid: "",
+                    diff: None,
+                    tp: &tp,
+                },
+                c,
+            )?;
+            return Ok((evaluated, tp));
         }
         if !base_res.found || base_res.oid.is_empty() {
             let diff = self
@@ -1278,14 +1311,77 @@ impl ControlPlane {
                     mode: DiffMode::FallbackTwoDot {},
                 })
                 .ok();
+            let evaluated = self.finalize_evaluated_change(
+                EvalPrefetch {
+                    owner,
+                    name,
+                    git_env,
+                    target: &target,
+                    base_found: false,
+                    base_oid: "",
+                    diff: diff.as_ref(),
+                    tp: &tp,
+                },
+                c,
+            )?;
+            return Ok((evaluated, tp));
+        }
+        let diff = self
+            .dp
+            .diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: base_res.oid.clone(),
+                head: c.head_oid.clone(),
+                git_env: git_env.to_vec(),
+                mode: DiffMode::FallbackTwoDot {},
+            })
+            .ok();
+        let evaluated = self.finalize_evaluated_change(
+            EvalPrefetch {
+                owner,
+                name,
+                git_env,
+                target: &target,
+                base_found: true,
+                base_oid: &base_res.oid,
+                diff: diff.as_ref(),
+                tp: &tp,
+            },
+            c,
+        )?;
+        Ok((evaluated, tp))
+    }
+
+    /// Complete change evaluation from an already-resolved target base and
+    /// optional diff so hook paths never issue duplicate `resolve_ref`/`diff`
+    /// Data Plane RPCs.
+    fn finalize_evaluated_change(
+        &self,
+        input: EvalPrefetch<'_>,
+        mut c: Change,
+    ) -> CpResult<Change> {
+        let EvalPrefetch {
+            owner,
+            name,
+            git_env,
+            target,
+            base_found,
+            base_oid,
+            diff,
+            tp,
+        } = input;
+        if c.head_oid.is_empty() || c.head_oid == ZERO_OID {
+            c.mergeability = Mergeability {
+                kind: MergeabilityKind::Unchecked,
+                reason: "missing head commit".to_string(),
+                ..zero_mergeability()
+            };
+            return Ok(c);
+        }
+        if !base_found || base_oid.is_empty() {
             if let Some(diff) = diff {
-                let blast = analyze_blast(&tp, &diff.all);
-                c.touched_paths = diff.all;
-                c.deleted_paths = diff.deleted;
-                c.blast_modules = blast.modules;
-                c.core_paths = blast.core_paths;
-                c.hotspot_hits = blast.hotspot_hits;
-                c.protected_hits = blast.protected_paths;
+                apply_diff_blast(tp, &mut c, &diff.all, &diff.deleted);
             }
             c.mergeability = Mergeability {
                 kind: MergeabilityKind::Unchecked,
@@ -1293,34 +1389,19 @@ impl ControlPlane {
                 reason: format!("target branch {target} does not exist"),
                 ..zero_mergeability()
             };
-            return Ok((c, tp));
+            return Ok(c);
         }
-
-        c.base_oid = base_res.oid.clone();
-        if let Ok(diff) = self.dp.diff(DiffRequest {
-            owner: owner.to_string(),
-            name: name.to_string(),
-            base: base_res.oid.clone(),
-            head: c.head_oid.clone(),
-            git_env: git_env.to_vec(),
-            mode: DiffMode::FallbackTwoDot {},
-        }) {
-            let blast = analyze_blast(&tp, &diff.all);
-            c.touched_paths = diff.all;
-            c.deleted_paths = diff.deleted;
-            c.blast_modules = blast.modules;
-            c.core_paths = blast.core_paths;
-            c.hotspot_hits = blast.hotspot_hits;
-            c.protected_hits = blast.protected_paths;
+        c.base_oid = base_oid.to_string();
+        if let Some(diff) = diff {
+            apply_diff_blast(tp, &mut c, &diff.all, &diff.deleted);
         }
-
         let batch = self.dp.batch_merge_tree(BatchMergeTreeRequest {
             owner: owner.to_string(),
             name: name.to_string(),
             git_env: git_env.to_vec(),
             jobs: vec![MergeTreeJob {
                 merge_base: String::new(),
-                tree_a: base_res.oid.clone(),
+                tree_a: base_oid.to_string(),
                 tree_b: c.head_oid.clone(),
                 resolutions: Vec::new(),
             }],
@@ -1335,38 +1416,38 @@ impl ControlPlane {
                     .unwrap_or_default();
                 c.mergeability = Mergeability {
                     kind: MergeabilityKind::Unchecked,
-                    base_oid: base_res.oid.clone(),
+                    base_oid: base_oid.to_string(),
                     head_oid: c.head_oid.clone(),
                     reason,
                     ..zero_mergeability()
                 };
-                return Ok((c, tp));
+                return Ok(c);
             }
             Err(e) => {
                 c.mergeability = Mergeability {
                     kind: MergeabilityKind::Unchecked,
-                    base_oid: base_res.oid.clone(),
+                    base_oid: base_oid.to_string(),
                     head_oid: c.head_oid.clone(),
                     reason: e.to_string(),
                     ..zero_mergeability()
                 };
-                return Ok((c, tp));
+                return Ok(c);
             }
         };
 
         if mr.clean {
             c.mergeability = Mergeability {
                 kind: MergeabilityKind::Clean,
-                base_oid: base_res.oid,
+                base_oid: base_oid.to_string(),
                 head_oid: c.head_oid.clone(),
                 result_tree_oid: mr.tree_oid,
                 ..zero_mergeability()
             };
         } else {
-            let mechanical = is_mechanical_only(&tp, &mr.conflict_paths);
+            let mechanical = is_mechanical_only(tp, &mr.conflict_paths);
             c.mergeability = Mergeability {
                 kind: MergeabilityKind::Conflict,
-                base_oid: base_res.oid,
+                base_oid: base_oid.to_string(),
                 head_oid: c.head_oid.clone(),
                 result_tree_oid: mr.tree_oid,
                 conflict_paths: mr.conflict_paths,
@@ -1374,7 +1455,7 @@ impl ControlPlane {
                 reason: String::new(),
             };
         }
-        Ok((c, tp))
+        Ok(c)
     }
 
     // -- radar -------------------------------------------------------------
@@ -2079,6 +2160,100 @@ impl ControlPlane {
             &tp.policy_hash,
             &base_oid,
         ))
+    }
+
+    /// Batch Persona gate evaluation for a change listing: resolves each
+    /// needed target branch once, loads each distinct base policy once, and
+    /// resolves exact attestations in a single attestation scan.
+    #[must_use]
+    pub fn persona_gates_for_changes(
+        &self,
+        owner: &str,
+        name: &str,
+        changes: &[Change],
+    ) -> Vec<PersonaGate> {
+        if changes.is_empty() {
+            return Vec::new();
+        }
+        let Ok(cfg) = self.store.get_repo(owner, name) else {
+            return vec![PersonaGate::default(); changes.len()];
+        };
+        let mut resolved: HashMap<String, String> = HashMap::new();
+        let mut base_oids: Vec<String> = Vec::with_capacity(changes.len());
+        let mut hidden: Vec<bool> = Vec::with_capacity(changes.len());
+        for c in changes {
+            let target = if c.target_branch.is_empty() {
+                cfg.default_branch.as_str()
+            } else {
+                c.target_branch.as_str()
+            };
+            let is_hidden = is_hidden_target_branch(target, &cfg.hide_ref_prefixes);
+            hidden.push(is_hidden);
+            let terminal = matches!(c.state, ChangeStateKind::Merged | ChangeStateKind::Closed)
+                && !c.base_oid.is_empty();
+            if is_hidden {
+                base_oids.push(String::new());
+            } else if terminal {
+                base_oids.push(c.base_oid.clone());
+            } else {
+                let base = resolved.entry(target.to_string()).or_insert_with(|| {
+                    self.dp
+                        .resolve_ref(ResolveRefRequest {
+                            owner: owner.to_string(),
+                            name: name.to_string(),
+                            rev: format!("refs/heads/{target}"),
+                            git_env: Vec::new(),
+                        })
+                        .ok()
+                        .filter(|r| r.found)
+                        .map(|r| r.oid)
+                        .unwrap_or_default()
+                });
+                base_oids.push(base.clone());
+            }
+        }
+        let mut policies: HashMap<String, TrustedPolicy> = HashMap::new();
+        let mut query_idx: Vec<Option<usize>> = vec![None; changes.len()];
+        let mut queries: Vec<(String, String, String)> = Vec::new();
+        for (i, c) in changes.iter().enumerate() {
+            if hidden[i] {
+                continue;
+            }
+            let base = &base_oids[i];
+            if !policies.contains_key(base) {
+                let tp = self.load_trusted_policy(&cfg, base, &[]);
+                policies.insert(base.clone(), tp);
+            }
+            if base.is_empty() {
+                continue;
+            }
+            let tp = &policies[base];
+            query_idx[i] = Some(queries.len());
+            queries.push((c.head_oid.clone(), base.clone(), tp.policy_hash.clone()));
+        }
+        let exacts = if queries.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .latest_attestations_exact_batch(owner, name, &queries)
+                .unwrap_or_else(|_| vec![Vec::new(); queries.len()])
+        };
+        changes
+            .iter()
+            .enumerate()
+            .map(|(i, _c)| {
+                if hidden[i] {
+                    return PersonaGate::default();
+                }
+                let Some(tp) = policies.get(&base_oids[i]) else {
+                    return PersonaGate::default();
+                };
+                let exact: &[Attestation] = query_idx[i]
+                    .and_then(|q| exacts.get(q))
+                    .map_or(&[], Vec::as_slice);
+                persona_gate_from(&tp.required_checks, exact, &tp.policy_hash, &base_oids[i])
+            })
+            .collect()
     }
 
     /// Resolve the live base OID + trusted policy for a repo (policy endpoint).
@@ -2900,7 +3075,7 @@ impl ControlPlane {
                 &tp.policy_hash,
             )?;
             let gate = evaluate_required_gate(&tp.required_checks, &exact);
-            if !gate.passed {
+            if !matches!(gate, RequiredGate::Passed {}) {
                 return Err(CpError::PreconditionFailed(proof_gate_message(
                     &cfg.full_name(),
                     c.number,
@@ -3002,27 +3177,22 @@ impl ControlPlane {
     }
 
     /// Recompute mergeability for every open change targeting `target_branch`
-    /// against `new_tip` in one batched Data Plane `batch_merge_tree` RPC (#27).
+    /// against `new_tip` in one batched Data Plane `batch_merge_tree` RPC (#27)
+    /// and one batched store snapshot write (no per-PR WAL fsyncs).
     /// Best-effort: never fails an already-committed land.
     fn recompute_open_mergeability(&self, cfg: &RepoConfig, target_branch: &str, new_tip: &str) {
         if new_tip.is_empty() {
             return;
         }
-        let Ok(open_changes) =
-            self.store
-                .list_changes(&cfg.owner, &cfg.name, Some(ChangeStateKind::Open))
-        else {
+        let Ok(active) = self.store.list_active_changes(&cfg.owner, &cfg.name) else {
             return;
         };
-        let candidates: Vec<Change> = open_changes
+        let candidates: Vec<Change> = active
             .into_iter()
             .filter(|c| {
-                let effective = if c.target_branch.is_empty() {
-                    cfg.default_branch.as_str()
-                } else {
-                    c.target_branch.as_str()
-                };
-                effective == target_branch && !c.head_oid.is_empty()
+                c.state == ChangeStateKind::Open
+                    && change_target_branch(c, cfg) == target_branch
+                    && !c.head_oid.is_empty()
             })
             .collect();
         if candidates.is_empty() {
@@ -3047,11 +3217,8 @@ impl ControlPlane {
         };
         let tp = self.load_trusted_policy(cfg, new_tip, &[]);
         let now = timex::now();
-        let default_branch = cfg.default_branch.as_str();
+        let mut updates = Vec::with_capacity(candidates.len());
         for (change, res) in candidates.into_iter().zip(batch.results) {
-            if change_target_branch(&change, cfg) != default_branch {
-                continue;
-            }
             let head_oid = change.head_oid.clone();
             let mergeability = if !res.error.is_empty() {
                 Mergeability {
@@ -3081,24 +3248,15 @@ impl ControlPlane {
                     reason: String::new(),
                 }
             };
-            let snapshot_head = head_oid;
-            let _ = self.store.update_change_if(
-                &cfg.owner,
-                &cfg.name,
-                change.number,
-                |latest| {
-                    matches!(
-                        latest.state,
-                        ChangeStateKind::Open | ChangeStateKind::Queued
-                    ) && latest.head_oid == snapshot_head
-                },
-                |latest| {
-                    latest.base_oid = new_tip.to_string();
-                    latest.mergeability = mergeability;
-                    latest.updated_at = now.clone();
-                },
-            );
+            updates.push(crate::store::MergeabilityUpdate {
+                number: change.number,
+                expected_head_oid: head_oid,
+                mergeability,
+            });
         }
+        let _ = self
+            .store
+            .batch_update_mergeability(&cfg.owner, &cfg.name, updates, new_tip, &now);
     }
 
     /// Wake the unified background loop immediately after a local advance.
@@ -3151,32 +3309,30 @@ impl ControlPlane {
             return;
         }
         let key = cfg.full_name();
-        {
-            let lock = self.repo_shadow_lock(&key);
-            let _guard = lock.lock().expect("shadow lock poisoned");
-            let mut status = self
-                .store
-                .get_peer_status(&cfg.owner, &cfg.name)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| PeerStatus {
-                    repo: key.clone(),
-                    peer_url: cfg.upstream_url.clone(),
-                    branch: cfg.default_branch.clone(),
-                    ..PeerStatus::default()
-                });
-            status.repo = key.clone();
-            status.peer_url = cfg.upstream_url.clone();
-            status.branch = cfg.default_branch.clone();
-            if !new_local_oid.is_empty() {
-                status.local_oid = new_local_oid.to_string();
-            }
-            status.state = PeerSyncState::PendingPush {};
-            status.last_sync_at = timex::now();
-            let _ = self
-                .store
-                .update_peer_status(&cfg.owner, &cfg.name, status.clone());
+        // Callers (land/train) hold `mutation_lock`; taking `shadow_lock`
+        // here would invert the `shadow -> mutation -> epoch` hierarchy.
+        // The status write is persist-locked in the store and the wake below
+        // guarantees the reconciler converges.
+        let mut status = self
+            .store
+            .get_peer_status(&cfg.owner, &cfg.name)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| PeerStatus {
+                repo: key.clone(),
+                peer_url: cfg.upstream_url.clone(),
+                branch: cfg.default_branch.clone(),
+                ..PeerStatus::default()
+            });
+        status.repo = key.clone();
+        status.peer_url = cfg.upstream_url.clone();
+        status.branch = cfg.default_branch.clone();
+        if !new_local_oid.is_empty() {
+            status.local_oid = new_local_oid.to_string();
         }
+        status.state = PeerSyncState::PendingPush {};
+        status.last_sync_at = timex::now();
+        let _ = self.store.update_peer_status(&cfg.owner, &cfg.name, status);
         self.store.emit(
             &key,
             "peer.sync_queued",
@@ -3216,8 +3372,8 @@ impl ControlPlane {
         }
         let key = cfg.full_name();
         let branch = cfg.default_branch.clone();
-        let mutation_lock = self.repo_mutation_lock(owner, name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // `shadow_lock` serializes per-repo reconcile while WAN probes/pushes
+        // run outside `mutation_lock`; lock order is shadow -> mutation -> epoch.
         let lock = self.repo_shadow_lock(&key);
         let _guard = lock.lock().expect("shadow lock poisoned");
 
@@ -3279,10 +3435,14 @@ impl ControlPlane {
                     .unwrap_or(0)
                     .saturating_add(1);
                 st.last_sync_at = timex::now();
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_failed += 1
-                    })?;
+                {
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_failed += 1
+                        })?;
+                }
                 self.store.emit(
                     &key,
                     "peer.sync_failed",
@@ -3318,17 +3478,21 @@ impl ControlPlane {
                 st.diverged_archive_ref.clear();
                 st.diverged_change_number = 0;
                 st.last_diverged_peer_oid.clear();
-                let _ = self.store.close_stale_peer_diverged_changes(
-                    owner,
-                    name,
-                    &branch,
-                    None,
-                    "resolved: branch converged",
-                );
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_ok += 1
-                    })?;
+                {
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self.store.close_stale_peer_diverged_changes(
+                        owner,
+                        name,
+                        &branch,
+                        None,
+                        "resolved: branch converged",
+                    );
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_ok += 1
+                        })?;
+                }
                 Ok(st)
             }
             PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
@@ -3341,31 +3505,41 @@ impl ControlPlane {
                 } else {
                     probe.local_oid.clone()
                 };
-                let cas = self.run_fenced_epoch(owner, name, |epoch| {
-                    self.dp.update_ref(UpdateRefRequest {
-                        owner: owner.to_string(),
-                        name: name.to_string(),
-                        r#ref: format!("refs/heads/{branch}"),
-                        new_oid: probe.peer_oid.clone(),
-                        expected_old_oid: expected_old_oid.clone(),
-                        fencing_epoch: epoch,
+                let cas = {
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.run_fenced_epoch(owner, name, |epoch| {
+                        self.dp.update_ref(UpdateRefRequest {
+                            owner: owner.to_string(),
+                            name: name.to_string(),
+                            r#ref: format!("refs/heads/{branch}"),
+                            new_oid: probe.peer_oid.clone(),
+                            expected_old_oid: expected_old_oid.clone(),
+                            fencing_epoch: epoch,
+                        })
                     })
-                });
+                };
                 if let Err(e) = cas {
                     if allow_retry {
-                        // Release the shadow and mutation locks before
-                        // re-probing so the retry re-runs the full state machine.
+                        // Release the shadow lock before re-probing so the retry
+                        // re-runs the full state machine.
                         drop(_guard);
-                        drop(_mutation_guard);
                         return self.reconcile_peer_attempt(owner, name, false);
                     }
                     st.state = PeerSyncState::Failed {};
                     st.last_error = e.to_string();
                     st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                    self.store
-                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                            m.peer_reconcile_failed += 1
-                        })?;
+                    {
+                        let mutation_lock = self.repo_mutation_lock(owner, name);
+                        let _mutation_guard =
+                            mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        self.store.update_peer_status_and_metrics(
+                            owner,
+                            name,
+                            st.clone(),
+                            |m| m.peer_reconcile_failed += 1,
+                        )?;
+                    }
                     self.store.emit(
                         &key,
                         "peer.sync_failed",
@@ -3385,19 +3559,23 @@ impl ControlPlane {
                 st.diverged_archive_ref.clear();
                 st.diverged_change_number = 0;
                 st.last_diverged_peer_oid.clear();
-                let _ = self.store.close_stale_peer_diverged_changes(
-                    owner,
-                    name,
-                    &branch,
-                    None,
-                    "resolved: fast-forwarded to peer",
-                );
+                {
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = self.store.close_stale_peer_diverged_changes(
+                        owner,
+                        name,
+                        &branch,
+                        None,
+                        "resolved: fast-forwarded to peer",
+                    );
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_ok += 1;
+                            m.peer_fast_forwards += 1;
+                        })?;
+                }
                 self.recompute_open_mergeability(&cfg, &branch, &probe.peer_oid);
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_ok += 1;
-                        m.peer_fast_forwards += 1;
-                    })?;
                 self.store.emit(
                     &key,
                     "peer.fast_forwarded",
@@ -3431,22 +3609,27 @@ impl ControlPlane {
                         st.diverged_archive_ref.clear();
                         st.diverged_change_number = 0;
                         st.last_diverged_peer_oid.clear();
-                        let _ = self.store.close_stale_peer_diverged_changes(
-                            owner,
-                            name,
-                            &branch,
-                            None,
-                            "resolved: pushed converged branch to peer",
-                        );
-                        self.store.update_peer_status_and_metrics(
-                            owner,
-                            name,
-                            st.clone(),
-                            |m| {
-                                m.peer_reconcile_ok += 1;
-                                m.peer_pushes += 1;
-                            },
-                        )?;
+                        {
+                            let mutation_lock = self.repo_mutation_lock(owner, name);
+                            let _mutation_guard =
+                                mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = self.store.close_stale_peer_diverged_changes(
+                                owner,
+                                name,
+                                &branch,
+                                None,
+                                "resolved: pushed converged branch to peer",
+                            );
+                            self.store.update_peer_status_and_metrics(
+                                owner,
+                                name,
+                                st.clone(),
+                                |m| {
+                                    m.peer_reconcile_ok += 1;
+                                    m.peer_pushes += 1;
+                                },
+                            )?;
+                        }
                         self.store.emit(
                             &key,
                             "peer.pushed",
@@ -3493,10 +3676,17 @@ impl ControlPlane {
                     st.diverged_archive_ref = p.diverged_archive_ref.clone();
                     st.diverged_change_number = p.diverged_change_number;
                     st.last_diverged_peer_oid = p.last_diverged_peer_oid.clone();
-                    self.store
-                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                            m.peer_reconcile_ok += 1
-                        })?;
+                    {
+                        let mutation_lock = self.repo_mutation_lock(owner, name);
+                        let _mutation_guard =
+                            mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        self.store.update_peer_status_and_metrics(
+                            owner,
+                            name,
+                            st.clone(),
+                            |m| m.peer_reconcile_ok += 1,
+                        )?;
+                    }
                     return Ok(st);
                 }
 
@@ -3504,16 +3694,20 @@ impl ControlPlane {
                 let short8 = &probe.peer_oid[..short_len];
                 let unix_secs = timex::now().unix_seconds();
                 let archive_ref = format!("refs/graft/peer-diverged/{branch}/{unix_secs}-{short8}");
-                self.run_fenced_epoch(owner, name, |epoch| {
-                    self.dp.update_ref(UpdateRefRequest {
-                        owner: owner.to_string(),
-                        name: name.to_string(),
-                        r#ref: archive_ref.clone(),
-                        new_oid: probe.peer_oid.clone(),
-                        expected_old_oid: ZERO_OID.to_string(),
-                        fencing_epoch: epoch,
-                    })
-                })?;
+                {
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.run_fenced_epoch(owner, name, |epoch| {
+                        self.dp.update_ref(UpdateRefRequest {
+                            owner: owner.to_string(),
+                            name: name.to_string(),
+                            r#ref: archive_ref.clone(),
+                            new_oid: probe.peer_oid.clone(),
+                            expected_old_oid: ZERO_OID.to_string(),
+                            fencing_epoch: epoch,
+                        })
+                    })?;
+                }
 
                 let id_len = 12.min(probe.peer_oid.len());
                 let change_id = format!("peer-diverged-{}", &probe.peer_oid[..id_len]);
@@ -3531,28 +3725,35 @@ impl ControlPlane {
                     login: "graft-peer".to_string(),
                     ..zero_principal()
                 };
-                let (evaluated, _tp) = self.evaluate_change(owner, name, &[], change)?;
-                let saved = self.store.upsert_change(owner, name, evaluated)?;
-                let _ = self.store.close_stale_peer_diverged_changes(
-                    owner,
-                    name,
-                    &branch,
-                    Some(saved.number),
-                    &format!("superseded by newer peer tip {short8}"),
-                );
-
-                st.state = PeerSyncState::Diverged {};
-                st.relation = PeerRelation::Diverged { merge_base };
-                st.diverged_archive_ref = archive_ref.clone();
-                st.diverged_change_number = saved.number;
-                st.last_diverged_peer_oid = probe.peer_oid.clone();
-                st.consecutive_failures = 0;
-                st.last_error = String::new();
-                self.store
-                    .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
-                        m.peer_reconcile_ok += 1;
-                        m.peer_diverged += 1;
-                    })?;
+                let evaluated = match self.evaluate_change(owner, name, &[], change) {
+                    Ok((evaluated, _tp)) => evaluated,
+                    Err(e) => return Err(e),
+                };
+                let saved = {
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let saved = self.store.upsert_change(owner, name, evaluated)?;
+                    let _ = self.store.close_stale_peer_diverged_changes(
+                        owner,
+                        name,
+                        &branch,
+                        Some(saved.number),
+                        &format!("superseded by newer peer tip {short8}"),
+                    );
+                    st.state = PeerSyncState::Diverged {};
+                    st.relation = PeerRelation::Diverged { merge_base };
+                    st.diverged_archive_ref = archive_ref.clone();
+                    st.diverged_change_number = saved.number;
+                    st.last_diverged_peer_oid = probe.peer_oid.clone();
+                    st.consecutive_failures = 0;
+                    st.last_error = String::new();
+                    self.store
+                        .update_peer_status_and_metrics(owner, name, st.clone(), |m| {
+                            m.peer_reconcile_ok += 1;
+                            m.peer_diverged += 1;
+                        })?;
+                    saved
+                };
                 self.store.emit(
                     &key,
                     "peer.diverged",
@@ -3679,10 +3880,14 @@ impl ControlPlane {
         };
         st.last_error = error;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-        self.store
-            .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |m| {
-                m.peer_reconcile_failed += 1
-            })?;
+        {
+            let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
+            let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.store
+                .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |m| {
+                    m.peer_reconcile_failed += 1
+                })?;
+        }
         self.store.emit(
             &key,
             "peer.sync_failed",
@@ -3746,10 +3951,16 @@ impl ControlPlane {
             st.consecutive_failures = 0;
             st.last_error =
                 format!("staged on {stage_ref} awaiting required peer checks: {err_str}");
-            self.store
-                .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |m| {
-                    m.peer_reconcile_ok += 1
-                })?;
+            {
+                let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
+                let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.store.update_peer_status_and_metrics(
+                    &cfg.owner,
+                    &cfg.name,
+                    st.clone(),
+                    |m| m.peer_reconcile_ok += 1,
+                )?;
+            }
             self.store.emit(
                 &key,
                 "peer.staged_for_checks",
@@ -3779,8 +3990,16 @@ impl ControlPlane {
             st.state = PeerSyncState::PendingPush {};
             st.consecutive_failures = 0;
             st.last_error = msg;
-            self.store
-                .update_peer_status_and_metrics(&cfg.owner, &cfg.name, st.clone(), |_| {})?;
+            {
+                let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
+                let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.store.update_peer_status_and_metrics(
+                    &cfg.owner,
+                    &cfg.name,
+                    st.clone(),
+                    |_| {},
+                )?;
+            }
             return Ok(st);
         }
         self.record_peer_push_failure(cfg, st, "awaiting_checks_timeout", msg)
@@ -4276,12 +4495,10 @@ impl ControlPlane {
                     l.holder.agent_id
                 ));
             }
-            if let Ok(active) = self.store.list_changes(owner, name, None) {
+            if let Ok(active) = self.store.list_active_changes(owner, name) {
                 let pushed: StringSet = diff.all.iter().cloned().collect();
                 for ex in active {
-                    if !matches!(ex.state, ChangeStateKind::Open | ChangeStateKind::Queued)
-                        || ex.source_ref == u.ref_name
-                    {
+                    if ex.source_ref == u.ref_name {
                         continue;
                     }
                     let shared: Vec<&String> = ex
@@ -4362,22 +4579,30 @@ impl ControlPlane {
                 });
                 continue;
             }
-            // Repo-level / strict lease contention fence in proc-receive too
-            // (#31), so a virtual-ref redirect cannot bypass the boundary.
-            let base_oid = self
-                .dp
-                .resolve_ref(ResolveRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    rev: format!("refs/heads/{}", cfg.default_branch),
-                    git_env: req.git_env.clone(),
-                })
-                .map(|r| r.oid)
-                .unwrap_or_default();
+            let base_res = match self.dp.resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: format!("refs/heads/{target}"),
+                git_env: req.git_env.clone(),
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    results.push(HookRefResult {
+                        ref_name: u.ref_name.clone(),
+                        ok: false,
+                        actual_ref: String::new(),
+                        new_oid: String::new(),
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let base_oid = base_res.oid.clone();
+            let base_found = base_res.found;
             let diff = match self.dp.diff(DiffRequest {
                 owner: owner.to_string(),
                 name: name.to_string(),
-                base: base_oid,
+                base: base_oid.clone(),
                 head: u.new_oid.clone(),
                 git_env: req.git_env.clone(),
                 mode: DiffMode::FallbackTwoDot {},
@@ -4446,7 +4671,20 @@ impl ControlPlane {
                 updated_at: timex::now(),
                 ..zero_change()
             };
-            let (evaluated, _) = match self.evaluate_change(owner, name, &req.git_env, c) {
+            let tp = self.load_trusted_policy(&cfg, &base_oid, &req.git_env);
+            let evaluated = match self.finalize_evaluated_change(
+                EvalPrefetch {
+                    owner,
+                    name,
+                    git_env: &req.git_env,
+                    target,
+                    base_found,
+                    base_oid: &base_oid,
+                    diff: Some(&diff),
+                    tp: &tp,
+                },
+                c,
+            ) {
                 Ok(v) => v,
                 Err(e) => {
                     results.push(HookRefResult {
@@ -4460,32 +4698,29 @@ impl ControlPlane {
                 }
             };
             let mutation_auth = hook_change_mutation_auth(&principal);
-            let (saved, prior) =
-                match self
-                    .store
-                    .upsert_change_authorized(owner, name, evaluated, &mutation_auth)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        results.push(HookRefResult {
-                            ref_name: u.ref_name.clone(),
-                            ok: false,
-                            actual_ref: String::new(),
-                            new_oid: String::new(),
-                            reason: e.to_string(),
-                        });
-                        continue;
-                    }
-                };
-            let actual_ref = format!("refs/changes/{}/head", saved.number);
+            let (saved, prior) = match self.store.upsert_change_authorized_with(
+                owner,
+                name,
+                evaluated,
+                &mutation_auth,
+                |c| {
+                    c.source_ref = format!("refs/changes/{}/head", c.number);
+                },
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    results.push(HookRefResult {
+                        ref_name: u.ref_name.clone(),
+                        ok: false,
+                        actual_ref: String::new(),
+                        new_oid: String::new(),
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            };
             let mut saved = saved;
-            saved.source_ref = actual_ref.clone();
-            if let Ok((s, _)) =
-                self.store
-                    .upsert_change_authorized(owner, name, saved.clone(), &mutation_auth)
-            {
-                saved = s;
-            }
+            let actual_ref = format!("refs/changes/{}/head", saved.number);
             // Serialize epoch assignment + DP apply per repo so concurrent
             // pushes cannot apply monotonic epochs out of order and trip the
             // DP stale-epoch fence (#44 24-way storm). Use ZERO_OID only for a
@@ -4594,8 +4829,6 @@ impl ControlPlane {
         };
         let opts = parse_push_options(&req.push_options);
         let principal = principal_for_hook(req, &opts);
-        let mutation_lock = self.repo_mutation_lock(owner, name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mutation_auth = hook_change_mutation_auth(&principal);
         let mut msgs: Vec<String> = Vec::new();
         for u in &req.updates {
@@ -4640,17 +4873,19 @@ impl ControlPlane {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let (mut saved, _) =
-                match self
-                    .store
+            let upserted = {
+                let mutation_lock = self.repo_mutation_lock(owner, name);
+                let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.store
                     .upsert_change_authorized(owner, name, evaluated, &mutation_auth)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        msgs.push(format!("[graft] change update rejected: {e}"));
-                        continue;
-                    }
-                };
+            };
+            let (mut saved, _) = match upserted {
+                Ok(v) => v,
+                Err(e) => {
+                    msgs.push(format!("[graft] change update rejected: {e}"));
+                    continue;
+                }
+            };
             msgs.push(format!(
                 "[graft] change #{} ({}) synced | merge={} | files={} | modules={:?}",
                 saved.number,
@@ -4662,6 +4897,7 @@ impl ControlPlane {
 
             // #34 Phase 1 ModeShadowWriteThrough: forward every accepted
             // non-default feature branch to the upstream and sync the GitHub PR.
+            // The mutation lock is intentionally NOT held across this WAN I/O.
             if cfg.mode == graft_core::model::RepoModeKind::ShadowWriteThrough
                 && u.ref_name.starts_with("refs/heads/")
             {
@@ -4878,8 +5114,6 @@ impl ControlPlane {
                     etag_hit = hit;
                 }
                 Err(e) => {
-                    let mutation_lock = self.repo_mutation_lock(owner, name);
-                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
                     let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
                     let _guard = lock.lock().expect("shadow lock poisoned");
                     return Err(self.record_shadow_err(owner, name, &cfg_pre, e));
@@ -4890,10 +5124,9 @@ impl ControlPlane {
             }
         }
 
-        // Phase 2 (locked): local state + Data Plane updates under the
-        // declared `mutation -> shadow -> epoch -> persist` hierarchy.
-        let mutation_lock = self.repo_mutation_lock(owner, name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Phase 2: `shadow_lock` serializes per-repo sync; WAN DP/GitHub I/O
+        // runs without `mutation_lock`, which is taken only around the local
+        // store snapshot commits. Hierarchy: shadow -> mutation -> epoch.
         let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
         let _guard = lock.lock().expect("shadow lock poisoned");
         let cfg = self.store.get_repo(owner, name)?;
@@ -5186,13 +5419,18 @@ impl ControlPlane {
                 &open_nums,
                 &mut upserts,
             );
-            if let Err(e) = self.store.sync_changes_batch(
-                owner,
-                name,
-                upserts,
-                Some(&reconciled.not_found_prs),
-                Some(&reconciled.evicted_open_prs),
-            ) {
+            let sync_res = {
+                let mutation_lock = self.repo_mutation_lock(owner, name);
+                let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.store.sync_changes_batch(
+                    owner,
+                    name,
+                    upserts,
+                    Some(&reconciled.not_found_prs),
+                    Some(&reconciled.evicted_open_prs),
+                )
+            };
+            if let Err(e) = sync_res {
                 return Err(self.record_shadow_err(owner, name, &cfg, e));
             }
             evicted_open_prs_out = reconciled.evicted_open_prs;
@@ -5238,10 +5476,13 @@ impl ControlPlane {
                 };
                 upserts.push(evaluated);
             }
-            if let Err(e) = self
-                .store
-                .sync_changes_batch(owner, name, upserts, None, None)
-            {
+            let sync_res = {
+                let mutation_lock = self.repo_mutation_lock(owner, name);
+                let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.store
+                    .sync_changes_batch(owner, name, upserts, None, None)
+            };
+            if let Err(e) = sync_res {
                 return Err(self.record_shadow_err(owner, name, &cfg, e));
             }
         }
@@ -5406,14 +5647,19 @@ impl ControlPlane {
             sync_duration_ms: dur_ms,
             alerted_prs,
         };
-        if let Err(e) = self.store.finalize_shadow_sync(
-            owner,
-            name,
-            status.clone(),
-            snapshot,
-            &alerted_map,
-            &evicted_open_prs_out,
-        ) {
+        let finalize_res = {
+            let mutation_lock = self.repo_mutation_lock(owner, name);
+            let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.store.finalize_shadow_sync(
+                owner,
+                name,
+                status.clone(),
+                snapshot,
+                &alerted_map,
+                &evicted_open_prs_out,
+            )
+        };
+        if let Err(e) = finalize_res {
             return Err(self.record_shadow_err(owner, name, &cfg, e));
         }
         Ok(status)
@@ -6204,13 +6450,28 @@ pub fn start_maintenance_loop(
 
 // -- pure helpers ----------------------------------------------------------
 
-/// Parse a Go-style comma/space? push option list (`k=v` or bare flag).
-/// Build a UTC [`Timestamp`] from Unix seconds (approval expiry helper).
-#[must_use]
-pub fn timestamp_from_unix(secs: i64) -> graft_core::model::Timestamp {
-    graft_core::model::Timestamp::from_unix_seconds(secs)
+struct EvalPrefetch<'a> {
+    owner: &'a str,
+    name: &'a str,
+    git_env: &'a [String],
+    target: &'a str,
+    base_found: bool,
+    base_oid: &'a str,
+    diff: Option<&'a DiffResponse>,
+    tp: &'a TrustedPolicy,
 }
 
+fn apply_diff_blast(tp: &TrustedPolicy, c: &mut Change, all: &[String], deleted: &[String]) {
+    let blast = analyze_blast(tp, all);
+    c.touched_paths = all.to_vec();
+    c.deleted_paths = deleted.to_vec();
+    c.blast_modules = blast.modules;
+    c.core_paths = blast.core_paths;
+    c.hotspot_hits = blast.hotspot_hits;
+    c.protected_hits = blast.protected_paths;
+}
+
+/// Parse a Go-style comma/space? push option list (`k=v` or bare flag).
 #[must_use]
 pub fn parse_push_options(raw: &[String]) -> HashMap<String, String> {
     let mut m = HashMap::new();
@@ -6666,12 +6927,13 @@ struct GateFailure {
 
 /// Outcome of evaluating [`TrustedPolicy::required_checks`] against the latest
 /// exact-triple attestations.
-#[derive(Debug, Default)]
-struct RequiredGate {
-    passed: bool,
-    missing: Vec<String>,
-    failed: Vec<GateFailure>,
-    base_also_failed: bool,
+#[derive(Debug)]
+enum RequiredGate {
+    Passed {},
+    Failed {
+        missing: Vec<String>,
+        failed: Vec<GateFailure>,
+    },
 }
 
 fn evaluate_required_gate(required: &[String], exact: &[Attestation]) -> RequiredGate {
@@ -6679,30 +6941,23 @@ fn evaluate_required_gate(required: &[String], exact: &[Attestation]) -> Require
     for a in exact {
         by_check.insert(a.check_id.clone(), a.clone());
     }
-    let mut gate = RequiredGate {
-        passed: true,
-        ..RequiredGate::default()
-    };
+    let mut missing: Vec<String> = Vec::new();
+    let mut failed: Vec<GateFailure> = Vec::new();
     for req in required {
         match by_check.get(req) {
-            None => {
-                gate.passed = false;
-                gate.missing.push(req.clone());
-            }
+            None => missing.push(req.clone()),
             Some(a) if a.verdict == AttestationVerdictKind::Pass => {}
-            Some(a) => {
-                gate.passed = false;
-                gate.failed.push(GateFailure {
-                    check: req.clone(),
-                    base_also_failed: a.base_also_failed,
-                });
-                if a.base_also_failed {
-                    gate.base_also_failed = true;
-                }
-            }
+            Some(a) => failed.push(GateFailure {
+                check: req.clone(),
+                base_also_failed: a.base_also_failed,
+            }),
         }
     }
-    gate
+    if missing.is_empty() && failed.is_empty() {
+        RequiredGate::Passed {}
+    } else {
+        RequiredGate::Failed { missing, failed }
+    }
 }
 
 fn proof_gate_message(
@@ -6716,27 +6971,30 @@ fn proof_gate_message(
 ) -> String {
     let mut parts = vec![format!("repo={repo} change=#{number}")];
     parts.push(format!("required_checks=[{}]", required.join(",")));
-    if !gate.missing.is_empty() {
-        parts.push(format!("missing=[{}]", gate.missing.join(",")));
-    }
-    if !gate.failed.is_empty() {
-        let failed = gate
-            .failed
-            .iter()
-            .map(|f| {
-                format!(
-                    "{}:non_pass(base_also_failed={})",
-                    f.check, f.base_also_failed
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        parts.push(format!("failed=[{failed}]"));
+    let mut base_also_failed = false;
+    if let RequiredGate::Failed { missing, failed } = gate {
+        if !missing.is_empty() {
+            parts.push(format!("missing=[{}]", missing.join(",")));
+        }
+        if !failed.is_empty() {
+            base_also_failed = failed.iter().any(|f| f.base_also_failed);
+            let failed = failed
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}:non_pass(base_also_failed={})",
+                        f.check, f.base_also_failed
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("failed=[{failed}]"));
+        }
     }
     parts.push(format!(
         "expected=(base_oid={base_oid},head_oid={head_oid},policy_hash={policy_hash})"
     ));
-    parts.push(format!("base_also_failed={}", gate.base_also_failed));
+    parts.push(format!("base_also_failed={base_also_failed}"));
     format!("exact proof gate not satisfied: {}", parts.join("; "))
 }
 
@@ -6767,7 +7025,10 @@ fn slot_passes(required: &[String], exact: &[Attestation]) -> bool {
         }
         saw_pass
     } else {
-        evaluate_required_gate(required, exact).passed
+        matches!(
+            evaluate_required_gate(required, exact),
+            RequiredGate::Passed {}
+        )
     }
 }
 
@@ -7070,7 +7331,9 @@ mod wave1_tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    struct DummyDp;
+    struct DummyDp {
+        clean_merge: bool,
+    }
 
     impl DataPlaneClient for DummyDp {
         fn ensure_repo(&self, _req: EnsureRepoRequest) -> Result<(), RpcError> {
@@ -7138,9 +7401,24 @@ mod wave1_tests {
         }
         fn batch_merge_tree(
             &self,
-            _req: BatchMergeTreeRequest,
+            req: BatchMergeTreeRequest,
         ) -> Result<graft_core::wire::BatchMergeTreeResponse, RpcError> {
-            Err(RpcError::Internal("unused".into()))
+            if !self.clean_merge {
+                return Err(RpcError::Internal("unused".into()));
+            }
+            Ok(graft_core::wire::BatchMergeTreeResponse {
+                results: req
+                    .jobs
+                    .iter()
+                    .map(|_| MergeTreeResult {
+                        clean: true,
+                        tree_oid: "f".repeat(40),
+                        conflict_paths: Vec::new(),
+                        error: String::new(),
+                        auto_resolved_paths: Vec::new(),
+                    })
+                    .collect(),
+            })
         }
         fn scan_quarantine(
             &self,
@@ -7246,7 +7524,12 @@ mod wave1_tests {
             .as_nanos();
         dir.push(format!("graft-cp-w1-{label}-{}-{ns}", std::process::id()));
         let store = Arc::new(Store::open(&dir).unwrap());
-        let cp = ControlPlane::new(store, Arc::new(DummyDp), "", "all-in-one");
+        let cp = ControlPlane::new(
+            store,
+            Arc::new(DummyDp { clean_merge: false }),
+            "",
+            "all-in-one",
+        );
         (dir, cp)
     }
 
@@ -7672,6 +7955,125 @@ mod wave1_tests {
             &cp.repo_shadow_lock(victim),
             &cp.repo_shadow_lock(&partner)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recompute_open_mergeability_updates_non_default_target_branch() {
+        let mut dir = std::env::temp_dir();
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        dir.push(format!("graft-cp-w1-relmerge-{}-{ns}", std::process::id()));
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let cp = ControlPlane::new(
+            store,
+            Arc::new(DummyDp { clean_merge: true }),
+            "",
+            "all-in-one",
+        );
+        let cfg = cp
+            .store
+            .create_repo(RepoConfig::new("o", "relmerge", None))
+            .unwrap();
+        let head = "a".repeat(40);
+        let mut change = zero_change();
+        change.change_id = "rel-1".into();
+        change.title = "release fix".into();
+        change.target_branch = "release/v1".into();
+        change.head_oid = head.clone();
+        change.state = ChangeStateKind::Open;
+        let saved = cp
+            .store
+            .upsert_change(&cfg.owner, &cfg.name, change)
+            .unwrap();
+        assert_eq!(saved.mergeability.kind, MergeabilityKind::Unchecked);
+
+        let new_tip = "b".repeat(40);
+        cp.recompute_open_mergeability(&cfg, "release/v1", &new_tip);
+        let refreshed = cp
+            .store
+            .get_change(&cfg.owner, &cfg.name, saved.number)
+            .unwrap();
+        assert_eq!(refreshed.base_oid, new_tip);
+        assert_eq!(refreshed.mergeability.kind, MergeabilityKind::Clean);
+        assert_eq!(refreshed.mergeability.base_oid, new_tip);
+        assert_eq!(refreshed.mergeability.head_oid, head);
+        assert_eq!(refreshed.mergeability.result_tree_oid, "f".repeat(40));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_repo_locks_evicts_all_repo_caches_on_delete() {
+        let (dir, cp) = temp_cp("cache-prune");
+        let cfg = cp
+            .store
+            .create_repo(RepoConfig::new("o", "gone", None))
+            .unwrap();
+        let key = cfg.full_name();
+        let _ = ControlPlane::per_repo_lock(&cp.radar_locks, &key);
+        let _ = ControlPlane::per_repo_lock(&cp.train_locks, &key);
+        let _ = cp.load_trusted_policy(&cfg, &"c".repeat(40), &["GIT_X=1".to_string()]);
+        cp.radar_cache.write().unwrap().insert(
+            key.clone(),
+            (
+                RadarCacheKey {
+                    base_oid: String::new(),
+                    policy_hash: String::new(),
+                    changes: Vec::new(),
+                },
+                Arc::new(RadarReport {
+                    repo: key.clone(),
+                    base_branch: cfg.default_branch.clone(),
+                    base_oid: String::new(),
+                    active_changes: 0,
+                    pair_overlaps: Vec::new(),
+                    hotspot_contention: Vec::new(),
+                    dangling_deletions: Vec::new(),
+                    budget_alerts: Vec::new(),
+                    generated_at: timex::now(),
+                }),
+            ),
+        );
+        cp.train_cache.write().unwrap().insert(
+            key.clone(),
+            (
+                TrainCacheKey {
+                    base_oid: String::new(),
+                    policy_hash: String::new(),
+                    changes: Vec::new(),
+                },
+                Arc::new(TrainReport {
+                    repo: key.clone(),
+                    base_branch: cfg.default_branch.clone(),
+                    base_oid: String::new(),
+                    final_tree_oid: String::new(),
+                    clean_count: 0,
+                    blocked_count: 0,
+                    cumulative_hotspots: BTreeMap::new(),
+                    entries: Vec::new(),
+                    generated_at: timex::now(),
+                }),
+            ),
+        );
+        cp.pr_cache.lock().unwrap().insert(
+            key.clone(),
+            CachedGithubPrs {
+                etag: "etag".into(),
+                limit: 25,
+                prs: Vec::new(),
+            },
+        );
+        assert_eq!(cp.policy_cache.lock().unwrap().len(), 1);
+
+        cp.delete_repo("o", "gone").unwrap();
+        assert!(cp.radar_locks.lock().unwrap().is_empty());
+        assert!(cp.train_locks.lock().unwrap().is_empty());
+        assert!(cp.radar_cache.read().unwrap().is_empty());
+        assert!(cp.train_cache.read().unwrap().is_empty());
+        assert!(cp.pr_cache.lock().unwrap().is_empty());
+        assert!(cp.policy_cache.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

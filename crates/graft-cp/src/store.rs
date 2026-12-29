@@ -18,9 +18,9 @@ use sha2::{Digest, Sha256};
 
 use graft_core::model::{
     ArtifactMeta, Attestation, AttestationVerdictKind, Change, ChangeStateKind, DriftHitRecord,
-    DriftOutcome, Event, Lease, LeaseScopeKind, PeerStatus, Principal, ProtectedApproval,
-    RepoConfig, RepoMetrics, RepoMetricsSnapshot, RepoModeKind, RepoPatch, ShadowObservationBasis,
-    ShadowReport, ShadowSnapshot, ShadowStatus, path_prefix_overlaps,
+    DriftOutcome, Event, Lease, LeaseScopeKind, Mergeability, PeerStatus, Principal,
+    ProtectedApproval, RepoConfig, RepoMetrics, RepoMetricsSnapshot, RepoModeKind, RepoPatch,
+    ShadowObservationBasis, ShadowReport, ShadowSnapshot, ShadowStatus, path_prefix_overlaps,
     validate_repo_mode_transition,
 };
 
@@ -206,11 +206,27 @@ impl RuntimeSidecar {
     }
 }
 
+/// Prepared durable runtime-sidecar mutation awaiting atomic persistence.
+struct PreparedRuntimeWrite {
+    next_metrics: RepoMetrics,
+    sidecar: RuntimeSidecar,
+    drained: RepoMetrics,
+}
+
 /// Zero-clone projection returned by [`Store::metrics_rows`].
 #[derive(Debug, Clone)]
 pub struct RepoMetricsRow {
     pub snapshot: RepoMetricsSnapshot,
     pub is_primary_upstream: bool,
+}
+
+/// One guarded mergeability refresh entry for
+/// [`Store::batch_update_mergeability`].
+#[derive(Debug, Clone)]
+pub struct MergeabilityUpdate {
+    pub number: i64,
+    pub expected_head_oid: String,
+    pub mergeability: Mergeability,
 }
 
 /// Detail level for [`Store::list_changes_paged`].
@@ -251,6 +267,10 @@ pub struct Store {
     inner: RwLock<Inner>,
     persist_locks: Vec<Arc<Mutex<()>>>,
     journal_counts: Mutex<HashMap<String, usize>>,
+    /// In-memory deferred metric deltas (e.g. per-fetch `git_fetches`) merged
+    /// into reads and flushed opportunistically on durable `.runtime.json`
+    /// writes so hot read-only Git authorizations never fsync.
+    pending_metrics: Mutex<HashMap<String, RepoMetrics>>,
     tmp_counter: atomic::AtomicU64,
     sse_dropped_events: atomic::AtomicU64,
     webhooks: crate::webhook::WebhookDispatcher,
@@ -289,6 +309,7 @@ impl Store {
             }),
             persist_locks: new_persist_locks(),
             journal_counts: Mutex::new(journal_counts),
+            pending_metrics: Mutex::new(HashMap::new()),
             tmp_counter: atomic::AtomicU64::new(0),
             sse_dropped_events: atomic::AtomicU64::new(0),
             webhooks: crate::webhook::WebhookDispatcher::new(),
@@ -527,6 +548,18 @@ impl Store {
             .ok_or(CpError::NotFound(key))
     }
 
+    /// Lightweight lookup of a repository's pinned DP node id without cloning
+    /// the full `RepoConfig` on every routed Data Plane RPC.
+    #[must_use]
+    pub fn repo_dp_node_id(&self, owner: &str, name: &str) -> Option<String> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        inner
+            .repos
+            .get(&key)
+            .map(|st| st.config.data_plane_node_id.clone())
+    }
+
     /// List all repositories sorted by full name.
     #[must_use]
     pub fn list_repos(&self) -> Vec<RepoConfig> {
@@ -643,6 +676,117 @@ impl Store {
 
     // -- metrics -----------------------------------------------------------
 
+    fn take_pending_metrics(&self, key: &str) -> RepoMetrics {
+        self.pending_metrics
+            .lock()
+            .expect("pending metrics poisoned")
+            .remove(key)
+            .unwrap_or_default()
+    }
+
+    fn restore_pending_metrics(&self, key: &str, delta: RepoMetrics) {
+        if delta == RepoMetrics::default() {
+            return;
+        }
+        if !self
+            .inner
+            .read()
+            .expect("store lock poisoned")
+            .repos
+            .contains_key(key)
+        {
+            return;
+        }
+        let mut pending = self
+            .pending_metrics
+            .lock()
+            .expect("pending metrics poisoned");
+        add_metrics(pending.entry(key.to_string()).or_default(), &delta);
+    }
+
+    /// Non-blocking additive counter increment kept in memory and merged into
+    /// every metrics read and the next durable `.runtime.json` write. Used on
+    /// hot read-only Git authorization paths so each fetch never fsyncs.
+    pub fn bump_metrics_deferred(
+        &self,
+        owner: &str,
+        name: &str,
+        apply: impl FnOnce(&mut RepoMetrics),
+    ) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        {
+            let inner = self.inner.read().expect("store lock poisoned");
+            if !inner.repos.contains_key(&key) {
+                return Err(CpError::NotFound(key));
+            }
+        }
+        let mut pending = self
+            .pending_metrics
+            .lock()
+            .expect("pending metrics poisoned");
+        apply(pending.entry(key).or_default());
+        Ok(())
+    }
+
+    fn prepare_runtime_write(
+        &self,
+        key: &str,
+        build: impl FnOnce(&RepoState, &mut RepoMetrics) -> (u64, Option<PeerStatus>),
+    ) -> CpResult<PreparedRuntimeWrite> {
+        let drained = self.take_pending_metrics(key);
+        let computed = (|| -> CpResult<(RepoMetrics, RuntimeSidecar)> {
+            let inner = self.inner.read().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get(key)
+                .ok_or_else(|| CpError::NotFound(key.to_string()))?;
+            let mut m = st.metrics.clone();
+            add_metrics(&mut m, &drained);
+            let (ref_epoch, peer) = build(st, &mut m);
+            let sc = RuntimeSidecar {
+                ref_epoch,
+                peer,
+                metrics: m.clone(),
+            };
+            Ok((m, sc))
+        })();
+        match computed {
+            Ok((next_metrics, sidecar)) => Ok(PreparedRuntimeWrite {
+                next_metrics,
+                sidecar,
+                drained,
+            }),
+            Err(e) => {
+                self.restore_pending_metrics(key, drained);
+                Err(e)
+            }
+        }
+    }
+
+    fn commit_runtime_sidecar(
+        &self,
+        owner: &str,
+        name: &str,
+        write: PreparedRuntimeWrite,
+        publish: Option<(&'static str, serde_json::Value)>,
+    ) -> CpResult<()> {
+        let key = repo_key(owner, name);
+        if let Err(e) = self.write_runtime_file(owner, name, &write.sidecar) {
+            self.restore_pending_metrics(&key, write.drained);
+            return Err(e);
+        }
+        let mut inner = self.inner.write().expect("store lock poisoned");
+        if let Some(st) = inner.repos.get_mut(&key) {
+            st.metrics = write.next_metrics;
+            st.peer = write.sidecar.peer.clone();
+            st.ref_epoch = write.sidecar.ref_epoch;
+        }
+        if let Some((kind, payload)) = publish {
+            self.publish_locked(&mut inner, &key, kind, payload);
+        }
+        Ok(())
+    }
+
     /// Apply one or more counter increments to a repo and persist ONLY the tiny
     /// `.runtime.json` sidecar atomically BEFORE mutating in-memory state.
     pub fn bump_metrics(
@@ -654,27 +798,17 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (mut next_metrics, sidecar) = {
-            let inner = self.inner.read().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.to_string()))?;
-            let mut m = st.metrics.clone();
-            apply(&mut m);
-            let sc = RuntimeSidecar {
-                ref_epoch: st.ref_epoch,
-                peer: st.peer.clone(),
-                metrics: m.clone(),
-            };
-            (m, sc)
-        };
-        self.write_runtime_file(owner, name, &sidecar)?;
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        if let Some(st) = inner.repos.get_mut(&key) {
-            std::mem::swap(&mut st.metrics, &mut next_metrics);
-        }
-        Ok(())
+        let write = self.prepare_runtime_write(&key, |st, m| {
+            apply(m);
+            (st.ref_epoch, st.peer.clone())
+        })?;
+        self.commit_runtime_sidecar(owner, name, write, None)
+    }
+
+    /// Explicitly flush any deferred in-memory metric deltas to the durable
+    /// runtime sidecar (opportunistic piggybacking happens on other writes).
+    pub fn flush_metrics(&self, owner: &str, name: &str) -> CpResult<()> {
+        self.bump_metrics(owner, name, |_| {})
     }
 
     /// Build lightweight per-repo metrics rows without cloning changes or
@@ -682,10 +816,14 @@ impl Store {
     #[must_use]
     pub fn metrics_rows(&self) -> Vec<RepoMetricsRow> {
         let inner = self.inner.read().expect("store lock poisoned");
+        let pending = self
+            .pending_metrics
+            .lock()
+            .expect("pending metrics poisoned");
         let mut out: Vec<RepoMetricsRow> = inner
             .repos
-            .values()
-            .map(|st| {
+            .iter()
+            .map(|(key, st)| {
                 let mut open_changes = 0u64;
                 let mut merged_changes = 0u64;
                 for c in &st.changes {
@@ -697,11 +835,15 @@ impl Store {
                 }
                 let is_primary_upstream = st.config.mode == RepoModeKind::Primary
                     && !st.config.upstream_url.trim().is_empty();
+                let mut counters = st.metrics.clone();
+                if let Some(delta) = pending.get(key) {
+                    add_metrics(&mut counters, delta);
+                }
                 RepoMetricsRow {
                     snapshot: RepoMetricsSnapshot {
                         repo: st.config.full_name(),
                         mode: st.config.mode,
-                        counters: st.metrics.clone(),
+                        counters,
                         open_changes,
                         merged_changes,
                         peer: st.peer.clone(),
@@ -750,6 +892,10 @@ impl Store {
         self.journal_counts
             .lock()
             .expect("journal_counts poisoned")
+            .remove(&key);
+        self.pending_metrics
+            .lock()
+            .expect("pending metrics poisoned")
             .remove(&key);
         Ok(key)
     }
@@ -819,25 +965,10 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (epoch, sidecar) = {
-            let inner = self.inner.read().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.to_string()))?;
-            let next = st.ref_epoch + 1;
-            let sc = RuntimeSidecar {
-                ref_epoch: next,
-                peer: st.peer.clone(),
-                metrics: st.metrics.clone(),
-            };
-            (next, sc)
-        };
-        self.write_runtime_file(owner, name, &sidecar)?;
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        if let Some(st) = inner.repos.get_mut(&key) {
-            st.ref_epoch = epoch;
-        }
+        let write =
+            self.prepare_runtime_write(&key, |st, _m| (st.ref_epoch + 1, st.peer.clone()))?;
+        let epoch = write.sidecar.ref_epoch;
+        self.commit_runtime_sidecar(owner, name, write, None)?;
         Ok(epoch)
     }
 
@@ -846,30 +977,19 @@ impl Store {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let (epoch, sidecar) = {
+        let (current, epoch) = {
             let inner = self.inner.read().expect("store lock poisoned");
             let st = inner
                 .repos
                 .get(&key)
                 .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            if term > st.ref_epoch {
-                let sc = RuntimeSidecar {
-                    ref_epoch: term,
-                    peer: st.peer.clone(),
-                    metrics: st.metrics.clone(),
-                };
-                (term, Some(sc))
-            } else {
-                (st.ref_epoch, None)
-            }
+            (st.ref_epoch, st.ref_epoch.max(term))
         };
-        if let Some(sc) = sidecar {
-            self.write_runtime_file(owner, name, &sc)?;
-            let mut inner = self.inner.write().expect("store lock poisoned");
-            if let Some(st) = inner.repos.get_mut(&key) {
-                st.ref_epoch = epoch;
-            }
+        if epoch == current {
+            return Ok(epoch);
         }
+        let write = self.prepare_runtime_write(&key, |st, _m| (epoch, st.peer.clone()))?;
+        self.commit_runtime_sidecar(owner, name, write, None)?;
         Ok(epoch)
     }
 
@@ -1076,8 +1196,23 @@ impl Store {
         &self,
         owner: &str,
         name: &str,
+        c: Change,
+        auth: &ChangeMutationAuth,
+    ) -> CpResult<(Change, Option<Change>)> {
+        self.upsert_change_authorized_with(owner, name, c, auth, |_| {})
+    }
+
+    /// Same as [`Store::upsert_change_authorized`] but applies `finalize` to
+    /// the change after its authoritative number is resolved and before the
+    /// single persist (used to stamp `refs/changes/<n>/head` without a second
+    /// consecutive WAL fsync).
+    pub fn upsert_change_authorized_with(
+        &self,
+        owner: &str,
+        name: &str,
         mut c: Change,
         auth: &ChangeMutationAuth,
+        finalize: impl FnOnce(&mut Change),
     ) -> CpResult<(Change, Option<Change>)> {
         let key = repo_key(owner, name);
         let io_lock = self.persist_lock(&key);
@@ -1101,9 +1236,15 @@ impl Store {
                     c.number = existing.number;
                     Some(existing.clone())
                 }
-                None => None,
+                None => {
+                    if c.number <= 0 {
+                        c.number = st.next_change_number;
+                    }
+                    None
+                }
             }
         };
+        finalize(&mut c);
         let saved = self.upsert_change_locked(&key, c)?;
         Ok((saved, prior))
     }
@@ -1144,6 +1285,44 @@ impl Store {
         };
         let saved = self.upsert_change_locked(&key, updated)?;
         Ok(Some(saved))
+    }
+
+    /// Batched guarded mergeability refresh: applies all matching updates in a
+    /// single snapshot write instead of one WAL fsync per open change.
+    pub fn batch_update_mergeability(
+        &self,
+        owner: &str,
+        name: &str,
+        updates: Vec<MergeabilityUpdate>,
+        base_oid: &str,
+        updated_at: &graft_core::model::Timestamp,
+    ) -> CpResult<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let key = repo_key(owner, name);
+        self.commit_repo_mutation(&key, |st| {
+            let mut events: Vec<(&'static str, serde_json::Value)> = Vec::new();
+            let mut applied = 0usize;
+            for u in updates {
+                let Some(existing) = st.changes.iter_mut().find(|c| c.number == u.number) else {
+                    continue;
+                };
+                if !matches!(
+                    existing.state,
+                    ChangeStateKind::Open | ChangeStateKind::Queued
+                ) || existing.head_oid != u.expected_head_oid
+                {
+                    continue;
+                }
+                existing.base_oid = base_oid.to_string();
+                existing.mergeability = u.mergeability;
+                existing.updated_at = updated_at.clone();
+                events.push(("change.updated", serde_json::to_value(&*existing)?));
+                applied += 1;
+            }
+            Ok((applied, applied > 0, events))
+        })
     }
 
     fn upsert_change_locked(&self, key: &str, c: Change) -> CpResult<Change> {
@@ -1936,6 +2115,64 @@ impl Store {
         Ok(out)
     }
 
+    /// Batched [`Store::latest_attestations_exact`]: resolves many exact
+    /// `(head_oid, base_oid, policy_hash)` triples in one pass over the
+    /// repository attestations with a single read lock.
+    pub fn latest_attestations_exact_batch(
+        &self,
+        owner: &str,
+        name: &str,
+        queries: &[(String, String, String)],
+    ) -> CpResult<Vec<Vec<Attestation>>> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut index: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
+        for (i, (head, base, hash)) in queries.iter().enumerate() {
+            index
+                .entry((head.as_str(), base.as_str(), hash.as_str()))
+                .or_default()
+                .push(i);
+        }
+        let mut by_query: Vec<HashMap<String, Attestation>> =
+            (0..queries.len()).map(|_| HashMap::new()).collect();
+        for a in &st.attestations {
+            let Some(indices) = index.get(&(
+                a.head_oid.as_str(),
+                a.base_oid.as_str(),
+                a.policy_hash.as_str(),
+            )) else {
+                continue;
+            };
+            for &i in indices {
+                let by_check = &mut by_query[i];
+                let replace = !matches!(
+                    by_check.get(&a.check_id),
+                    Some(prev)
+                        if timex::cmp(&prev.recorded_at, &a.recorded_at)
+                            == std::cmp::Ordering::Greater
+                );
+                if replace {
+                    by_check.insert(a.check_id.clone(), a.clone());
+                }
+            }
+        }
+        Ok(by_query
+            .into_iter()
+            .map(|m| {
+                let mut out: Vec<Attestation> = m.into_values().collect();
+                out.sort_by(|a, b| a.check_id.cmp(&b.check_id));
+                out
+            })
+            .collect())
+    }
+
     // -- artifacts ---------------------------------------------------------
 
     /// Record artifact metadata (the byte blob lives in the Data Plane CAS).
@@ -2051,29 +2288,11 @@ impl Store {
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         let payload = serde_json::to_value(&status)?;
-        let (mut next_metrics, sidecar) = {
-            let inner = self.inner.read().expect("store lock poisoned");
-            let st = inner
-                .repos
-                .get(&key)
-                .ok_or_else(|| CpError::NotFound(key.clone()))?;
-            let mut m = st.metrics.clone();
-            apply_metrics(&mut m);
-            let sc = RuntimeSidecar {
-                ref_epoch: st.ref_epoch,
-                peer: Some(status.clone()),
-                metrics: m.clone(),
-            };
-            (m, sc)
-        };
-        self.write_runtime_file(owner, name, &sidecar)?;
-        let mut inner = self.inner.write().expect("store lock poisoned");
-        if let Some(st) = inner.repos.get_mut(&key) {
-            st.peer = Some(status);
-            std::mem::swap(&mut st.metrics, &mut next_metrics);
-        }
-        self.publish_locked(&mut inner, &key, "peer.status", payload);
-        Ok(())
+        let write = self.prepare_runtime_write(&key, |st, m| {
+            apply_metrics(m);
+            (st.ref_epoch, Some(status.clone()))
+        })?;
+        self.commit_runtime_sidecar(owner, name, write, Some(("peer.status", payload)))
     }
 
     /// Atomically commit the end-of-tick shadow status, rolling snapshot,
@@ -2099,12 +2318,17 @@ impl Store {
                 .ok_or_else(|| CpError::NotFound(key.clone()))?
                 .clone()
         };
+        let drained = self.take_pending_metrics(&key);
+        add_metrics(&mut candidate.metrics, &drained);
         candidate.shadow = Some(status);
         apply_shadow_snapshot_locked(&mut candidate, snap, active_alerts, evicted_open_prs);
         candidate.metrics.shadow_sync_ok += 1;
         let sidecar = RuntimeSidecar::from_state(&candidate);
         let snapshot = take_state_snapshot(&mut candidate);
-        self.write_state_file(&snapshot)?;
+        if let Err(e) = self.write_state_file(&snapshot) {
+            self.restore_pending_metrics(&key, drained);
+            return Err(e);
+        }
         {
             let mut inner = self.inner.write().expect("store lock poisoned");
             inner.repos.insert(key.clone(), snapshot.0);
@@ -2846,12 +3070,18 @@ fn validate_change_transition(existing: &Change, incoming: &Change) -> CpResult<
     Ok(())
 }
 
-/// Pure preview of a change upsert without mutating `st` so the O(1) WAL can
-/// be fsynced before modifying in-memory state.
-fn prepare_change_upsert(
-    st: &RepoState,
-    mut c: Change,
-) -> CpResult<(Change, Change, i64, &'static str)> {
+/// Shared pure upsert planner used by the WAL preview and both locked apply
+/// paths so normalization, matching, transition checks, and numbering can
+/// never drift between them.
+struct ChangeUpsertPlan {
+    returned: Change,
+    stored: Change,
+    next_change_number: i64,
+    matched_index: Option<usize>,
+    event_kind: &'static str,
+}
+
+fn plan_change_upsert(st: &RepoState, mut c: Change) -> CpResult<ChangeUpsertPlan> {
     if c.updated_at.is_zero() {
         c.updated_at = timex::now();
     }
@@ -2866,7 +3096,13 @@ fn prepare_change_upsert(
         }
         let mut stored = c.clone();
         compact_archived_change(&mut stored);
-        return Ok((c, stored, st.next_change_number, "change.updated"));
+        return Ok(ChangeUpsertPlan {
+            returned: c,
+            stored,
+            next_change_number: st.next_change_number,
+            matched_index: Some(i),
+            event_kind: "change.updated",
+        });
     }
     let mut next_num = st.next_change_number;
     if c.number <= 0 {
@@ -2880,74 +3116,64 @@ fn prepare_change_upsert(
     }
     let mut stored = c.clone();
     compact_archived_change(&mut stored);
-    Ok((c, stored, next_num, "change.created"))
+    Ok(ChangeUpsertPlan {
+        returned: c,
+        stored,
+        next_change_number: next_num,
+        matched_index: None,
+        event_kind: "change.created",
+    })
+}
+
+/// Pure preview of a change upsert without mutating `st` so the O(1) WAL can
+/// be fsynced before modifying in-memory state.
+fn prepare_change_upsert(
+    st: &RepoState,
+    c: Change,
+) -> CpResult<(Change, Change, i64, &'static str)> {
+    let plan = plan_change_upsert(st, c)?;
+    Ok((
+        plan.returned,
+        plan.stored,
+        plan.next_change_number,
+        plan.event_kind,
+    ))
 }
 
 fn apply_change_upsert_locked(
     st: &mut RepoState,
-    mut c: Change,
+    c: Change,
 ) -> CpResult<(Change, Change, &'static str)> {
-    if c.updated_at.is_zero() {
-        c.updated_at = timex::now();
+    let plan = plan_change_upsert(st, c)?;
+    if let Some(i) = plan.matched_index {
+        st.changes[i] = plan.stored.clone();
+    } else {
+        st.changes.push(plan.stored.clone());
+        st.next_change_number = st.next_change_number.max(plan.next_change_number);
     }
-    if c.target_branch.is_empty() {
-        c.target_branch = st.config.default_branch.clone();
-    }
-    let matched = find_matching_change_idx(&st.changes, &c);
-    if let Some(i) = matched {
-        validate_change_transition(&st.changes[i], &c)?;
-        let existing_num = st.changes[i].number;
-        let existing_id = st.changes[i].change_id.clone();
-        c.number = existing_num;
-        if c.change_id.is_empty() {
-            c.change_id = existing_id;
-        }
-        let mut stored = c.clone();
-        compact_archived_change(&mut stored);
-        st.changes[i] = stored.clone();
-        return Ok((c, stored, "change.updated"));
-    }
-    if c.number <= 0 {
-        c.number = st.next_change_number;
-        st.next_change_number += 1;
-    } else if c.number >= st.next_change_number {
-        st.next_change_number = c.number + 1;
-    }
-    if c.change_id.is_empty() {
-        c.change_id = format!("chg-{}", c.number);
-    }
-    let mut stored = c.clone();
-    compact_archived_change(&mut stored);
-    st.changes.push(stored.clone());
-    Ok((c, stored, "change.created"))
+    Ok((plan.returned, plan.stored, plan.event_kind))
 }
 
 fn apply_change_upsert_if_changed_locked(
     st: &mut RepoState,
-    mut c: Change,
+    c: Change,
 ) -> CpResult<(Change, &'static str, bool)> {
-    if c.updated_at.is_zero() {
-        c.updated_at = timex::now();
-    }
-    if c.target_branch.is_empty() {
-        c.target_branch = st.config.default_branch.clone();
-    }
-    if let Some(i) = find_matching_change_idx(&st.changes, &c) {
-        validate_change_transition(&st.changes[i], &c)?;
-        c.number = st.changes[i].number;
-        if c.change_id.is_empty() {
-            c.change_id = st.changes[i].change_id.clone();
+    let plan = plan_change_upsert(st, c)?;
+    match plan.matched_index {
+        Some(i) => {
+            if st.changes[i] == plan.stored {
+                Ok((plan.returned, plan.event_kind, false))
+            } else {
+                st.changes[i] = plan.stored;
+                Ok((plan.returned, plan.event_kind, true))
+            }
         }
-        let mut stored = c.clone();
-        compact_archived_change(&mut stored);
-        if st.changes[i] == stored {
-            return Ok((c, "change.updated", false));
+        None => {
+            st.changes.push(plan.stored);
+            st.next_change_number = st.next_change_number.max(plan.next_change_number);
+            Ok((plan.returned, plan.event_kind, true))
         }
-        st.changes[i] = stored;
-        return Ok((c, "change.updated", true));
     }
-    let (saved, _, kind) = apply_change_upsert_locked(st, c)?;
-    Ok((saved, kind, true))
 }
 
 /// Extract the GitHub PR number embedded in a `gh-pr-<n>` change id.
@@ -3016,8 +3242,7 @@ fn apply_shadow_snapshot_locked(
     active_alerts: &BTreeMap<i64, Vec<String>>,
     evicted_open_prs: &HashSet<i64>,
 ) {
-    let changes_by_num: HashMap<i64, Change> =
-        st.changes.iter().map(|c| (c.number, c.clone())).collect();
+    let changes_by_num: HashMap<i64, &Change> = st.changes.iter().map(|c| (c.number, c)).collect();
 
     let prev_keys: Vec<i64> = st.alerted_pr_notes.keys().copied().collect();
     for pr_num in prev_keys {
@@ -3033,7 +3258,7 @@ fn apply_shadow_snapshot_locked(
         bound_alerts(&mut prev_alerts);
         let alerted_head_oid = st.alerted_pr_heads.remove(&pr_num).unwrap_or_default();
         let (outcome_kind, resolved_head_oid) = classify_reconciled_drift(
-            changes_by_num.get(&pr_num),
+            changes_by_num.get(&pr_num).copied(),
             &alerted_head_oid,
             &snap.base_oid,
             &st.attestations,
@@ -3125,48 +3350,12 @@ fn repo_key(owner: &str, name: &str) -> String {
 }
 
 fn expiry(ttl: Duration) -> graft_core::model::Timestamp {
-    // Duration -> Timestamp via RFC3339 arithmetic is not exposed; build the
-    // future instant from SystemTime then render/parse to reuse the parser.
     let future = std::time::SystemTime::now() + ttl;
     let secs = future
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let nanos = future
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let (y, m, d) = civil_from_secs(secs);
-    let sod = secs % 86_400;
-    graft_core::model::Timestamp::utc(
-        y,
-        m,
-        d,
-        (sod / 3600) as u32,
-        ((sod % 3600) / 60) as u32,
-        (sod % 60) as u32,
-        nanos,
-    )
-}
-
-fn civil_from_secs(secs: u64) -> (i32, u32, u32) {
-    let days = (secs / 86_400) as i64;
-    // Howard Hinnant civil-from-days (same algorithm as graft-core).
-    let z = days + 719_468;
-    let era = if z >= 0 {
-        z / 146_097
-    } else {
-        (z - 146_096) / 146_097
-    };
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y as i32, m as u32, d as u32)
+    graft_core::model::Timestamp::from_unix_seconds(secs as i64)
 }
 
 fn latest_attestation_locked(
@@ -3454,6 +3643,36 @@ fn load_all(
         }
     }
     Ok((repos, journal_counts))
+}
+
+fn add_metrics(dst: &mut RepoMetrics, delta: &RepoMetrics) {
+    dst.git_fetches = dst.git_fetches.saturating_add(delta.git_fetches);
+    dst.git_pushes = dst.git_pushes.saturating_add(delta.git_pushes);
+    dst.changes_queued = dst.changes_queued.saturating_add(delta.changes_queued);
+    dst.lands_ok = dst.lands_ok.saturating_add(delta.lands_ok);
+    dst.lands_failed = dst.lands_failed.saturating_add(delta.lands_failed);
+    dst.train_executes = dst.train_executes.saturating_add(delta.train_executes);
+    dst.peer_reconcile_ok = dst
+        .peer_reconcile_ok
+        .saturating_add(delta.peer_reconcile_ok);
+    dst.peer_reconcile_failed = dst
+        .peer_reconcile_failed
+        .saturating_add(delta.peer_reconcile_failed);
+    dst.peer_pushes = dst.peer_pushes.saturating_add(delta.peer_pushes);
+    dst.peer_fast_forwards = dst
+        .peer_fast_forwards
+        .saturating_add(delta.peer_fast_forwards);
+    dst.peer_diverged = dst.peer_diverged.saturating_add(delta.peer_diverged);
+    dst.shadow_sync_ok = dst.shadow_sync_ok.saturating_add(delta.shadow_sync_ok);
+    dst.shadow_sync_failed = dst
+        .shadow_sync_failed
+        .saturating_add(delta.shadow_sync_failed);
+    dst.quarantine_rejected = dst
+        .quarantine_rejected
+        .saturating_add(delta.quarantine_rejected);
+    dst.staging_cleanup_failed = dst
+        .staging_cleanup_failed
+        .saturating_add(delta.staging_cleanup_failed);
 }
 
 fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
