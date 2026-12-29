@@ -122,7 +122,46 @@ const ISOLATED_GIT_ENV_DENYLIST: &[&str] = &[
     "GIT_SSH_COMMAND",
     "GIT_PROXY_COMMAND",
     "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
 ];
+
+/// Private empty working directory (0700) used as cwd for standalone network
+/// Git invocations (`git_dir` empty) so an enclosing repository's local config
+/// (e.g. a CI checkout `.git/config`) is never discovered or scanned.
+struct IsolatedWorkDir(PathBuf);
+
+impl IsolatedWorkDir {
+    fn create() -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "graft-git-iso-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).map_err(|e| format!("create isolated git dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod isolated git dir: {e}"))?;
+        }
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for IsolatedWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn proxy_upstream_opt_in() -> bool {
     std::env::var("GRAFT_ALLOW_PROXY_UPSTREAM").as_deref() == Ok("1")
@@ -231,6 +270,11 @@ fn local_config_values(git_dir: &str, key: &str) -> Result<Vec<String>, String> 
 /// allowed only when it matches the `graft.trustedHookspath` marker written by
 /// [`init_bare`] alongside the data plane's own receive hooks.
 fn check_local_git_config_isolation(git_dir: &str) -> Result<(), String> {
+    if git_dir.is_empty() {
+        // Standalone network commands have no explicit repo; the child runs in
+        // an isolated cwd so an enclosing checkout repo is never discovered.
+        return Ok(());
+    }
     let allow_proxy = proxy_upstream_opt_in();
     let out = local_config_git(git_dir)
         .args(["config", "--includes", "--list", "--name-only"])
@@ -393,9 +437,23 @@ pub fn run_with_stdin(
             a.to_ascii_lowercase()
                 .contains("http.extraheader=authorization")
         });
+    let mut isolated_workdir: Option<IsolatedWorkDir> = None;
     if pinned || token_bearing {
         check_local_git_config_isolation(git_dir)?;
         apply_isolated_git_env(&mut cmd, extra_env);
+        if git_dir.is_empty() {
+            let iso = IsolatedWorkDir::create()?;
+            let ceiling = iso
+                .path()
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .to_path_buf();
+            cmd.current_dir(iso.path());
+            // Never let git walk above the empty working directory into an
+            // enclosing repository such as a CI checkout.
+            cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+            isolated_workdir = Some(iso);
+        }
         let allow_proxy = proxy_upstream_opt_in();
         let base_count = extra_env
             .iter()
@@ -417,6 +475,7 @@ pub fn run_with_stdin(
     }
 
     let output = run_command_with_timeout(cmd, stdin, git_timeout(), "git")?;
+    drop(isolated_workdir);
     let code = output.status.code().unwrap_or(-1);
     Ok(GitOutput {
         code,
@@ -6700,6 +6759,64 @@ mod tests {
             "inherited GIT_CONFIG_PARAMETERS leaked: {params}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standalone_network_git_isolated_from_enclosing_cwd_repo_config() {
+        if std::env::var_os("GRAFT_TEST_ENCLOSING_REPO_CHILD").is_none() {
+            let repo = mk_tmp("enclosing-repo");
+            let init = Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .output()
+                .expect("git init");
+            assert!(
+                init.status.success(),
+                "git init failed: {}",
+                String::from_utf8_lossy(&init.stderr)
+            );
+            let cfg = Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "config",
+                    "--local",
+                    "http.https://github.com/.extraheader",
+                    "AUTHORIZATION: basic dummy",
+                ])
+                .output()
+                .expect("git config");
+            assert!(cfg.status.success());
+            let out = Command::new(std::env::current_exe().expect("current test exe"))
+                .arg("--exact")
+                .arg("gitexec::tests::standalone_network_git_isolated_from_enclosing_cwd_repo_config")
+                .current_dir(&repo)
+                .env("GRAFT_TEST_ENCLOSING_REPO_CHILD", "1")
+                .output()
+                .expect("spawn child test");
+            let _ = fs::remove_dir_all(&repo);
+            assert!(
+                out.status.success(),
+                "child test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let args = vec![
+            "-c".to_string(),
+            "http.followRedirects=false".to_string(),
+            "config".to_string(),
+            "--list".to_string(),
+            "--name-only".to_string(),
+        ];
+        let out = run_with_stdin("", &[], &args, None)
+            .expect("standalone network command must ignore enclosing repo config");
+        assert_eq!(out.code, 0, "git config failed: {}", out.stderr_lossy());
+        let listed = out.stdout_lossy();
+        assert!(
+            !listed.to_ascii_lowercase().contains("extraheader"),
+            "isolated standalone command read enclosing repo config: {listed}"
+        );
     }
 
     #[test]
