@@ -9,7 +9,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -669,6 +669,16 @@ pub fn serve_listener_with_tls(
     dp: Arc<DataPlane>,
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
 ) -> Result<(), String> {
+    serve_listener_with_timeouts(listener, dp, tls, graft_core::tls::HttpTimeouts::default())
+}
+
+/// Serve the Data Plane front door with custom aggregate HTTP/TLS deadlines.
+pub fn serve_listener_with_timeouts(
+    listener: TcpListener,
+    dp: Arc<DataPlane>,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+    timeouts: graft_core::tls::HttpTimeouts,
+) -> Result<(), String> {
     let active = Arc::new(AtomicUsize::new(0));
     let limit = max_dp_conns();
     for incoming in listener.incoming() {
@@ -691,7 +701,7 @@ pub fn serve_listener_with_tls(
                     .stack_size(2 * 1024 * 1024)
                     .spawn(move || {
                         let _permit = permit;
-                        let _ = handle_connection(stream, dp, tls);
+                        let _ = handle_connection(stream, dp, tls, timeouts);
                     })
                     .is_err()
                 {
@@ -708,7 +718,15 @@ pub fn serve_listener_with_tls(
 enum DpHeadErr {
     HeadersTooLarge {},
     BadRequest {},
+    TimedOut {},
     Io {},
+}
+
+fn is_timeout_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
 }
 
 fn read_dp_head<S: Read + Write>(
@@ -719,7 +737,13 @@ fn read_dp_head<S: Read + Write>(
         Ok(Some(l)) => l,
         Ok(None) => return Ok(None),
         Err(BoundedLineErr::TooLong {}) => return Err(DpHeadErr::HeadersTooLarge {}),
-        Err(BoundedLineErr::Io(_)) => return Err(DpHeadErr::Io {}),
+        Err(BoundedLineErr::Io(e)) => {
+            return Err(if is_timeout_io(&e) {
+                DpHeadErr::TimedOut {}
+            } else {
+                DpHeadErr::Io {}
+            });
+        }
     };
     let mut head_bytes = line.len();
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -737,7 +761,13 @@ fn read_dp_head<S: Read + Write>(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(BoundedLineErr::TooLong {}) => return Err(DpHeadErr::HeadersTooLarge {}),
-            Err(BoundedLineErr::Io(_)) => return Err(DpHeadErr::Io {}),
+            Err(BoundedLineErr::Io(e)) => {
+                return Err(if is_timeout_io(&e) {
+                    DpHeadErr::TimedOut {}
+                } else {
+                    DpHeadErr::Io {}
+                });
+            }
         };
         head_bytes = head_bytes.saturating_add(hline.len());
         if head_bytes > MAX_HTTP_HEAD_BYTES {
@@ -783,30 +813,47 @@ fn handle_connection(
     stream: TcpStream,
     dp: Arc<DataPlane>,
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+    timeouts: graft_core::tls::HttpTimeouts,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_nodelay(true);
+    let tls_deadline = Instant::now() + timeouts.tls_handshake;
     let transport = match tls {
-        Some(cfg) => match graft_core::tls::accept_tls(stream, cfg) {
+        Some(cfg) => match graft_core::tls::accept_tls_with_deadline(stream, cfg, tls_deadline) {
             Ok(t) => t,
             Err(_) => return Ok(()),
         },
-        None => graft_core::tls::TransportStream::Plain(stream),
+        None => graft_core::tls::TransportStream::plain(stream),
     };
     let peer = transport
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "127.0.0.1:0".to_string());
     let mut reader = BufReader::new(transport);
+    let head_deadline = Instant::now() + timeouts.head;
+    reader.get_mut().set_read_deadline(Some(head_deadline));
     let (mut req, framing, expect) = match read_dp_head(&mut reader, &peer) {
         Ok(Some(v)) => v,
         Ok(None) | Err(DpHeadErr::Io {}) => return Ok(()),
+        Err(DpHeadErr::TimedOut {}) => {
+            reader
+                .get_mut()
+                .clear_read_deadline(Some(Duration::from_secs(120)));
+            write_reply(reader.get_mut(), error_reply(408, "request timeout"));
+            return Ok(());
+        }
         Err(DpHeadErr::BadRequest {}) => {
+            reader
+                .get_mut()
+                .clear_read_deadline(Some(Duration::from_secs(120)));
             write_reply(reader.get_mut(), error_reply(400, "bad request"));
             return Ok(());
         }
         Err(DpHeadErr::HeadersTooLarge {}) => {
+            reader
+                .get_mut()
+                .clear_read_deadline(Some(Duration::from_secs(120)));
             write_reply(
                 reader.get_mut(),
                 error_reply(431, "request header fields too large"),
@@ -814,6 +861,11 @@ fn handle_connection(
             return Ok(());
         }
     };
+    // Clear head deadline before streaming Git / LFS / bundle / artifact paths
+    // so long-lived transfers remain unaffected once headers are parsed.
+    reader
+        .get_mut()
+        .clear_read_deadline(Some(Duration::from_secs(120)));
     if dp.handle_streaming_git(&mut reader, &req, framing, expect) {
         return Ok(());
     }
@@ -851,32 +903,48 @@ fn handle_connection(
         let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = reader.get_mut().flush();
     }
-    let mut body = Vec::new();
-    let mut body_reader = FramedBodyReader::new(&mut reader, framing, MAX_DP_BUFFERED_BODY);
-    let mut chunk = [0u8; 32 * 1024];
-    loop {
-        let n = match body_reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => {
-                if body_reader.exceeded_limit() {
-                    write_reply(reader.get_mut(), error_reply(413, "request body too large"));
+    let body_deadline = Instant::now() + timeouts.body;
+    reader.get_mut().set_read_deadline(Some(body_deadline));
+    let body_res: Result<Vec<u8>, Option<Reply>> = (|| {
+        let mut body = Vec::new();
+        let mut body_reader = FramedBodyReader::new(&mut reader, framing, MAX_DP_BUFFERED_BODY);
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            let n = match body_reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    if body_reader.exceeded_limit() {
+                        return Err(Some(error_reply(413, "request body too large")));
+                    }
+                    if is_timeout_io(&e) {
+                        return Err(Some(error_reply(408, "request timeout")));
+                    }
+                    return Err(None);
                 }
-                return Ok(());
+            };
+            if framing == (BodyFraming::Chunked {})
+                && let Some(g) = body_budget.as_mut()
+                && !g.try_reserve(n as u64)
+            {
+                return Err(Some(error_reply(503, BODY_BUDGET_EXHAUSTED_MSG)));
             }
-        };
-        if framing == (BodyFraming::Chunked {})
-            && let Some(g) = body_budget.as_mut()
-            && !g.try_reserve(n as u64)
-        {
-            write_reply(
-                reader.get_mut(),
-                error_reply(503, BODY_BUDGET_EXHAUSTED_MSG),
-            );
+            body.extend_from_slice(&chunk[..n]);
+        }
+        Ok(body)
+    })();
+    reader
+        .get_mut()
+        .clear_read_deadline(Some(Duration::from_secs(120)));
+    let body = match body_res {
+        Ok(b) => b,
+        Err(maybe_reply) => {
+            if let Some(reply) = maybe_reply {
+                write_reply(reader.get_mut(), reply);
+            }
             return Ok(());
         }
-        body.extend_from_slice(&chunk[..n]);
-    }
+    };
     req.body = body;
     let _ = dp.handle_raw_request(reader.get_mut(), &req);
     drop(body_budget);
@@ -1913,5 +1981,105 @@ mod route_tests {
             }
             other => panic!("expected StaleEpoch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn slowloris_dp_head_and_body_tricklers_timeout_within_aggregate_deadline() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "graft-dp-slowloris-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dp = Arc::new(DataPlane::new(&dir, String::new(), String::new(), None, None).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let timeouts = graft_core::tls::HttpTimeouts {
+            tls_handshake: Duration::from_millis(350),
+            head: Duration::from_millis(350),
+            body: Duration::from_millis(350),
+        };
+        let dp_srv = Arc::clone(&dp);
+        std::thread::spawn(move || {
+            let _ = serve_listener_with_timeouts(listener, dp_srv, None, timeouts);
+        });
+
+        // 1) DP Slowloris head trickler.
+        let started = Instant::now();
+        let mut head_client = TcpStream::connect(addr).expect("connect DP head trickler");
+        head_client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut head_writer = head_client.try_clone().unwrap();
+        let trickle_head = std::thread::spawn(move || {
+            let payload = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Slow: ";
+            for &b in payload {
+                if head_writer.write_all(&[b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            for _ in 0..80 {
+                if head_writer.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let mut resp = Vec::new();
+        let _ = head_client.read_to_end(&mut resp);
+        let elapsed = started.elapsed();
+        drop(head_client);
+        let _ = trickle_head.join();
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 408 "),
+            "DP slowloris head must return 408, got: {resp_text:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "DP slowloris head must cut off near aggregate deadline, took {elapsed:?}"
+        );
+
+        // 2) DP Slowloris buffered-body trickler.
+        let started = Instant::now();
+        let mut body_client = TcpStream::connect(addr).expect("connect DP body trickler");
+        body_client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        body_client
+            .write_all(
+                b"POST /internal/dp/git/refs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 512\r\n\r\n",
+            )
+            .unwrap();
+        let mut body_writer = body_client.try_clone().unwrap();
+        let trickle_body = std::thread::spawn(move || {
+            for _ in 0..80 {
+                if body_writer.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let mut body_resp = Vec::new();
+        let _ = body_client.read_to_end(&mut body_resp);
+        let body_elapsed = started.elapsed();
+        drop(body_client);
+        let _ = trickle_body.join();
+        let body_text = String::from_utf8_lossy(&body_resp);
+        assert!(
+            body_text.starts_with("HTTP/1.1 408 "),
+            "DP slowloris body must return 408, got: {body_text:?}"
+        );
+        assert!(
+            body_elapsed < Duration::from_secs(2),
+            "DP slowloris body must cut off near aggregate deadline, took {body_elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,12 +7,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -30,7 +30,7 @@ use graft_core::model::{
     Role, Timestamp, is_valid_github_repo_slug, is_valid_repo_slug,
 };
 use graft_core::text::percent_decode;
-use graft_core::tls::TransportStream;
+use graft_core::tls::{HttpTimeouts, TransportStream};
 use graft_core::wire::{
     DeliveryGateState, INTERNAL_TOKEN_HEADER, MergeProof, MergeProofAttestation, PersonaPRStatus,
     SpawnBundleIngestRequest,
@@ -135,6 +135,7 @@ struct ServerCtx {
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
     overflow_active: Arc<AtomicUsize>,
     sse_active: Arc<AtomicUsize>,
+    timeouts: HttpTimeouts,
 }
 
 const DEFAULT_MAX_SSE_CONNS: usize = 512;
@@ -193,6 +194,25 @@ pub fn serve_with_tls_and_stream(
     fallback: Option<FallbackHandler>,
     stream_fallback: Option<StreamFallbackHandler>,
 ) -> Result<BoundServer, String> {
+    serve_with_timeouts(
+        cp,
+        addr,
+        tls,
+        fallback,
+        stream_fallback,
+        HttpTimeouts::default(),
+    )
+}
+
+/// Bind and serve the Control Plane with custom aggregate HTTP/TLS deadlines.
+pub fn serve_with_timeouts(
+    cp: Arc<ControlPlane>,
+    addr: &str,
+    tls: Option<Arc<graft_core::rustls::ServerConfig>>,
+    fallback: Option<FallbackHandler>,
+    stream_fallback: Option<StreamFallbackHandler>,
+    timeouts: HttpTimeouts,
+) -> Result<BoundServer, String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let bound = listener
         .local_addr()
@@ -206,6 +226,7 @@ pub fn serve_with_tls_and_stream(
         fallback,
         stream_fallback,
         tls,
+        timeouts,
     });
     let thread = std::thread::spawn(move || {
         // Reusable worker pool with strictly bounded overflow for concurrent
@@ -397,37 +418,67 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let tls_deadline = Instant::now() + ctx.timeouts.tls_handshake;
     let transport = match &ctx.tls {
-        Some(cfg) => graft_core::tls::accept_tls(stream, Arc::clone(cfg)).map_err(|_| ())?,
-        None => TransportStream::Plain(stream),
+        Some(cfg) => {
+            graft_core::tls::accept_tls_with_deadline(stream, Arc::clone(cfg), tls_deadline)
+                .map_err(|_| ())?
+        }
+        None => TransportStream::plain(stream),
     };
     let mut reader = BufReader::new(transport);
     for req_idx in 0..KEEP_ALIVE_MAX {
-        let idle_secs = if ctx.overflow_active.load(Ordering::Relaxed) > 64 {
-            KEEP_ALIVE_BUSY_IDLE_SECS
-        } else {
-            KEEP_ALIVE_IDLE_SECS
-        };
-        let timeout = if req_idx == 0 {
-            Duration::from_secs(120)
-        } else {
-            Duration::from_secs(idle_secs)
-        };
-        let _ = reader.get_ref().set_read_timeout(Some(timeout));
+        if req_idx > 0 {
+            let idle_secs = if ctx.overflow_active.load(Ordering::Relaxed) > 64 {
+                KEEP_ALIVE_BUSY_IDLE_SECS
+            } else {
+                KEEP_ALIVE_IDLE_SECS
+            };
+            reader
+                .get_mut()
+                .clear_read_deadline(Some(Duration::from_secs(idle_secs)));
+            // Wait for the first byte of the next keep-alive request; an idle
+            // timeout or clean EOF closes silently without an unsolicited 408.
+            match reader.fill_buf() {
+                Ok(buf) if !buf.is_empty() => {}
+                _ => break,
+            }
+        }
+        let head_deadline = Instant::now() + ctx.timeouts.head;
+        reader.get_mut().set_read_deadline(Some(head_deadline));
         let (head, version) = match read_request_head(&mut reader) {
             Ok(v) => v,
+            Err(HeadReadErr::TimedOut {}) => {
+                reader
+                    .get_mut()
+                    .clear_read_deadline(Some(Duration::from_secs(120)));
+                set_conn_ctx(ConnCtx::default());
+                send_error(reader.get_mut(), 408, "request timeout");
+                break;
+            }
             Err(HeadReadErr::HeadersTooLarge {}) => {
+                reader
+                    .get_mut()
+                    .clear_read_deadline(Some(Duration::from_secs(120)));
                 set_conn_ctx(ConnCtx::default());
                 send_error(reader.get_mut(), 431, "request header fields too large");
                 break;
             }
             Err(HeadReadErr::BadRequest {}) => {
+                reader
+                    .get_mut()
+                    .clear_read_deadline(Some(Duration::from_secs(120)));
                 set_conn_ctx(ConnCtx::default());
                 send_error(reader.get_mut(), 400, "malformed request framing");
                 break;
             }
             Err(HeadReadErr::Io {}) => break,
         };
+        // Clear head deadline before streaming Git / bundle / LFS / artifact
+        // paths so long-lived transfers are never cut off by header budgets.
+        reader
+            .get_mut()
+            .clear_read_deadline(Some(Duration::from_secs(120)));
         let (path, _) = split_target(&head.target);
         // Decode/normalize the percent-encoded request path ONCE at the CP
         // boundary so encoded Git Smart HTTP RPC / bundle / LFS paths cannot
@@ -457,21 +508,40 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
             break;
         }
 
+        let body_deadline = Instant::now() + ctx.timeouts.body;
+        reader.get_mut().set_read_deadline(Some(body_deadline));
         let (body, _body_budget) = match read_buffered_body(&mut reader, head.framing, head.expect)
         {
             Ok(b) => b,
+            Err(BufferedBodyErr::TimedOut {}) => {
+                reader
+                    .get_mut()
+                    .clear_read_deadline(Some(Duration::from_secs(120)));
+                set_conn_ctx(ConnCtx::default());
+                send_error(reader.get_mut(), 408, "request timeout");
+                break;
+            }
             Err(BufferedBodyErr::TooLarge {}) => {
+                reader
+                    .get_mut()
+                    .clear_read_deadline(Some(Duration::from_secs(120)));
                 set_conn_ctx(ConnCtx::default());
                 send_error(reader.get_mut(), 413, "request body too large");
                 break;
             }
             Err(BufferedBodyErr::OverBudget {}) => {
+                reader
+                    .get_mut()
+                    .clear_read_deadline(Some(Duration::from_secs(120)));
                 set_conn_ctx(ConnCtx::default());
                 send_error(reader.get_mut(), 503, BODY_BUDGET_EXHAUSTED_MSG);
                 break;
             }
             Err(BufferedBodyErr::Io {}) => break,
         };
+        reader
+            .get_mut()
+            .clear_read_deadline(Some(Duration::from_secs(120)));
         let req = RawHttpRequest {
             method: head.method,
             target: head.target,
@@ -908,6 +978,7 @@ const MAX_BODY: usize = 16 << 20;
 enum BufferedBodyErr {
     TooLarge {},
     OverBudget {},
+    TimedOut {},
     Io {},
 }
 
@@ -915,7 +986,15 @@ enum BufferedBodyErr {
 enum HeadReadErr {
     HeadersTooLarge {},
     BadRequest {},
+    TimedOut {},
     Io {},
+}
+
+fn is_timeout_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
 }
 
 fn read_request_head(
@@ -923,8 +1002,15 @@ fn read_request_head(
 ) -> Result<(RawHttpHead, String), HeadReadErr> {
     let line = match read_bounded_line(reader, MAX_HTTP_LINE_BYTES) {
         Ok(Some(l)) => l,
-        Ok(None) | Err(BoundedLineErr::Io(_)) => return Err(HeadReadErr::Io {}),
+        Ok(None) => return Err(HeadReadErr::Io {}),
         Err(BoundedLineErr::TooLong {}) => return Err(HeadReadErr::HeadersTooLarge {}),
+        Err(BoundedLineErr::Io(e)) => {
+            return Err(if is_timeout_io(&e) {
+                HeadReadErr::TimedOut {}
+            } else {
+                HeadReadErr::Io {}
+            });
+        }
     };
     let mut head_bytes = line.len();
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -942,7 +1028,13 @@ fn read_request_head(
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(BoundedLineErr::TooLong {}) => return Err(HeadReadErr::HeadersTooLarge {}),
-            Err(BoundedLineErr::Io(_)) => return Err(HeadReadErr::Io {}),
+            Err(BoundedLineErr::Io(e)) => {
+                return Err(if is_timeout_io(&e) {
+                    HeadReadErr::TimedOut {}
+                } else {
+                    HeadReadErr::Io {}
+                });
+            }
         };
         head_bytes = head_bytes.saturating_add(hline.len());
         if head_bytes > MAX_HTTP_HEAD_BYTES {
@@ -1013,9 +1105,11 @@ fn read_buffered_body(
                 }
                 body.extend_from_slice(&chunk[..n]);
             }
-            Err(_) => {
+            Err(e) => {
                 return Err(if body_reader.exceeded_limit() {
                     BufferedBodyErr::TooLarge {}
+                } else if is_timeout_io(&e) {
+                    BufferedBodyErr::TimedOut {}
                 } else {
                     BufferedBodyErr::Io {}
                 });
@@ -1040,6 +1134,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Payload Too Large",
@@ -2493,6 +2588,11 @@ fn privileged_repo_create_field(
     }
     if !cfg.data_plane_node_id.is_empty() || raw_body_field_supplied(raw, "data_plane_node_id") {
         return Some("data_plane_node_id");
+    }
+    if cfg.closed_change_retention_seconds > 0
+        || raw_body_field_supplied(raw, "closed_change_retention_seconds")
+    {
+        return Some("closed_change_retention_seconds");
     }
     for (key, label) in [
         ("protected_paths", "protected_paths"),
@@ -7504,6 +7604,31 @@ mod link1_route_tests {
             privileged_repo_patch_field(&raw, &patch),
             Some("default_branch")
         );
+
+        // Create guard must also reject closed_change_retention_seconds.
+        let mut cfg = graft_core::model::RepoConfig::new("o", "r", None);
+        assert_eq!(
+            super::privileged_repo_create_field(
+                &serde_json::json!({"owner": "o", "name": "r"}),
+                &cfg
+            ),
+            None
+        );
+        assert_eq!(
+            super::privileged_repo_create_field(
+                &serde_json::json!({"owner": "o", "name": "r", "closed_change_retention_seconds": 1}),
+                &cfg,
+            ),
+            Some("closed_change_retention_seconds")
+        );
+        cfg.closed_change_retention_seconds = 1;
+        assert_eq!(
+            super::privileged_repo_create_field(
+                &serde_json::json!({"owner": "o", "name": "r"}),
+                &cfg
+            ),
+            Some("closed_change_retention_seconds")
+        );
     }
 
     #[test]
@@ -7591,7 +7716,7 @@ mod link1_route_tests {
             let (server, _) = listener.accept().expect("accept");
             client.write_all(raw).expect("write");
             drop(client);
-            let mut reader = BufReader::new(super::TransportStream::Plain(server));
+            let mut reader = BufReader::new(super::TransportStream::plain(server));
             super::read_request_head(&mut reader)
         };
 

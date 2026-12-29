@@ -1117,6 +1117,10 @@ fn privileged_repo_create_fields_require_maintainer_and_local_upstreams_are_bloc
             "priv-node",
             serde_json::json!({"data_plane_node_id": "dp-node-1"}),
         ),
+        (
+            "priv-retention",
+            serde_json::json!({"closed_change_retention_seconds": 1}),
+        ),
     ] {
         let mut body = serde_json::json!({"owner": "o", "name": name});
         for (k, v) in extra.as_object().unwrap() {
@@ -3434,4 +3438,234 @@ fn persona_and_post_receive_change_hijack_rejected() {
     assert_eq!(current.title, "owner rename");
     assert_eq!(current.author.login, "writer");
     assert_eq!(current.number, num);
+}
+
+#[test]
+fn dev_open_write_token_cannot_create_repo_with_closed_change_retention_seconds() {
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("writer-secret"),
+        Some(&serde_json::json!({
+            "owner": "o",
+            "name": "destructive-retention",
+            "closed_change_retention_seconds": 1
+        })),
+    );
+    assert_eq!(
+        code, 403,
+        "DevOpen Write token must not set closed_change_retention_seconds on create: {resp}"
+    );
+    assert!(
+        srv.store.get_repo("o", "destructive-retention").is_err(),
+        "rejected repo must not be persisted"
+    );
+    let (code, resp) = srv.call(
+        "POST",
+        "/api/v1/repos",
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "owner": "o",
+            "name": "maintainer-retention",
+            "closed_change_retention_seconds": 3600
+        })),
+    );
+    assert_eq!(
+        code, 201,
+        "Maintainer may set closed_change_retention_seconds on create: {resp}"
+    );
+}
+
+#[test]
+fn hidden_refs_for_target_rejected_in_pre_receive_proc_receive_and_land() {
+    let srv = TestServer::start(AuthMode::Strict {});
+    let mut cfg = graft_core::model::RepoConfig::new("o", "hidden", None);
+    cfg.hide_ref_prefixes = vec!["refs/heads/artifacts/".to_string()];
+    srv.cp.create_repo(cfg).unwrap();
+
+    let writer = Principal {
+        kind: graft_core::model::PrincipalKind::Human,
+        login: "writer".into(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: Some(Role::Write),
+    };
+
+    for bad_ref in [
+        "refs/for/artifacts/internal",
+        "refs/for/refs/heads/artifacts/internal",
+        "refs/for/graft/internal",
+        "refs/for/refs/graft/internal",
+        "refs/for/",
+    ] {
+        let pre = srv
+            .cp
+            .handle_hook(HookRequest {
+                kind: "pre-receive".into(),
+                repo: "o/hidden".into(),
+                actor: "writer".into(),
+                updates: vec![HookRefUpdate {
+                    old_oid: "0".repeat(40),
+                    new_oid: "a".repeat(40),
+                    ref_name: bad_ref.into(),
+                }],
+                push_options: Vec::new(),
+                git_env: Vec::new(),
+                principal: Some(writer.clone()),
+            })
+            .unwrap();
+        assert!(
+            !pre.allowed,
+            "pre-receive must reject hidden refs/for target {bad_ref}: {pre:?}"
+        );
+
+        let proc = srv
+            .cp
+            .handle_hook(HookRequest {
+                kind: "proc-receive".into(),
+                repo: "o/hidden".into(),
+                actor: "writer".into(),
+                updates: vec![HookRefUpdate {
+                    old_oid: "0".repeat(40),
+                    new_oid: "a".repeat(40),
+                    ref_name: bad_ref.into(),
+                }],
+                push_options: Vec::new(),
+                git_env: Vec::new(),
+                principal: Some(writer.clone()),
+            })
+            .unwrap();
+        assert_eq!(proc.results.len(), 1);
+        assert!(
+            !proc.results[0].ok,
+            "proc-receive must reject hidden refs/for target {bad_ref}: {proc:?}"
+        );
+    }
+    assert!(
+        srv.store
+            .list_changes("o", "hidden", None)
+            .unwrap()
+            .is_empty(),
+        "rejected hidden refs/for pushes must create zero changes"
+    );
+
+    // Defensive check in land_change_inner even if a change record already targets a hidden branch.
+    let mut c = graft_cp::controlplane::zero_change();
+    c.change_id = "hidden-land-target".into();
+    c.title = "sneaky hidden target".into();
+    c.target_branch = "artifacts/internal".into();
+    c.head_oid = "b".repeat(40);
+    c.state = graft_core::model::ChangeStateKind::Queued;
+    let saved = srv.store.upsert_change("o", "hidden", c).unwrap();
+    let err = srv
+        .cp
+        .land_change("o", "hidden", saved.number, "admin")
+        .expect_err("land_change_inner must reject hidden target_branch");
+    assert!(
+        err.to_string().contains("reserved or hidden namespace"),
+        "unexpected land error: {err}"
+    );
+}
+
+#[test]
+fn slowloris_cp_head_and_body_tricklers_timeout_within_aggregate_deadline() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "graft-cp-slowloris-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let dp = MockDp::new();
+    let cp = Arc::new(ControlPlane::new(store, dp, "", "control-plane"));
+    let timeouts = graft_core::tls::HttpTimeouts {
+        tls_handshake: Duration::from_millis(350),
+        head: Duration::from_millis(350),
+        body: Duration::from_millis(350),
+    };
+    let srv = graft_cp::http::serve_with_timeouts(cp, "127.0.0.1:0", None, None, None, timeouts)
+        .expect("bind CP server");
+
+    // 1) Slowloris request-head trickler: sends 1 byte every 40ms without finishing headers.
+    let started = Instant::now();
+    let mut head_client = TcpStream::connect(srv.addr).expect("connect head trickler");
+    head_client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut head_writer = head_client.try_clone().unwrap();
+    let trickle_head = std::thread::spawn(move || {
+        let payload = b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Slow: ";
+        for &b in payload {
+            if head_writer.write_all(&[b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        for _ in 0..80 {
+            if head_writer.write_all(b"a").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let mut resp = Vec::new();
+    let _ = head_client.read_to_end(&mut resp);
+    let elapsed = started.elapsed();
+    drop(head_client);
+    let _ = trickle_head.join();
+    let resp_text = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 408 "),
+        "CP slowloris head must return 408, got: {resp_text:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "CP slowloris head must cut off near aggregate deadline, took {elapsed:?}"
+    );
+
+    // 2) Slowloris buffered-body trickler: sends complete headers, then trickles body bytes.
+    let started = Instant::now();
+    let mut body_client = TcpStream::connect(srv.addr).expect("connect body trickler");
+    body_client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    body_client
+        .write_all(b"POST /api/v1/repos HTTP/1.1\r\nHost: localhost\r\nContent-Length: 512\r\n\r\n")
+        .unwrap();
+    let mut body_writer = body_client.try_clone().unwrap();
+    let trickle_body = std::thread::spawn(move || {
+        for _ in 0..80 {
+            if body_writer.write_all(b"{").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+    let mut body_resp = Vec::new();
+    let _ = body_client.read_to_end(&mut body_resp);
+    let body_elapsed = started.elapsed();
+    drop(body_client);
+    let _ = trickle_body.join();
+    let body_text = String::from_utf8_lossy(&body_resp);
+    assert!(
+        body_text.starts_with("HTTP/1.1 408 "),
+        "CP slowloris body must return 408, got: {body_text:?}"
+    );
+    assert!(
+        body_elapsed < Duration::from_secs(2),
+        "CP slowloris body must cut off near aggregate deadline, took {body_elapsed:?}"
+    );
+
+    srv.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

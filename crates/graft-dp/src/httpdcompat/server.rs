@@ -85,7 +85,7 @@ fn handle_connection(
             // never panic or spam the accept loop.
             Err(_) => return Ok(()),
         },
-        None => TransportStream::Plain(stream),
+        None => TransportStream::plain(stream),
     };
 
     // HTTP/2 is selected exclusively via ALPN.
