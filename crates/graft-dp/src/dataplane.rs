@@ -1232,8 +1232,8 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
-        graft_core::model::validate_repo_upstream_url_resolved(&req.upstream_url)
-            .map_err(RpcError::BadRequest)?;
+        let network_prefix =
+            gitexec::network_git_prefix(&req.upstream_url).map_err(RpcError::BadRequest)?;
         self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
         self.ensure_repo(EnsureRepoRequest {
             owner: req.owner.clone(),
@@ -1316,11 +1316,12 @@ impl DataPlaneClient for DataPlane {
 
         let mut did_fetch = false;
         if !branch_refspecs.is_empty() {
-            let mut fetch_args = vec![
+            let mut fetch_args = network_prefix;
+            fetch_args.extend([
                 "fetch".to_string(),
                 "--no-tags".to_string(),
                 "--prune".to_string(),
-            ];
+            ]);
             if req.shallow_depth > 0 {
                 fetch_args.push(format!("--depth={}", req.shallow_depth));
             }

@@ -222,6 +222,18 @@ pub fn must_run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<
     Ok(out.stdout_lossy())
 }
 
+/// Validate an upstream URL, resolve its hostname against the SSRF denylist,
+/// and return the `-c` Git prefix disabling redirects and pinning DNS.
+pub fn network_git_prefix(upstream_url: &str) -> Result<Vec<String>, String> {
+    let pins = graft_core::model::validate_repo_upstream_url_resolved_pins(upstream_url)?;
+    let mut args = vec!["-c".to_string(), "http.followRedirects=false".to_string()];
+    for pin in pins {
+        args.push("-c".to_string());
+        args.push(format!("http.curloptResolve={pin}"));
+    }
+    Ok(args)
+}
+
 fn split_ref_line(line: &str, sep: char) -> Option<Ref> {
     let (oid, name) = line.split_once(sep)?;
     Some(Ref {
@@ -898,17 +910,14 @@ pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
 
 /// List remote heads via `git ls-remote --heads`.
 pub fn ls_remote_heads(upstream_url: &str) -> Result<Vec<Ref>, String> {
-    graft_core::model::validate_repo_upstream_url_resolved(upstream_url)?;
-    let out = must_run(
-        "",
-        &[],
-        &[
-            "ls-remote".into(),
-            "--heads".into(),
-            "--".into(),
-            upstream_url.into(),
-        ],
-    )?;
+    let mut args = network_git_prefix(upstream_url)?;
+    args.extend([
+        "ls-remote".to_string(),
+        "--heads".to_string(),
+        "--".to_string(),
+        upstream_url.to_string(),
+    ]);
+    let out = must_run("", &[], &args)?;
     Ok(parse_ref_lines(&out, '\t'))
 }
 
@@ -919,7 +928,7 @@ pub fn ls_remote_heads_and_prs(
     upstream_url: &str,
     pr_numbers: &[i64],
 ) -> Result<(Vec<Ref>, std::collections::BTreeMap<i64, String>), String> {
-    graft_core::model::validate_repo_upstream_url_resolved(upstream_url)?;
+    let prefix = network_git_prefix(upstream_url)?;
     if pr_numbers.is_empty() {
         return Ok((
             ls_remote_heads(upstream_url)?,
@@ -929,11 +938,12 @@ pub fn ls_remote_heads_and_prs(
     let mut heads = Vec::new();
     let mut pr_oids = std::collections::BTreeMap::new();
     for (chunk_idx, chunk) in pr_numbers.chunks(100).enumerate() {
-        let mut args = vec![
+        let mut args = prefix.clone();
+        args.extend([
             "ls-remote".to_string(),
             "--".to_string(),
             upstream_url.to_string(),
-        ];
+        ]);
         if chunk_idx == 0 {
             args.push("refs/heads/*".to_string());
         }
@@ -1869,11 +1879,19 @@ fn scan_blob_contents(
                 )));
             }
         }
-        if let Some(pointer) = crate::lfs::parse_lfs_pointer(&data)
-            && let Some(finding) =
+        if let Some(pointer) = crate::lfs::parse_lfs_pointer(&data) {
+            if let Some(finding) =
                 scan_lfs_pointer_object(params, &pointer, path, rules, &mut total_scanned)?
-        {
-            return Ok(Some(finding));
+            {
+                return Ok(Some(finding));
+            }
+        } else if crate::lfs::looks_like_lfs_pointer(&data) {
+            return Ok(Some(reject(
+                "malformed_lfs_pointer",
+                "lfs-quarantine",
+                format!("malformed Git LFS pointer in {display_path}"),
+                vec![path.clone()],
+            )));
         }
     }
     if let Some(handle) = writer {
@@ -2722,20 +2740,16 @@ pub fn fetch_peer_head(
     branch: &str,
     staging_ref: &str,
 ) -> Result<(), String> {
-    graft_core::model::validate_repo_upstream_url_resolved(peer_url)?;
+    let mut args = network_git_prefix(peer_url)?;
     let refspec = format!("+refs/heads/{branch}:{staging_ref}");
-    must_run(
-        git_dir,
-        &[],
-        &[
-            "fetch".into(),
-            "--no-tags".into(),
-            "--".into(),
-            peer_url.into(),
-            refspec,
-        ],
-    )
-    .map(|_| ())
+    args.extend([
+        "fetch".to_string(),
+        "--no-tags".to_string(),
+        "--".to_string(),
+        peer_url.to_string(),
+        refspec,
+    ]);
+    must_run(git_dir, &[], &args).map(|_| ())
 }
 
 /// Validate a full ref name for an upstream push refspec (#34).
@@ -2820,8 +2834,7 @@ pub fn push_upstream(
     default_branch: &str,
     policy: UpstreamPushPolicy,
 ) -> Result<String, String> {
-    graft_core::model::validate_repo_upstream_url_resolved(upstream_url)
-        .map_err(|e| redact_git_text(&e))?;
+    let mut args = network_git_prefix(upstream_url).map_err(|e| redact_git_text(&e))?;
     let refspec = if matches!(policy, UpstreamPushPolicy::StagingRefDelete {}) {
         if !source_ref.is_empty()
             || !valid_push_ref(dest_ref)
@@ -2875,13 +2888,13 @@ pub fn push_upstream(
         env.push("GIT_CONFIG_KEY_0=http.extraHeader".to_string());
         env.push(format!("GIT_CONFIG_VALUE_0=Authorization: Bearer {token}"));
     }
-    let args = vec![
+    args.extend([
         "push".to_string(),
         "--porcelain".to_string(),
         "--".to_string(),
         upstream_url.to_string(),
         refspec.clone(),
-    ];
+    ]);
 
     let out = run(git_dir, &env, &args).map_err(|e| redact_git_text(&e))?;
     if out.code != 0 {
@@ -3257,26 +3270,22 @@ fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result
 
 /// Fetch standard heads, changes and COB refs from a peer Graft node.
 pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
-    graft_core::model::validate_repo_upstream_url_resolved(peer_url)?;
+    let mut args = network_git_prefix(peer_url)?;
     // Federation peers must see the internal `refs/graft/cob/*` namespace,
     // which the default smart-HTTP advertisement hides from ordinary clients.
     // Request the trusted `all` view via the existing X-Graft-View knob.
-    must_run(
-        git_dir,
-        &[],
-        &[
-            "-c".into(),
-            "http.extraHeader=X-Graft-View: all".into(),
-            "fetch".into(),
-            "--no-tags".into(),
-            "--".into(),
-            peer_url.into(),
-            "+refs/heads/*:refs/graft/peer-heads/*".into(),
-            "+refs/changes/*:refs/changes/*".into(),
-            "+refs/graft/cob/*:refs/graft/cob/*".into(),
-        ],
-    )
-    .map(|_| ())
+    args.extend([
+        "-c".to_string(),
+        "http.extraHeader=X-Graft-View: all".to_string(),
+        "fetch".to_string(),
+        "--no-tags".to_string(),
+        "--".to_string(),
+        peer_url.to_string(),
+        "+refs/heads/*:refs/graft/peer-heads/*".to_string(),
+        "+refs/changes/*:refs/changes/*".to_string(),
+        "+refs/graft/cob/*:refs/graft/cob/*".to_string(),
+    ]);
+    must_run(git_dir, &[], &args).map(|_| ())
 }
 
 /// Top-level bare repository lockfiles that a killed `git fetch`/`gc` process can orphan.
@@ -3419,20 +3428,23 @@ pub fn fetch_pr_refs_bisect(
         return Vec::new();
     }
     let safe_url = redact_git_text(upstream_url);
-    if let Err(err) = graft_core::model::validate_repo_upstream_url_resolved(upstream_url) {
-        let err = redact_git_text(&err);
-        if nums.len() == 1 {
+    let mut args = match network_git_prefix(upstream_url) {
+        Ok(prefix) => prefix,
+        Err(err) => {
+            let err = redact_git_text(&err);
+            if nums.len() == 1 {
+                return vec![format!(
+                    "PR #{} fetch failed: {err} (remote {safe_url})",
+                    nums[0]
+                )];
+            }
             return vec![format!(
-                "PR #{} fetch failed: {err} (remote {safe_url})",
-                nums[0]
+                "PR batch fetch aborted (invalid remote url across {} PRs): {err} (remote {safe_url})",
+                nums.len()
             )];
         }
-        return vec![format!(
-            "PR batch fetch aborted (invalid remote url across {} PRs): {err} (remote {safe_url})",
-            nums.len()
-        )];
-    }
-    let mut args = vec!["fetch".to_string(), "--no-tags".to_string()];
+    };
+    args.extend(["fetch".to_string(), "--no-tags".to_string()]);
     if depth > 0 {
         args.push(format!("--depth={depth}"));
     }
@@ -4981,6 +4993,19 @@ mod tests {
         git_in(&work, &["commit", "-m", "add lfs pointer"]);
         let secret_head = git_in(&work, &["rev-parse", "HEAD"]);
 
+        git_in(&work, &["checkout", "-b", "lfs-ext", &base]);
+        fs::write(
+            work.join("assets.bin"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{secret_oid}\nsize {}\next-0-foo bar\n",
+                secret.len()
+            ),
+        )
+        .unwrap();
+        git_in(&work, &["add", "assets.bin"]);
+        git_in(&work, &["commit", "-m", "add ext lfs pointer"]);
+        let ext_head = git_in(&work, &["rev-parse", "HEAD"]);
+
         let missing_oid = "e".repeat(64);
         git_in(&work, &["checkout", "-b", "lfs-missing", &base]);
         fs::write(
@@ -5005,6 +5030,7 @@ mod tests {
                 work.to_str().unwrap().into(),
                 "main".into(),
                 "lfs-secret".into(),
+                "lfs-ext".into(),
                 "lfs-missing".into(),
             ],
         )
@@ -5014,6 +5040,10 @@ mod tests {
             .trim()
             .to_string();
         let secret_s = must_run(&bare_str, &[], &["rev-parse".into(), secret_head])
+            .unwrap()
+            .trim()
+            .to_string();
+        let ext_s = must_run(&bare_str, &[], &["rev-parse".into(), ext_head])
             .unwrap()
             .trim()
             .to_string();
@@ -5030,6 +5060,17 @@ mod tests {
         assert!(
             finding.paths.iter().any(|p| p == "assets.bin"),
             "finding must name the LFS pointer path: {finding:?}"
+        );
+
+        let ext_finding =
+            streaming_quarantine_scan(&base_params(&bare_str, &base_s, &ext_s)).unwrap();
+        assert!(
+            !ext_finding.allowed && ext_finding.code == "privacy_violation",
+            "ext- LFS pointer must still dereference and reject the secret object: {ext_finding:?}"
+        );
+        assert!(
+            ext_finding.paths.iter().any(|p| p == "assets.bin"),
+            "ext- finding must name the LFS pointer path: {ext_finding:?}"
         );
 
         let missing_finding =
@@ -5699,6 +5740,66 @@ mod tests {
             "loopback HTTP upstream must pass validation with opt-in: {warnings:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_git_prefix_disables_redirects_and_pins_resolved_hostname() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::network_git_prefix_disables_redirects_and_pins_resolved_hostname",
+        ) {
+            return;
+        }
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let target_hit = std::sync::Arc::new(AtomicBool::new(false));
+        let hit_flag = std::sync::Arc::clone(&target_hit);
+        let target_thread = std::thread::spawn(move || {
+            let _ = target.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                if let Ok((mut conn, _)) = target.accept() {
+                    hit_flag.store(true, Ordering::SeqCst);
+                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_port = redirector.local_addr().unwrap().port();
+        let redirect_thread = std::thread::spawn(move || {
+            let (mut conn, _) = redirector.accept().expect("redirect accept");
+            let mut buf = [0u8; 2048];
+            let _ = conn.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/o/r.git\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = conn.write_all(resp.as_bytes());
+        });
+        let url = format!("http://localhost:{redirect_port}/o/r.git");
+        let err = ls_remote_heads(&url).expect_err("302 redirect must not be followed");
+        assert!(
+            err.contains("302") || err.to_ascii_lowercase().contains("redirect"),
+            "unexpected ls-remote error: {err}"
+        );
+        redirect_thread.join().unwrap();
+        target_thread.join().unwrap();
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target must never receive a connection"
+        );
+        let prefix = network_git_prefix(&url).unwrap();
+        assert!(prefix.iter().any(|a| a == "http.followRedirects=false"));
+        assert!(
+            prefix
+                .iter()
+                .any(|a| a.starts_with("http.curloptResolve=localhost:")),
+            "hostname URL must carry a pinned resolve entry: {prefix:?}"
+        );
     }
 
     #[test]

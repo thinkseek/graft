@@ -513,7 +513,7 @@ fn sanitize_header_val(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .filter(|&c| !c.is_ascii_control() && c != '\u{7f}')
         .take(256)
         .collect();
     if cleaned.is_empty() {
@@ -1204,11 +1204,12 @@ impl DataPlane {
                     let safe_ct =
                         sanitize_header_val(&s.meta.content_type, "application/octet-stream");
                     let safe_fname = sanitize_header_val(&s.meta.filename, "artifact.bin");
+                    let safe_digest = sanitize_header_val(&s.meta.digest, "");
                     let mut head = format!(
                         "{status_line}\r\nContent-Type: {safe_ct}\r\nAccept-Ranges: bytes\r\n\
-                         ETag: \"{}\"\r\nX-Graft-Digest: {}\r\nX-Graft-Filename: {safe_fname}\r\n\
-                         X-Content-Type-Options: nosniff\r\n",
-                        s.meta.digest, s.meta.digest
+                         ETag: \"{safe_digest}\"\r\nX-Graft-Digest: {safe_digest}\r\n\
+                         X-Graft-Filename: {safe_fname}\r\n\
+                         X-Content-Type-Options: nosniff\r\n"
                     );
                     if s.is_partial {
                         head.push_str(&format!(
@@ -1765,6 +1766,18 @@ pub(crate) fn actor_from_request(req: &HttpRequest) -> String {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    #[test]
+    fn sanitize_header_val_strips_all_control_bytes() {
+        assert_eq!(
+            sanitize_header_val("a\u{1}b\tc\u{7f}d\r\ne\0f", "fallback"),
+            "abcdef"
+        );
+        assert_eq!(
+            sanitize_header_val("\u{1}\r\n\u{7f}", "fallback"),
+            "fallback"
+        );
+    }
 
     #[test]
     fn authorized_internal_rejects_empty_token_when_auth_required() {

@@ -190,6 +190,17 @@ pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
                 }
                 size = Some(value.parse::<u64>().ok()?);
             }
+            _ if key.starts_with("ext-") => {
+                let name = &key[4..];
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+                    || value.trim().is_empty()
+                {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
@@ -197,6 +208,16 @@ pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
         oid: oid?,
         size: size?,
     })
+}
+
+/// True when a small blob begins with the canonical Git LFS v1 pointer version
+/// line. Used by quarantine to fail closed on pointers that fail strict
+/// parsing instead of silently scanning them as ordinary file content.
+#[must_use]
+pub fn looks_like_lfs_pointer(data: &[u8]) -> bool {
+    data.len() <= MAX_LFS_POINTER_BYTES
+        && (data.starts_with(b"version https://git-lfs.github.com/spec/v1\n")
+            || data.starts_with(b"version https://git-lfs.github.com/spec/v1\r\n"))
 }
 
 /// Validated `<data_dir>/dp-lfs/<owner>/<repo>` directory for LFS objects.
@@ -731,13 +752,30 @@ fn stream_put_to_disk<S: Read + Write>(
         .parent()
         .ok_or_else(|| StreamError::Io(io::Error::other("missing parent dir")))?;
     fs::create_dir_all(parent).map_err(StreamError::Io)?;
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{expected_oid}.{}.{n}.tmp", std::process::id()));
-    let res = write_and_hash_tmp(reader, framing, max_bytes, &tmp, expected_oid);
-    if let Err(err) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    let mut tmp: Option<PathBuf> = None;
+    let mut last_err: Option<StreamError> = None;
+    for _ in 0..16 {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{expected_oid}.{}.{n}.tmp", std::process::id()));
+        match write_and_hash_tmp(reader, framing, max_bytes, &candidate, expected_oid) {
+            Ok(()) => {
+                tmp = Some(candidate);
+                break;
+            }
+            Err(StreamError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(StreamError::Io(e));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&candidate);
+                return Err(err);
+            }
+        }
     }
+    let Some(tmp) = tmp else {
+        return Err(last_err.unwrap_or_else(|| {
+            StreamError::Io(io::Error::other("could not allocate LFS temp file"))
+        }));
+    };
     if let Err(err) = fs::rename(&tmp, final_path) {
         let _ = fs::remove_file(&tmp);
         return Err(StreamError::Io(err));
@@ -970,7 +1008,53 @@ mod tests {
             "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\nextra value\n"
         );
         assert!(parse_lfs_pointer(extra.as_bytes()).is_none());
+        let with_ext = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\next-0-foo bar\n"
+        );
+        assert_eq!(
+            parse_lfs_pointer(with_ext.as_bytes()),
+            Some(LfsPointer {
+                oid: oid.clone(),
+                size: 1,
+            })
+        );
+        assert!(looks_like_lfs_pointer(with_ext.as_bytes()));
+        assert!(!looks_like_lfs_pointer(b"ordinary file\n"));
         assert!(parse_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\n").is_none());
         assert!(parse_lfs_pointer(b"ordinary file\n").is_none());
+    }
+
+    #[test]
+    fn stream_put_to_disk_retries_existing_temp_collision() {
+        let body = b"hello lfs object";
+        let oid = hex_lower(&Sha256::digest(body));
+        let root = std::env::temp_dir().join(format!(
+            "graft-lfs-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let final_path = root.join(&oid[..2]).join(&oid);
+        let parent = final_path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        TMP_COUNTER.store(0, Ordering::Relaxed);
+        let stale = parent.join(format!(".{oid}.{}.0.tmp", std::process::id()));
+        fs::write(&stale, b"stale crash leftover").unwrap();
+        let mut reader = BufReader::new(io::Cursor::new(body.to_vec()));
+        assert!(
+            stream_put_to_disk(
+                &mut reader,
+                BodyFraming::ContentLength(body.len() as u64),
+                1024,
+                &final_path,
+                &oid,
+            )
+            .is_ok()
+        );
+        assert_eq!(fs::read(&final_path).unwrap(), body);
+        assert!(stale.exists(), "pre-existing temp file must be preserved");
+        let _ = fs::remove_dir_all(&root);
     }
 }

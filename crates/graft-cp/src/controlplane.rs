@@ -5492,6 +5492,11 @@ impl ControlPlane {
             let sync_res = {
                 let mutation_lock = self.repo_mutation_lock(owner, name);
                 let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let current = self
+                    .store
+                    .list_changes(owner, name, None)
+                    .unwrap_or_default();
+                reconcile_github_sync_numbers(&current, &mut upserts);
                 self.store.sync_changes_batch(
                     owner,
                     name,
@@ -6605,8 +6610,8 @@ fn hook_change_mutation_auth(principal: &Principal) -> crate::store::ChangeMutat
 }
 
 /// Reserved server-managed `change_id` prefixes (GitHub PR sync, peer
-/// divergence tracking, and auto-generated store ids).
-const RESERVED_CHANGE_ID_PREFIXES: [&str; 3] = ["gh-pr-", "peer-diverged-", "chg-"];
+/// divergence tracking, spawn ingest, and auto-generated store ids).
+const RESERVED_CHANGE_ID_PREFIXES: [&str; 4] = ["gh-pr-", "peer-diverged-", "spawn-", "chg-"];
 
 /// True when `change_id` is in a server-managed namespace that clients may
 /// never supply via HTTP create, push options, or commit trailers.
@@ -7364,6 +7369,48 @@ fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
         }
     }
     best
+}
+
+/// Reconcile GitHub-sync `change_id`s and server change numbers against the
+/// latest committed store state while the per-repo mutation lock is held.
+/// Concurrent local creations may have claimed a preferred PR number after
+/// the lock-free snapshot; renumber those upserts instead of failing the sync
+/// with a change_id/number identity conflict.
+fn reconcile_github_sync_numbers(current: &[Change], upserts: &mut [Change]) {
+    let mut used: HashSet<i64> = current
+        .iter()
+        .filter(|c| !c.change_id.is_empty())
+        .map(|c| c.number)
+        .collect();
+    let mut assigned: HashSet<i64> = HashSet::new();
+    let mut next_number = used
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
+    for c in upserts {
+        if let Some(existing) = current
+            .iter()
+            .find(|e| !e.change_id.is_empty() && e.change_id == c.change_id)
+        {
+            c.number = existing.number;
+            assigned.insert(c.number);
+            continue;
+        }
+        if c.number <= 0 || used.contains(&c.number) || !assigned.insert(c.number) {
+            while used.contains(&next_number) || assigned.contains(&next_number) {
+                next_number = next_number.saturating_add(1);
+            }
+            c.number = next_number;
+            assigned.insert(next_number);
+            used.insert(next_number);
+            next_number = next_number.saturating_add(1);
+        } else {
+            used.insert(c.number);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8158,9 +8205,26 @@ mod wave1_tests {
     fn reserved_change_ids_are_rejected_from_hook_push_options() {
         assert!(is_reserved_change_id("gh-pr-1"));
         assert!(is_reserved_change_id("peer-diverged-abc"));
+        assert!(is_reserved_change_id("spawn-task-1"));
         assert!(is_reserved_change_id("chg-9"));
         assert!(!is_reserved_change_id("Igerrit123"));
         assert!(!is_reserved_change_id("owned-1"));
+
+        // GitHub sync renumbers colliding upserts under the mutation lock
+        // instead of silently overwriting a local change with another id.
+        let mut local = zero_change();
+        local.number = 7;
+        local.change_id = "chg-7".into();
+        let mut pr = zero_change();
+        pr.number = 7;
+        pr.change_id = "gh-pr-7".into();
+        reconcile_github_sync_numbers(&[local.clone()], std::slice::from_mut(&mut pr));
+        assert_eq!(pr.number, 8);
+        let mut same = zero_change();
+        same.number = 99;
+        same.change_id = "chg-7".into();
+        reconcile_github_sync_numbers(&[local], std::slice::from_mut(&mut same));
+        assert_eq!(same.number, 7);
 
         let (dir, cp) = temp_cp("reserved-change-id");
         cp.create_repo(RepoConfig::new("o", "r", None)).unwrap();
