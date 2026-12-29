@@ -8,6 +8,8 @@
 //! preserves the location) but always renders UTC (`Z`) for the federation
 //! canonical signing strings, exactly like Go's `t.UTC().Format(RFC3339Nano)`.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1464,15 +1466,175 @@ pub fn validate_git_revision(rev: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True when `ip` is loopback or an IPv4-mapped loopback address.
+#[must_use]
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::LOCALHOST || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Closed SSRF denylist shared by webhook and upstream Git destinations:
+/// loopback, RFC1918 private, link-local/metadata, CGNAT, multicast,
+/// unspecified, reserved, and IPv4-mapped/transition IPv6 forms of any
+/// forbidden IPv4 address.
+#[must_use]
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(mapped);
+            }
+            let segs = v6.segments();
+            let is_unspecified = v6 == Ipv6Addr::UNSPECIFIED;
+            let is_loopback = v6 == Ipv6Addr::LOCALHOST;
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_multicast = (segs[0] & 0xff00) == 0xff00;
+            // Deprecated site-local fec0::/10.
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            // NAT64 well-known prefix 64:ff9b::/96 and RFC 8215 local-use
+            // prefix 64:ff9b:1::/48.
+            let is_nat64 =
+                segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0);
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0/96).
+            let is_v4_translated = segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0;
+            // 6to4 2002::/16 and Teredo 2001::/32 transition prefixes.
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            // IPv4-compatible ::a.b.c.d (deprecated but still routable on some stacks).
+            let is_compat_v4 =
+                segs[0..6] == [0, 0, 0, 0, 0, 0] && !segs[6..8].iter().all(|s| *s == 0);
+            is_unspecified
+                || is_loopback
+                || is_unique_local
+                || is_link_local
+                || is_multicast
+                || is_site_local
+                || is_nat64
+                || is_nat64_local
+                || is_v4_translated
+                || is_6to4
+                || is_teredo
+                || (is_compat_v4
+                    && is_forbidden_ipv4(Ipv4Addr::new(
+                        (segs[6] >> 8) as u8,
+                        segs[6] as u8,
+                        (segs[7] >> 8) as u8,
+                        segs[7] as u8,
+                    )))
+        }
+    }
+}
+
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || o[0] == 0
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || o[0] >= 240
+}
+
+/// True when `host` is a `localhost` or `.localhost` literal name.
+#[must_use]
+pub fn host_is_loopback_literal(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
+}
+
+fn ssrf_blocked_error(ip: IpAddr) -> String {
+    format!("git remote url destination {ip} is blocked by SSRF policy")
+}
+
+fn check_remote_host_ssrf(host: &str, allow_local: bool) -> Result<(), String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) && !(allow_local && is_loopback_ip(ip)) {
+            return Err(ssrf_blocked_error(ip));
+        }
+        return Ok(());
+    }
+    if host_is_loopback_literal(host) && !allow_local {
+        return Err(
+            "git remote url loopback destination is blocked by SSRF policy (set GRAFT_ALLOW_LOCAL_UPSTREAM=1 to allow loopback upstreams)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn scheme_default_port(scheme_lower: &str) -> Option<u16> {
+    match scheme_lower {
+        "http" => Some(80),
+        "https" => Some(443),
+        "ssh" => Some(22),
+        "git" => Some(9418),
+        _ => None,
+    }
+}
+
+fn parse_host_port(host_port: &str, default_port: u16) -> Option<(String, u16)> {
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (host, tail) = after_open.split_once(']')?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (host, port)
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        let parsed = port.parse::<u16>().ok()?;
+        (host, parsed)
+    } else {
+        (host_port, default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+/// Extract `(host, port)` from an scp-like `[user@]host:path` Git remote.
+fn scp_like_host_port(raw: &str) -> Option<(String, u16)> {
+    let (before_path, _path) = raw.split_once(':')?;
+    if before_path.is_empty() || before_path.contains('/') || before_path.contains('\\') {
+        return None;
+    }
+    let host = before_path.rsplit_once('@').map_or(before_path, |(_, h)| h);
+    parse_host_port(host, 22)
+}
+
 /// Validate a Git remote URL/path before invoking `git fetch` / `ls-remote` /
 /// `push`.
 ///
 /// Rejects empty values, leading `-` (option injection), whitespace/control
-/// characters, and remote-helper transports (`ext::`, `fd::`, arbitrary
-/// `<helper>::`). Allows `http://`, `https://`, `ssh://`, `git://`, `file://`,
-/// and local bare-repository paths used by tests/self-hosted setups. Callers
-/// must still pass remote positional arguments after `--`.
+/// characters, remote-helper transports (`ext::`, `fd::`, arbitrary
+/// `<helper>::`), and SSRF-denied network destinations (loopback, RFC1918,
+/// link-local/metadata, CGNAT, multicast, and mapped/transition IPv6 forms).
+/// Loopback destinations require the explicit opt-in flag. Callers must still
+/// pass remote positional arguments after `--`.
 pub fn validate_git_remote_url(raw: &str) -> Result<(), String> {
+    validate_git_remote_url_with_local_opt_in(raw, local_upstream_allowed())
+}
+
+/// Deterministic variant of [`validate_git_remote_url`] with an explicit
+/// loopback opt-in flag (avoids process-global environment races in tests).
+pub fn validate_git_remote_url_with_local_opt_in(
+    raw: &str,
+    allow_local: bool,
+) -> Result<(), String> {
     if raw.is_empty() {
         return Err("git remote url must not be empty".to_string());
     }
@@ -1507,17 +1669,25 @@ pub fn validate_git_remote_url(raw: &str) -> Result<(), String> {
             return Err("git remote url has an empty host/path".to_string());
         }
         if scheme_lower != "file" {
-            let authority = rest.split('/').next().unwrap_or("");
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
             if authority.is_empty() || authority.contains('\\') {
                 return Err("git remote url has an invalid authority".to_string());
             }
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+            let default_port = scheme_default_port(&scheme_lower).unwrap_or(0);
+            let (host, _port) = parse_host_port(host_port, default_port)
+                .ok_or_else(|| "git remote url has an invalid authority".to_string())?;
+            check_remote_host_ssrf(&host, allow_local)?;
         }
+    } else if let Some((host, _port)) = scp_like_host_port(raw) {
+        check_remote_host_ssrf(&host, allow_local)?;
     }
     Ok(())
 }
 
-/// True when the local/non-HTTP upstream opt-in env flag is explicitly set.
-/// Defaults to false so production deployments only allow HTTP(S) upstreams.
+/// True when the local/non-local upstream opt-in env flag is explicitly set.
+/// Defaults to false so production deployments only allow HTTP(S) upstreams
+/// and reject loopback/private destinations.
 fn local_upstream_allowed() -> bool {
     std::env::var("GRAFT_ALLOW_LOCAL_UPSTREAM")
         .ok()
@@ -1529,18 +1699,84 @@ fn local_upstream_allowed() -> bool {
         })
 }
 
-/// Validate a repository `upstream_url`: generic Git remote URL syntax PLUS a
-/// transport policy that rejects `file://`, bare local paths, `ssh://`, and
-/// `git://` by default unless `GRAFT_ALLOW_LOCAL_UPSTREAM=1` is set.
+/// Validate a repository `upstream_url`: generic Git remote URL syntax + SSRF
+/// denylist PLUS a transport policy that rejects `file://`, bare local paths,
+/// `ssh://`, and `git://` by default unless `GRAFT_ALLOW_LOCAL_UPSTREAM=1` is
+/// set. Loopback destinations likewise require the opt-in; private and
+/// metadata addresses stay blocked even with it.
 pub fn validate_repo_upstream_url(raw: &str) -> Result<(), String> {
-    validate_git_remote_url(raw)?;
+    validate_repo_upstream_url_with_local_opt_in(raw, local_upstream_allowed())
+}
+
+/// Deterministic variant of [`validate_repo_upstream_url`] with an explicit
+/// loopback/local opt-in flag.
+pub fn validate_repo_upstream_url_with_local_opt_in(
+    raw: &str,
+    allow_local: bool,
+) -> Result<(), String> {
+    validate_git_remote_url_with_local_opt_in(raw, allow_local)?;
     let lower = raw.to_ascii_lowercase();
     let is_http = lower.starts_with("http://") || lower.starts_with("https://");
-    if !is_http && !local_upstream_allowed() {
+    if !is_http && !allow_local {
         return Err(
             "upstream_url must use http:// or https:// (set GRAFT_ALLOW_LOCAL_UPSTREAM=1 to allow local/ssh/git upstreams)"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// Validate a repository upstream URL and additionally resolve any hostname,
+/// rejecting every resolved socket address covered by the SSRF denylist. Call
+/// immediately before spawning `git ls-remote`/`fetch`/`push` so loopback or
+/// private DNS answers cannot bypass the literal-host check.
+pub fn validate_repo_upstream_url_resolved(raw: &str) -> Result<(), String> {
+    validate_repo_upstream_url_resolved_with_local_opt_in(raw, local_upstream_allowed())
+}
+
+/// Deterministic variant of [`validate_repo_upstream_url_resolved`] with an
+/// explicit loopback/local opt-in flag.
+pub fn validate_repo_upstream_url_resolved_with_local_opt_in(
+    raw: &str,
+    allow_local: bool,
+) -> Result<(), String> {
+    validate_repo_upstream_url_with_local_opt_in(raw, allow_local)?;
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        let Some((host, port)) = scp_like_host_port(raw) else {
+            return Ok(());
+        };
+        return resolve_and_check_remote_host(&host, port, allow_local);
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let Some(default_port) = scheme_default_port(&scheme_lower) else {
+        return Ok(());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, port) = parse_host_port(host_port, default_port)
+        .ok_or_else(|| "git remote url has an invalid authority".to_string())?;
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    resolve_and_check_remote_host(&host, port, allow_local)
+}
+
+fn resolve_and_check_remote_host(host: &str, port: u16, allow_local: bool) -> Result<(), String> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("git remote url host {host:?} could not be resolved: {e}"))?;
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        let ip = addr.ip();
+        if is_forbidden_ip(ip) && !(allow_local && is_loopback_ip(ip)) {
+            return Err(ssrf_blocked_error(ip));
+        }
+    }
+    if !resolved_any {
+        return Err(format!(
+            "git remote url host {host:?} resolved to no addresses"
+        ));
     }
     Ok(())
 }
@@ -2565,7 +2801,11 @@ mod tests {
     #[test]
     fn git_remote_url_and_revision_validators_reject_option_injection() {
         assert!(validate_git_remote_url("https://github.com/o/r.git").is_ok());
-        assert!(validate_git_remote_url("http://127.0.0.1:8080/o/r.git").is_ok());
+        assert!(validate_git_remote_url("http://127.0.0.1:8080/o/r.git").is_err());
+        assert!(
+            validate_git_remote_url_with_local_opt_in("http://127.0.0.1:8080/o/r.git", true)
+                .is_ok()
+        );
         assert!(validate_git_remote_url("file:///tmp/r.git").is_ok());
         assert!(validate_git_remote_url("/tmp/r.git").is_ok());
         assert!(validate_git_remote_url("--upload-pack=sh -c 'touch /tmp/pwned'").is_err());
@@ -2911,10 +3151,7 @@ mod tests {
 
     #[test]
     fn repo_config_normalize_restricts_upstream_transports_by_default() {
-        for allowed in [
-            "https://github.com/o/r.git",
-            "http://127.0.0.1:9000/o/r.git",
-        ] {
+        for allowed in ["https://github.com/o/r.git", "http://example.com/o/r.git"] {
             let mut cfg = RepoConfig::new("o", "r", Some(allowed.to_string()));
             assert!(cfg.normalize().is_ok(), "must allow {allowed}");
         }
@@ -2925,13 +3162,101 @@ mod tests {
             "git@github.com:o/r.git",
             "ssh://git@example.com/o/r.git",
             "git://example.com/o/r.git",
+            "http://127.0.0.1:9000/o/r.git",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/o/r.git",
         ] {
             let mut cfg = RepoConfig::new("o", "r", Some(blocked.to_string()));
             assert!(
                 matches!(cfg.normalize(), Err(ModelError::InvalidUpstreamUrl(_))),
-                "must reject {blocked} unless GRAFT_ALLOW_LOCAL_UPSTREAM=1"
+                "must reject {blocked} by default"
             );
         }
+    }
+
+    #[test]
+    fn upstream_url_ssrf_denylist_blocks_local_and_metadata_by_default() {
+        for blocked in [
+            "http://127.0.0.1:9000/o/r.git",
+            "http://127.1.2.3/o/r.git",
+            "http://[::1]:9000/o/r.git",
+            "http://[::ffff:127.0.0.1]/o/r.git",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/o/r.git",
+            "http://192.168.1.10/o/r.git",
+            "http://100.64.0.1/o/r.git",
+            "http://0.0.0.0/o/r.git",
+            "http://[fe80::1]/o/r.git",
+            "http://[fc00::1]/o/r.git",
+            "http://localhost:9000/o/r.git",
+            "http://LOCALHOST:9000/o/r.git",
+            "ssh://git@127.0.0.1/o/r.git",
+            "git@127.0.0.1:o/r.git",
+        ] {
+            assert!(
+                validate_repo_upstream_url_with_local_opt_in(blocked, false).is_err(),
+                "must reject SSRF upstream {blocked} by default"
+            );
+        }
+        for allowed in [
+            "http://127.0.0.1:9000/o/r.git",
+            "http://[::1]:9000/o/r.git",
+            "http://[::ffff:127.0.0.1]/o/r.git",
+            "http://localhost:9000/o/r.git",
+        ] {
+            assert!(
+                validate_repo_upstream_url_with_local_opt_in(allowed, true).is_ok(),
+                "loopback opt-in must allow {allowed}"
+            );
+        }
+        for still_blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/o/r.git",
+            "http://192.168.1.10/o/r.git",
+            "http://[fe80::1]/o/r.git",
+        ] {
+            assert!(
+                validate_repo_upstream_url_with_local_opt_in(still_blocked, true).is_err(),
+                "loopback opt-in must not allow {still_blocked}"
+            );
+        }
+        assert!(
+            validate_repo_upstream_url_with_local_opt_in("https://github.com/o/r.git", false)
+                .is_ok()
+        );
+        assert!(
+            validate_git_remote_url_with_local_opt_in("http://[::ffff:127.0.0.1]/o/r.git", false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn resolved_upstream_url_rejects_dns_answer_to_loopback_by_default() {
+        assert!(
+            validate_repo_upstream_url_with_local_opt_in("http://localhost.:1/o/r.git", false)
+                .is_err()
+        );
+        let err = resolve_and_check_remote_host("localhost", 1, false)
+            .expect_err("DNS answer to loopback must be blocked");
+        assert!(err.contains("SSRF policy"), "unexpected error: {err}");
+        assert!(
+            resolve_and_check_remote_host("127.0.0.1", 1, true).is_ok(),
+            "loopback opt-in must allow resolved loopback DNS"
+        );
+        assert!(
+            validate_repo_upstream_url_resolved_with_local_opt_in(
+                "http://[::ffff:127.0.0.1]/o/r.git",
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_repo_upstream_url_resolved_with_local_opt_in(
+                "http://localhost:1/o/r.git",
+                true
+            )
+            .is_ok()
+        );
     }
 
     #[test]

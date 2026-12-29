@@ -898,7 +898,7 @@ pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
 
 /// List remote heads via `git ls-remote --heads`.
 pub fn ls_remote_heads(upstream_url: &str) -> Result<Vec<Ref>, String> {
-    graft_core::model::validate_repo_upstream_url(upstream_url)?;
+    graft_core::model::validate_repo_upstream_url_resolved(upstream_url)?;
     let out = must_run(
         "",
         &[],
@@ -919,7 +919,7 @@ pub fn ls_remote_heads_and_prs(
     upstream_url: &str,
     pr_numbers: &[i64],
 ) -> Result<(Vec<Ref>, std::collections::BTreeMap<i64, String>), String> {
-    graft_core::model::validate_repo_upstream_url(upstream_url)?;
+    graft_core::model::validate_repo_upstream_url_resolved(upstream_url)?;
     if pr_numbers.is_empty() {
         return Ok((
             ls_remote_heads(upstream_url)?,
@@ -2674,7 +2674,7 @@ pub fn fetch_peer_head(
     branch: &str,
     staging_ref: &str,
 ) -> Result<(), String> {
-    graft_core::model::validate_repo_upstream_url(peer_url)?;
+    graft_core::model::validate_repo_upstream_url_resolved(peer_url)?;
     let refspec = format!("+refs/heads/{branch}:{staging_ref}");
     must_run(
         git_dir,
@@ -2772,7 +2772,8 @@ pub fn push_upstream(
     default_branch: &str,
     policy: UpstreamPushPolicy,
 ) -> Result<String, String> {
-    graft_core::model::validate_repo_upstream_url(upstream_url).map_err(|e| redact_git_text(&e))?;
+    graft_core::model::validate_repo_upstream_url_resolved(upstream_url)
+        .map_err(|e| redact_git_text(&e))?;
     let refspec = if matches!(policy, UpstreamPushPolicy::StagingRefDelete {}) {
         if !source_ref.is_empty()
             || !valid_push_ref(dest_ref)
@@ -3208,7 +3209,7 @@ fn create_bundle_revspec(git_dir: &str, revspec: &str, out_path: &str) -> Result
 
 /// Fetch standard heads, changes and COB refs from a peer Graft node.
 pub fn fetch_peer_cobs(git_dir: &str, peer_url: &str) -> Result<(), String> {
-    graft_core::model::validate_repo_upstream_url(peer_url)?;
+    graft_core::model::validate_repo_upstream_url_resolved(peer_url)?;
     // Federation peers must see the internal `refs/graft/cob/*` namespace,
     // which the default smart-HTTP advertisement hides from ordinary clients.
     // Request the trusted `all` view via the existing X-Graft-View knob.
@@ -3370,7 +3371,7 @@ pub fn fetch_pr_refs_bisect(
         return Vec::new();
     }
     let safe_url = redact_git_text(upstream_url);
-    if let Err(err) = graft_core::model::validate_repo_upstream_url(upstream_url) {
+    if let Err(err) = graft_core::model::validate_repo_upstream_url_resolved(upstream_url) {
         let err = redact_git_text(&err);
         if nums.len() == 1 {
             return vec![format!(
@@ -4373,6 +4374,29 @@ mod tests {
         p
     }
 
+    /// Re-exec `test_name` in a child process with GRAFT_ALLOW_LOCAL_UPSTREAM=1
+    /// (edition 2024 forbids `env::set_var` in-process under `forbid(unsafe_code)`).
+    /// Returns true when the current process should run the test body.
+    fn require_local_upstream_opt_in(test_name: &str) -> bool {
+        if std::env::var_os("GRAFT_ALLOW_LOCAL_UPSTREAM").is_some() {
+            return true;
+        }
+        let exe = std::env::current_exe().expect("current test exe");
+        let out = Command::new(exe)
+            .arg("--exact")
+            .arg(test_name)
+            .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[test]
     fn clean_stale_locks_removes_old_lock_and_preserves_fresh_lock() {
         let dir = mk_tmp("locks");
@@ -4389,6 +4413,11 @@ mod tests {
 
     #[test]
     fn fetch_pr_refs_bisect_aborts_on_systemic_error_without_amplifying() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::fetch_pr_refs_bisect_aborts_on_systemic_error_without_amplifying",
+        ) {
+            return;
+        }
         let dir = mk_tmp("systemic");
         let bare = dir.join("repo.git");
         init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
@@ -4411,25 +4440,9 @@ mod tests {
 
     #[test]
     fn fetch_pr_refs_bisect_isolates_missing_pr_ref_with_nonempty_detail() {
-        // Local-path upstreams require the explicit opt-in env flag; re-exec
-        // this single test in a child with the flag set (edition 2024 forbids
-        // `env::set_var` in-process under `forbid(unsafe_code)`).
-        if std::env::var_os("GRAFT_ALLOW_LOCAL_UPSTREAM").is_none() {
-            let exe = std::env::current_exe().expect("current test exe");
-            let out = Command::new(exe)
-                .arg("--exact")
-                .arg(
-                    "gitexec::tests::fetch_pr_refs_bisect_isolates_missing_pr_ref_with_nonempty_detail",
-                )
-                .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
-                .output()
-                .expect("spawn child test");
-            assert!(
-                out.status.success(),
-                "child test failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::fetch_pr_refs_bisect_isolates_missing_pr_ref_with_nonempty_detail",
+        ) {
             return;
         }
         let dir = mk_tmp("bisect");
@@ -5513,6 +5526,11 @@ mod tests {
 
     #[test]
     fn push_upstream_and_fetch_pr_refs_redact_credentials() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::push_upstream_and_fetch_pr_refs_redact_credentials",
+        ) {
+            return;
+        }
         let dir = mk_tmp("redact-remote");
         let bare = dir.join("repo.git");
         init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
@@ -5549,45 +5567,88 @@ mod tests {
     }
 
     #[test]
-    fn push_and_pr_fetch_reject_non_http_upstreams_by_default() {
+    fn push_and_pr_fetch_reject_non_http_and_ssrf_upstreams_by_default() {
+        if std::env::var_os("GRAFT_ALLOW_LOCAL_UPSTREAM").is_some() {
+            return;
+        }
         let dir = mk_tmp("upstream-policy");
         let bare = dir.join("repo.git");
         init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
         let git_dir = bare.to_str().unwrap();
-        if std::env::var_os("GRAFT_ALLOW_LOCAL_UPSTREAM").is_none() {
-            for bad in [
-                "file:///tmp/upstream.git",
-                "/tmp/upstream.git",
-                "ssh://git@example.com/o/r.git",
-                "git://example.com/o/r.git",
-            ] {
-                let err = push_upstream(
-                    git_dir,
-                    bad,
-                    "refs/heads/feat",
-                    "refs/heads/feat",
-                    "main",
-                    UpstreamPushPolicy::FeatureBranchOnly {},
-                )
-                .expect_err("non-http upstream must be rejected");
-                assert!(
-                    err.contains("http:// or https://"),
-                    "push_upstream must enforce HTTP-only upstream policy for {bad}: {err}"
-                );
-                let warnings = fetch_pr_refs_bisect(git_dir, bad, 0, &[1, 2]);
-                assert_eq!(warnings.len(), 1, "{warnings:?}");
-                assert!(
-                    warnings[0].contains("http:// or https://"),
-                    "fetch_pr_refs_bisect must enforce HTTP-only upstream policy for {bad}: {warnings:?}"
-                );
-            }
+        for bad in [
+            "file:///tmp/upstream.git",
+            "/tmp/upstream.git",
+            "ssh://git@example.com/o/r.git",
+            "git://example.com/o/r.git",
+        ] {
+            let err = push_upstream(
+                git_dir,
+                bad,
+                "refs/heads/feat",
+                "refs/heads/feat",
+                "main",
+                UpstreamPushPolicy::FeatureBranchOnly {},
+            )
+            .expect_err("non-http upstream must be rejected");
+            assert!(
+                err.contains("http:// or https://"),
+                "push_upstream must enforce HTTP-only upstream policy for {bad}: {err}"
+            );
+            let warnings = fetch_pr_refs_bisect(git_dir, bad, 0, &[1, 2]);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("http:// or https://"),
+                "fetch_pr_refs_bisect must enforce HTTP-only upstream policy for {bad}: {warnings:?}"
+            );
         }
-        // Plain HTTP passes validation (fails later at the unreachable remote).
+        for blocked in [
+            "http://127.0.0.1:1/o/r.git",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/o/r.git",
+        ] {
+            let err = push_upstream(
+                git_dir,
+                blocked,
+                "refs/heads/feat",
+                "refs/heads/feat",
+                "main",
+                UpstreamPushPolicy::FeatureBranchOnly {},
+            )
+            .expect_err("SSRF upstream must be rejected");
+            assert!(
+                err.contains("SSRF policy"),
+                "push_upstream must reject SSRF {blocked}: {err}"
+            );
+            let warnings = fetch_pr_refs_bisect(git_dir, blocked, 0, &[1]);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("SSRF policy"),
+                "fetch_pr_refs_bisect must reject SSRF {blocked}: {warnings:?}"
+            );
+            assert!(ls_remote_heads(blocked).is_err());
+            assert!(ls_remote_heads_and_prs(blocked, &[1]).is_err());
+            assert!(fetch_peer_head(git_dir, blocked, "main", "refs/graft/peer-heads/t").is_err());
+            assert!(fetch_peer_cobs(git_dir, blocked).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_http_loopback_upstream_passes_with_local_opt_in() {
+        if !require_local_upstream_opt_in(
+            "gitexec::tests::plain_http_loopback_upstream_passes_with_local_opt_in",
+        ) {
+            return;
+        }
+        let dir = mk_tmp("upstream-optin");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let git_dir = bare.to_str().unwrap();
         let warnings = fetch_pr_refs_bisect(git_dir, "http://127.0.0.1:1/o/r.git", 0, &[1]);
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            !warnings[0].contains("upstream_url must use"),
-            "HTTP upstream must pass validation: {warnings:?}"
+            !warnings[0].contains("SSRF policy") && !warnings[0].contains("upstream_url must use"),
+            "loopback HTTP upstream must pass validation with opt-in: {warnings:?}"
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -14,10 +14,6 @@ use crate::model::{Change, CustomScanRule, Principal, RepoModeKind, Timestamp};
 /// Shared internal token header name.
 pub const INTERNAL_TOKEN_HEADER: &str = "X-Graft-Internal-Token";
 
-/// Per-call idempotency key header (#17). A single logical RPC call reuses
-/// the same key across its transient retries so a retried mutation is safe.
-pub const IDEMPOTENCY_KEY_HEADER: &str = "X-Graft-Idempotency-Key";
-
 // ---------------------------------------------------------------------------
 // Canonical closed Push Option ADT (#13, ADR-015 Link 1)
 // ---------------------------------------------------------------------------
