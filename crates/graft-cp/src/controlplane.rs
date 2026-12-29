@@ -32,12 +32,13 @@ use graft_core::push_rbac_verified::{
 use graft_core::text::short_oid;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
-    AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, CommitInfoRequest,
-    CommitTreeRequest, DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult,
-    HookRequest, HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult,
-    PeerProbeRequest, ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest,
-    ShadowFetchRequest, UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest,
-    lease_id_from_push_options, strict_lease_enabled,
+    AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchReadBlobsRequest,
+    BlobRef, ChainMergeTreeRequest, ChainMergeTreeStep, CommitInfoRequest, CommitTreeRequest,
+    DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest,
+    HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult, PeerProbeRequest,
+    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest,
+    UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options,
+    strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -50,6 +51,44 @@ use crate::store::Store;
 use crate::timex;
 
 const ZERO_OID: &str = "0000000000000000000000000000000000000000";
+
+fn parallel_map_opt<T: Sync, R: Send>(
+    items: &[T],
+    max_workers: usize,
+    f: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<Option<R>> {
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = items.len().min(max_workers.max(1));
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= items.len() {
+                            break;
+                        }
+                        local.push((i, f(&items[i])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(results) = h.join() {
+                for (i, res) in results {
+                    out[i] = res;
+                }
+            }
+        }
+    });
+    out
+}
 
 fn change_target_branch<'a>(c: &'a Change, cfg: &'a RepoConfig) -> &'a str {
     if c.target_branch.is_empty() {
@@ -1074,39 +1113,35 @@ impl ControlPlane {
             None
         };
 
-        let mut core_raw = String::new();
-        let mut attrs_raw = String::new();
-        let mut overlay_raw = String::new();
+        let [mut core_raw, mut attrs_raw, mut overlay_raw] =
+            [String::new(), String::new(), String::new()];
         if !base_oid.is_empty() && base_oid != ZERO_OID {
-            if let Ok(r) = self.dp.read_blob(ReadBlobRequest {
+            let items = [
+                "schema/core-paths.txt",
+                ".gitattributes",
+                ".graft/policy.json",
+            ]
+            .into_iter()
+            .map(|p| BlobRef {
+                rev: base_oid.to_string(),
+                path: p.to_string(),
+            })
+            .collect();
+            if let Ok(resp) = self.dp.batch_read_blobs(BatchReadBlobsRequest {
                 owner: cfg.owner.clone(),
                 name: cfg.name.clone(),
-                rev: base_oid.to_string(),
-                path: "schema/core-paths.txt".to_string(),
                 git_env: git_env.to_vec(),
-            }) && r.found
-            {
-                core_raw = r.content;
-            }
-            if let Ok(r) = self.dp.read_blob(ReadBlobRequest {
-                owner: cfg.owner.clone(),
-                name: cfg.name.clone(),
-                rev: base_oid.to_string(),
-                path: ".gitattributes".to_string(),
-                git_env: git_env.to_vec(),
-            }) && r.found
-            {
-                attrs_raw = r.content;
-            }
-            if let Ok(r) = self.dp.read_blob(ReadBlobRequest {
-                owner: cfg.owner.clone(),
-                name: cfg.name.clone(),
-                rev: base_oid.to_string(),
-                path: ".graft/policy.json".to_string(),
-                git_env: git_env.to_vec(),
-            }) && r.found
-            {
-                overlay_raw = r.content;
+                items,
+                max_bytes: 0,
+            }) {
+                for (dst, r) in [&mut core_raw, &mut attrs_raw, &mut overlay_raw]
+                    .into_iter()
+                    .zip(resp.blobs)
+                {
+                    if r.found {
+                        *dst = r.content;
+                    }
+                }
             }
         }
         let tp = build_trusted_policy(cfg, &core_raw, &attrs_raw, &overlay_raw);
@@ -1648,91 +1683,45 @@ impl ControlPlane {
         }
 
         if base_found && !cands.is_empty() {
-            let mut involved: IdxSet = IdxSet::new();
-            for c in &cands {
-                involved.insert(c.idx_a);
-                involved.insert(c.idx_b);
-            }
-            let mut mb_by_idx: HashMap<usize, String> = HashMap::new();
-            let mut tree_by_idx: HashMap<usize, String> = HashMap::new();
-            let mut stage1_indices: Vec<usize> = Vec::new();
-            let mut stage1_jobs: Vec<MergeTreeJob> = Vec::new();
-            let mut involved_vec: Vec<usize> = involved.into_iter().collect();
-            involved_vec.sort_unstable();
-            let mb_results: Vec<(usize, Option<String>)> = if involved_vec.len() <= 1 {
-                involved_vec
-                    .iter()
-                    .map(|&idx| {
-                        let c = &changes[idx];
-                        if c.head_oid.is_empty() {
-                            return (idx, None);
-                        }
-                        let mb = self
-                            .dp
-                            .diff(DiffRequest {
-                                owner: owner.to_string(),
-                                name: name.to_string(),
-                                base: base_oid.clone(),
-                                head: c.head_oid.clone(),
-                                git_env: Vec::new(),
-                                mode: DiffMode::MergeBaseOnly {},
-                            })
-                            .ok()
-                            .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
-                            .map(|d| d.merge_base);
-                        (idx, mb)
-                    })
-                    .collect()
-            } else {
-                let workers = involved_vec.len().min(8);
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let out: Vec<Mutex<Option<String>>> =
-                    (0..involved_vec.len()).map(|_| Mutex::new(None)).collect();
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        scope.spawn(|| {
-                            loop {
-                                let slot = next.fetch_add(1, Ordering::Relaxed);
-                                if slot >= involved_vec.len() {
-                                    break;
-                                }
-                                let idx = involved_vec[slot];
-                                let c = &changes[idx];
-                                if c.head_oid.is_empty() {
-                                    continue;
-                                }
-                                let mb = self
-                                    .dp
-                                    .diff(DiffRequest {
-                                        owner: owner.to_string(),
-                                        name: name.to_string(),
-                                        base: base_oid.clone(),
-                                        head: c.head_oid.clone(),
-                                        git_env: Vec::new(),
-                                        mode: DiffMode::MergeBaseOnly {},
-                                    })
-                                    .ok()
-                                    .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
-                                    .map(|d| d.merge_base);
-                                *out[slot].lock().expect("radar mb lock poisoned") = mb;
-                            }
-                        });
-                    }
-                });
-                involved_vec
-                    .into_iter()
-                    .zip(out)
-                    .map(|(idx, m)| (idx, m.into_inner().expect("radar mb lock poisoned")))
-                    .collect()
+            let known_connected = |c: &Change| {
+                c.mergeability.base_oid == base_oid
+                    && c.mergeability.head_oid == c.head_oid
+                    && matches!(
+                        c.mergeability.kind,
+                        MergeabilityKind::Clean | MergeabilityKind::Conflict
+                    )
             };
-            for (idx, mb) in mb_results {
-                let Some(merge_base) = mb else { continue };
+            let mut need_stage1 = IdxSet::new();
+            let mut need_mb = IdxSet::new();
+            for c in &cands {
+                need_stage1.insert(c.idx_a);
+                need_mb.insert(c.idx_b);
+                if !known_connected(&changes[c.idx_a]) {
+                    need_mb.insert(c.idx_a);
+                }
+            }
+            let mut mb_by_idx = HashMap::new();
+            let mut tree_by_idx = HashMap::new();
+            let mut stage1_indices = Vec::new();
+            let mut stage1_jobs = Vec::new();
+            let mut mb_vec: Vec<usize> = need_mb.into_iter().collect();
+            mb_vec.sort_unstable();
+            for (idx, mb) in self.prefetch_merge_bases(owner, name, &base_oid, &changes, &mb_vec) {
+                if let Some(merge_base) = mb {
+                    mb_by_idx.insert(idx, merge_base);
+                }
+            }
+            let mut s1_vec: Vec<usize> = need_stage1.into_iter().collect();
+            s1_vec.sort_unstable();
+            for idx in s1_vec {
                 let c = &changes[idx];
-                mb_by_idx.insert(idx, merge_base.clone());
+                if c.head_oid.is_empty() || (!known_connected(c) && !mb_by_idx.contains_key(&idx)) {
+                    continue;
+                }
                 stage1_indices.push(idx);
                 stage1_jobs.push(MergeTreeJob {
-                    merge_base,
-                    tree_a: format!("{base_oid}^{{tree}}"),
+                    merge_base: String::new(),
+                    tree_a: base_oid.clone(),
                     tree_b: c.head_oid.clone(),
                     resolutions: Vec::new(),
                 });
@@ -1917,46 +1906,31 @@ impl ControlPlane {
             candidate_lists.push(candidate_paths);
         }
 
-        // 2) Parallel bounded content fetch across all unique sibling blobs.
+        // 2) Single batched content fetch across all unique sibling blobs.
         let mut fetched_blobs: HashMap<(&str, &str), String> = HashMap::new();
         if alerts.len() < MAX_DANGLING_ALERTS && !unique_reads.is_empty() {
-            let workers = unique_reads.len().min(8);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<String>>> =
-                (0..unique_reads.len()).map(|_| Mutex::new(None)).collect();
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            if idx >= unique_reads.len() {
-                                break;
-                            }
-                            let (rev, path) = unique_reads[idx];
-                            let Ok(resp) = self.dp.read_blob(ReadBlobRequest {
-                                owner: owner.to_string(),
-                                name: name.to_string(),
-                                rev: rev.to_string(),
-                                path: path.to_string(),
-                                git_env: Vec::new(),
-                            }) else {
-                                continue;
-                            };
-                            if resp.found
-                                && !resp.content.is_empty()
-                                && resp.content.len() <= MAX_DANGLING_BLOB_BYTES
-                                && !resp.content.as_bytes().contains(&0)
-                            {
-                                *slots[idx].lock().expect("dangling blob lock poisoned") =
-                                    Some(resp.content);
-                            }
-                        }
-                    });
-                }
-            });
-            for ((rev, path), slot) in unique_reads.into_iter().zip(slots) {
-                if let Some(content) = slot.into_inner().expect("dangling blob lock poisoned") {
-                    fetched_blobs.insert((rev, path), content);
+            let items: Vec<BlobRef> = unique_reads
+                .iter()
+                .map(|&(rev, path)| BlobRef {
+                    rev: rev.to_string(),
+                    path: path.to_string(),
+                })
+                .collect();
+            if let Ok(resp) = self.dp.batch_read_blobs(BatchReadBlobsRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                git_env: Vec::new(),
+                items,
+                max_bytes: MAX_DANGLING_BLOB_BYTES,
+            }) {
+                for ((rev, path), blob) in unique_reads.into_iter().zip(resp.blobs) {
+                    if blob.found
+                        && !blob.content.is_empty()
+                        && blob.content.len() <= MAX_DANGLING_BLOB_BYTES
+                        && !blob.content.as_bytes().contains(&0)
+                    {
+                        fetched_blobs.insert((rev, path), blob.content);
+                    }
                 }
             }
         }
@@ -2043,6 +2017,35 @@ impl ControlPlane {
             }
         });
         Ok(changes)
+    }
+
+    fn prefetch_merge_bases(
+        &self,
+        owner: &str,
+        name: &str,
+        base_oid: &str,
+        changes: &[Change],
+        indices: &[usize],
+    ) -> Vec<(usize, Option<String>)> {
+        let res = parallel_map_opt(indices, 8, |&idx| {
+            let c = &changes[idx];
+            if c.head_oid.is_empty() {
+                return None;
+            }
+            self.dp
+                .diff(DiffRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    base: base_oid.to_string(),
+                    head: c.head_oid.clone(),
+                    git_env: Vec::new(),
+                    mode: DiffMode::MergeBaseOnly {},
+                })
+                .ok()
+                .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
+                .map(|d| d.merge_base)
+        });
+        indices.iter().copied().zip(res).collect()
     }
 
     fn resolve_train_base_tree(&self, owner: &str, name: &str, base_oid: &str) -> CpResult<String> {
@@ -2241,26 +2244,98 @@ impl ControlPlane {
         let _permit = self.analysis_gate.acquire();
 
         let mut cur_tree = self.resolve_train_base_tree(owner, name, &base_res.oid)?;
+        let non_draft: Vec<usize> = changes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!c.draft).then_some(i))
+            .collect();
+        let mb_map: HashMap<usize, String> = self
+            .prefetch_merge_bases(owner, name, &base_res.oid, &changes, &non_draft)
+            .into_iter()
+            .filter_map(|(idx, mb)| mb.map(|m| (idx, m)))
+            .collect();
+        let mut chain_slots: Vec<(usize, String)> = non_draft
+            .into_iter()
+            .filter_map(|idx| mb_map.get(&idx).map(|mb| (idx, mb.clone())))
+            .collect();
+        let run_chain = |base_tree: &str, slots: &[(usize, String)]| -> Vec<MergeTreeResult> {
+            if slots.is_empty() {
+                return Vec::new();
+            }
+            let steps = slots
+                .iter()
+                .map(|(idx, mb)| ChainMergeTreeStep {
+                    merge_base: mb.clone(),
+                    head: changes[*idx].head_oid.clone(),
+                })
+                .collect();
+            match self.dp.chain_merge_tree(ChainMergeTreeRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                git_env: Vec::new(),
+                base_tree: base_tree.to_string(),
+                steps,
+            }) {
+                Ok(resp) if resp.results.len() == slots.len() => resp.results,
+                Ok(_) => {
+                    vec![MergeTreeResult::error("chain_merge_tree count mismatch"); slots.len()]
+                }
+                Err(e) => vec![MergeTreeResult::error(e.to_string()); slots.len()],
+            }
+        };
+        let mut chain_results = run_chain(&cur_tree, &chain_slots);
+        let mut chain_pos: usize = 0;
         let mut pos: i64 = 0;
-        for c in &changes {
+        for (i, c) in changes.iter().enumerate() {
             if c.draft {
                 report
                     .entries
                     .push(skipped_train_entry(c, &base_res.oid, "draft", Vec::new()));
                 continue;
             }
-            let preview = self.preview_train_slot(&cfg, &base_res.oid, &cur_tree, c, &tp)?;
-            let mr = match preview {
-                TrainSlotPreview::Clean { mr } => mr,
-                TrainSlotPreview::Blocked { entry } => {
+            let Some(mb) = mb_map.get(&i) else {
+                report.blocked_count += 1;
+                report.entries.push(blocked_entry(
+                    c,
+                    &base_res.oid,
+                    "no common merge-base with ".to_string() + &cfg.default_branch,
+                ));
+                continue;
+            };
+            let raw_mr = chain_results[chain_pos].clone();
+            chain_pos += 1;
+            if !raw_mr.error.is_empty() {
+                report.blocked_count += 1;
+                report
+                    .entries
+                    .push(blocked_entry(c, &base_res.oid, raw_mr.error));
+                continue;
+            }
+            let mut mr = raw_mr;
+            if !mr.clean {
+                let job = MergeTreeJob {
+                    merge_base: mb.clone(),
+                    tree_a: cur_tree.clone(),
+                    tree_b: c.head_oid.clone(),
+                    resolutions: Vec::new(),
+                };
+                mr = self.resolve_if_mechanical(&cfg.owner, &cfg.name, &[], &job, mr, &tp)?;
+                if !mr.clean {
                     report.blocked_count += 1;
-                    report.entries.push(entry);
+                    report.entries.push(conflict_entry(c, &base_res.oid, &mr));
                     continue;
                 }
-            };
+                // Mechanical resolution advanced `cur_tree`; re-chain only the
+                // remaining slots from this resolved tree.
+                cur_tree = mr.tree_oid.clone();
+                chain_slots = chain_slots.split_off(chain_pos);
+                chain_results = run_chain(&cur_tree, &chain_slots);
+                chain_pos = 0;
+            } else {
+                cur_tree = mr.tree_oid.clone();
+            }
             let auto_resolved = !mr.auto_resolved_paths.is_empty();
             pos += 1;
-            cur_tree = mr.tree_oid.clone();
             report.clean_count += 1;
             for h in &c.hotspot_hits {
                 report
@@ -5761,8 +5836,11 @@ impl ControlPlane {
             .store
             .list_changes(owner, name, Some(ChangeStateKind::Open))
             .unwrap_or_default();
-        let radar = self.build_radar(owner, name).ok();
-        let train = self.simulate_train(owner, name).ok();
+        let (radar, train) = std::thread::scope(|scope| {
+            let r = scope.spawn(|| self.build_radar(owner, name).ok());
+            let t = self.simulate_train(owner, name).ok();
+            (r.join().ok().flatten(), t)
+        });
         let radar = radar.unwrap_or_else(|| RadarReport {
             repo: cfg.full_name(),
             base_branch: cfg.default_branch.clone(),
@@ -6284,8 +6362,7 @@ impl ControlPlane {
         name: &str,
         jobs: &[(usize, String, String)],
     ) -> Vec<Option<DiffResponse>> {
-        const MAX_PARALLEL_SHADOW_DIFFS: usize = 6;
-        let run_one = |(_, base, head): &(usize, String, String)| {
+        parallel_map_opt(jobs, 6, |(_, base, head)| {
             self.dp
                 .diff(DiffRequest {
                     owner: owner.to_string(),
@@ -6296,38 +6373,7 @@ impl ControlPlane {
                     mode: DiffMode::RequireMergeBase {},
                 })
                 .ok()
-        };
-        if jobs.len() <= 1 {
-            return jobs.iter().map(run_one).collect();
-        }
-        let workers = jobs.len().min(MAX_PARALLEL_SHADOW_DIFFS);
-        let next = AtomicUsize::new(0);
-        let mut out: Vec<Option<DiffResponse>> = (0..jobs.len()).map(|_| None).collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= jobs.len() {
-                                break;
-                            }
-                            local.push((i, run_one(&jobs[i])));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            for h in handles {
-                if let Ok(results) = h.join() {
-                    for (i, res) in results {
-                        out[i] = res;
-                    }
-                }
-            }
-        });
-        out
+        })
     }
 
     fn reconcile_disappeared_prs(

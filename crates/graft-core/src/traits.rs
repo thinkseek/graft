@@ -8,16 +8,18 @@ use thiserror::Error;
 use crate::model::ArtifactMeta;
 use crate::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
-    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
-    EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
-    LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse,
-    MaintainRequest, MaintainResponse, PatchDiffRequest, PatchDiffResponse, PeerProbeRequest,
-    PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
-    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, ReadGitBlobRequest,
-    ReadGitBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest,
-    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
-    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
+    BatchReadBlobsRequest, BatchReadBlobsResponse, COBListRequest, COBListResponse,
+    COBWriteRequest, COBWriteResponse, ChainMergeTreeRequest, ChainMergeTreeResponse,
+    CommitInfoRequest, CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest,
+    DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
+    LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest,
+    ListTreeResponse, MaintainRequest, MaintainResponse, MergeTreeJob, MergeTreeResult,
+    PatchDiffRequest, PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest,
+    PeerSyncResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest,
+    ReadBlobResponse, ReadGitBlobRequest, ReadGitBlobResponse, Ref, RepoKey, ResolveRefRequest,
+    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
+    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
+    UpstreamPushResponse,
 };
 
 /// Closed error sum type across CP <-> DP boundaries.
@@ -63,6 +65,33 @@ pub trait DataPlaneClient: Send + Sync {
     fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError>;
     fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError>;
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError>;
+    /// Batch-read many `rev:path` blobs in one RPC / `git cat-file --batch`.
+    fn batch_read_blobs(
+        &self,
+        req: BatchReadBlobsRequest,
+    ) -> Result<BatchReadBlobsResponse, RpcError> {
+        let blobs = req
+            .items
+            .into_iter()
+            .map(|item| {
+                let r = self.read_blob(ReadBlobRequest {
+                    owner: req.owner.clone(),
+                    name: req.name.clone(),
+                    rev: item.rev,
+                    path: item.path,
+                    git_env: req.git_env.clone(),
+                })?;
+                Ok(
+                    if req.max_bytes > 0 && r.found && r.content.len() > req.max_bytes {
+                        ReadBlobResponse::missing()
+                    } else {
+                        r
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>, RpcError>>()?;
+        Ok(BatchReadBlobsResponse { blobs })
+    }
     /// List a tree at a revision/path for the read-only code browser.
     fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError>;
     /// Read a size-bounded, binary-aware blob preview.
@@ -80,6 +109,38 @@ pub trait DataPlaneClient: Send + Sync {
         &self,
         req: BatchMergeTreeRequest,
     ) -> Result<BatchMergeTreeResponse, RpcError>;
+    /// Sequentially chain merge-tree steps on a cumulative tree in one RPC /
+    /// persistent `git merge-tree --stdin` session.
+    fn chain_merge_tree(
+        &self,
+        req: ChainMergeTreeRequest,
+    ) -> Result<ChainMergeTreeResponse, RpcError> {
+        let mut cur_tree = req.base_tree;
+        let mut results = Vec::with_capacity(req.steps.len());
+        for step in req.steps {
+            let batch = self.batch_merge_tree(BatchMergeTreeRequest {
+                owner: req.owner.clone(),
+                name: req.name.clone(),
+                git_env: req.git_env.clone(),
+                jobs: vec![MergeTreeJob {
+                    merge_base: step.merge_base,
+                    tree_a: cur_tree.clone(),
+                    tree_b: step.head,
+                    resolutions: Vec::new(),
+                }],
+            })?;
+            let res = batch
+                .results
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| MergeTreeResult::error("empty merge-tree response"));
+            if res.clean && res.error.is_empty() && !res.tree_oid.is_empty() {
+                cur_tree = res.tree_oid.clone();
+            }
+            results.push(res);
+        }
+        Ok(ChainMergeTreeResponse { results })
+    }
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError>;
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError>;
     fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError>;

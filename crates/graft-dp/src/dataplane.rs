@@ -21,16 +21,17 @@ use graft_core::text::hex_encode;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
-    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffMode, DiffRequest, DiffResponse,
-    EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse, LandRequest,
-    LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest, ListTreeResponse,
-    MaintainRequest, MaintainResponse, MergeTreeJob, PatchDiffRequest, PatchDiffResponse,
-    PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse, ReadBlobPreviewRequest,
-    ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, RepoKey, ResolveRefRequest,
-    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
-    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
-    UpstreamPushResponse,
+    BatchReadBlobsRequest, BatchReadBlobsResponse, COBListRequest, COBListResponse,
+    COBWriteRequest, COBWriteResponse, ChainMergeTreeRequest, ChainMergeTreeResponse,
+    CommitInfoRequest, CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffMode, DiffRequest,
+    DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
+    LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest,
+    ListTreeResponse, MaintainRequest, MaintainResponse, MergeTreeJob, PatchDiffRequest,
+    PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
+    ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, RepoKey,
+    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::gitexec::{self, ZERO_OID};
@@ -864,6 +865,84 @@ fn classify_peer_relation(
 // DataPlaneClient implementation (19 methods)
 // ---------------------------------------------------------------------------
 
+impl DataPlane {
+    fn merge_tree_cache_key(
+        env: Option<&read_cache::RepoEnvStamp>,
+        pack: Option<read_cache::FileStamp>,
+        merge_base: &str,
+        tree_a: &str,
+        tree_b: &str,
+    ) -> Option<OdbKey> {
+        let e = env?;
+        let ok = (merge_base.is_empty() || gitexec::is_hex_oid(merge_base))
+            && is_canonical_tree_spec(tree_a)
+            && is_canonical_tree_spec(tree_b);
+        ok.then(|| {
+            OdbKey(
+                e.clone(),
+                OdbOp::MergeTree(
+                    merge_base.to_string(),
+                    tree_a.to_string(),
+                    tree_b.to_string(),
+                    pack,
+                ),
+            )
+        })
+    }
+
+    fn lookup_merge_tree_cached(&self, key: &OdbKey) -> Option<graft_core::wire::MergeTreeResult> {
+        let (hit, backing) =
+            self.get_odb::<(graft_core::wire::MergeTreeResult, TreeBacking)>(key)?;
+        match backing {
+            TreeBacking::Empty {} | TreeBacking::Packed {} => Some(hit),
+            TreeBacking::Loose(p) if p.is_file() => Some(hit),
+            TreeBacking::Loose(_) => None,
+        }
+    }
+
+    fn store_merge_tree_cached(
+        &self,
+        path: &Path,
+        dir: &str,
+        env: Option<&read_cache::RepoEnvStamp>,
+        pack: Option<read_cache::FileStamp>,
+        key: Option<OdbKey>,
+        res: &graft_core::wire::MergeTreeResult,
+    ) {
+        let Some(key) = key else { return };
+        if !res.error.is_empty()
+            || !env.is_some_and(|e| {
+                read_cache::repo_env_stamp(path).as_ref() == Some(e)
+                    && read_cache::pack_dir_stamp(path) == pack
+            })
+        {
+            return;
+        }
+        let backing = if res.tree_oid.is_empty() {
+            Some(TreeBacking::Empty {})
+        } else if let Some(p) = loose_object_path(path, &res.tree_oid) {
+            Some(TreeBacking::Loose(p))
+        } else if gitexec::object_exists(dir, &res.tree_oid) {
+            Some(TreeBacking::Packed {})
+        } else {
+            None
+        };
+        if let Some(backing) = backing {
+            let backing_bytes = match &backing {
+                TreeBacking::Loose(p) => p.as_os_str().len(),
+                TreeBacking::Empty {} | TreeBacking::Packed {} => 0,
+            };
+            let bytes = res.tree_oid.len()
+                + str_vec_bytes(&res.conflict_paths)
+                + str_vec_bytes(&res.auto_resolved_paths)
+                + backing_bytes
+                + 256;
+            self.read_cache
+                .put(key, Arc::new((res.clone(), backing)), bytes);
+        }
+    }
+}
+
 impl DataPlaneClient for DataPlane {
     fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError> {
         if !valid_segment(&req.owner) || !valid_segment(&req.name) {
@@ -992,7 +1071,22 @@ impl DataPlaneClient for DataPlane {
             Some(OdbKey(_, OdbOp::DiffStat(b, h, _))) => (b.clone(), h.clone()),
             _ => (req.base.clone(), req.head.clone()),
         };
-        self.odb_cached(
+        let mb_share_key = match &key {
+            Some(OdbKey(env, OdbOp::DiffStat(b, h, _)))
+                if !matches!(req.mode, DiffMode::MergeBaseOnly {}) =>
+            {
+                Some(OdbKey(
+                    env.clone(),
+                    OdbOp::DiffStat(
+                        b.clone(),
+                        h.clone(),
+                        diff_mode_tag(DiffMode::MergeBaseOnly {}),
+                    ),
+                ))
+            }
+            _ => None,
+        };
+        let resp = self.odb_cached(
             key,
             |r: &DiffResponse| {
                 r.merge_base.len()
@@ -1025,10 +1119,7 @@ impl DataPlaneClient for DataPlane {
                     return Ok(DiffResponse {
                         merge_base,
                         has_merge_base,
-                        added: Vec::new(),
-                        modified: Vec::new(),
-                        deleted: Vec::new(),
-                        all: Vec::new(),
+                        ..Default::default()
                     });
                 }
                 let ds = match req.mode {
@@ -1049,7 +1140,19 @@ impl DataPlaneClient for DataPlane {
                     all: ds.all,
                 })
             },
-        )
+        )?;
+        if let Some(mb_key) = mb_share_key
+            && read_cache::repo_env_stamp(&path).as_ref() == Some(&mb_key.0)
+        {
+            let mb_resp = DiffResponse {
+                merge_base: resp.merge_base.clone(),
+                has_merge_base: resp.has_merge_base,
+                ..Default::default()
+            };
+            let bytes = mb_resp.merge_base.len() + 256;
+            self.read_cache.put(mb_key, Arc::new(mb_resp), bytes);
+        }
+        Ok(resp)
     }
 
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
@@ -1087,6 +1190,85 @@ impl DataPlaneClient for DataPlane {
                 Ok(ReadBlobResponse { content, found })
             },
         )
+    }
+
+    fn batch_read_blobs(
+        &self,
+        req: BatchReadBlobsRequest,
+    ) -> Result<BatchReadBlobsResponse, RpcError> {
+        if req.items.is_empty() {
+            return Ok(BatchReadBlobsResponse { blobs: Vec::new() });
+        }
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let env = req
+            .git_env
+            .is_empty()
+            .then(|| read_cache::repo_env_stamp(&path))
+            .flatten();
+        let mut resolved_revs: HashMap<String, Option<String>> = HashMap::new();
+        let mut out: Vec<Option<ReadBlobResponse>> = vec![None; req.items.len()];
+        let mut miss_idx = Vec::new();
+        let mut miss_keys = Vec::new();
+        let mut miss_pairs = Vec::new();
+
+        for (i, item) in req.items.iter().enumerate() {
+            let resolved = if env.is_some() {
+                resolved_revs
+                    .entry(item.rev.clone())
+                    .or_insert_with(|| resolve_cache_oid(&path, &dir, &item.rev, RefKind::Ref {}))
+                    .clone()
+            } else {
+                None
+            };
+            let key = env
+                .as_ref()
+                .zip(resolved.as_ref())
+                .map(|(e, oid)| OdbKey(e.clone(), OdbOp::ReadBlob(oid.clone(), item.path.clone())));
+            if let Some(ref k) = key
+                && let Some(hit) = self.get_odb::<ReadBlobResponse>(k)
+            {
+                out[i] = Some(
+                    if req.max_bytes > 0 && hit.found && hit.content.len() > req.max_bytes {
+                        ReadBlobResponse::missing()
+                    } else {
+                        hit
+                    },
+                );
+                continue;
+            }
+            miss_idx.push(i);
+            miss_keys.push(key);
+            miss_pairs.push((
+                resolved.unwrap_or_else(|| item.rev.clone()),
+                item.path.clone(),
+            ));
+        }
+
+        if !miss_pairs.is_empty() {
+            let raw = gitexec::batch_read_blobs(&dir, &req.git_env, &miss_pairs, req.max_bytes)
+                .map_err(internal_err)?;
+            let stamp_fresh = env
+                .as_ref()
+                .is_some_and(|e| read_cache::repo_env_stamp(&path).as_ref() == Some(e));
+            for ((idx, key), (content, found)) in miss_idx.into_iter().zip(miss_keys).zip(raw) {
+                let resp = ReadBlobResponse { content, found };
+                if stamp_fresh
+                    && resp.found
+                    && let Some(k) = key
+                {
+                    let bytes = resp.content.len() + 128;
+                    self.read_cache.put(k, Arc::new(resp.clone()), bytes);
+                }
+                out[idx] = Some(resp);
+            }
+        }
+        Ok(BatchReadBlobsResponse {
+            blobs: out
+                .into_iter()
+                .map(|r| r.unwrap_or_else(ReadBlobResponse::missing))
+                .collect(),
+        })
     }
 
     fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
@@ -1282,30 +1464,21 @@ impl DataPlaneClient for DataPlane {
         let mut miss_jobs: Vec<MergeTreeJob> = Vec::new();
 
         for (i, job) in req.jobs.iter().enumerate() {
-            let key = env.as_ref().and_then(|e| {
-                let cacheable = job.resolutions.is_empty()
-                    && (job.merge_base.is_empty() || gitexec::is_hex_oid(&job.merge_base))
-                    && is_canonical_tree_spec(&job.tree_a)
-                    && is_canonical_tree_spec(&job.tree_b);
-                cacheable.then(|| {
-                    OdbKey(
-                        e.clone(),
-                        OdbOp::MergeTree(
-                            job.merge_base.clone(),
-                            job.tree_a.clone(),
-                            job.tree_b.clone(),
-                            pack,
-                        ),
+            let key = job
+                .resolutions
+                .is_empty()
+                .then(|| {
+                    Self::merge_tree_cache_key(
+                        env.as_ref(),
+                        pack,
+                        &job.merge_base,
+                        &job.tree_a,
+                        &job.tree_b,
                     )
                 })
-            });
+                .flatten();
             if let Some(ref k) = key
-                && let Some((hit, backing)) =
-                    self.get_odb::<(graft_core::wire::MergeTreeResult, TreeBacking)>(k)
-                && match &backing {
-                    TreeBacking::Empty {} | TreeBacking::Packed {} => true,
-                    TreeBacking::Loose(p) => p.is_file(),
-                }
+                && let Some(hit) = self.lookup_merge_tree_cached(k)
             {
                 results[i] = Some(hit);
                 continue;
@@ -1318,38 +1491,8 @@ impl DataPlaneClient for DataPlane {
         if !miss_jobs.is_empty() {
             let computed =
                 gitexec::batch_merge_tree(&dir, &[], &miss_jobs).map_err(internal_err)?;
-            let stamp_fresh = env.as_ref().is_some_and(|e| {
-                read_cache::repo_env_stamp(&path).as_ref() == Some(e)
-                    && read_cache::pack_dir_stamp(&path) == pack
-            });
             for ((idx, key), res) in miss_idx.into_iter().zip(miss_keys).zip(computed) {
-                if stamp_fresh
-                    && res.error.is_empty()
-                    && let Some(k) = key
-                {
-                    let backing = if res.tree_oid.is_empty() {
-                        Some(TreeBacking::Empty {})
-                    } else if let Some(p) = loose_object_path(&path, &res.tree_oid) {
-                        Some(TreeBacking::Loose(p))
-                    } else if gitexec::object_exists(&dir, &res.tree_oid) {
-                        Some(TreeBacking::Packed {})
-                    } else {
-                        None
-                    };
-                    if let Some(backing) = backing {
-                        let backing_bytes = match &backing {
-                            TreeBacking::Loose(p) => p.as_os_str().len(),
-                            TreeBacking::Empty {} | TreeBacking::Packed {} => 0,
-                        };
-                        let bytes = res.tree_oid.len()
-                            + str_vec_bytes(&res.conflict_paths)
-                            + str_vec_bytes(&res.auto_resolved_paths)
-                            + backing_bytes
-                            + 256;
-                        self.read_cache
-                            .put(k, Arc::new((res.clone(), backing)), bytes);
-                    }
-                }
+                self.store_merge_tree_cached(&path, &dir, env.as_ref(), pack, key, &res);
                 results[idx] = Some(res);
             }
         }
@@ -1360,6 +1503,81 @@ impl DataPlaneClient for DataPlane {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(BatchMergeTreeResponse { results })
+    }
+
+    fn chain_merge_tree(
+        &self,
+        req: ChainMergeTreeRequest,
+    ) -> Result<ChainMergeTreeResponse, RpcError> {
+        if req.steps.is_empty() {
+            return Ok(ChainMergeTreeResponse {
+                results: Vec::new(),
+            });
+        }
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let use_cache = req.git_env.is_empty();
+        let env = use_cache
+            .then(|| read_cache::repo_env_stamp(&path))
+            .flatten();
+        let pack = read_cache::pack_dir_stamp(&path);
+        let base_kind = if req.steps.first().is_some_and(|s| s.merge_base.is_empty()) {
+            RefKind::Commit {}
+        } else {
+            RefKind::Tree {}
+        };
+        let mut cur_tree = if use_cache {
+            resolve_cache_oid(&path, &dir, &req.base_tree, base_kind).unwrap_or(req.base_tree)
+        } else {
+            req.base_tree
+        };
+        let mut session: Option<gitexec::MergeTreeSession> = None;
+        let mut results = Vec::with_capacity(req.steps.len());
+
+        for step in req.steps {
+            let key = Self::merge_tree_cache_key(
+                env.as_ref(),
+                pack,
+                &step.merge_base,
+                &cur_tree,
+                &step.head,
+            );
+            if let Some(ref k) = key
+                && let Some(hit) = self.lookup_merge_tree_cached(k)
+            {
+                if hit.clean && hit.error.is_empty() && !hit.tree_oid.is_empty() {
+                    cur_tree = hit.tree_oid.clone();
+                }
+                results.push(hit);
+                continue;
+            }
+            if session.is_none() {
+                session = gitexec::MergeTreeSession::spawn(&dir, &req.git_env).ok();
+            }
+            let computed = match session
+                .as_mut()
+                .map(|s| s.run_one(&step.merge_base, &cur_tree, &step.head))
+            {
+                Some(Ok(r)) => r,
+                _ => {
+                    session = None;
+                    let job = MergeTreeJob {
+                        merge_base: step.merge_base.clone(),
+                        tree_a: cur_tree.clone(),
+                        tree_b: step.head.clone(),
+                        resolutions: Vec::new(),
+                    };
+                    gitexec::merge_tree_single(&dir, &req.git_env, &job)
+                        .unwrap_or_else(graft_core::wire::MergeTreeResult::error)
+                }
+            };
+            self.store_merge_tree_cached(&path, &dir, env.as_ref(), pack, key, &computed);
+            if computed.clean && computed.error.is_empty() && !computed.tree_oid.is_empty() {
+                cur_tree = computed.tree_oid.clone();
+            }
+            results.push(computed);
+        }
+        Ok(ChainMergeTreeResponse { results })
     }
 
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {

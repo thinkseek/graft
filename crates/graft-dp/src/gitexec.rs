@@ -2671,6 +2671,150 @@ pub fn read_blob(
     }
 }
 
+fn spawn_git_piped(
+    git_dir: &str,
+    extra_env: &[String],
+    args: &[&str],
+) -> Result<std::process::Child, String> {
+    use std::process::Stdio;
+    let mut cmd = Command::new("git");
+    cmd.args(["--git-dir", git_dir])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_env(&mut cmd, extra_env);
+    if extra_env.is_empty() && !git_dir.is_empty() {
+        apply_isolated_git_env(&mut cmd, extra_env);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("spawn git {:?}: {e}", args))
+}
+
+fn cat_file_batch_raw(
+    git_dir: &str,
+    extra_env: &[String],
+    specs: &[String],
+    max_bytes: Option<u64>,
+) -> Result<Vec<Option<Vec<u8>>>, String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = vec![None; specs.len()];
+    let mut child = spawn_git_piped(git_dir, extra_env, &["cat-file", "--batch"])?;
+    let mut stdin = child.stdin.take().ok_or("missing cat-file stdin")?;
+    let stdout = child.stdout.take().ok_or("missing cat-file stdout")?;
+    let read_res: Result<(), String> = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for spec in specs {
+                if stdin.write_all(spec.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+        });
+        let r = (|| -> Result<(), String> {
+            let mut reader = BufReader::new(stdout);
+            let mut header = String::new();
+            for slot in &mut results {
+                header.clear();
+                if reader
+                    .read_line(&mut header)
+                    .map_err(|e| format!("cat-file header: {e}"))?
+                    == 0
+                {
+                    return Err("cat-file --batch truncated header".to_string());
+                }
+                let parts: Vec<&str> = header.split_whitespace().collect();
+                if parts.len() != 3 || !is_hex_oid(parts[0]) {
+                    continue;
+                }
+                let size: u64 = parts[2]
+                    .parse()
+                    .map_err(|_| format!("invalid cat-file size: {header:?}"))?;
+                let within_cap = max_bytes.is_none_or(|cap| size <= cap);
+                if parts[1] == "blob" && within_cap {
+                    let mut data = vec![0u8; size as usize + 1];
+                    reader
+                        .read_exact(&mut data)
+                        .map_err(|e| format!("cat-file payload: {e}"))?;
+                    data.pop();
+                    *slot = Some(data);
+                } else {
+                    let skipped =
+                        std::io::copy(&mut (&mut reader).take(size + 1), &mut std::io::sink())
+                            .map_err(|e| format!("cat-file skip: {e}"))?;
+                    if skipped != size + 1 {
+                        return Err("cat-file --batch truncated skip".to_string());
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = writer.join();
+        r
+    });
+    if read_res.is_err() {
+        kill_wait(child);
+        return read_res.map(|()| results);
+    }
+    let _ = child.wait();
+    Ok(results)
+}
+
+/// Batch-read many `rev:path` blobs through one `git cat-file --batch` call.
+/// Blobs exceeding `effective_cap` (or non-blobs / missing objects) are skipped
+/// without allocating their payloads and returned as `(String::new(), false)`.
+pub fn batch_read_blobs(
+    git_dir: &str,
+    extra_env: &[String],
+    items: &[(String, String)],
+    max_bytes: usize,
+) -> Result<Vec<(String, bool)>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = if max_bytes == 0 {
+        MAX_READ_BLOB_BYTES
+    } else {
+        max_bytes.min(MAX_READ_BLOB_BYTES)
+    };
+    let mut results = vec![(String::new(), false); items.len()];
+    let mut indices = Vec::with_capacity(items.len());
+    let mut specs = Vec::with_capacity(items.len());
+    for (idx, (rev, path)) in items.iter().enumerate() {
+        if rev.is_empty()
+            || validate_git_rev_arg(rev).is_err()
+            || rev.contains('\0')
+            || path.contains('\0')
+        {
+            continue;
+        }
+        if rev.contains(['\n', '\r']) || path.contains(['\n', '\r']) {
+            if let Ok((c, true)) = read_blob(git_dir, extra_env, rev, path)
+                && c.len() <= cap
+            {
+                results[idx] = (c, true);
+            }
+            continue;
+        }
+        indices.push(idx);
+        specs.push(format!("{rev}:{path}"));
+    }
+    for (slot, raw) in indices.into_iter().zip(cat_file_batch_raw(
+        git_dir,
+        extra_env,
+        &specs,
+        Some(cap as u64),
+    )?) {
+        if let Some(bytes) = raw {
+            results[slot] = (String::from_utf8_lossy(&bytes).into_owned(), true);
+        }
+    }
+    Ok(results)
+}
+
 /// Read raw blob bytes by object OID.
 pub fn read_blob_by_oid(git_dir: &str, oid: &str) -> Result<Vec<u8>, String> {
     let out = run(
@@ -2694,58 +2838,19 @@ pub fn read_blobs_by_oids(git_dir: &str, oids: &[&str]) -> Result<Vec<Option<Vec
         return Ok(Vec::new());
     }
     let mut results: Vec<Option<Vec<u8>>> = vec![None; oids.len()];
-    let mut valid_indices: Vec<usize> = Vec::with_capacity(oids.len());
-    let mut stdin = String::with_capacity(oids.len() * 42);
+    let mut indices = Vec::with_capacity(oids.len());
+    let mut specs = Vec::with_capacity(oids.len());
     for (idx, &oid) in oids.iter().enumerate() {
         if is_hex_oid(oid) {
-            valid_indices.push(idx);
-            stdin.push_str(oid);
-            stdin.push('\n');
+            indices.push(idx);
+            specs.push(oid.to_string());
         }
     }
-    if valid_indices.is_empty() {
-        return Ok(results);
-    }
-    let out = run_with_stdin(
-        git_dir,
-        &[],
-        &["cat-file".into(), "--batch".into()],
-        Some(stdin.as_bytes()),
-    )?;
-    if out.code != 0 {
-        return Err(format!(
-            "git cat-file --batch failed: {}",
-            out.stderr_lossy()
-        ));
-    }
-    let buf = out.stdout.as_slice();
-    let mut pos = 0usize;
-    for slot in valid_indices {
-        let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') else {
-            return Err("git cat-file --batch truncated header".to_string());
-        };
-        let header = std::str::from_utf8(&buf[pos..pos + nl_rel])
-            .map_err(|_| "invalid utf-8 in git cat-file --batch header".to_string())?;
-        pos += nl_rel + 1;
-        let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() == 2 && parts[1] == "missing" {
-            continue;
-        }
-        if parts.len() < 3 {
-            return Err(format!(
-                "unexpected git cat-file --batch header: {header:?}"
-            ));
-        }
-        let size: usize = parts[2]
-            .parse()
-            .map_err(|_| format!("invalid size in git cat-file --batch header: {header:?}"))?;
-        if pos + size + 1 > buf.len() || buf[pos + size] != b'\n' {
-            return Err("git cat-file --batch truncated payload".to_string());
-        }
-        if parts[1] == "blob" {
-            results[slot] = Some(buf[pos..pos + size].to_vec());
-        }
-        pos += size + 1;
+    for (slot, raw) in indices
+        .into_iter()
+        .zip(cat_file_batch_raw(git_dir, &[], &specs, None)?)
+    {
+        results[slot] = raw;
     }
     Ok(results)
 }
@@ -2973,6 +3078,120 @@ pub fn parse_merge_tree_batch_output(
         ));
     }
     Ok(out)
+}
+
+/// Interactive persistent `git merge-tree --stdin` session for sequential
+/// speculative train chaining without per-slot fork overhead.
+pub struct MergeTreeSession {
+    child: Option<std::process::Child>,
+    stdin: Option<std::io::BufWriter<std::process::ChildStdin>>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+fn read_nul_field(
+    r: &mut std::io::BufReader<std::process::ChildStdout>,
+    buf: &mut Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    use std::io::BufRead;
+    buf.clear();
+    let n = r
+        .read_until(0, buf)
+        .map_err(|e| format!("read git merge-tree --stdin: {e}"))?;
+    if n == 0 || buf.last() != Some(&0) {
+        return Err("git merge-tree --stdin closed unexpectedly".to_string());
+    }
+    buf.pop();
+    Ok(std::mem::take(buf))
+}
+
+impl MergeTreeSession {
+    pub fn spawn(git_dir: &str, extra_env: &[String]) -> Result<Self, String> {
+        use std::io::{BufReader, BufWriter};
+        let mut child = spawn_git_piped(
+            git_dir,
+            extra_env,
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "--stdin",
+            ],
+        )?;
+        let stdin = child.stdin.take().ok_or("missing merge-tree stdin")?;
+        let stdout = child.stdout.take().ok_or("missing merge-tree stdout")?;
+        Ok(Self {
+            child: Some(child),
+            stdin: Some(BufWriter::new(stdin)),
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    pub fn run_one(
+        &mut self,
+        merge_base: &str,
+        tree_a: &str,
+        tree_b: &str,
+    ) -> Result<MergeTreeResult, String> {
+        let res = self.run_one_inner(merge_base, tree_a, tree_b);
+        if res.is_err() {
+            self.stdin.take();
+            if let Some(c) = self.child.take() {
+                kill_wait(c);
+            }
+        }
+        res
+    }
+
+    fn run_one_inner(
+        &mut self,
+        merge_base: &str,
+        tree_a: &str,
+        tree_b: &str,
+    ) -> Result<MergeTreeResult, String> {
+        use std::io::Write;
+
+        let bad = |s: &str| s.bytes().any(|b| b <= b' ');
+        if tree_a.is_empty() || tree_b.is_empty() || bad(merge_base) || bad(tree_a) || bad(tree_b) {
+            return Err("invalid merge-tree session argument".to_string());
+        }
+        let stdin = self.stdin.as_mut().ok_or("merge-tree stdin closed")?;
+        if merge_base.is_empty() {
+            writeln!(stdin, "{tree_a} {tree_b}")
+        } else {
+            writeln!(stdin, "{merge_base} -- {tree_a} {tree_b}")
+        }
+        .and_then(|()| stdin.flush())
+        .map_err(|e| format!("write git merge-tree --stdin: {e}"))?;
+
+        let mut buf = Vec::new();
+        let status = read_nul_field(&mut self.stdout, &mut buf)?;
+        let tree_bytes = read_nul_field(&mut self.stdout, &mut buf)?;
+        let mut conflict_paths = Vec::new();
+        loop {
+            let p = read_nul_field(&mut self.stdout, &mut buf)?;
+            if p.is_empty() {
+                break;
+            }
+            conflict_paths.push(String::from_utf8_lossy(&p).into_owned());
+        }
+        Ok(MergeTreeResult {
+            clean: status == b"1",
+            tree_oid: String::from_utf8_lossy(&tree_bytes).into_owned(),
+            conflict_paths,
+            error: String::new(),
+            auto_resolved_paths: Vec::new(),
+        })
+    }
+}
+
+impl Drop for MergeTreeSession {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+    }
 }
 
 fn stage_blob(git_dir: &str, env: &[String], rev: &str, path: &str) -> Option<Vec<u8>> {
