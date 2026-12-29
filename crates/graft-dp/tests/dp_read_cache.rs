@@ -439,3 +439,261 @@ fn reftable_ref_odb_and_info_refs_caches_invalidate_atomically_and_accelerate() 
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wave3_batch_read_blobs_diff_cross_cache_and_chain_merge_tree() {
+    use graft_core::wire::{
+        BatchReadBlobsRequest, BlobRef, ChainMergeTreeRequest, ChainMergeTreeStep, DiffMode,
+        DiffRequest, ReadBlobRequest,
+    };
+    use graft_dp::rpc::RemoteDataPlaneClient;
+
+    let root = tmp_dir("w3-batch-chain");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let dp = Arc::new(
+        DataPlane::new(
+            root.join("data"),
+            base_url.clone(),
+            "tok".into(),
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    let dp_srv = Arc::clone(&dp);
+    std::thread::spawn(move || {
+        let _ = serve_listener(listener, dp_srv);
+    });
+    let rpc = RemoteDataPlaneClient::new(base_url, "tok");
+
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+    let git_dir = root.join("data/dp-repos/o/r/repo.git");
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    fs::create_dir_all(work.join("dir")).unwrap();
+    fs::write(work.join("a.txt"), "base-a\n").unwrap();
+    fs::write(work.join("b.txt"), "base-b\n").unwrap();
+    fs::write(work.join("dir/big.txt"), "x".repeat(4096)).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "base"]);
+    let base = git(&work, &["rev-parse", "HEAD"]);
+
+    // Branch 1 (clean): modifies a.txt
+    git(&work, &["checkout", "-b", "pr1", &base]);
+    fs::write(work.join("a.txt"), "pr1-a\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "pr1"]);
+    let pr1 = git(&work, &["rev-parse", "HEAD"]);
+
+    // Branch 2 (conflicts with pr1 on a.txt)
+    git(&work, &["checkout", "-b", "pr2", &base]);
+    fs::write(work.join("a.txt"), "pr2-conflict-a\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "pr2"]);
+    let pr2 = git(&work, &["rev-parse", "HEAD"]);
+
+    // Branch 3 (clean): modifies b.txt
+    git(&work, &["checkout", "-b", "pr3", &base]);
+    fs::write(work.join("b.txt"), "pr3-b\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "pr3"]);
+    let pr3 = git(&work, &["rev-parse", "HEAD"]);
+
+    git(
+        &git_dir,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+            "refs/heads/pr1:refs/heads/pr1",
+            "refs/heads/pr2:refs/heads/pr2",
+            "refs/heads/pr3:refs/heads/pr3",
+        ],
+    );
+
+    // 1. batch_read_blobs via HTTP RPC: valid, missing, tree (non-blob), oversized cap.
+    let batch = rpc
+        .batch_read_blobs(BatchReadBlobsRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            git_env: Vec::new(),
+            max_bytes: 1024,
+            items: vec![
+                BlobRef {
+                    rev: "main".into(),
+                    path: "a.txt".into(),
+                },
+                BlobRef {
+                    rev: base.clone(),
+                    path: "missing.txt".into(),
+                },
+                BlobRef {
+                    rev: base.clone(),
+                    path: "dir".into(),
+                },
+                BlobRef {
+                    rev: base.clone(),
+                    path: "dir/big.txt".into(),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(batch.blobs.len(), 4);
+    assert!(batch.blobs[0].found && batch.blobs[0].content == "base-a\n");
+    assert!(!batch.blobs[1].found);
+    assert!(!batch.blobs[2].found);
+    assert!(!batch.blobs[3].found, "oversized blob must be skipped");
+
+    // Uncapped read_blob populates ODB cache; capped batch_read_blobs still enforces max_bytes.
+    let uncapped = dp
+        .read_blob(ReadBlobRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: base.clone(),
+            path: "dir/big.txt".into(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert!(uncapped.found && uncapped.content.len() == 4096);
+    let capped_hit = dp
+        .batch_read_blobs(BatchReadBlobsRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            git_env: Vec::new(),
+            max_bytes: 1024,
+            items: vec![BlobRef {
+                rev: base.clone(),
+                path: "dir/big.txt".into(),
+            }],
+        })
+        .unwrap();
+    assert!(
+        !capped_hit.blobs[0].found,
+        "cached oversized blob must respect max_bytes"
+    );
+
+    // 2. diff RequireMergeBase cross-populates MergeBaseOnly in ODB cache.
+    let d1 = dp
+        .diff(DiffRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            base: base.clone(),
+            head: pr1.clone(),
+            mode: DiffMode::RequireMergeBase {},
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert!(d1.has_merge_base && d1.merge_base == base);
+    let t_mb = Instant::now();
+    for _ in 0..50 {
+        let mb = dp
+            .diff(DiffRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                base: base.clone(),
+                head: pr1.clone(),
+                mode: DiffMode::MergeBaseOnly {},
+                git_env: Vec::new(),
+            })
+            .unwrap();
+        assert!(mb.has_merge_base && mb.merge_base == base && mb.all.is_empty());
+    }
+    assert!(
+        t_mb.elapsed() < Duration::from_millis(50),
+        "50 warm MergeBaseOnly calls after RequireMergeBase took {:?}",
+        t_mb.elapsed()
+    );
+
+    // 3. chain_merge_tree via HTTP RPC: clean -> conflict (no advance) -> clean -> bad OID recovery -> clean.
+    let chain = rpc
+        .chain_merge_tree(ChainMergeTreeRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            git_env: Vec::new(),
+            base_tree: format!("{base}^{{tree}}"),
+            steps: vec![
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: pr1.clone(),
+                },
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: pr2.clone(),
+                },
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: pr3.clone(),
+                },
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: "0000000000000000000000000000000000000001".into(),
+                },
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: pr3.clone(),
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(chain.results.len(), 5);
+    assert!(chain.results[0].clean && !chain.results[0].tree_oid.is_empty());
+    assert!(
+        !chain.results[1].clean && chain.results[1].conflict_paths == vec!["a.txt"],
+        "pr2 must conflict with pr1 on a.txt: {:?}",
+        chain.results[1]
+    );
+    assert!(
+        chain.results[2].clean && !chain.results[2].tree_oid.is_empty(),
+        "pr3 must succeed cleanly on top of pr1 after pr2 conflict: {:?}",
+        chain.results[2]
+    );
+    assert!(
+        !chain.results[3].error.is_empty(),
+        "missing OID must surface per-step error without aborting chain"
+    );
+    assert!(
+        chain.results[4].clean && chain.results[4].tree_oid == chain.results[2].tree_oid,
+        "subsequent valid step after error must recover cleanly"
+    );
+
+    // Repeat the clean+conflict prefix hits ODB cache in sub-millisecond time.
+    let t_chain = Instant::now();
+    let chain_hit = dp
+        .chain_merge_tree(ChainMergeTreeRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            git_env: Vec::new(),
+            base_tree: format!("{base}^{{tree}}"),
+            steps: vec![
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: pr1,
+                },
+                ChainMergeTreeStep {
+                    merge_base: base.clone(),
+                    head: pr2,
+                },
+                ChainMergeTreeStep {
+                    merge_base: base,
+                    head: pr3,
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(chain_hit.results[..3], chain.results[..3]);
+    assert!(
+        t_chain.elapsed() < Duration::from_millis(25),
+        "warm cached chain_merge_tree took {:?}",
+        t_chain.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

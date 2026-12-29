@@ -24,9 +24,10 @@ use graft_core::model::{ArtifactMeta, valid_segment};
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
-    COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
-    CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
-    EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
+    BatchReadBlobsRequest, BatchReadBlobsResponse, COBListRequest, COBListResponse,
+    COBWriteRequest, COBWriteResponse, ChainMergeTreeRequest, ChainMergeTreeResponse,
+    CommitInfoRequest, CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest,
+    DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
     INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse,
     ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse, PatchDiffRequest,
     PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
@@ -242,6 +243,12 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
         self.post("/internal/dp/git/blob", &req)
     }
+    fn batch_read_blobs(
+        &self,
+        req: BatchReadBlobsRequest,
+    ) -> Result<BatchReadBlobsResponse, RpcError> {
+        self.post("/internal/dp/git/blobs", &req)
+    }
     fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
         self.post("/internal/dp/git/tree", &req)
     }
@@ -268,6 +275,12 @@ impl DataPlaneClient for RemoteDataPlaneClient {
         req: BatchMergeTreeRequest,
     ) -> Result<BatchMergeTreeResponse, RpcError> {
         self.post("/internal/dp/git/merge-tree", &req)
+    }
+    fn chain_merge_tree(
+        &self,
+        req: ChainMergeTreeRequest,
+    ) -> Result<ChainMergeTreeResponse, RpcError> {
+        self.post("/internal/dp/git/chain-merge-tree", &req)
     }
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
         self.post("/internal/dp/git/scan", &req)
@@ -1387,6 +1400,9 @@ impl DataPlane {
             ("POST", "/internal/dp/git/commit") => self.rpc_json(req, DataPlaneClient::commit_info),
             ("POST", "/internal/dp/git/diff") => self.rpc_json(req, DataPlaneClient::diff),
             ("POST", "/internal/dp/git/blob") => self.rpc_json(req, DataPlaneClient::read_blob),
+            ("POST", "/internal/dp/git/blobs") => {
+                self.rpc_json(req, DataPlaneClient::batch_read_blobs)
+            }
             ("POST", "/internal/dp/git/tree") => self.rpc_json(req, DataPlaneClient::list_tree),
             ("POST", "/internal/dp/git/blob-preview") => {
                 self.rpc_json(req, DataPlaneClient::read_blob_preview)
@@ -1402,6 +1418,9 @@ impl DataPlane {
             }
             ("POST", "/internal/dp/git/merge-tree") => {
                 self.rpc_json(req, DataPlaneClient::batch_merge_tree)
+            }
+            ("POST", "/internal/dp/git/chain-merge-tree") => {
+                self.rpc_json(req, DataPlaneClient::chain_merge_tree)
             }
             ("POST", "/internal/dp/git/scan") => {
                 self.rpc_json(req, DataPlaneClient::scan_quarantine)

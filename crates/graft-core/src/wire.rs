@@ -306,7 +306,7 @@ pub struct DiffRequest {
     pub mode: DiffMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffResponse {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub merge_base: String,
@@ -336,6 +336,39 @@ pub struct ReadBlobResponse {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content: String,
     pub found: bool,
+}
+
+impl ReadBlobResponse {
+    #[must_use]
+    pub fn missing() -> Self {
+        Self {
+            content: String::new(),
+            found: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub rev: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReadBlobsRequest {
+    pub owner: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_env: Vec<String>,
+    pub items: Vec<BlobRef>,
+    /// Skip blobs larger than this byte cap (0 = default 4 MiB limit).
+    #[serde(default)]
+    pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReadBlobsResponse {
+    pub blobs: Vec<ReadBlobResponse>,
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +562,19 @@ pub struct MergeTreeResult {
     pub auto_resolved_paths: Vec<String>,
 }
 
+impl MergeTreeResult {
+    #[must_use]
+    pub fn error(msg: impl Into<String>) -> Self {
+        Self {
+            clean: false,
+            tree_oid: String::new(),
+            conflict_paths: Vec::new(),
+            error: msg.into(),
+            auto_resolved_paths: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchMergeTreeRequest {
     pub owner: String,
@@ -540,6 +586,28 @@ pub struct BatchMergeTreeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchMergeTreeResponse {
+    pub results: Vec<MergeTreeResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMergeTreeStep {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merge_base: String,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMergeTreeRequest {
+    pub owner: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_env: Vec<String>,
+    pub base_tree: String,
+    pub steps: Vec<ChainMergeTreeStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMergeTreeResponse {
     pub results: Vec<MergeTreeResult>,
 }
 
