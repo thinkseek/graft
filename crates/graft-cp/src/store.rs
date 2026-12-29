@@ -3068,6 +3068,11 @@ fn plan_change_upsert(st: &RepoState, mut c: Change) -> CpResult<ChangeUpsertPla
         c.number = st.changes[i].number;
         if c.change_id.is_empty() {
             c.change_id = st.changes[i].change_id.clone();
+        } else if !st.changes[i].change_id.is_empty() && c.change_id != st.changes[i].change_id {
+            return Err(CpError::invalid(format!(
+                "conflicting change_id/number identity for change #{}: existing {:?}, incoming {:?}",
+                st.changes[i].number, st.changes[i].change_id, c.change_id
+            )));
         } else if c.change_id != st.changes[i].change_id
             && st
                 .changes
@@ -3498,9 +3503,9 @@ pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {
     true
 }
 
-fn replay_change_wal(jp: &Path, st: &mut RepoState) -> usize {
+fn replay_change_wal(jp: &Path, st: &mut RepoState) -> CpResult<usize> {
     let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(jp) else {
-        return 0;
+        return Ok(0);
     };
     let mut replayed = 0usize;
     let mut valid_offset: u64 = 0;
@@ -3542,7 +3547,9 @@ fn replay_change_wal(jp: &Path, st: &mut RepoState) -> usize {
             if rec.r#gen != st.journal_gen {
                 continue;
             }
-            let _ = apply_change_upsert_locked(st, rec.change);
+            apply_change_upsert_locked(st, rec.change).map_err(|e| {
+                CpError::Corrupt(format!("corrupt WAL record in {}: {e}", jp.display()))
+            })?;
             st.next_change_number = st.next_change_number.max(rec.next_change_number);
             replayed += 1;
         }
@@ -3554,7 +3561,7 @@ fn replay_change_wal(jp: &Path, st: &mut RepoState) -> usize {
     {
         let _ = f.sync_all();
     }
-    replayed
+    Ok(replayed)
 }
 
 fn load_all(
@@ -3618,7 +3625,7 @@ fn load_all(
             let stem = name.strip_suffix(".json").unwrap_or(name.as_ref());
             let jp = owner_dir.join(format!("{stem}.changes.jsonl"));
             let replayed = if jp.is_file() {
-                replay_change_wal(&jp, &mut st)
+                replay_change_wal(&jp, &mut st)?
             } else {
                 0
             };
@@ -5367,6 +5374,20 @@ mod tests {
         let after = store.get_change("o", "uid", first.number).unwrap();
         assert_eq!(after.title, "first");
         assert_eq!(after.change_id, "gh-pr-7");
+
+        // A unique but different change_id on a number-matched update must also
+        // be rejected rather than silently rekeying the existing change.
+        let rekey = make(first.number, "Ifresh-rekey", "rekey", "refs/heads/f");
+        let err = store
+            .upsert_change("o", "uid", rekey)
+            .expect_err("rekeying a non-empty change_id by number must be rejected");
+        assert!(
+            err.to_string()
+                .contains("conflicting change_id/number identity"),
+            "unexpected rekey error: {err}"
+        );
+        let unchanged = store.get_change("o", "uid", first.number).unwrap();
+        assert_eq!(unchanged.change_id, "gh-pr-7");
 
         // New changes still accept unique non-reserved ids and auto-assign
         // unique generated ids otherwise.

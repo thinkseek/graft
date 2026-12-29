@@ -1542,6 +1542,10 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || o[0] == 0
         || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         || o[0] >= 240
 }
 
@@ -1740,45 +1744,81 @@ pub fn validate_repo_upstream_url_resolved_with_local_opt_in(
     raw: &str,
     allow_local: bool,
 ) -> Result<(), String> {
+    validate_repo_upstream_url_resolved_pins_with_local_opt_in(raw, allow_local)?;
+    Ok(())
+}
+
+/// Resolve a repository upstream URL and return `http.curloptResolve` pin
+/// entries (`host:port:ip[,ip...]`) for hostname HTTP(S) URLs so Git connects
+/// only to the addresses that passed the SSRF denylist (prevents DNS
+/// rebinding between validation and the Git subprocess connect).
+pub fn validate_repo_upstream_url_resolved_pins(raw: &str) -> Result<Vec<String>, String> {
+    validate_repo_upstream_url_resolved_pins_with_local_opt_in(raw, local_upstream_allowed())
+}
+
+/// Deterministic variant of [`validate_repo_upstream_url_resolved_pins`] with
+/// an explicit loopback/local opt-in flag.
+pub fn validate_repo_upstream_url_resolved_pins_with_local_opt_in(
+    raw: &str,
+    allow_local: bool,
+) -> Result<Vec<String>, String> {
     validate_repo_upstream_url_with_local_opt_in(raw, allow_local)?;
     let Some((scheme, rest)) = raw.split_once("://") else {
-        let Some((host, port)) = scp_like_host_port(raw) else {
-            return Ok(());
-        };
-        return resolve_and_check_remote_host(&host, port, allow_local);
+        if let Some((host, port)) = scp_like_host_port(raw) {
+            resolve_and_check_remote_host_addrs(&host, port, allow_local)?;
+        }
+        return Ok(Vec::new());
     };
     let scheme_lower = scheme.to_ascii_lowercase();
     let Some(default_port) = scheme_default_port(&scheme_lower) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     let (host, port) = parse_host_port(host_port, default_port)
         .ok_or_else(|| "git remote url has an invalid authority".to_string())?;
     if host.parse::<IpAddr>().is_ok() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    resolve_and_check_remote_host(&host, port, allow_local)
+    let addrs = resolve_and_check_remote_host_addrs(&host, port, allow_local)?;
+    if !matches!(scheme_lower.as_str(), "http" | "https") {
+        return Ok(Vec::new());
+    }
+    let ips = addrs
+        .iter()
+        .map(|ip| match ip {
+            IpAddr::V4(_) => ip.to_string(),
+            IpAddr::V6(_) => format!("[{ip}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(vec![format!("{host}:{port}:{ips}")])
 }
 
-fn resolve_and_check_remote_host(host: &str, port: u16, allow_local: bool) -> Result<(), String> {
+fn resolve_and_check_remote_host_addrs(
+    host: &str,
+    port: u16,
+    allow_local: bool,
+) -> Result<Vec<IpAddr>, String> {
     let addrs = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("git remote url host {host:?} could not be resolved: {e}"))?;
-    let mut resolved_any = false;
+    let mut resolved = Vec::new();
     for addr in addrs {
-        resolved_any = true;
         let ip = addr.ip();
         if is_forbidden_ip(ip) && !(allow_local && is_loopback_ip(ip)) {
             return Err(ssrf_blocked_error(ip));
         }
+        if !resolved.contains(&ip) {
+            resolved.push(ip);
+        }
     }
-    if !resolved_any {
+    if resolved.is_empty() {
         return Err(format!(
             "git remote url host {host:?} resolved to no addresses"
         ));
     }
-    Ok(())
+    Ok(resolved)
 }
 
 /// Normalize a path prefix for segment-boundary comparison (#31).
@@ -3185,6 +3225,12 @@ mod tests {
             "http://10.0.0.1/o/r.git",
             "http://192.168.1.10/o/r.git",
             "http://100.64.0.1/o/r.git",
+            "http://192.0.0.192/o/r.git",
+            "http://192.0.2.1/o/r.git",
+            "http://198.18.0.1/o/r.git",
+            "http://198.19.255.254/o/r.git",
+            "http://198.51.100.7/o/r.git",
+            "http://203.0.113.9/o/r.git",
             "http://0.0.0.0/o/r.git",
             "http://[fe80::1]/o/r.git",
             "http://[fc00::1]/o/r.git",
@@ -3213,6 +3259,8 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/o/r.git",
             "http://192.168.1.10/o/r.git",
+            "http://192.0.0.192/o/r.git",
+            "http://198.18.0.1/o/r.git",
             "http://[fe80::1]/o/r.git",
         ] {
             assert!(
@@ -3236,11 +3284,11 @@ mod tests {
             validate_repo_upstream_url_with_local_opt_in("http://localhost.:1/o/r.git", false)
                 .is_err()
         );
-        let err = resolve_and_check_remote_host("localhost", 1, false)
+        let err = resolve_and_check_remote_host_addrs("localhost", 1, false)
             .expect_err("DNS answer to loopback must be blocked");
         assert!(err.contains("SSRF policy"), "unexpected error: {err}");
         assert!(
-            resolve_and_check_remote_host("127.0.0.1", 1, true).is_ok(),
+            resolve_and_check_remote_host_addrs("127.0.0.1", 1, true).is_ok(),
             "loopback opt-in must allow resolved loopback DNS"
         );
         assert!(

@@ -890,7 +890,7 @@ fn test_observability_accuracy_quarantine_auth_checkrun_412_trailers_and_concurr
             "-o",
             "title=feat: preserve trailers",
             "-o",
-            "change-id=spawn-1792",
+            "change-id=external-1792",
             url.as_str(),
             "HEAD:refs/for/main",
         ],

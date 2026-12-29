@@ -63,6 +63,17 @@ fn authorize_projected_cob(
     Ok(())
 }
 
+fn reject_reserved_projected_change_id(change_id: &str, allow_spawn_prefix: bool) -> CpResult<()> {
+    if crate::controlplane::is_reserved_change_id(change_id)
+        && !(allow_spawn_prefix && change_id.starts_with("spawn-"))
+    {
+        return Err(CpError::invalid(format!(
+            "change_id {change_id:?} uses a reserved server-managed prefix"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse the DP's higher persisted failover term from a `StaleEpoch` message
 /// of the form `failover term N <= current persisted M`. Split deployments
 /// deliver the message inside an HTTP 409 JSON error body, so stop at the
@@ -127,7 +138,17 @@ impl ControlPlane {
         &self,
         owner: &str,
         name: &str,
+        cob: SignedCOB,
+    ) -> CpResult<graft_core::wire::COBWriteResponse> {
+        self.record_signed_cob_with_spawn_trust(owner, name, cob, false)
+    }
+
+    fn record_signed_cob_with_spawn_trust(
+        &self,
+        owner: &str,
+        name: &str,
         mut cob: SignedCOB,
+        allow_spawn_prefix: bool,
     ) -> CpResult<graft_core::wire::COBWriteResponse> {
         let cfg = self.store.get_repo(owner, name)?;
         if cob.repo.is_empty() {
@@ -164,7 +185,7 @@ impl ControlPlane {
             name: name.to_string(),
             cob: cob.clone(),
         })?;
-        self.project_cob(&cfg, &dcfg, has_delegates, &cob)?;
+        self.project_cob(&cfg, &dcfg, has_delegates, &cob, allow_spawn_prefix)?;
         Ok(written)
     }
 
@@ -188,6 +209,7 @@ impl ControlPlane {
         dcfg: &DelegatesConfig,
         has_delegates: bool,
         cob: &SignedCOB,
+        allow_spawn_prefix: bool,
     ) -> CpResult<String> {
         // Serialize COB projection with other per-repo mutation paths in the
         // declared lock hierarchy (`shadow -> mutation -> epoch -> persist`).
@@ -203,6 +225,7 @@ impl ControlPlane {
                 } else {
                     incoming.change_id.clone()
                 };
+                reject_reserved_projected_change_id(&change_id, allow_spawn_prefix)?;
                 let existing = self
                     .store
                     .get_change_by_change_id(&cfg.owner, &cfg.name, &change_id)?;
@@ -322,7 +345,7 @@ impl ControlPlane {
             name: name.to_string(),
             prefix: String::new(),
         })?;
-        self.project_verified_cobs(&cfg, "", &listed.cobs)
+        self.project_verified_cobs(&cfg, "", &listed.cobs, true)
     }
 
     /// Scan archived `refs/graft/cob/quorum_cert/term-*` blobs, verify each
@@ -397,7 +420,7 @@ impl ControlPlane {
             name: name.to_string(),
             peer_git_url: peer_git_url.to_string(),
         })?;
-        self.project_verified_cobs(&cfg, peer_git_url, &synced.cobs)
+        self.project_verified_cobs(&cfg, peer_git_url, &synced.cobs, false)
     }
 
     fn project_verified_cobs(
@@ -405,6 +428,7 @@ impl ControlPlane {
         cfg: &RepoConfig,
         peer_url: &str,
         cobs: &[SignedCOB],
+        allow_spawn_prefix: bool,
     ) -> CpResult<graft_core::wire::FederationSyncResponse> {
         let (dcfg, base_oid, has_delegates) = self.load_trusted_delegates(cfg)?;
         let tp = self.load_trusted_policy(cfg, &base_oid, &[]);
@@ -441,7 +465,7 @@ impl ControlPlane {
                     continue;
                 }
             }
-            match self.project_cob(cfg, &dcfg, has_delegates, c) {
+            match self.project_cob(cfg, &dcfg, has_delegates, c, allow_spawn_prefix) {
                 Ok(kind) => {
                     valid.push(c.clone());
                     out.valid_cobs += 1;
@@ -711,7 +735,7 @@ impl ControlPlane {
         drop(spawn_guard);
         let cob_ref = match &req.signed_change {
             Some(cob) => self
-                .record_signed_cob(owner, name, cob.clone())
+                .record_signed_cob_with_spawn_trust(owner, name, cob.clone(), true)
                 .map(|w| w.ref_name)
                 .unwrap_or_default(),
             None => String::new(),
@@ -732,5 +756,23 @@ impl ControlPlane {
         cob: SignedCOB,
     ) -> CpResult<graft_core::wire::COBWriteResponse> {
         self.record_signed_cob(owner, name, cob)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reject_reserved_projected_change_id;
+
+    #[test]
+    fn project_cob_rejects_reserved_change_id_prefixes() {
+        for reserved in ["gh-pr-1", "peer-diverged-1", "chg-1", "spawn-job"] {
+            assert!(
+                reject_reserved_projected_change_id(reserved, false).is_err(),
+                "project_cob must reject reserved change_id {reserved:?}"
+            );
+        }
+        assert!(reject_reserved_projected_change_id("custom-id", false).is_ok());
+        assert!(reject_reserved_projected_change_id("spawn-job", true).is_ok());
+        assert!(reject_reserved_projected_change_id("gh-pr-1", true).is_err());
     }
 }
