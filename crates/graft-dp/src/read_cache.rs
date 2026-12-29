@@ -8,15 +8,27 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use graft_core::wire::Ref;
+use sha2::{Digest, Sha256};
+
 pub(crate) type FileStamp = (u64, u64, u64, i64, i64);
 pub(crate) type RefTableStamp = (FileStamp, Vec<u8>);
+
+/// Digest of `refs/replace/*` (closed sum type; zero booleans). Cached by
+/// `reftable/tables.list` so normal pushes without replace-ref changes keep
+/// content-addressed ODB entries warm across every push and shadow sync.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum ReplaceStamp {
+    None {},
+    Digest([u8; 32]),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RepoEnvStamp {
     pub(crate) git_dir: PathBuf,
     dir_id: (u64, u64),
-    reftable: RefTableStamp,
-    files: [Option<FileStamp>; 6],
+    replace: ReplaceStamp,
+    files: [Option<FileStamp>; 5],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +60,10 @@ pub(crate) fn shallow_stamp(git_dir: &Path) -> Option<FileStamp> {
     file_stamp(&git_dir.join("shallow"))
 }
 
+pub(crate) fn pack_dir_stamp(git_dir: &Path) -> Option<FileStamp> {
+    file_stamp(&git_dir.join("objects/pack"))
+}
+
 pub(crate) fn is_cacheable_reftable_ref(rev: &str) -> bool {
     if rev == "HEAD" {
         return true;
@@ -62,12 +78,38 @@ pub(crate) fn is_cacheable_reftable_ref(rev: &str) -> bool {
     rev.starts_with("refs/") || (!pseudo && !hex)
 }
 
+fn replace_cache() -> &'static BoundedCache<PathBuf, (RefTableStamp, ReplaceStamp)> {
+    static C: OnceLock<BoundedCache<PathBuf, (RefTableStamp, ReplaceStamp)>> = OnceLock::new();
+    C.get_or_init(|| BoundedCache::new(1_024, 1024 * 1024, 16 * 1024))
+}
+
+fn replace_refs_stamp(git_dir: &Path) -> Option<ReplaceStamp> {
+    let rt = reftable_stamp(git_dir)?;
+    let key = git_dir.to_path_buf();
+    if let Some((cached_rt, stamp)) = replace_cache().get(&key)
+        && cached_rt == rt
+    {
+        return Some(stamp);
+    }
+    let raw = crate::gitexec::list_replace_refs_raw(&git_dir.display().to_string()).ok()?;
+    let stamp = if raw.is_empty() {
+        ReplaceStamp::None {}
+    } else {
+        ReplaceStamp::Digest(Sha256::digest(&raw).into())
+    };
+    if reftable_stamp(git_dir).as_ref() == Some(&rt) {
+        let cost = rt.1.len() + 128;
+        replace_cache().put(key, (rt, stamp.clone()), cost);
+    }
+    Some(stamp)
+}
+
 /// Snapshot of repo-local inputs affecting isolated `gitexec` ODB reads.
 /// Returns `None` on legacy `files`-backend repos, worktree-config repos, or
 /// repo configs referencing external includes/attributes/filters/diff drivers.
 pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
     let dm = file_stamp(git_dir)?;
-    let reftable = reftable_stamp(git_dir)?;
+    let replace = replace_refs_stamp(git_dir)?;
     if file_stamp(&git_dir.join("config.worktree")).is_some() {
         return None;
     }
@@ -97,14 +139,13 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
     Some(RepoEnvStamp {
         git_dir: git_dir.to_path_buf(),
         dir_id: (dm.0, dm.1),
-        reftable,
+        replace,
         files: [
             shallow_stamp(git_dir),
             config,
             file_stamp(&git_dir.join("info/attributes")),
             file_stamp(&git_dir.join("info/grafts")),
             file_stamp(&git_dir.join("objects/info/alternates")),
-            file_stamp(&git_dir.join("objects/pack")),
         ],
     })
 }
@@ -184,6 +225,13 @@ fn ref_cache() -> &'static BoundedCache<RefCacheKey, (RefTableStamp, String)> {
     C.get_or_init(|| BoundedCache::new(4_096, 2 * 1024 * 1024, 16 * 1024))
 }
 
+type RefsListCache = BoundedCache<PathBuf, (RefTableStamp, Arc<Vec<Ref>>)>;
+
+fn refs_list_cache() -> &'static RefsListCache {
+    static C: OnceLock<RefsListCache> = OnceLock::new();
+    C.get_or_init(|| BoundedCache::new(256, 8 * 1024 * 1024, 2 * 1024 * 1024))
+}
+
 pub(crate) fn get_cached_ref(d: &Path, rev: &str, k: RefKind, s: &RefTableStamp) -> Option<String> {
     let (cached, oid) = ref_cache().get(&(d.to_path_buf(), rev.to_string(), k))?;
     (cached == *s).then_some(oid)
@@ -208,8 +256,27 @@ pub(crate) fn put_cached_ref_if_fresh(
     }
 }
 
+pub(crate) fn get_cached_refs_list(d: &Path, s: &RefTableStamp) -> Option<Vec<Ref>> {
+    let (cached, refs) = refs_list_cache().get(&d.to_path_buf())?;
+    (cached == *s).then(|| (*refs).clone())
+}
+
+pub(crate) fn put_cached_refs_list_if_fresh(d: &Path, s: RefTableStamp, refs: Vec<Ref>) {
+    if reftable_stamp(d).as_ref() == Some(&s) {
+        let cost = s.1.len()
+            + refs
+                .iter()
+                .map(|r| r.name.len() + r.oid.len() + 48)
+                .sum::<usize>()
+            + 128;
+        refs_list_cache().put(d.to_path_buf(), (s, Arc::new(refs)), cost);
+    }
+}
+
 pub(crate) fn invalidate_repo_refs(dir: &Path) {
     ref_cache().retain(|(d, _, _)| d != dir);
+    replace_cache().retain(|d| d != dir);
+    refs_list_cache().retain(|d| d != dir);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -217,10 +284,11 @@ pub(crate) enum OdbOp {
     PatchDiff(String, String, usize),
     ListTree(String, String, u8),
     BlobPreview(String, String, usize),
-    ListCommits(String, String, String, usize, usize),
+    ListCommits(String, String, String, usize, usize, Option<FileStamp>),
     CommitInfo(String),
     ReadBlob(String, String),
     DiffStat(String, String, u8),
+    MergeTree(String, String, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -229,5 +297,5 @@ pub(crate) struct OdbKey(pub(crate) RepoEnvStamp, pub(crate) OdbOp);
 pub(crate) type OdbReadCache = BoundedCache<OdbKey, Arc<dyn Any + Send + Sync>>;
 
 pub(crate) fn new_odb_cache() -> OdbReadCache {
-    BoundedCache::new(1_024, 24 * 1024 * 1024, 2 * 1024 * 1024)
+    BoundedCache::new(2_048, 32 * 1024 * 1024, 2 * 1024 * 1024)
 }

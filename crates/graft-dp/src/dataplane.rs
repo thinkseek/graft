@@ -37,6 +37,19 @@ use crate::gitexec::{self, ZERO_OID};
 use crate::hooks;
 use crate::read_cache::{self, OdbKey, OdbOp, OdbReadCache, RefKind};
 
+fn is_canonical_tree_spec(spec: &str) -> bool {
+    let base = spec.strip_suffix("^{tree}").unwrap_or(spec);
+    gitexec::is_hex_oid(base)
+}
+
+fn loose_object_path(git_dir: &Path, oid: &str) -> Option<PathBuf> {
+    if oid.len() < 4 || !gitexec::is_hex_oid(oid) {
+        return None;
+    }
+    let p = git_dir.join("objects").join(&oid[..2]).join(&oid[2..]);
+    p.is_file().then_some(p)
+}
+
 fn str_vec_bytes(v: &[String]) -> usize {
     v.iter().map(|s| s.len() + 24).sum()
 }
@@ -1130,7 +1143,14 @@ impl DataPlaneClient for DataPlane {
             };
             Some(OdbKey(
                 env,
-                OdbOp::ListCommits(oid, ex, norm, req.skip, limit),
+                OdbOp::ListCommits(
+                    oid,
+                    ex,
+                    norm,
+                    req.skip,
+                    limit,
+                    read_cache::pack_dir_stamp(&path),
+                ),
             ))
         })();
         let mut out = self.odb_cached(
@@ -1189,13 +1209,76 @@ impl DataPlaneClient for DataPlane {
         &self,
         req: BatchMergeTreeRequest,
     ) -> Result<BatchMergeTreeResponse, RpcError> {
-        let results = gitexec::batch_merge_tree(
-            &self.git_dir(&req.owner, &req.name).display().to_string(),
-            &req.git_env,
-            &req.jobs,
-        )
-        .map_err(internal_err)?;
-        Ok(BatchMergeTreeResponse { results })
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        if !req.git_env.is_empty() || req.jobs.is_empty() {
+            let results =
+                gitexec::batch_merge_tree(&dir, &req.git_env, &req.jobs).map_err(internal_err)?;
+            return Ok(BatchMergeTreeResponse { results });
+        }
+        let env = read_cache::repo_env_stamp(&path);
+        let mut results: Vec<Option<graft_core::wire::MergeTreeResult>> =
+            vec![None; req.jobs.len()];
+        let mut miss_idx: Vec<usize> = Vec::new();
+        let mut miss_keys: Vec<Option<OdbKey>> = Vec::new();
+        let mut miss_jobs: Vec<MergeTreeJob> = Vec::new();
+
+        for (i, job) in req.jobs.iter().enumerate() {
+            let key = env.as_ref().and_then(|e| {
+                let cacheable = job.resolutions.is_empty()
+                    && (job.merge_base.is_empty() || gitexec::is_hex_oid(&job.merge_base))
+                    && is_canonical_tree_spec(&job.tree_a)
+                    && is_canonical_tree_spec(&job.tree_b);
+                cacheable.then(|| {
+                    OdbKey(
+                        e.clone(),
+                        OdbOp::MergeTree(
+                            job.merge_base.clone(),
+                            job.tree_a.clone(),
+                            job.tree_b.clone(),
+                        ),
+                    )
+                })
+            });
+            if let Some(ref k) = key
+                && let Some((hit, loose_path)) =
+                    self.get_odb::<(graft_core::wire::MergeTreeResult, Option<PathBuf>)>(k)
+                && loose_path.as_ref().is_none_or(|p| p.is_file())
+            {
+                results[i] = Some(hit);
+                continue;
+            }
+            miss_idx.push(i);
+            miss_keys.push(key);
+            miss_jobs.push(job.clone());
+        }
+
+        if !miss_jobs.is_empty() {
+            let computed =
+                gitexec::batch_merge_tree(&dir, &[], &miss_jobs).map_err(internal_err)?;
+            let stamp_fresh = env
+                .as_ref()
+                .is_some_and(|e| read_cache::repo_env_stamp(&path).as_ref() == Some(e));
+            for ((idx, key), res) in miss_idx.into_iter().zip(miss_keys).zip(computed) {
+                if stamp_fresh
+                    && res.error.is_empty()
+                    && let Some(k) = key
+                {
+                    let loose = loose_object_path(&path, &res.tree_oid);
+                    let bytes = res.tree_oid.len()
+                        + str_vec_bytes(&res.conflict_paths)
+                        + str_vec_bytes(&res.auto_resolved_paths)
+                        + loose.as_ref().map_or(0, |p| p.as_os_str().len())
+                        + 256;
+                    self.read_cache
+                        .put(k, Arc::new((res.clone(), loose)), bytes);
+                }
+                results[idx] = Some(res);
+            }
+        }
+        Ok(BatchMergeTreeResponse {
+            results: results.into_iter().map(|r| r.expect("filled")).collect(),
+        })
     }
 
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
@@ -1734,6 +1817,8 @@ impl DataPlaneClient for DataPlane {
         }
         let before = gitexec::dir_disk_bytes(&git_dir);
         let stats = gitexec::maintain_odb(&git_dir).map_err(internal_err)?;
+        self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
+        read_cache::invalidate_repo_refs(&git_dir_path);
         let after = gitexec::dir_disk_bytes(&git_dir);
 
         let mut bundle_bytes = 0i64;
