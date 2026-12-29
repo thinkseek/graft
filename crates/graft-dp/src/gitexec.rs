@@ -130,6 +130,7 @@ const ISOLATED_GIT_ENV_DENYLIST: &[&str] = &[
     "GIT_REPLACE_REF_BASE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
 ];
 
 /// Private empty working directory (0700) used as cwd for standalone network
@@ -248,7 +249,10 @@ fn is_local_odb_read(git_dir: &str, extra_env: &[String], args: &[String]) -> bo
         return matches!(
             arg.as_str(),
             "rev-parse" | "rev-list" | "show" | "diff" | "diff-tree"
-        ) || matches!(arg.as_str(), "merge-base" | "ls-tree" | "log" | "cat-file");
+        ) || matches!(
+            arg.as_str(),
+            "merge-base" | "ls-tree" | "log" | "cat-file" | "for-each-ref" | "merge-tree"
+        );
     }
     false
 }
@@ -1343,7 +1347,36 @@ pub fn delete_refs_batch(git_dir: &str, ref_names: &[&str]) -> Result<usize, Str
 }
 
 /// List all refs as `(oid, name)`.
+pub(crate) fn list_replace_refs_raw(git_dir: &str) -> Result<Vec<u8>, String> {
+    let out = run(
+        git_dir,
+        &[],
+        &[
+            "for-each-ref".into(),
+            "--format=%(objectname) %(refname)".into(),
+            "refs/replace/".into(),
+        ],
+    )?;
+    if out.code != 0 {
+        return Err(out.stderr_lossy());
+    }
+    Ok(out.stdout)
+}
+
+pub(crate) fn object_exists(git_dir: &str, oid: &str) -> bool {
+    is_hex_oid(oid)
+        && run(git_dir, &[], &["cat-file".into(), "-e".into(), oid.into()])
+            .is_ok_and(|o| o.code == 0)
+}
+
 pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
+    let dir = Path::new(git_dir);
+    let rt_stamp = crate::read_cache::reftable_stamp(dir);
+    if let Some(ref stamp) = rt_stamp
+        && let Some(refs) = crate::read_cache::get_cached_refs_list(dir, stamp)
+    {
+        return Ok(refs);
+    }
     let out = must_run(
         git_dir,
         &[],
@@ -1352,7 +1385,11 @@ pub fn list_refs(git_dir: &str) -> Result<Vec<Ref>, String> {
             "--format=%(objectname) %(refname)".into(),
         ],
     )?;
-    Ok(parse_ref_lines(&out, ' '))
+    let refs = parse_ref_lines(&out, ' ');
+    if let Some(stamp) = rt_stamp {
+        crate::read_cache::put_cached_refs_list_if_fresh(dir, stamp, refs.clone());
+    }
+    Ok(refs)
 }
 
 /// List remote heads via `git ls-remote --heads`.
@@ -2753,6 +2790,37 @@ pub fn batch_merge_tree(
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
+    if jobs.len() >= 8 {
+        let workers = (jobs.len() / 4).clamp(2, 8);
+        let chunk_size = jobs.len().div_ceil(workers);
+        let chunks: Vec<&[MergeTreeJob]> = jobs.chunks(chunk_size).collect();
+        let partials: Vec<Result<Vec<MergeTreeResult>, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| scope.spawn(move || batch_merge_tree_chunk(git_dir, extra_env, chunk)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("merge-tree worker panicked".to_string()))
+                })
+                .collect()
+        });
+        let mut results = Vec::with_capacity(jobs.len());
+        for part in partials {
+            results.extend(part?);
+        }
+        return Ok(results);
+    }
+    batch_merge_tree_chunk(git_dir, extra_env, jobs)
+}
+
+fn batch_merge_tree_chunk(
+    git_dir: &str,
+    extra_env: &[String],
+    jobs: &[MergeTreeJob],
+) -> Result<Vec<MergeTreeResult>, String> {
     let mut stdin = String::new();
     for j in jobs {
         if !j.merge_base.is_empty() {

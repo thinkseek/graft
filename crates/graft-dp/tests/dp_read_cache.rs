@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use graft_core::traits::DataPlaneClient;
 use graft_core::wire::{
@@ -344,8 +344,98 @@ fn reftable_ref_odb_and_info_refs_caches_invalidate_atomically_and_accelerate() 
     .unwrap();
     assert_eq!(
         gitexec::resolve_ref(&gstr, &[], "refs/heads/main").unwrap(),
-        (c2, true)
+        (c2.clone(), true)
     );
+
+    // Wave 2: list_refs cache accelerates repeated reads and invalidates on ref edits.
+    let refs1 = dp
+        .list_refs(graft_core::wire::RepoKey {
+            owner: "o".into(),
+            name: "r".into(),
+        })
+        .unwrap();
+    let t_refs = Instant::now();
+    for _ in 0..50 {
+        let got = dp
+            .list_refs(graft_core::wire::RepoKey {
+                owner: "o".into(),
+                name: "r".into(),
+            })
+            .unwrap();
+        assert_eq!(got, refs1);
+    }
+    assert!(
+        t_refs.elapsed() < Duration::from_millis(100),
+        "50 warm list_refs took {:?}",
+        t_refs.elapsed()
+    );
+    git(&git_dir, &["update-ref", "refs/heads/feature-w2", &c2]);
+    let refs2 = dp
+        .list_refs(graft_core::wire::RepoKey {
+            owner: "o".into(),
+            name: "r".into(),
+        })
+        .unwrap();
+    assert!(refs2.iter().any(|r| r.name == "refs/heads/feature-w2"));
+
+    // Wave 2: batch_merge_tree parallel sharding (>=8 jobs), caching, and loose-object recovery.
+    let job = graft_core::wire::MergeTreeJob {
+        merge_base: c1.clone(),
+        tree_a: format!("{c1}^{{tree}}"),
+        tree_b: c2.clone(),
+        resolutions: Vec::new(),
+    };
+    let jobs = vec![job.clone(); 10];
+    let mt1 = dp
+        .batch_merge_tree(graft_core::wire::BatchMergeTreeRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            git_env: Vec::new(),
+            jobs: jobs.clone(),
+        })
+        .unwrap();
+    assert_eq!(mt1.results.len(), 10);
+    assert!(
+        mt1.results
+            .iter()
+            .all(|r| r.clean && !r.tree_oid.is_empty())
+    );
+    let tree_oid = mt1.results[0].tree_oid.clone();
+    // Second call hits ODB cache in sub-millisecond time even across a branch update.
+    git(&git_dir, &["update-ref", "refs/heads/feature-w2-b", &c1]);
+    let t_mt = Instant::now();
+    let mt2 = dp
+        .batch_merge_tree(graft_core::wire::BatchMergeTreeRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            git_env: Vec::new(),
+            jobs,
+        })
+        .unwrap();
+    assert_eq!(mt2.results, mt1.results);
+    assert!(
+        t_mt.elapsed() < Duration::from_millis(25),
+        "warm cached 10-job batch_merge_tree took {:?}",
+        t_mt.elapsed()
+    );
+    // If a loose tree object is pruned out-of-band, cache detects it and recomputes.
+    let loose = git_dir
+        .join("objects")
+        .join(&tree_oid[..2])
+        .join(&tree_oid[2..]);
+    if loose.is_file() {
+        fs::remove_file(&loose).unwrap();
+        let mt3 = dp
+            .batch_merge_tree(graft_core::wire::BatchMergeTreeRequest {
+                owner: "o".into(),
+                name: "r".into(),
+                git_env: Vec::new(),
+                jobs: vec![job],
+            })
+            .unwrap();
+        assert_eq!(mt3.results[0].tree_oid, tree_oid);
+        assert!(loose.is_file());
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
