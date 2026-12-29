@@ -140,6 +140,7 @@
         "crates/graft-core/src/model.rs",
         "crates/graft-core/src/pattern.rs",
         "crates/graft-core/src/policy.rs",
+        "crates/graft-core/src/process.rs",
         "crates/graft-core/src/text.rs",
         "crates/graft-core/src/tls.rs",
         "crates/graft-core/src/traits.rs",

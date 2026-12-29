@@ -2229,32 +2229,7 @@ impl Store {
             .ok_or_else(|| CpError::NotFound(key.clone()))?;
         match &st.shadow {
             Some(s) => Ok(s.clone()),
-            None => Ok(ShadowStatus {
-                repo: st.config.full_name(),
-                upstream_url: st.config.upstream_url.clone(),
-                mode: st.config.mode,
-                last_sync_at: timex::now(),
-                last_error: String::new(),
-                base_branch: st.config.default_branch.clone(),
-                base_oid: String::new(),
-                upstream_ref_count: 0,
-                kept_ref_count: 0,
-                hidden_ref_count: 0,
-                hidden_prefix_counts: std::collections::BTreeMap::new(),
-                repo_disk_bytes: 0,
-                open_pr_count: 0,
-                clean_pr_count: 0,
-                conflict_pr_count: 0,
-                overlap_pair_count: 0,
-                hotspot_contention: 0,
-                train_clean_count: 0,
-                train_blocked_count: 0,
-                pruned_pr_refs: 0,
-                etag_hit: false,
-                sync_duration_ms: 0,
-                warnings: Vec::new(),
-                drift_alerts: Vec::new(),
-            }),
+            None => Ok(ShadowStatus::empty_for(&st.config)),
         }
     }
 
@@ -5160,7 +5135,7 @@ mod tests {
         store.create_repo(cfg.clone()).unwrap();
         let status = ShadowStatus {
             repo: "o/shadow-none".to_string(),
-            ..crate::controlplane::fallback_shadow_status(&cfg)
+            ..ShadowStatus::empty_for(&cfg)
         };
         store.update_shadow("o", "shadow-none", status).unwrap();
         assert!(store.stored_shadow("o", "shadow-none").unwrap().is_some());

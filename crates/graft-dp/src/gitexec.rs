@@ -11,16 +11,16 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use graft_core::mechanical::{MechanicalStrategy, PathResolution, union_sorted_lines};
-use graft_core::model::CustomScanRule;
+use graft_core::model::{CustomScanRule, uses_upstream_shorthand};
 use graft_core::pattern::path_excluded;
 use graft_core::policy::{
     CompiledCustomRule, UnifiedDiffScanner, ai_trailer_present, compile_custom_rules,
     secret_rule_id,
 };
+use graft_core::process::{MAX_TIMEOUT_SECS, parse_timeout_secs, run_command_with_timeout};
 use graft_core::wire::{
     BlobPayload, CommitMeta, CommitSummary, ListCommitsRequest, ListCommitsResponse,
     ListTreeRequest, ListTreeResponse, MergeTreeJob, MergeTreeResult, PatchDiffRequest,
@@ -96,152 +96,14 @@ pub fn run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<GitOu
 
 /// Default wall-clock limit for a single git invocation.
 const DEFAULT_GIT_TIMEOUT_SECS: u64 = 180;
-/// Upper bound preventing `Instant::now() + timeout` overflow on extreme env values.
-const MAX_GIT_TIMEOUT_SECS: u64 = 86_400;
-
-fn parse_timeout_secs(raw: Option<&str>, default_secs: u64, max_secs: u64) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .map_or(default_secs, |s| s.min(max_secs))
-}
 
 fn git_timeout() -> Duration {
     let raw = std::env::var("GRAFT_GIT_TIMEOUT_SECS").ok();
     Duration::from_secs(parse_timeout_secs(
         raw.as_deref(),
         DEFAULT_GIT_TIMEOUT_SECS,
-        MAX_GIT_TIMEOUT_SECS,
+        MAX_TIMEOUT_SECS,
     ))
-}
-
-fn terminate_child(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pgid = child.id();
-        if pgid > 0 {
-            let kill_bin = if Path::new("/usr/bin/kill").exists() {
-                "/usr/bin/kill"
-            } else {
-                "/bin/kill"
-            };
-            let _ = Command::new(kill_bin)
-                .args(["-KILL", "--", &format!("-{pgid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn spawn_pipe_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-) -> Option<Receiver<std::io::Result<Vec<u8>>>> {
-    let mut pipe = pipe?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = tx.send(res);
-    });
-    Some(rx)
-}
-
-fn recv_pipe_by_deadline(
-    rx: Option<Receiver<std::io::Result<Vec<u8>>>>,
-    deadline: Instant,
-    child: &mut Child,
-    label: &str,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let Some(rx) = rx else {
-        return Ok(Vec::new());
-    };
-    let wait_for = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(wait_for) {
-        Ok(Ok(buf)) => Ok(buf),
-        Ok(Err(e)) => {
-            terminate_child(child);
-            Err(format!("git {label} read failed: {e}"))
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            terminate_child(child);
-            Err(format!(
-                "git timeout: timed out after {timeout:?} waiting for {label} pipe"
-            ))
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            terminate_child(child);
-            Err(format!("git {label} reader panicked"))
-        }
-    }
-}
-
-/// Run a command with an optional stdin payload, concurrently draining stdin,
-/// stdout and stderr via detached threads so large pipe payloads never deadlock
-/// and surviving grandchildren cannot hang timeout returns.
-fn run_command_with_timeout(
-    mut cmd: Command,
-    stdin: Option<&[u8]>,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    if stdin.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GIT_TIMEOUT_SECS));
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-
-    if let Some((data, mut sin)) = stdin.zip(child.stdin.take()) {
-        let owned = data.to_vec();
-        std::thread::spawn(move || {
-            let _ = sin.write_all(&owned);
-        });
-    }
-    let stdout_rx = spawn_pipe_reader(child.stdout.take());
-    let stderr_rx = spawn_pipe_reader(child.stderr.take());
-
-    // Drain pipes before reaping the leader so the kernel keeps `pgid == child.id()`
-    // reserved until any timeout-triggered process-group kill has completed.
-    let stdout = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, "stdout", timeout)?;
-    let stderr = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, "stderr", timeout)?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    terminate_child(&mut child);
-                    return Err(format!("git timeout: command timed out after {timeout:?}"));
-                }
-                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
-            }
-            Err(e) => {
-                terminate_child(&mut child);
-                return Err(format!("git wait failed: {e}"));
-            }
-        }
-    };
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
 }
 
 /// Run git, feeding `stdin` bytes to the child. Enforces a wall-clock timeout
@@ -264,7 +126,7 @@ pub fn run_with_stdin(
     cmd.args(&full);
     apply_env(&mut cmd, extra_env);
 
-    let output = run_command_with_timeout(cmd, stdin, git_timeout())?;
+    let output = run_command_with_timeout(cmd, stdin, git_timeout(), "git")?;
     let code = output.status.code().unwrap_or(-1);
     Ok(GitOutput {
         code,
@@ -415,23 +277,7 @@ pub fn service_config_args(
 /// shared by HTTP buffered/streaming and SSH transports.
 pub const MAX_ARCHIVE_REQUEST_BYTES: usize = 1024 * 1024;
 
-/// True when a full ref name matches a prefix hidden in the default view
-/// (implicitly including Graft's own `refs/graft/` namespace).
-#[must_use]
-pub fn is_hidden_ref_name(full_ref: &str, hide_ref_prefixes: &[String]) -> bool {
-    full_ref.starts_with("refs/graft/")
-        || hide_ref_prefixes
-            .iter()
-            .any(|p| !p.is_empty() && full_ref.starts_with(p))
-}
-
-/// True when a revision uses Git's upstream tracking shorthand
-/// (`@{upstream}`, `@{u}`, `@{push}`), whose target ref is not spelled out
-/// and therefore cannot be proven visible: fail closed.
-fn uses_upstream_shorthand(rev: &str) -> bool {
-    let lower = rev.to_ascii_lowercase();
-    lower.contains("@{upstream}") || lower.contains("@{u}") || lower.contains("@{push}")
-}
+pub use graft_core::model::is_hidden_ref as is_hidden_ref_name;
 
 fn is_hidden_archive_revision_with_head(
     rev: &str,
@@ -4298,7 +4144,7 @@ pub fn patch_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn ref_in_want_policy_matches_issue_12_version_matrix() {
@@ -4586,7 +4432,7 @@ mod tests {
             .arg("sh")
             .arg(&pid_file);
         let started = Instant::now();
-        let err = run_command_with_timeout(cmd, None, Duration::from_millis(100))
+        let err = run_command_with_timeout(cmd, None, Duration::from_millis(100), "git")
             .expect_err("sleep 5 must time out after 100ms");
         assert!(err.contains("timed out"), "unexpected error: {err}");
         assert!(
@@ -4610,7 +4456,7 @@ mod tests {
     fn run_command_with_timeout_drains_stdout_over_pipe_buffer() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("head -c 262144 /dev/zero | base64");
-        let out = run_command_with_timeout(cmd, None, Duration::from_secs(5))
+        let out = run_command_with_timeout(cmd, None, Duration::from_secs(5), "git")
             .expect("large stdout must complete without deadlock");
         assert!(out.status.success(), "status={:?}", out.status);
         assert!(
@@ -4636,8 +4482,8 @@ mod tests {
     #[test]
     fn run_command_with_timeout_kills_grandchild_and_bounds_pipe_drain() {
         assert_eq!(
-            parse_timeout_secs(Some("18446744073709551615"), 180, MAX_GIT_TIMEOUT_SECS),
-            MAX_GIT_TIMEOUT_SECS
+            parse_timeout_secs(Some("18446744073709551615"), 180, MAX_TIMEOUT_SECS),
+            MAX_TIMEOUT_SECS
         );
         for (name, script, timeout_ms) in [
             ("grandchild-live", "sleep 5 & echo $! > \"$1\"; wait", 100),
@@ -4657,7 +4503,7 @@ mod tests {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(script).arg("sh").arg(&pid_file);
             let started = Instant::now();
-            let err = run_command_with_timeout(cmd, None, Duration::from_millis(timeout_ms))
+            let err = run_command_with_timeout(cmd, None, Duration::from_millis(timeout_ms), "git")
                 .expect_err("grandchild or hung leader must time out");
             assert!(err.contains("timeout"), "{name}: unexpected error: {err}");
             assert!(

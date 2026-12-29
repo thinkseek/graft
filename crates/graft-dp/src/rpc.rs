@@ -8,8 +8,8 @@
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -27,13 +27,13 @@ use graft_core::wire::{
     COBListRequest, COBListResponse, COBWriteRequest, COBWriteResponse, CommitInfoRequest,
     CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffRequest, DiffResponse,
     EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
-    IDEMPOTENCY_KEY_HEADER, INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, ListCommitsRequest,
-    ListCommitsResponse, ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse,
-    PatchDiffRequest, PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest,
-    PeerSyncResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest,
-    ReadBlobResponse, Ref, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest,
-    ScanResponse, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
-    SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
+    INTERNAL_TOKEN_HEADER, LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse,
+    ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse, PatchDiffRequest,
+    PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
+    ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref,
+    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
+    UpstreamPushRequest, UpstreamPushResponse,
 };
 
 use crate::dataplane::DataPlane;
@@ -151,20 +151,6 @@ const RPC_MAX_ATTEMPTS: u32 = 4;
 /// Short bounded backoff between attempts: 100ms / 200ms / 400ms.
 const RPC_BACKOFF_MS: [u64; 3] = [100, 200, 400];
 
-/// Process-wide monotonic counter for idempotency-key uniqueness.
-static IDEM_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Generate a fresh per-call idempotency key (no external crates).
-#[must_use]
-pub fn new_idempotency_key() -> String {
-    let n = IDEM_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:016x}-{:016x}-{n:016x}", std::process::id(), nanos)
-}
-
 /// True for the only HTTP statuses this client retries: gateway/upstream
 /// transient failures. Semantic `4xx` (including 409 StaleEpoch / 403 / 400)
 /// and plain 500 are never retried.
@@ -190,20 +176,16 @@ impl RemoteDataPlaneClient {
         headers
     }
 
-    /// Perform one HTTP request with a per-call idempotency key and bounded
-    /// transient backoff retry. The SAME key is reused across every attempt.
-    ///
+    /// Perform one HTTP request with bounded transient backoff retry.
     /// Retries only transport/connection errors and HTTP 502/503/504. Every
     /// other response (including all 4xx) is returned untouched for mapping.
     fn request_with_retry(
         &self,
         method: &str,
         url: &str,
-        mut headers: Vec<(String, String)>,
+        headers: Vec<(String, String)>,
         body: Option<&[u8]>,
     ) -> Result<crate::httpc::HttpResponse, RpcError> {
-        let key = new_idempotency_key();
-        headers.push((IDEMPOTENCY_KEY_HEADER.to_string(), key));
         let mut last_err = RpcError::Internal(format!("{method} {url}: no attempts made"));
         for attempt in 0..RPC_MAX_ATTEMPTS {
             match httpc::request(method, url, &headers, body, 300) {

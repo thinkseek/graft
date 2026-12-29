@@ -9,13 +9,13 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use graft_core::model::Timestamp;
+use graft_core::process::{MAX_TIMEOUT_SECS, parse_timeout_secs, run_command_with_timeout};
 use graft_core::text::find_subslice;
 
 use crate::error::{CpError, CpResult};
@@ -156,141 +156,18 @@ pub fn parse_raw_http_response(raw: &[u8]) -> Option<RawHttpResponse> {
 
 /// Default wall-clock limit for a single `gh api` invocation.
 const DEFAULT_GH_TIMEOUT_SECS: u64 = 30;
-/// Upper bound preventing `Instant::now() + timeout` overflow on extreme env values.
-const MAX_GH_TIMEOUT_SECS: u64 = 86_400;
 /// Total connect timeout budget for the in-process `http://` client (seconds).
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Read/write socket timeout for the in-process `http://` client (seconds).
 const HTTP_IO_TIMEOUT_SECS: u64 = 30;
-
-fn parse_timeout_secs(raw: Option<&str>, default_secs: u64, max_secs: u64) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .map_or(default_secs, |s| s.min(max_secs))
-}
 
 fn gh_timeout() -> Duration {
     let raw = std::env::var("GRAFT_GH_TIMEOUT_SECS").ok();
     Duration::from_secs(parse_timeout_secs(
         raw.as_deref(),
         DEFAULT_GH_TIMEOUT_SECS,
-        MAX_GH_TIMEOUT_SECS,
+        MAX_TIMEOUT_SECS,
     ))
-}
-
-fn terminate_child(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pgid = child.id();
-        if pgid > 0 {
-            let kill_bin = if std::path::Path::new("/usr/bin/kill").exists() {
-                "/usr/bin/kill"
-            } else {
-                "/bin/kill"
-            };
-            let _ = Command::new(kill_bin)
-                .args(["-KILL", "--", &format!("-{pgid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn spawn_pipe_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-) -> Option<Receiver<std::io::Result<Vec<u8>>>> {
-    let mut pipe = pipe?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = tx.send(res);
-    });
-    Some(rx)
-}
-
-fn recv_pipe_by_deadline(
-    rx: Option<Receiver<std::io::Result<Vec<u8>>>>,
-    deadline: Instant,
-    child: &mut Child,
-    label: &str,
-    timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let Some(rx) = rx else {
-        return Ok(Vec::new());
-    };
-    let wait_for = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(wait_for) {
-        Ok(Ok(buf)) => Ok(buf),
-        Ok(Err(e)) => {
-            terminate_child(child);
-            Err(format!("{label} read failed: {e}"))
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            terminate_child(child);
-            Err(format!(
-                "timeout: timed out after {timeout:?} waiting for {label} pipe"
-            ))
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            terminate_child(child);
-            Err(format!("{label} reader panicked"))
-        }
-    }
-}
-
-/// Run a `gh` command with a wall-clock timeout while concurrently draining
-/// stdout and stderr via detached threads so pipe buffers (> 64 KiB) never
-/// deadlock and surviving grandchildren cannot hang timeout returns.
-fn run_command_with_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_GH_TIMEOUT_SECS));
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let stdout_rx = spawn_pipe_reader(child.stdout.take());
-    let stderr_rx = spawn_pipe_reader(child.stderr.take());
-
-    // Drain pipes before reaping the leader so the kernel keeps `pgid == child.id()`
-    // reserved until any timeout-triggered process-group kill has completed.
-    let stdout = recv_pipe_by_deadline(stdout_rx, deadline, &mut child, "stdout", timeout)?;
-    let stderr = recv_pipe_by_deadline(stderr_rx, deadline, &mut child, "stderr", timeout)?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    terminate_child(&mut child);
-                    return Err(format!("timeout: command timed out after {timeout:?}"));
-                }
-                std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
-            }
-            Err(e) => {
-                terminate_child(&mut child);
-                return Err(format!("wait failed: {e}"));
-            }
-        }
-    };
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
 }
 
 /// Fetch one page through the `gh api -i` subprocess.
@@ -301,7 +178,7 @@ pub fn fetch_via_gh(endpoint: &str, if_none_match: &str) -> CpResult<RawHttpResp
         cmd.arg("-H").arg(format!("If-None-Match: {if_none_match}"));
     }
     cmd.arg(endpoint);
-    let out = run_command_with_timeout(cmd, gh_timeout())
+    let out = run_command_with_timeout(cmd, None, gh_timeout(), "gh")
         .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
     let mut combined = out.stdout.clone();
     combined.extend_from_slice(&out.stderr);
@@ -947,7 +824,7 @@ fn mutate_via_gh(
     for (k, v) in fields {
         cmd.arg("-f").arg(format!("{k}={v}"));
     }
-    let out = run_command_with_timeout(cmd, gh_timeout())
+    let out = run_command_with_timeout(cmd, None, gh_timeout(), "gh")
         .map_err(|e| CpError::Upstream(format!("gh api {endpoint}: {e}")))?;
     let mut combined = out.stdout.clone();
     combined.extend_from_slice(&out.stderr);
@@ -1138,7 +1015,7 @@ mod tests {
             .arg("sh")
             .arg(&pid_file);
         let started = Instant::now();
-        let err = run_command_with_timeout(cmd, Duration::from_millis(100))
+        let err = run_command_with_timeout(cmd, None, Duration::from_millis(100), "gh")
             .expect_err("sleep 5 must time out after 100ms");
         assert!(err.contains("timed out"), "unexpected error: {err}");
         assert!(
@@ -1162,7 +1039,7 @@ mod tests {
     fn run_command_with_timeout_drains_stdout_over_pipe_buffer() {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("head -c 262144 /dev/zero | base64");
-        let out = run_command_with_timeout(cmd, Duration::from_secs(5))
+        let out = run_command_with_timeout(cmd, None, Duration::from_secs(5), "gh")
             .expect("large stdout must complete without deadlock");
         assert!(out.status.success(), "status={:?}", out.status);
         assert!(
@@ -1198,8 +1075,8 @@ mod tests {
     #[test]
     fn run_command_with_timeout_kills_grandchild_and_bounds_pipe_drain() {
         assert_eq!(
-            parse_timeout_secs(Some("18446744073709551615"), 30, MAX_GH_TIMEOUT_SECS),
-            MAX_GH_TIMEOUT_SECS
+            parse_timeout_secs(Some("18446744073709551615"), 30, MAX_TIMEOUT_SECS),
+            MAX_TIMEOUT_SECS
         );
         for (name, script, timeout_ms) in [
             ("grandchild-live", "sleep 5 & echo $! > \"$1\"; wait", 100),
@@ -1221,7 +1098,7 @@ mod tests {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(script).arg("sh").arg(&pid_file);
             let started = Instant::now();
-            let err = run_command_with_timeout(cmd, Duration::from_millis(timeout_ms))
+            let err = run_command_with_timeout(cmd, None, Duration::from_millis(timeout_ms), "gh")
                 .expect_err("grandchild or hung leader must time out");
             assert!(err.contains("timeout"), "{name}: unexpected error: {err}");
             assert!(
