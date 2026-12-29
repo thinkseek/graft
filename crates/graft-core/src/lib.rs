@@ -32,6 +32,7 @@ pub mod mechanical;
 pub mod model;
 pub mod pattern;
 pub mod policy;
+pub mod process;
 pub mod text;
 pub mod tls;
 pub mod traits;

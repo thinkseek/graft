@@ -1414,6 +1414,25 @@ pub fn valid_branch_name(name: &str) -> bool {
         .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
 }
 
+/// True when a full ref name matches a prefix hidden in the default view
+/// (implicitly including Graft's own `refs/graft/` namespace).
+#[must_use]
+pub fn is_hidden_ref(full_ref: &str, hide_prefixes: &[String]) -> bool {
+    full_ref.starts_with("refs/graft/")
+        || hide_prefixes
+            .iter()
+            .any(|p| !p.is_empty() && full_ref.starts_with(p))
+}
+
+/// True when a revision uses Git's upstream tracking shorthand
+/// (`@{upstream}`, `@{u}`, `@{push}`), whose target ref is not spelled out
+/// and therefore cannot be proven visible: fail closed.
+#[must_use]
+pub fn uses_upstream_shorthand(rev: &str) -> bool {
+    let lower = rev.to_ascii_lowercase();
+    lower.contains("@{upstream}") || lower.contains("@{u}") || lower.contains("@{push}")
+}
+
 /// True when `s` is a full lowercase/uppercase hex SHA-1 (40) or SHA-256 (64) OID.
 #[must_use]
 pub fn is_hex_oid(s: &str) -> bool {
@@ -2271,6 +2290,39 @@ pub struct ShadowStatus {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift_alerts: Vec<String>,
+}
+
+impl ShadowStatus {
+    /// Initial zero-value shadow status stamped from `cfg`.
+    #[must_use]
+    pub fn empty_for(cfg: &RepoConfig) -> Self {
+        Self {
+            repo: cfg.full_name(),
+            upstream_url: cfg.upstream_url.clone(),
+            mode: cfg.mode,
+            last_sync_at: Timestamp::now_utc(),
+            last_error: String::new(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: String::new(),
+            upstream_ref_count: 0,
+            kept_ref_count: 0,
+            hidden_ref_count: 0,
+            hidden_prefix_counts: std::collections::BTreeMap::new(),
+            repo_disk_bytes: 0,
+            open_pr_count: 0,
+            clean_pr_count: 0,
+            conflict_pr_count: 0,
+            overlap_pair_count: 0,
+            hotspot_contention: 0,
+            train_clean_count: 0,
+            train_blocked_count: 0,
+            pruned_pr_refs: 0,
+            etag_hit: false,
+            sync_duration_ms: 0,
+            warnings: Vec::new(),
+            drift_alerts: Vec::new(),
+        }
+    }
 }
 
 /// One point-in-time shadow observation.

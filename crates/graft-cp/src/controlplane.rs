@@ -18,7 +18,7 @@ use graft_core::model::{
     OverlapPair, PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind,
     ProtectedApproval, RadarReport, RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot,
     ShadowStatus, StagedPeerSummary, Timestamp, TokenRecord, TrainEntry, TrainEntryStatus,
-    TrainExecutionReport, TrainReport, valid_segment,
+    TrainExecutionReport, TrainReport, uses_upstream_shorthand, valid_segment,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, classify_conflicts, compile_custom_rules,
@@ -5675,7 +5675,7 @@ impl ControlPlane {
         let mut prev = self
             .store
             .get_shadow(owner, name)
-            .unwrap_or_else(|_| fallback_shadow_status(cfg));
+            .unwrap_or_else(|_| ShadowStatus::empty_for(cfg));
         prev.repo = cfg.full_name();
         prev.upstream_url = cfg.upstream_url.clone();
         prev.mode = cfg.mode;
@@ -7176,51 +7176,10 @@ pub fn zero_change() -> Change {
 /// being recorded.
 #[must_use]
 pub fn fallback_shadow_status(cfg: &RepoConfig) -> ShadowStatus {
-    ShadowStatus {
-        repo: cfg.full_name(),
-        upstream_url: cfg.upstream_url.clone(),
-        mode: cfg.mode,
-        last_sync_at: timex::now(),
-        last_error: String::new(),
-        base_branch: cfg.default_branch.clone(),
-        base_oid: String::new(),
-        upstream_ref_count: 0,
-        kept_ref_count: 0,
-        hidden_ref_count: 0,
-        hidden_prefix_counts: BTreeMap::new(),
-        repo_disk_bytes: 0,
-        open_pr_count: 0,
-        clean_pr_count: 0,
-        conflict_pr_count: 0,
-        overlap_pair_count: 0,
-        hotspot_contention: 0,
-        train_clean_count: 0,
-        train_blocked_count: 0,
-        pruned_pr_refs: 0,
-        etag_hit: false,
-        sync_duration_ms: 0,
-        warnings: Vec::new(),
-        drift_alerts: Vec::new(),
-    }
+    ShadowStatus::empty_for(cfg)
 }
 
-/// True when `full_ref` belongs to the internal `refs/graft/` namespace or
-/// matches any configured `hide_ref_prefixes` entry (#19).
-#[must_use]
-pub fn is_hidden_ref(full_ref: &str, hide_prefixes: &[String]) -> bool {
-    full_ref.starts_with("refs/graft/")
-        || hide_prefixes
-            .iter()
-            .any(|p| !p.is_empty() && full_ref.starts_with(p))
-}
-
-/// True when a revision uses Git's upstream tracking shorthand
-/// (`@{upstream}`, `@{u}`, `@{push}`), whose target ref is not spelled out
-/// in the expression and therefore cannot be proven visible: fail closed.
-fn uses_upstream_shorthand(rev: &str) -> bool {
-    let lower = rev.to_ascii_lowercase();
-    lower.contains("@{upstream}") || lower.contains("@{u}") || lower.contains("@{push}")
-}
+pub use graft_core::model::is_hidden_ref;
 
 /// True when a user-supplied revision expression (such as `refs/graft/x`,
 /// `graft/x`, `refs/heads/artifacts/x`, `artifacts/x`, or `...~1` / `...^{tree}`)
