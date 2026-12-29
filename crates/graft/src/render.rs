@@ -5,6 +5,8 @@
 //! machine output. Every human formatter degrades to the pretty JSON when a
 //! response uses an unexpected shape, so information is never silently lost.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
 use crate::args::Command;
@@ -40,6 +42,14 @@ fn as_str<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+fn nested_str<'a>(value: &'a Value, outer: &str, inner: &str) -> &'a str {
+    value
+        .get(outer)
+        .and_then(|v| v.get(inner))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 fn as_i64(value: &Value, key: &str) -> i64 {
     value
         .get(key)
@@ -47,11 +57,35 @@ fn as_i64(value: &Value, key: &str) -> i64 {
         .unwrap_or(0)
 }
 
+fn as_f64(value: &Value, key: &str) -> f64 {
+    value.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+fn as_bool(value: &Value, key: &str) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn as_array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value
         .get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+fn render_list(
+    value: &Value,
+    empty_msg: &str,
+    render_items: impl FnOnce(&[Value], &mut String),
+) -> String {
+    let items = match value.as_array() {
+        Some(items) if !items.is_empty() => items,
+        Some(_) => return empty_msg.to_owned(),
+        None if value.is_null() => return empty_msg.to_owned(),
+        None => return json_fallback(value),
+    };
+    let mut out = String::new();
+    render_items(items, &mut out);
+    out
 }
 
 /// Render a successful response for the given command.
@@ -155,216 +189,178 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 fn render_repo_list(value: &Value) -> String {
-    let repos = match value.as_array() {
-        Some(items) => items,
-        None if value.is_null() => return "No repositories registered.\n".to_owned(),
-        None => return json_fallback(value),
-    };
-    if repos.is_empty() {
-        return "No repositories registered.\n".to_owned();
-    }
-    let mut out = String::new();
-    for repo in repos {
-        let owner = as_str(repo, "owner");
-        let name = as_str(repo, "name");
-        let mode = as_str(repo, "mode");
-        let branch = as_str(repo, "default_branch");
-        let upstream = as_str(repo, "upstream_url");
-        out.push_str(&format!("{owner}/{name}"));
-        if !mode.is_empty() {
-            out.push_str(&format!("  [{mode}]"));
+    render_list(value, "No repositories registered.\n", |repos, out| {
+        for repo in repos {
+            let _ = write!(out, "{}/{}", as_str(repo, "owner"), as_str(repo, "name"));
+            let mode = as_str(repo, "mode");
+            if !mode.is_empty() {
+                let _ = write!(out, "  [{mode}]");
+            }
+            let branch = as_str(repo, "default_branch");
+            if !branch.is_empty() {
+                let _ = write!(out, "  branch={branch}");
+            }
+            let upstream = as_str(repo, "upstream_url");
+            if !upstream.is_empty() {
+                let _ = write!(out, "  upstream={upstream}");
+            }
+            out.push('\n');
         }
-        if !branch.is_empty() {
-            out.push_str(&format!("  branch={branch}"));
-        }
-        if !upstream.is_empty() {
-            out.push_str(&format!("  upstream={upstream}"));
-        }
-        out.push('\n');
-    }
-    out
+    })
 }
 
 fn render_repo_mutation(value: &Value, verb: &str) -> String {
-    let owner = as_str(value, "owner");
-    let name = as_str(value, "name");
+    let mut out = format!(
+        "{verb} repository {}/{}",
+        as_str(value, "owner"),
+        as_str(value, "name")
+    );
     let mode = as_str(value, "mode");
-    let branch = as_str(value, "default_branch");
-    let mut out = format!("{verb} repository {owner}/{name}");
     if !mode.is_empty() {
-        out.push_str(&format!(" ({mode})"));
+        let _ = write!(out, " ({mode})");
     }
+    let branch = as_str(value, "default_branch");
     if !branch.is_empty() {
-        out.push_str(&format!(" on {branch}"));
+        let _ = write!(out, " on {branch}");
     }
     out.push_str(".\n");
     out
 }
 
 fn render_changes(value: &Value) -> String {
-    let changes = match value.as_array() {
-        Some(items) => items,
-        None if value.is_null() => return "No changes.\n".to_owned(),
-        None => return json_fallback(value),
-    };
-    if changes.is_empty() {
-        return "No changes.\n".to_owned();
-    }
-    let mut out = String::new();
-    for change in changes {
-        let number = as_i64(change, "number");
-        let state = as_str(change, "state");
-        let title = as_str(change, "title");
-        let author = change
-            .get("author")
-            .and_then(|a| a.get("login"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        out.push_str(&format!("#{number:<5} [{state:<8}] {title}"));
-        if !author.is_empty() {
-            out.push_str(&format!("  ({author})"));
+    render_list(value, "No changes.\n", |changes, out| {
+        for change in changes {
+            let _ = write!(
+                out,
+                "#{:<5} [{:<8}] {}",
+                as_i64(change, "number"),
+                as_str(change, "state"),
+                as_str(change, "title")
+            );
+            let author = nested_str(change, "author", "login");
+            if !author.is_empty() {
+                let _ = write!(out, "  ({author})");
+            }
+            out.push('\n');
         }
-        out.push('\n');
-    }
-    out
+    })
 }
 
 fn render_change(value: &Value) -> String {
     // GET /pulls/{n} returns {"change": {...}, "attestations": [...]}.
     let change = value.get("change").unwrap_or(value);
     let mut out = String::new();
-    out.push_str(&format!(
-        "Change #{} — {}\n",
+    let _ = writeln!(
+        out,
+        "Change #{} — {}",
         as_i64(change, "number"),
         as_str(change, "title")
-    ));
-    out.push_str(&format!("  state: {}\n", as_str(change, "state")));
-    let author = change
-        .get("author")
-        .and_then(|a| a.get("login"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    );
+    let _ = writeln!(out, "  state: {}", as_str(change, "state"));
+    let author = nested_str(change, "author", "login");
     if !author.is_empty() {
-        out.push_str(&format!("  author: {author}\n"));
+        let _ = writeln!(out, "  author: {author}");
     }
-    out.push_str(&format!(
-        "  ref: {} -> {}\n",
+    let _ = writeln!(
+        out,
+        "  ref: {} -> {}",
         as_str(change, "source_ref"),
         as_str(change, "target_branch")
-    ));
+    );
     let head = as_str(change, "head_oid");
-    let base = as_str(change, "base_oid");
     if !head.is_empty() {
-        out.push_str(&format!("  head: {}\n", short_oid(head)));
+        let _ = writeln!(out, "  head: {}", short_oid(head));
     }
+    let base = as_str(change, "base_oid");
     if !base.is_empty() {
-        out.push_str(&format!("  base: {}\n", short_oid(base)));
+        let _ = writeln!(out, "  base: {}", short_oid(base));
     }
-    let mergeability = change.get("mergeability");
-    if let Some(kind) = mergeability
-        .and_then(|m| m.get("kind"))
-        .and_then(Value::as_str)
-        .filter(|kind| !kind.is_empty())
-    {
-        out.push_str(&format!("  mergeability: {kind}\n"));
+    let mergeability = nested_str(change, "mergeability", "kind");
+    if !mergeability.is_empty() {
+        let _ = writeln!(out, "  mergeability: {mergeability}");
     }
     let train_position = as_i64(change, "train_position");
     if train_position != 0 {
-        out.push_str(&format!("  train_position: {train_position}\n"));
+        let _ = writeln!(out, "  train_position: {train_position}");
     }
-    let attestations = value.get("attestations").and_then(Value::as_array);
-    if let Some(atts) = attestations
-        && !atts.is_empty()
-    {
-        out.push_str(&format!("  attestations: {}\n", atts.len()));
+    let atts = as_array(value, "attestations");
+    if !atts.is_empty() {
+        let _ = writeln!(out, "  attestations: {}", atts.len());
     }
     out
 }
 
 fn render_radar(value: &Value) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "Radar for {}\n",
-        if as_str(value, "repo").is_empty() {
-            "-"
-        } else {
-            as_str(value, "repo")
-        }
-    ));
-    out.push_str(&format!(
-        "  active changes: {}\n",
-        as_i64(value, "active_changes")
-    ));
+    let repo = as_str(value, "repo");
+    let _ = writeln!(
+        out,
+        "Radar for {}",
+        if repo.is_empty() { "-" } else { repo }
+    );
+    let _ = writeln!(out, "  active changes: {}", as_i64(value, "active_changes"));
     let base = as_str(value, "base_oid");
     if !base.is_empty() {
-        out.push_str(&format!("  base: {}\n", short_oid(base)));
+        let _ = writeln!(out, "  base: {}", short_oid(base));
     }
     let overlaps = as_array(value, "pair_overlaps");
     if !overlaps.is_empty() {
-        out.push_str(&format!("  overlap pairs: {}\n", overlaps.len()));
+        let _ = writeln!(out, "  overlap pairs: {}", overlaps.len());
         for pair in overlaps {
-            let a = as_i64(pair, "change_a");
-            let b = as_i64(pair, "change_b");
-            let conflict = pair
-                .get("merge_conflict")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let shared = as_array(pair, "shared_paths").len();
-            let verdict = if conflict { "CONFLICT" } else { "overlap" };
-            out.push_str(&format!(
-                "    #{a} <> #{b}  {verdict}  shared_paths={shared}\n"
-            ));
+            let verdict = if as_bool(pair, "merge_conflict") {
+                "CONFLICT"
+            } else {
+                "overlap"
+            };
+            let _ = writeln!(
+                out,
+                "    #{} <> #{}  {verdict}  shared_paths={}",
+                as_i64(pair, "change_a"),
+                as_i64(pair, "change_b"),
+                as_array(pair, "shared_paths").len()
+            );
         }
     }
     let hotspots = as_array(value, "hotspot_contention");
     if !hotspots.is_empty() {
-        out.push_str(&format!("  hotspot contention: {}\n", hotspots.len()));
+        let _ = writeln!(out, "  hotspot contention: {}", hotspots.len());
         for spot in hotspots {
-            let hotspot = as_str(spot, "hotspot");
-            let changes = spot
-                .get("changes")
-                .and_then(Value::as_array)
-                .map(|c| {
-                    c.iter()
-                        .filter_map(Value::as_i64)
-                        .map(|n| format!("#{n}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            out.push_str(&format!("    {hotspot}: {changes}\n"));
+            let changes = as_array(spot, "changes")
+                .iter()
+                .filter_map(Value::as_i64)
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "    {}: {changes}", as_str(spot, "hotspot"));
         }
     }
     let dangling = as_array(value, "dangling_deletions");
     if !dangling.is_empty() {
-        out.push_str(&format!("  dangling deletions: {}\n", dangling.len()));
+        let _ = writeln!(out, "  dangling deletions: {}", dangling.len());
         for item in dangling {
-            let path = as_str(item, "deleted_path");
-            let deleted_by = as_i64(item, "deleted_by");
-            let referenced_by = as_i64(item, "referenced_by");
-            let reason = item
-                .get("reason")
-                .map(|r| {
-                    let kind = as_str(r, "kind");
-                    let ref_path = as_str(r, "referencing_path");
-                    if ref_path.is_empty() {
-                        kind.to_string()
-                    } else {
-                        format!("{kind} ({ref_path})")
-                    }
-                })
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "    {path}: deleted by #{deleted_by}, referenced by #{referenced_by} [{reason}]\n"
-            ));
+            let reason = item.get("reason").map_or_else(String::new, |r| {
+                let kind = as_str(r, "kind");
+                let ref_path = as_str(r, "referencing_path");
+                if ref_path.is_empty() {
+                    kind.to_owned()
+                } else {
+                    format!("{kind} ({ref_path})")
+                }
+            });
+            let _ = writeln!(
+                out,
+                "    {}: deleted by #{}, referenced by #{} [{reason}]",
+                as_str(item, "deleted_path"),
+                as_i64(item, "deleted_by"),
+                as_i64(item, "referenced_by")
+            );
         }
     }
     let budget = as_array(value, "budget_alerts");
     if !budget.is_empty() {
-        out.push_str(&format!("  budget alerts: {}\n", budget.len()));
+        let _ = writeln!(out, "  budget alerts: {}", budget.len());
         for item in budget {
-            let summary = as_str(item, "summary");
-            out.push_str(&format!("    {summary}\n"));
+            let _ = writeln!(out, "    {}", as_str(item, "summary"));
         }
     }
     if overlaps.is_empty() && hotspots.is_empty() && dangling.is_empty() && budget.is_empty() {
@@ -375,23 +371,26 @@ fn render_radar(value: &Value) -> String {
 
 fn render_train(value: &Value) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Train for {}\n", as_str(value, "repo")));
-    out.push_str(&format!(
-        "  clean: {}  blocked: {}\n",
+    let _ = writeln!(out, "Train for {}", as_str(value, "repo"));
+    let _ = writeln!(
+        out,
+        "  clean: {}  blocked: {}",
         as_i64(value, "clean_count"),
         as_i64(value, "blocked_count")
-    ));
-    let entries = as_array(value, "entries");
-    for entry in entries {
-        let position = as_i64(entry, "position");
-        let number = as_i64(entry, "change_number");
+    );
+    for entry in as_array(value, "entries") {
         let status = as_str(entry, "status");
-        let title = as_str(entry, "title");
-        out.push_str(&format!("  {position}. #{number} [{status}] {title}\n"));
+        let _ = writeln!(
+            out,
+            "  {}. #{} [{status}] {}",
+            as_i64(entry, "position"),
+            as_i64(entry, "change_number"),
+            as_str(entry, "title")
+        );
         if status == "blocked" {
             let reason = as_str(entry, "reason");
             if !reason.is_empty() {
-                out.push_str(&format!("      reason: {reason}\n"));
+                let _ = writeln!(out, "      reason: {reason}");
             }
             let conflicts = as_array(entry, "conflict_paths");
             if !conflicts.is_empty() {
@@ -400,96 +399,80 @@ fn render_train(value: &Value) -> String {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
                     .join(", ");
-                out.push_str(&format!("      conflicts: {paths}\n"));
+                let _ = writeln!(out, "      conflicts: {paths}");
             }
         }
     }
     let final_tree = as_str(value, "final_tree_oid");
     if !final_tree.is_empty() {
-        out.push_str(&format!("  final tree: {}\n", short_oid(final_tree)));
+        let _ = writeln!(out, "  final tree: {}", short_oid(final_tree));
     }
     out
 }
 
 fn render_land(value: &Value) -> String {
     let number = as_i64(value, "number");
-    let commit = as_str(value, "merged_commit_oid");
-    let state = as_str(value, "state");
-    let mut out = String::new();
-    if number != 0 {
-        out.push_str(&format!("Landed change #{number}"));
+    let mut out = if number != 0 {
+        format!("Landed change #{number}")
     } else {
-        out.push_str("Land result");
-    }
+        "Land result".to_owned()
+    };
+    let state = as_str(value, "state");
     if !state.is_empty() {
-        out.push_str(&format!(" [{state}]"));
+        let _ = write!(out, " [{state}]");
     }
+    let commit = as_str(value, "merged_commit_oid");
     if !commit.is_empty() {
-        out.push_str(&format!(" merge={}", short_oid(commit)));
+        let _ = write!(out, " merge={}", short_oid(commit));
     }
     out.push_str(".\n");
     out
 }
 
 fn render_lease_list(value: &Value) -> String {
-    let leases = match value.as_array() {
-        Some(items) => items,
-        None if value.is_null() => return "No active leases.\n".to_owned(),
-        None => return json_fallback(value),
-    };
-    if leases.is_empty() {
-        return "No active leases.\n".to_owned();
-    }
-    let mut out = String::new();
-    for lease in leases {
-        let id = as_str(lease, "id");
-        let kind = as_str(lease, "scope_kind");
-        let scope = as_str(lease, "scope_value");
-        let login = lease
-            .get("holder")
-            .and_then(|h| h.get("login"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let agent_id = lease
-            .get("holder")
-            .and_then(|h| h.get("agent_id"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let holder = match (login.is_empty(), agent_id.is_empty()) {
-            (false, false) => format!("{login}/{agent_id}"),
-            (false, true) => login.to_owned(),
-            (true, false) => agent_id.to_owned(),
-            (true, true) => "-".to_owned(),
-        };
-        let expires = as_str(lease, "expires_at");
-        out.push_str(&format!("{id}  {kind}:{scope}  holder={holder}"));
-        if !expires.is_empty() {
-            out.push_str(&format!("  expires={expires}"));
+    render_list(value, "No active leases.\n", |leases, out| {
+        for lease in leases {
+            let login = nested_str(lease, "holder", "login");
+            let agent_id = nested_str(lease, "holder", "agent_id");
+            let holder = match (login.is_empty(), agent_id.is_empty()) {
+                (false, false) => format!("{login}/{agent_id}"),
+                (false, true) => login.to_owned(),
+                (true, false) => agent_id.to_owned(),
+                (true, true) => "-".to_owned(),
+            };
+            let _ = write!(
+                out,
+                "{}  {}:{}  holder={holder}",
+                as_str(lease, "id"),
+                as_str(lease, "scope_kind"),
+                as_str(lease, "scope_value")
+            );
+            let expires = as_str(lease, "expires_at");
+            if !expires.is_empty() {
+                let _ = write!(out, "  expires={expires}");
+            }
+            out.push('\n');
         }
-        out.push('\n');
-    }
-    out
+    })
 }
 
 fn render_lease_mutation(value: &Value, verb: &str) -> String {
-    let id = as_str(value, "id");
-    let kind = as_str(value, "scope_kind");
-    let scope = as_str(value, "scope_value");
+    let mut out = format!(
+        "Lease {} {verb} for {}:{}",
+        as_str(value, "id"),
+        as_str(value, "scope_kind"),
+        as_str(value, "scope_value")
+    );
     let expires = as_str(value, "expires_at");
-    let mut out = format!("Lease {id} {verb} for {kind}:{scope}");
     if !expires.is_empty() {
-        out.push_str(&format!(" (expires {expires})"));
+        let _ = write!(out, " (expires {expires})");
     }
     out.push_str(".\n");
     out
 }
 
 fn render_lease_release(value: &Value) -> String {
-    if value
-        .get("released")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if as_bool(value, "released") {
         "Lease released.\n".to_owned()
     } else {
         json_fallback(value)
@@ -497,131 +480,118 @@ fn render_lease_release(value: &Value) -> String {
 }
 
 fn render_check_record(value: &Value) -> String {
+    let mut out = format!(
+        "Recorded check {} [{}] on {}",
+        as_str(value, "check_id"),
+        as_str(value, "verdict"),
+        short_oid(as_str(value, "head_oid"))
+    );
     let id = as_str(value, "id");
-    let check = as_str(value, "check_id");
-    let verdict = as_str(value, "verdict");
-    let head = short_oid(as_str(value, "head_oid"));
-    let mut out = format!("Recorded check {check} [{verdict}] on {head}");
     if !id.is_empty() {
-        out.push_str(&format!(" (id={id})"));
+        let _ = write!(out, " (id={id})");
     }
     out.push('\n');
     let summary = as_str(value, "summary");
     if !summary.is_empty() {
-        out.push_str(&format!("  {summary}\n"));
+        let _ = writeln!(out, "  {summary}");
     }
     out
 }
 
 fn render_check_list(value: &Value) -> String {
-    let atts = match value.as_array() {
-        Some(items) => items,
-        None if value.is_null() => return "No attestations recorded.\n".to_owned(),
-        None => return json_fallback(value),
-    };
-    if atts.is_empty() {
-        return "No attestations recorded.\n".to_owned();
-    }
-    let mut out = String::new();
-    out.push_str("CHECK   STATUS   HEAD        POLICY       SUMMARY\n");
-    for att in atts {
-        let check = as_str(att, "check_id");
-        let verdict = as_str(att, "verdict");
-        let head = short_oid(as_str(att, "head_oid"));
-        let policy = short_oid(as_str(att, "policy_hash"));
-        let summary = truncate(as_str(att, "summary"), 40);
-        out.push_str(&format!(
-            "{check:<8} {verdict:<8} {head:<11} {policy:<12} {summary}\n"
-        ));
-    }
-    out
+    render_list(value, "No attestations recorded.\n", |atts, out| {
+        out.push_str("CHECK   STATUS   HEAD        POLICY       SUMMARY\n");
+        for att in atts {
+            let _ = writeln!(
+                out,
+                "{:<8} {:<8} {:<11} {:<12} {}",
+                as_str(att, "check_id"),
+                as_str(att, "verdict"),
+                short_oid(as_str(att, "head_oid")),
+                short_oid(as_str(att, "policy_hash")),
+                truncate(as_str(att, "summary"), 40)
+            );
+        }
+    })
 }
 
 fn render_artifact_put(value: &Value) -> String {
-    let digest = as_str(value, "digest");
+    let mut out = format!("Stored artifact {}", as_str(value, "digest"));
     let name = as_str(value, "filename");
-    let size = as_i64(value, "size_bytes");
-    let ct = as_str(value, "content_type");
-    let mut out = format!("Stored artifact {digest}");
     if !name.is_empty() {
-        out.push_str(&format!(" ({name})"));
+        let _ = write!(out, " ({name})");
     }
-    out.push_str(&format!(" {size} bytes"));
+    let _ = write!(out, " {} bytes", as_i64(value, "size_bytes"));
+    let ct = as_str(value, "content_type");
     if !ct.is_empty() {
-        out.push_str(&format!(" type={ct}"));
+        let _ = write!(out, " type={ct}");
     }
     out.push('\n');
     out
 }
 
 fn render_artifact_list(value: &Value) -> String {
-    let arts = match value.as_array() {
-        Some(items) => items,
-        None if value.is_null() => return "No artifacts stored.\n".to_owned(),
-        None => return json_fallback(value),
-    };
-    if arts.is_empty() {
-        return "No artifacts stored.\n".to_owned();
-    }
-    let mut out = String::new();
-    out.push_str("DIGEST        NAME             SIZE      TYPE\n");
-    for art in arts {
-        let digest = short_oid(as_str(art, "digest"));
-        let name = truncate(as_str(art, "filename"), 16);
-        let size = as_i64(art, "size_bytes");
-        let ct = as_str(art, "content_type");
-        out.push_str(&format!("{digest:<13} {name:<16} {size:<9} {ct}\n"));
-    }
-    out
+    render_list(value, "No artifacts stored.\n", |arts, out| {
+        out.push_str("DIGEST        NAME             SIZE      TYPE\n");
+        for art in arts {
+            let _ = writeln!(
+                out,
+                "{:<13} {:<16} {:<9} {}",
+                short_oid(as_str(art, "digest")),
+                truncate(as_str(art, "filename"), 16),
+                as_i64(art, "size_bytes"),
+                as_str(art, "content_type")
+            );
+        }
+    })
 }
 
 fn render_shadow_status(value: &Value) -> String {
     let mut out = String::new();
-    out.push_str(&format!("Shadow status for {}\n", as_str(value, "repo")));
+    let _ = writeln!(out, "Shadow status for {}", as_str(value, "repo"));
     let mode = as_str(value, "mode");
     if !mode.is_empty() {
-        out.push_str(&format!("  mode: {mode}\n"));
+        let _ = writeln!(out, "  mode: {mode}");
     }
     let last_sync = as_str(value, "last_sync_at");
     if !last_sync.is_empty() {
-        out.push_str(&format!("  last_sync: {last_sync}\n"));
+        let _ = writeln!(out, "  last_sync: {last_sync}");
     }
-    out.push_str(&format!(
-        "  refs: upstream={} kept={} hidden={}\n",
+    let _ = writeln!(
+        out,
+        "  refs: upstream={} kept={} hidden={}",
         as_i64(value, "upstream_ref_count"),
         as_i64(value, "kept_ref_count"),
         as_i64(value, "hidden_ref_count")
-    ));
-    out.push_str(&format!(
-        "  prs: open={} clean={} conflict={}\n",
+    );
+    let _ = writeln!(
+        out,
+        "  prs: open={} clean={} conflict={}",
         as_i64(value, "open_pr_count"),
         as_i64(value, "clean_pr_count"),
         as_i64(value, "conflict_pr_count")
-    ));
-    out.push_str(&format!(
-        "  radar: overlaps={} hotspots={} train_clean={} train_blocked={}\n",
+    );
+    let _ = writeln!(
+        out,
+        "  radar: overlaps={} hotspots={} train_clean={} train_blocked={}",
         as_i64(value, "overlap_pair_count"),
         as_i64(value, "hotspot_contention"),
         as_i64(value, "train_clean_count"),
         as_i64(value, "train_blocked_count")
-    ));
+    );
     let last_error = as_str(value, "last_error");
     if !last_error.is_empty() {
-        out.push_str(&format!("  last_error: {last_error}\n"));
+        let _ = writeln!(out, "  last_error: {last_error}");
     }
     out
 }
 
 /// Extract the `kind` tag of an internally-tagged enum field (e.g. `state`).
-fn tag_kind(value: &Value, field: &str) -> String {
+fn tag_kind<'a>(value: &'a Value, field: &str) -> &'a str {
     match value.get(field) {
-        Some(Value::Object(map)) => map
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
+        Some(Value::Object(map)) => map.get("kind").and_then(Value::as_str).unwrap_or(""),
+        Some(Value::String(s)) => s.as_str(),
+        _ => "",
     }
 }
 
@@ -636,20 +606,22 @@ fn render_repo_delete(value: &Value) -> String {
 
 /// Concise daemon totals + per-repository metrics table for `graft metrics`.
 fn render_metrics(value: &Value) -> String {
-    let version = as_str(value, "version");
-    let commit = as_str(value, "commit");
-    let role = as_str(value, "role");
-    let uptime = as_i64(value, "uptime_secs");
-    let totals = value.get("totals").cloned().unwrap_or(Value::Null);
-    let t = |key: &str| as_i64(&totals, key);
+    let totals = value.get("totals").unwrap_or(&Value::Null);
+    let t = |key: &str| as_i64(totals, key);
 
     let mut out = String::new();
-    out.push_str(&format!(
-        "Graft metrics  v{version} ({commit}) role={role} uptime={uptime}s\n"
-    ));
-    out.push_str(&format!(
+    let _ = writeln!(
+        out,
+        "Graft metrics  v{} ({}) role={} uptime={}s",
+        as_str(value, "version"),
+        as_str(value, "commit"),
+        as_str(value, "role"),
+        as_i64(value, "uptime_secs")
+    );
+    let _ = writeln!(
+        out,
         "Totals: fetches={} pushes={} queued={} lands={} (failed={}) train={} \
-         peer_ok={} peer_fail={} peer_push={} ff={} diverged={} shadow_ok={} shadow_fail={}\n",
+         peer_ok={} peer_fail={} peer_push={} ff={} diverged={} shadow_ok={} shadow_fail={}",
         t("git_fetches"),
         t("git_pushes"),
         t("changes_queued"),
@@ -663,22 +635,21 @@ fn render_metrics(value: &Value) -> String {
         t("peer_diverged"),
         t("shadow_sync_ok"),
         t("shadow_sync_failed"),
-    ));
+    );
 
     let repos = as_array(value, "repos");
     if repos.is_empty() {
         out.push_str("No repositories registered.\n");
     } else {
         out.push('\n');
-        out.push_str(&format!(
-            "{:<20} {:<15} {:<12} {:<10} {:>5} {:>5} {:>5} {:>5} {:>6}\n",
+        let _ = writeln!(
+            out,
+            "{:<20} {:<15} {:<12} {:<10} {:>5} {:>5} {:>5} {:>5} {:>6}",
             "REPO", "MODE", "PEER", "RELATION", "FAILS", "FETCH", "PUSH", "LAND", "PSYNC"
-        ));
+        );
         for repo in repos {
-            let name = as_str(repo, "repo");
-            let mode = as_str(repo, "mode");
-            let counters = repo.get("counters").cloned().unwrap_or(Value::Null);
-            let c = |key: &str| as_i64(&counters, key);
+            let counters = repo.get("counters").unwrap_or(&Value::Null);
+            let c = |key: &str| as_i64(counters, key);
             let peer_syncs = c("peer_reconcile_ok") + c("peer_reconcile_failed");
             let (peer_state, relation, failures) = match repo.get("peer") {
                 Some(peer) if !peer.is_null() => (
@@ -686,24 +657,25 @@ fn render_metrics(value: &Value) -> String {
                     tag_kind(peer, "relation"),
                     as_i64(peer, "consecutive_failures"),
                 ),
-                _ => ("-".to_string(), "-".to_string(), 0),
+                _ => ("-", "-", 0),
             };
-            out.push_str(&format!(
-                "{:<20} {:<15} {:<12} {:<10} {:>5} {:>5} {:>5} {:>5} {:>6}\n",
-                truncate(name, 20),
-                mode,
+            let _ = writeln!(
+                out,
+                "{:<20} {:<15} {:<12} {:<10} {:>5} {:>5} {:>5} {:>5} {:>6}",
+                truncate(as_str(repo, "repo"), 20),
+                as_str(repo, "mode"),
                 if peer_state.is_empty() {
                     "-"
                 } else {
-                    &peer_state
+                    peer_state
                 },
-                if relation.is_empty() { "-" } else { &relation },
+                if relation.is_empty() { "-" } else { relation },
                 failures,
                 c("git_fetches"),
                 c("git_pushes"),
                 c("lands_ok"),
                 peer_syncs,
-            ));
+            );
         }
     }
 
@@ -712,239 +684,201 @@ fn render_metrics(value: &Value) -> String {
         out.push_str("\nUnhealthy peers: none\n");
     } else {
         let names: Vec<&str> = unhealthy.iter().filter_map(Value::as_str).collect();
-        out.push_str(&format!("\nUnhealthy peers: {}\n", names.join(", ")));
+        let _ = writeln!(out, "\nUnhealthy peers: {}", names.join(", "));
     }
     out
 }
 
 /// Compact human table for a [`PeerStatus`](graft_core::model::PeerStatus).
 fn render_peer_status(value: &Value) -> String {
-    let repo = as_str(value, "repo");
     let state = tag_kind(value, "state");
     let relation = tag_kind(value, "relation");
     let branch = as_str(value, "branch");
-    let local = as_str(value, "local_oid");
-    let peer = as_str(value, "peer_oid");
-    let synced = as_str(value, "last_synced_oid");
-    let failures = as_i64(value, "consecutive_failures");
-    let mut out = String::new();
-    out.push_str(&format!("Peer status for {repo}\n"));
-    // Compact aligned table.
-    out.push_str(&format!(
-        "{:<14} {:<14} {:<10} {:>8}\n",
-        "STATE", "RELATION", "BRANCH", "FAILS"
-    ));
-    out.push_str(&format!(
-        "{:<14} {:<14} {:<10} {:>8}\n",
-        if state.is_empty() { "idle" } else { &state },
-        if relation.is_empty() {
-            "empty_both"
-        } else {
-            &relation
-        },
-        if branch.is_empty() { "main" } else { &branch },
-        failures
-    ));
-    out.push('\n');
-    let fmt_oid = |oid: &str| -> String {
+    let fmt_oid = |key: &str| {
+        let oid = as_str(value, key);
         if oid.is_empty() {
-            "-".to_string()
+            "-".to_owned()
         } else {
             short_oid(oid)
         }
     };
-    out.push_str(&format!("  local : {}\n", fmt_oid(local)));
-    out.push_str(&format!("  peer  : {}\n", fmt_oid(peer)));
-    out.push_str(&format!("  synced: {}\n", fmt_oid(synced)));
+    let mut out = String::new();
+    let _ = writeln!(out, "Peer status for {}", as_str(value, "repo"));
+    let _ = writeln!(
+        out,
+        "{:<14} {:<14} {:<10} {:>8}",
+        "STATE", "RELATION", "BRANCH", "FAILS"
+    );
+    let _ = writeln!(
+        out,
+        "{:<14} {:<14} {:<10} {:>8}\n",
+        if state.is_empty() { "idle" } else { state },
+        if relation.is_empty() {
+            "empty_both"
+        } else {
+            relation
+        },
+        if branch.is_empty() { "main" } else { branch },
+        as_i64(value, "consecutive_failures")
+    );
+    let _ = writeln!(out, "  local : {}", fmt_oid("local_oid"));
+    let _ = writeln!(out, "  peer  : {}", fmt_oid("peer_oid"));
+    let _ = writeln!(out, "  synced: {}", fmt_oid("last_synced_oid"));
     let last_sync = as_str(value, "last_sync_at");
     if !last_sync.is_empty() {
-        out.push_str(&format!("  at    : {last_sync}\n"));
+        let _ = writeln!(out, "  at    : {last_sync}");
     }
     let staged = as_str(value, "staged_oid");
     if !staged.is_empty() {
         let staged_at = as_str(value, "staged_at");
         if staged_at.is_empty() {
-            out.push_str(&format!("  staged: {}\n", fmt_oid(staged)));
+            let _ = writeln!(out, "  staged: {}", short_oid(staged));
         } else {
-            out.push_str(&format!(
-                "  staged: {} (since {staged_at})\n",
-                fmt_oid(staged)
-            ));
+            let _ = writeln!(out, "  staged: {} (since {staged_at})", short_oid(staged));
         }
     }
     let archive = as_str(value, "diverged_archive_ref");
     if !archive.is_empty() {
-        out.push_str(&format!("  archive: {archive}\n"));
-        out.push_str(&format!(
-            "  diverged change: #{}\n",
+        let _ = writeln!(out, "  archive: {archive}");
+        let _ = writeln!(
+            out,
+            "  diverged change: #{}",
             as_i64(value, "diverged_change_number")
-        ));
+        );
     }
     let error = as_str(value, "last_error");
     if !error.is_empty() {
-        out.push_str(&format!("  error : {error}\n"));
+        let _ = writeln!(out, "  error : {error}");
     }
     out
 }
 
 fn render_shadow_report(value: &Value) -> String {
     let mut out = String::new();
-    let basis = value
-        .get("observation_basis")
-        .and_then(|v| v.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("passive_shadow_correlation");
-    out.push_str(&format!("Shadow report for {}\n", as_str(value, "repo")));
-    if basis == "passive_shadow_correlation" {
+    let raw_basis = nested_str(value, "observation_basis", "kind");
+    let basis = if raw_basis.is_empty() {
+        "passive_shadow_correlation"
+    } else {
+        raw_basis
+    };
+    let is_passive = basis == "passive_shadow_correlation";
+    let _ = writeln!(out, "Shadow report for {}", as_str(value, "repo"));
+    if is_passive {
         out.push_str(
             "  observation basis: passive_shadow_correlation (read-only; no causal interception)\n",
         );
     } else {
-        out.push_str(&format!("  observation basis: {basis}\n"));
+        let _ = writeln!(out, "  observation basis: {basis}");
     }
-    out.push_str(&format!("  samples: {}\n", as_i64(value, "samples_count")));
-    out.push_str(&format!(
-        "  avg sync duration: {} ms\n",
+    let _ = writeln!(out, "  samples: {}", as_i64(value, "samples_count"));
+    let _ = writeln!(
+        out,
+        "  avg sync duration: {} ms",
         as_i64(value, "avg_sync_duration_ms")
-    ));
-    out.push_str(&format!(
-        "  etag hits: {} (rate {:.2})\n",
+    );
+    let _ = writeln!(
+        out,
+        "  etag hits: {} (rate {:.2})",
         as_i64(value, "etag_hit_count"),
-        value
-            .get("etag_hit_rate")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-    ));
-    out.push_str(&format!(
-        "  latest disk bytes: {}\n",
+        as_f64(value, "etag_hit_rate")
+    );
+    let _ = writeln!(
+        out,
+        "  latest disk bytes: {}",
         as_i64(value, "latest_disk_bytes")
-    ));
-    out.push_str(&format!(
-        "  alerted PRs: {} confirmed follow-ups: {}\n",
-        as_i64(value, "total_alerted_prs"),
-        as_i64(value, "confirmed_followups")
-    ));
+    );
+    let confirmed = as_i64(value, "confirmed_followups");
+    let _ = writeln!(
+        out,
+        "  alerted PRs: {} confirmed follow-ups: {confirmed}",
+        as_i64(value, "total_alerted_prs")
+    );
     let pred_hits = as_i64(value, "predicted_hits");
     let false_pos = as_i64(value, "false_positives");
-    let classified = as_i64(value, "classified_followup_count");
-    let confirmed = as_i64(value, "confirmed_followups");
-    let legacy = as_i64(value, "legacy_followup_count");
-    let obs_pre_cnt = as_i64(value, "observed_pre_merge_resolution_count");
-    let obs_pre_rate = value
-        .get("observed_pre_merge_resolution_rate")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let early_cnt = as_i64(value, "early_interception_count");
-    let hit_rate = value
-        .get("prediction_hit_rate")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let hit_rate_all = value
-        .get("prediction_hit_rate_all_followups")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let early_rate = value
-        .get("early_interception_rate")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
     if value.get("prediction_hit_rate").is_some() || pred_hits > 0 || false_pos > 0 {
-        out.push_str(&format!(
-            "  prediction hit rate (classified): {:.1}% (hits={} false_positives={} classified={}/{} legacy={} all_followups={:.1}%)\n",
-            hit_rate * 100.0,
-            pred_hits,
-            false_pos,
-            classified,
-            confirmed,
-            legacy,
-            hit_rate_all * 100.0
-        ));
-        out.push_str(&format!(
-            "  observed pre-merge resolution: {:.1}% ({}/{})\n",
-            obs_pre_rate * 100.0,
-            obs_pre_cnt,
-            confirmed
-        ));
-        if basis == "passive_shadow_correlation" {
-            out.push_str(&format!(
-                "  causal early interception: {:.1}% ({}/{}, passive shadow)\n",
-                early_rate * 100.0,
-                early_cnt,
-                confirmed
-            ));
-        } else {
-            out.push_str(&format!(
-                "  causal early interception: {:.1}% ({}/{})\n",
-                early_rate * 100.0,
-                early_cnt,
-                confirmed
-            ));
-        }
-        out.push_str(&format!(
-            "  outcomes: resolved={} closed={} regression={} merged_fix={} merged_unchanged={} legacy={}\n",
+        let legacy = as_i64(value, "legacy_followup_count");
+        let _ = writeln!(
+            out,
+            "  prediction hit rate (classified): {:.1}% (hits={pred_hits} false_positives={false_pos} classified={}/{confirmed} legacy={legacy} all_followups={:.1}%)",
+            as_f64(value, "prediction_hit_rate") * 100.0,
+            as_i64(value, "classified_followup_count"),
+            as_f64(value, "prediction_hit_rate_all_followups") * 100.0
+        );
+        let _ = writeln!(
+            out,
+            "  observed pre-merge resolution: {:.1}% ({}/{confirmed})",
+            as_f64(value, "observed_pre_merge_resolution_rate") * 100.0,
+            as_i64(value, "observed_pre_merge_resolution_count")
+        );
+        let suffix = if is_passive { ", passive shadow" } else { "" };
+        let _ = writeln!(
+            out,
+            "  causal early interception: {:.1}% ({}/{confirmed}{suffix})",
+            as_f64(value, "early_interception_rate") * 100.0,
+            as_i64(value, "early_interception_count")
+        );
+        let _ = writeln!(
+            out,
+            "  outcomes: resolved={} closed={} regression={} merged_fix={} merged_unchanged={} legacy={legacy}",
             as_i64(value, "resolved_before_merge_count"),
             as_i64(value, "closed_without_merge_count"),
             as_i64(value, "main_regression_confirmed_count"),
             as_i64(value, "merged_after_fix_count"),
-            as_i64(value, "merged_unchanged_count"),
-            legacy
-        ));
+            as_i64(value, "merged_unchanged_count")
+        );
     }
     let ledger = as_array(value, "drift_ledger");
     if !ledger.is_empty() {
-        out.push_str(&format!("  drift records: {}\n", ledger.len()));
+        let _ = writeln!(out, "  drift records: {}", ledger.len());
     }
     out
 }
 
 fn render_maintain(value: &Value) -> String {
-    let mut out = String::new();
-    out.push_str("Maintenance complete.\n");
-    out.push_str(&format!(
-        "  disk: {} -> {} bytes\n",
+    let mut out = String::from("Maintenance complete.\n");
+    let _ = writeln!(
+        out,
+        "  disk: {} -> {} bytes",
         as_i64(value, "disk_bytes_before"),
         as_i64(value, "disk_bytes_after")
-    ));
-    out.push_str(&format!(
-        "  packs: {} -> {}\n",
+    );
+    let _ = writeln!(
+        out,
+        "  packs: {} -> {}",
         as_i64(value, "packs_before"),
         as_i64(value, "packs_after")
-    ));
-    out.push_str(&format!(
-        "  artifacts swept: {} ({} bytes)\n",
+    );
+    let _ = writeln!(
+        out,
+        "  artifacts swept: {} ({} bytes)",
         as_i64(value, "artifacts_swept"),
         as_i64(value, "artifacts_bytes_swept")
-    ));
-    let graph = value
-        .get("commit_graph_written")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    out.push_str(&format!("  commit graph written: {graph}\n"));
+    );
+    let _ = writeln!(
+        out,
+        "  commit graph written: {}",
+        as_bool(value, "commit_graph_written")
+    );
     let bundle_bytes = as_i64(value, "bundle_bytes");
     if bundle_bytes != 0 {
-        out.push_str(&format!("  bundle bytes: {bundle_bytes}\n"));
+        let _ = writeln!(out, "  bundle bytes: {bundle_bytes}");
     }
     let bundle_uri = as_str(value, "bundle_uri");
     if !bundle_uri.is_empty() {
-        out.push_str(&format!("  bundle uri: {bundle_uri}\n"));
+        let _ = writeln!(out, "  bundle uri: {bundle_uri}");
     }
-    out.push_str(&format!(
-        "  duration: {} ms\n",
-        as_i64(value, "duration_ms")
-    ));
+    let _ = writeln!(out, "  duration: {} ms", as_i64(value, "duration_ms"));
     out
 }
 
 fn render_doctor(value: &Value) -> String {
-    let checks = as_array(value, "checks");
     let mut out = String::new();
-    for check in checks {
-        let name = as_str(check, "name");
-        let ok = check.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    for check in as_array(value, "checks") {
+        let label = if as_bool(check, "ok") { "PASS" } else { "FAIL" };
+        let _ = write!(out, "  [{label}] {}", as_str(check, "name"));
         let detail = as_str(check, "detail");
-        let label = if ok { "PASS" } else { "FAIL" };
-        out.push_str(&format!("  [{label}] {name}"));
         if !detail.is_empty() {
-            out.push_str(&format!(" — {detail}"));
+            let _ = write!(out, " — {detail}");
         }
         out.push('\n');
     }

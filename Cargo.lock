@@ -115,6 +115,7 @@ dependencies = [
 name = "graft"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "graft-core",
  "serde",
  "serde_json",
