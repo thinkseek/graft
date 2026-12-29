@@ -119,14 +119,43 @@ fn http_call(
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream
+    if let Err(e) = stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body))
-        .map_err(|e| format!("write: {e}"))?;
+    {
+        // A server that rejects a streaming upload early (401/403) and closes
+        // the connection while we are still writing can surface ECONNRESET or
+        // EPIPE here even though the error response is already queued; fall
+        // through and read the response.
+        let benign = matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        );
+        if !benign {
+            return Err(format!("write: {e}"));
+        }
+    }
     let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("read: {e}"))?;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1564,4 +1593,206 @@ fn p0_2_split_roles_with_tokens_require_internal_token() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--internal-token"), "stderr: {stderr}");
+
+    // Split roles unconditionally require a non-empty --internal-token, even
+    // in dev-open with no tokens configured: a split DP must never ignore
+    // CP's token protection.
+    for (role, extra_flag, extra_val) in [
+        ("control-plane", "--dp-url", "http://127.0.0.1:9999"),
+        ("data-plane", "--cp-url", "http://127.0.0.1:9999"),
+    ] {
+        let out = Command::new(graftd_bin())
+            .env_remove("GRAFT_AUTH_MODE")
+            .env_remove("GRAFT_INTERNAL_TOKEN")
+            .env_remove("GRAFT_ADMIN_TOKEN")
+            .args([
+                "--role",
+                role,
+                "--listen",
+                "127.0.0.1:0",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--auth-mode",
+                "dev-open",
+                extra_flag,
+                extra_val,
+            ])
+            .output()
+            .expect("run graftd");
+        assert!(
+            !out.status.success(),
+            "split {role} in dev-open without --internal-token must refuse to start"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--internal-token"), "stderr: {stderr}");
+        let out = Command::new(graftd_bin())
+            .env_remove("GRAFT_AUTH_MODE")
+            .env_remove("GRAFT_INTERNAL_TOKEN")
+            .env_remove("GRAFT_ADMIN_TOKEN")
+            .args([
+                "--role",
+                role,
+                "--listen",
+                "127.0.0.1:0",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--auth-mode",
+                "dev-open",
+                extra_flag,
+                extra_val,
+                "--internal-token",
+                "   ",
+            ])
+            .output()
+            .expect("run graftd");
+        assert!(
+            !out.status.success(),
+            "split {role} with whitespace --internal-token must refuse to start"
+        );
+    }
+}
+
+#[test]
+fn p0_1_dev_open_all_in_one_mints_token_and_keeps_internal_rpc_closed() {
+    let scratch = ScratchDir::new("p01mint");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let addr = free_addr();
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--auth-mode",
+            "dev-open",
+            "--maintenance-interval",
+            "0",
+            "--shadow-interval",
+            "0",
+        ],
+        &[],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+
+    // Bootstrap the first admin token at runtime while zero tokens exist.
+    let (code, minted, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/auth/tokens",
+        None,
+        Some(&json!({"login": "mint-admin", "role": "admin"})),
+    );
+    assert_eq!(code, 201, "dev-open token mint must succeed: {minted}");
+    let admin = minted["token"]
+        .as_str()
+        .expect("mint response carries raw token")
+        .to_string();
+
+    // After the runtime token mint, /internal/dp/* must be fail-closed.
+    let update_ref_body = json!({
+        "owner": "org",
+        "name": "app",
+        "ref": "refs/heads/main",
+        "new_oid": "0".repeat(40),
+        "expected_old_oid": "0".repeat(40),
+        "fencing_epoch": 1
+    });
+    let ubody = serde_json::to_vec(&update_ref_body).unwrap();
+    for headers in [
+        vec![("Content-Type", "application/json")],
+        vec![
+            ("Content-Type", "application/json"),
+            ("X-Graft-Internal-Token", ""),
+        ],
+        vec![
+            ("Content-Type", "application/json"),
+            ("X-Graft-Internal-Token", "wrong-token"),
+        ],
+    ] {
+        let (code, _, _) = http_call(
+            addr,
+            "POST",
+            "/internal/dp/git/update-ref",
+            &headers,
+            None,
+            &ubody,
+        )
+        .unwrap();
+        assert_eq!(
+            code, 403,
+            "internal dp update-ref must reject with 403 for headers {headers:?}"
+        );
+    }
+    // /internal/cp/* is token-protected for external callers too, while the
+    // in-process CP<->DP shared secret keeps hooks working (proven below).
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        "/internal/cp/authorize",
+        &[("Content-Type", "application/json")],
+        None,
+        br#"{"owner":"org","name":"app","service":"git-upload-pack","actor":"a","view":"default","authorization":""}"#,
+    )
+    .unwrap();
+    assert_eq!(code, 403, "external /internal/cp call must be 403");
+
+    // Legitimate API + Git + hook flows still work through CP<->DP.
+    create_repo(addr, &admin, "org", "app");
+    let work = scratch.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&work)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "e2e"]);
+    run_git(&["config", "user.email", "e2e@example.com"]);
+    fs::write(work.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+    let push_url = format!("http://{addr}/org/app.git");
+    run_git(&["remote", "add", "origin", &push_url]);
+    let extra_header = format!("http.extraHeader=Authorization: Bearer {admin}");
+    run_git(&["-c", &extra_header, "push", "-u", "origin", "main"]);
+    run_git(&["checkout", "-b", "feature"]);
+    fs::write(work.join("feature.txt"), "feature\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feature work"]);
+    run_git(&["-c", &extra_header, "push", "origin", "feature"]);
+
+    // API read succeeds with the minted token, and the post-receive hook
+    // projected a change for the pushed feature branch (proving CP<->DP hook
+    // traffic authenticates with the synthesized internal token).
+    let (code, repo, _) = api_json(addr, "GET", "/api/v1/repos/org/app", Some(&admin), None);
+    assert_eq!(code, 200, "authenticated API read failed: {repo}");
+    let (code, changes, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/org/app/changes",
+        Some(&admin),
+        None,
+    );
+    assert_eq!(code, 200, "list changes failed: {changes}");
+    let has_feature = changes
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|c| c["source_ref"] == "refs/heads/feature"));
+    assert!(
+        has_feature,
+        "post-receive hook must project the pushed feature branch: {changes}"
+    );
 }

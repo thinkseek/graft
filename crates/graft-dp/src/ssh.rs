@@ -214,10 +214,14 @@ pub fn run_service_inherited(
     }
     let subcmd = command.service.subcommand();
     let mut buffered_stdin: Option<Vec<u8>> = None;
-    if matches!(command.service, SshGitService::UploadArchive {}) && !command.view.is_all() {
+    if matches!(command.service, SshGitService::UploadArchive {}) {
+        // Always bound the pkt-line request read (1 MiB cap) regardless of
+        // view; the `/all/` view only skips hidden-ref filtering, never the
+        // request-size limit.
         let request = read_archive_request_from_stdin()?;
-        if let Some(reason) =
-            gitexec::upload_archive_hidden_ref_in(git_dir, &request, hide_ref_prefixes)
+        if !command.view.is_all()
+            && let Some(reason) =
+                gitexec::upload_archive_hidden_ref_in(git_dir, &request, hide_ref_prefixes)
         {
             use std::io::Write;
             let line = format!("ERR {reason}\n");
@@ -266,14 +270,19 @@ pub fn run_service_inherited(
 /// Read the pkt-line framed `git-upload-archive` request from stdin, bounded
 /// to 1 MiB so a malicious peer cannot force unbounded buffering.
 fn read_archive_request_from_stdin() -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    const MAX_ARCHIVE_REQUEST_BYTES: usize = gitexec::MAX_ARCHIVE_REQUEST_BYTES;
-    let mut out = Vec::new();
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();
+    read_archive_request_from(&mut lock)
+}
+
+/// Bounded pkt-line `git-upload-archive` request reader shared by stdin and
+/// unit tests.
+fn read_archive_request_from<R: std::io::Read>(src: &mut R) -> Result<Vec<u8>, String> {
+    const MAX_ARCHIVE_REQUEST_BYTES: usize = gitexec::MAX_ARCHIVE_REQUEST_BYTES;
+    let mut out = Vec::new();
     loop {
         let mut hdr = [0u8; 4];
-        lock.read_exact(&mut hdr)
+        src.read_exact(&mut hdr)
             .map_err(|e| format!("read archive request header: {e}"))?;
         let len_str =
             std::str::from_utf8(&hdr).map_err(|e| format!("invalid archive pkt-line: {e}"))?;
@@ -287,7 +296,7 @@ fn read_archive_request_from_stdin() -> Result<Vec<u8>, String> {
             return Err("archive request too large or malformed".to_string());
         }
         let mut payload = vec![0u8; len - 4];
-        lock.read_exact(&mut payload)
+        src.read_exact(&mut payload)
             .map_err(|e| format!("read archive request payload: {e}"))?;
         out.extend_from_slice(&payload);
     }
@@ -375,5 +384,43 @@ mod tests {
         assert!(parse_ssh_command("git-upload-pack 'a/b/../c.git'").is_err());
         assert!(parse_ssh_command("git-upload-pack 'a//b.git'").is_ok());
         assert!(parse_ssh_command("git-upload-pack '/a/b.git/'").is_ok());
+    }
+
+    fn pkt_line(payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() + 4;
+        let mut out = format!("{len:04x}").into_bytes();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn archive_request_reader_enforces_one_mib_cap() {
+        // Well-formed request parses and preserves pkt-lines.
+        let mut ok = pkt_line(b"argument main\n");
+        ok.extend_from_slice(b"0000");
+        assert_eq!(
+            read_archive_request_from(&mut ok.as_slice()).unwrap(),
+            ok.as_slice()
+        );
+
+        // Truncated/invalid pkt-lines fail closed.
+        assert!(read_archive_request_from(&mut b"0010".as_slice()).is_err());
+        assert!(read_archive_request_from(&mut b"0003".as_slice()).is_err());
+
+        // A single 64 KiB pkt-line repeated past 1 MiB must be rejected by the
+        // byte cap even before a flush packet arrives.
+        let mut oversize = Vec::new();
+        let payload = vec![b'a'; 65531]; // 4-byte header + payload = 65535 (ffff)
+        let line = pkt_line(&payload);
+        for _ in 0..17 {
+            // 16 lines = 1,048,560 bytes (< 1 MiB); the 17th crosses the cap.
+            oversize.extend_from_slice(&line);
+        }
+        let err = read_archive_request_from(&mut oversize.as_slice())
+            .expect_err("archive request exceeding 1 MiB must be rejected");
+        assert!(
+            err.contains("too large") || err.contains("malformed"),
+            "{err}"
+        );
     }
 }

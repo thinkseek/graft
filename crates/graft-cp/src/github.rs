@@ -575,7 +575,11 @@ pub fn upsert_pull_request(req: &UpsertPrRequest<'_>) -> CpResult<GithubPR> {
     let base = req.api_base.trim_end_matches('/');
     let list_path = format!(
         "repos/{}/{}/pulls?head={}:{}&base={}&state=open",
-        req.owner, req.repo, req.owner, req.head_branch, req.base_branch
+        req.owner,
+        req.repo,
+        req.owner,
+        percent_encode_query_component(req.head_branch),
+        percent_encode_query_component(req.base_branch)
     );
 
     let list_resp = if base.starts_with("http://") {
@@ -655,6 +659,25 @@ pub fn upsert_pull_request(req: &UpsertPrRequest<'_>) -> CpResult<GithubPR> {
     let pr: GithubPR = serde_json::from_slice(&resp.body)
         .map_err(|e| CpError::Upstream(format!("decode created PR: {e}")))?;
     Ok(pr)
+}
+
+/// Percent-encode a GitHub query-string component, preserving RFC 3986
+/// unreserved characters only.
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'.' | b'_' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Git object IDs accepted by GitHub commit endpoints (SHA-1 or SHA-256).
+fn is_valid_commit_sha(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64) && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_pr(body: &[u8], number: i64) -> CpResult<GithubPR> {
@@ -884,6 +907,12 @@ pub fn fetch_combined_commit_status(
             "invalid github owner/repo slug {owner}/{repo:?}"
         )));
     }
+    let sha = sha.trim();
+    if !is_valid_commit_sha(sha) {
+        return Err(CpError::invalid(format!(
+            "invalid commit sha {sha:?}: must be a 40- or 64-character hex OID"
+        )));
+    }
     let endpoint = format!("repos/{owner}/{repo}/commits/{sha}/status");
     let resp = if api_base.trim().is_empty() {
         fetch_via_gh(&endpoint, "")?
@@ -978,6 +1007,33 @@ mod tests {
                 .expect_err("invalid slug must be rejected before any request");
             assert!(err.to_string().contains("invalid github"), "{err}");
         }
+        for bad_sha in [
+            "",
+            "abc",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "0123456789abcdef0123456789abcdef01234567/status",
+            "../../../../etc/passwd",
+        ] {
+            let err = fetch_combined_commit_status("http://127.0.0.1:1", "o", "r", bad_sha)
+                .expect_err("invalid sha must be rejected before any request");
+            assert!(err.to_string().contains("invalid commit sha"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pr_query_percent_encodes_branch_names() {
+        assert_eq!(
+            percent_encode_query_component("feat/a b#1?x"),
+            "feat%2Fa%20b%231%3Fx"
+        );
+        assert_eq!(
+            percent_encode_query_component("release-1.2_x~y"),
+            "release-1.2_x~y"
+        );
+        assert!(is_valid_commit_sha(&"a".repeat(40)));
+        assert!(is_valid_commit_sha(&"0123456789abcdef".repeat(4)));
+        assert!(!is_valid_commit_sha("abc"));
+        assert!(!is_valid_commit_sha(&"g".repeat(40)));
     }
 
     #[test]

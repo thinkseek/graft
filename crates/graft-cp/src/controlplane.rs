@@ -18,7 +18,7 @@ use graft_core::model::{
     OverlapPair, PeerRelation, PeerStatus, PeerSyncState, Principal, PrincipalKind,
     ProtectedApproval, RadarReport, RepoConfig, RepoMetrics, Role, RuntimeMetrics, ShadowSnapshot,
     ShadowStatus, StagedPeerSummary, Timestamp, TokenRecord, TrainEntry, TrainEntryStatus,
-    TrainExecutionReport, TrainReport,
+    TrainExecutionReport, TrainReport, valid_segment,
 };
 use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, classify_conflicts, compile_custom_rules,
@@ -544,14 +544,35 @@ impl ControlPlane {
         self
     }
 
+    /// Coordinate-checked per-repo lock accessor: invalid or nonexistent
+    /// `owner/name` coordinates get a throwaway lock instead of inserting an
+    /// entry, so phantom API requests can never grow lock-map memory.
+    fn per_repo_lock_existing(
+        &self,
+        table: &Mutex<HashMap<String, Arc<Mutex<()>>>>,
+        owner: &str,
+        name: &str,
+    ) -> Arc<Mutex<()>> {
+        if valid_segment(owner) && valid_segment(name) && self.store.get_repo(owner, name).is_ok() {
+            Self::per_repo_lock(table, &format!("{owner}/{name}"))
+        } else {
+            Arc::new(Mutex::new(()))
+        }
+    }
+
     pub(crate) fn repo_shadow_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        Self::per_repo_lock(&self.shadow_locks, key)
+        match key.split_once('/') {
+            Some((owner, name)) if !name.contains('/') => {
+                self.per_repo_lock_existing(&self.shadow_locks, owner, name)
+            }
+            _ => Arc::new(Mutex::new(())),
+        }
     }
 
     /// Per-repo landing/mutation lock shared by train execution and
     /// API-level change close/head-update mutations.
     pub(crate) fn repo_mutation_lock(&self, owner: &str, name: &str) -> Arc<Mutex<()>> {
-        Self::per_repo_lock(&self.mutation_locks, &format!("{owner}/{name}"))
+        self.per_repo_lock_existing(&self.mutation_locks, owner, name)
     }
 
     /// Per-task lock stripes for spawn-bundle ingest, isolated from repo
@@ -562,7 +583,22 @@ impl ControlPlane {
 
     /// Per-repo lock ordering fencing-epoch assignment with its DP apply.
     fn repo_epoch_lock(&self, key: &str) -> Arc<Mutex<()>> {
-        Self::per_repo_lock(&self.epoch_locks, key)
+        match key.split_once('/') {
+            Some((owner, name)) if !name.contains('/') => {
+                self.per_repo_lock_existing(&self.epoch_locks, owner, name)
+            }
+            _ => Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Drop per-repo lock-map entries after a repository is deleted so the
+    /// maps stay bounded by the live repository set.
+    fn prune_repo_locks(&self, owner: &str, name: &str) {
+        let key = format!("{owner}/{name}");
+        for table in [&self.mutation_locks, &self.shadow_locks, &self.epoch_locks] {
+            let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key);
+        }
     }
 
     /// Execute one DP mutation under the per-repo epoch lock: assign the next
@@ -618,15 +654,22 @@ impl ControlPlane {
     /// `mutation -> shadow -> epoch -> persist` so a concurrent `update_repo`
     /// or rollback cannot race the create/ensure/rollback sequence.
     pub fn create_repo(&self, cfg: RepoConfig) -> CpResult<RepoConfig> {
+        // Validate/normalize before touching per-repo lock maps so malformed
+        // coordinates can never insert entries for repositories that will
+        // never exist.
+        let mut cfg = cfg;
+        cfg.normalize()
+            .map_err(|e| CpError::Invalid(e.to_string()))?;
         // Multi-DP placement gate (#17): a pinned node must exist and accept
         // new repositories. Repos already on a draining/unhealthy node keep
         // serving because routing never checks status on the read path.
         if !cfg.data_plane_node_id.is_empty() {
             self.nodes.check_creatable(&cfg.data_plane_node_id)?;
         }
-        let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
+        let lock_key = format!("{}/{}", cfg.owner, cfg.name);
+        let mutation_lock = Self::per_repo_lock(&self.mutation_locks, &lock_key);
         let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let shadow_lock = self.repo_shadow_lock(&cfg.full_name());
+        let shadow_lock = Self::per_repo_lock(&self.shadow_locks, &lock_key);
         let _shadow_guard = shadow_lock.lock().unwrap_or_else(|e| e.into_inner());
         let created = self.store.create_repo(cfg)?;
         if let Err(err) = self.dp.ensure_repo(EnsureRepoRequest {
@@ -642,7 +685,10 @@ impl ControlPlane {
             return match self.store.get_repo(&created.owner, &created.name) {
                 Ok(current) if current == created => {
                     match self.store.delete_repo(&created.owner, &created.name) {
-                        Ok(_) => Err(err.into()),
+                        Ok(_) => {
+                            self.prune_repo_locks(&created.owner, &created.name);
+                            Err(err.into())
+                        }
                         Err(rollback_err) => Err(CpError::Storage(format!(
                             "data plane ensure_repo failed: {err}; rollback failed: {rollback_err}"
                         ))),
@@ -701,7 +747,10 @@ impl ControlPlane {
 
     /// Admin unregister: remove CP state only. The Data Plane ODB is preserved.
     pub fn delete_repo(&self, owner: &str, name: &str) -> CpResult<String> {
-        self.store.delete_repo(owner, name)
+        let deleted = self.store.delete_repo(owner, name)?;
+        // Reclaim per-repo lock entries for the deleted coordinate.
+        self.prune_repo_locks(owner, name);
+        Ok(deleted)
     }
 
     /// Build the whole-daemon observability document without cloning change
@@ -2573,7 +2622,55 @@ impl ControlPlane {
                     } else {
                         // Revert could not be confirmed: preserve the landed /
                         // Merged consistency and surface an explicit error.
-                        for (number, _, saved) in &merged_saved {
+                        // Reconcile every passing change whose speculative
+                        // commit is now on `tip` (including slots not yet
+                        // marked Merged before the guard miss) so CP state
+                        // matches the branch ref.
+                        let mut reconciled: Vec<(i64, Change)> = merged_saved
+                            .iter()
+                            .map(|(number, _, saved)| (*number, saved.clone()))
+                            .collect();
+                        for e in &passing {
+                            if reconciled.iter().any(|(n, _)| *n == e.change_number) {
+                                continue;
+                            }
+                            let snapshot_head = e.head_oid.clone();
+                            let snapshot_spec = e.speculative_commit_oid.clone();
+                            let merged_oid = e.speculative_commit_oid.clone();
+                            match self.store.update_change_if(
+                                owner,
+                                name,
+                                e.change_number,
+                                |latest| {
+                                    matches!(
+                                        latest.state,
+                                        ChangeStateKind::Open | ChangeStateKind::Queued
+                                    ) && latest.head_oid == snapshot_head
+                                        && latest.speculative_commit_oid == snapshot_spec
+                                },
+                                |c| {
+                                    c.state = ChangeStateKind::Merged;
+                                    c.base_oid = base_oid.clone();
+                                    c.merged_commit_oid = merged_oid.clone();
+                                    c.train_position = 0;
+                                    c.speculative_tree_oid.clear();
+                                    c.speculative_commit_oid.clear();
+                                    c.updated_at = timex::now();
+                                },
+                            ) {
+                                Ok(Some(saved)) => {
+                                    reconciled.push((e.change_number, saved));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    timex::log_line(format!(
+                                        "train compensation: reconcile #{} on {owner}/{name} failed: {err}",
+                                        e.change_number
+                                    ));
+                                }
+                            }
+                        }
+                        for (number, saved) in &reconciled {
                             if let Err(e) = self.store.auto_release_for_change(owner, name, saved) {
                                 timex::log_line(format!(
                                     "train land auto_release {owner}/{name} #{number} failed: {e}"
@@ -2591,8 +2688,14 @@ impl ControlPlane {
                                 }),
                             );
                         }
-                        let merged_list: Vec<i64> =
-                            merged_saved.iter().map(|(n, _, _)| *n).collect();
+                        // The branch tip landed: reflect the new base for
+                        // remaining open changes, trigger durable peer push,
+                        // and account for this train execution attempt before
+                        // returning the compensation error.
+                        self.recompute_open_mergeability(&cfg, &cfg.default_branch, &tip);
+                        self.queue_peer_push(&cfg, &tip);
+                        self.count_metric(owner, name, |m| m.train_executes += 1);
+                        let merged_list: Vec<i64> = reconciled.iter().map(|(n, _)| *n).collect();
                         return Err(CpError::Storage(format!(
                             "train landing compensation failed for {owner}/{name}: branch {} could not be reverted to {base_oid}; changes {merged_list:?} remain merged",
                             cfg.default_branch
@@ -4669,25 +4772,25 @@ impl ControlPlane {
         opts: ShadowSyncOptions,
     ) -> CpResult<ShadowStatus> {
         let sync_start = std::time::Instant::now();
-        let mutation_lock = self.repo_mutation_lock(owner, name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
-        let _guard = lock.lock().expect("shadow lock poisoned");
-
-        let cfg = self.store.get_repo(owner, name)?;
-        if cfg.upstream_url.is_empty() {
+        // Phase 1 (lock-free): validate repo/options and do GitHub network
+        // I/O before taking per-repo mutation/shadow locks, so slow upstream
+        // requests never serialize local state mutations.
+        let cfg_pre = self.store.get_repo(owner, name)?;
+        if cfg_pre.upstream_url.is_empty() {
             return Err(CpError::invalid(format!(
                 "repo {} has no upstream_url configured",
-                cfg.full_name()
+                cfg_pre.full_name()
             )));
         }
         let mut opts = opts;
         if opts.max_prs <= 0 {
             opts.max_prs = 25;
+        } else {
+            opts.max_prs = opts.max_prs.clamp(1, 200);
         }
 
-        if !cfg.github_repo.is_empty()
-            && !graft_core::model::is_valid_github_repo_slug(&cfg.github_repo)
+        if !cfg_pre.github_repo.is_empty()
+            && !graft_core::model::is_valid_github_repo_slug(&cfg_pre.github_repo)
         {
             return Err(CpError::invalid(
                 "github_repo must be a valid owner/repo slug ([A-Za-z0-9._-] segments, no '..')",
@@ -4706,7 +4809,7 @@ impl ControlPlane {
         let configured_slug = if !opts.github_repo.is_empty() {
             opts.github_repo.as_str()
         } else {
-            cfg.github_repo.as_str()
+            cfg_pre.github_repo.as_str()
         };
         if !configured_slug.is_empty() {
             if let Some((o, r)) = configured_slug.split_once('/')
@@ -4717,7 +4820,7 @@ impl ControlPlane {
                 gh_repo = r.to_string();
                 is_github = true;
             }
-        } else if let Some((o, r)) = github::parse_github_repo(&cfg.upstream_url) {
+        } else if let Some((o, r)) = github::parse_github_repo(&cfg_pre.upstream_url) {
             gh_owner = o;
             gh_repo = r;
             is_github = true;
@@ -4731,19 +4834,37 @@ impl ControlPlane {
                 &gh_owner,
                 &gh_repo,
                 opts.max_prs,
-                &cfg.github_api_base,
+                &cfg_pre.github_api_base,
             ) {
                 Ok((fetched, hit)) => {
                     prs = fetched;
                     etag_hit = hit;
                 }
                 Err(e) => {
-                    return Err(self.record_shadow_err(owner, name, &cfg, e));
+                    let mutation_lock = self.repo_mutation_lock(owner, name);
+                    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
+                    let _guard = lock.lock().expect("shadow lock poisoned");
+                    return Err(self.record_shadow_err(owner, name, &cfg_pre, e));
                 }
             }
             for pr in &prs {
                 pr_nums.push(pr.number);
             }
+        }
+
+        // Phase 2 (locked): local state + Data Plane updates under the
+        // declared `mutation -> shadow -> epoch -> persist` hierarchy.
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
+        let _guard = lock.lock().expect("shadow lock poisoned");
+        let cfg = self.store.get_repo(owner, name)?;
+        if cfg.upstream_url.is_empty() {
+            return Err(CpError::invalid(format!(
+                "repo {} has no upstream_url configured",
+                cfg.full_name()
+            )));
         }
 
         let fetched = match self.run_fenced_epoch(owner, name, |epoch| {
@@ -6777,12 +6898,23 @@ pub fn is_hidden_ref(full_ref: &str, hide_prefixes: &[String]) -> bool {
             .any(|p| !p.is_empty() && full_ref.starts_with(p))
 }
 
+/// True when a revision uses Git's upstream tracking shorthand
+/// (`@{upstream}`, `@{u}`, `@{push}`), whose target ref is not spelled out
+/// in the expression and therefore cannot be proven visible: fail closed.
+fn uses_upstream_shorthand(rev: &str) -> bool {
+    let lower = rev.to_ascii_lowercase();
+    lower.contains("@{upstream}") || lower.contains("@{u}") || lower.contains("@{push}")
+}
+
 /// True when a user-supplied revision expression (such as `refs/graft/x`,
 /// `graft/x`, `refs/heads/artifacts/x`, `artifacts/x`, or `...~1` / `...^{tree}`)
 /// names a ref hidden in the default view (#19).
 #[must_use]
 pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
     let trimmed = rev.trim().trim_start_matches('/');
+    if uses_upstream_shorthand(trimmed) {
+        return true;
+    }
     let base = trimmed
         .split(['^', '~', ':', '@'])
         .next()
@@ -6796,6 +6928,8 @@ pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
     is_hidden_ref(&format!("refs/{base}"), hide_prefixes)
         || is_hidden_ref(&format!("refs/heads/{base}"), hide_prefixes)
         || is_hidden_ref(&format!("refs/tags/{base}"), hide_prefixes)
+        || is_hidden_ref(&format!("refs/remotes/{base}"), hide_prefixes)
+        || is_hidden_ref(&format!("refs/remotes/{base}/HEAD"), hide_prefixes)
 }
 
 /// Reference list helper used by the HTTP refs endpoint.
@@ -7340,6 +7474,40 @@ mod wave1_tests {
                 "must allow public revision {public:?}"
             );
         }
+        // Remote-tracking shorthands and HEAD candidates are covered too.
+        let remote_hide = vec!["refs/remotes/origin/hidden/".to_string()];
+        for hidden in [
+            "origin/hidden/topic",
+            "refs/remotes/origin/hidden/topic",
+            "origin/hidden/topic~1",
+        ] {
+            assert!(
+                is_hidden_revision(hidden, &remote_hide),
+                "remote hidden ref must be rejected: {hidden:?}"
+            );
+        }
+        let remote_head_hide = vec!["refs/remotes/origin/HEAD".to_string()];
+        assert!(
+            is_hidden_revision("origin", &remote_head_hide),
+            "refs/remotes/<base>/HEAD candidate must be checked"
+        );
+        assert!(
+            !is_hidden_revision("origin/main", &remote_hide),
+            "public remote-tracking rev must stay visible"
+        );
+        // Upstream shorthands cannot be proven visible and fail closed.
+        for shorthand in [
+            "@{upstream}",
+            "@{u}",
+            "@{push}",
+            "main@{upstream}",
+            "main@{u}~1",
+        ] {
+            assert!(
+                is_hidden_revision(shorthand, &hide),
+                "upstream shorthand must fail closed: {shorthand:?}"
+            );
+        }
     }
     #[test]
     fn evaluate_change_missing_target_branch_is_not_clean() {
@@ -7390,6 +7558,9 @@ mod wave1_tests {
         // share a mutex, and lookup is stable for the same repo.
         let mut cp_seen = std::collections::HashSet::new();
         for i in 0..64 {
+            cp.store
+                .create_repo(RepoConfig::new(format!("repo-{i}"), "name", None))
+                .unwrap();
             let key = format!("repo-{i}/name");
             let a = cp.repo_shadow_lock(&key);
             let b = cp.repo_shadow_lock(&key);
@@ -7428,6 +7599,41 @@ mod wave1_tests {
             &cp.repo_shadow_lock(victim),
             &cp.repo_shadow_lock(&partner)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_repo_lock_maps_skip_phantom_repos_and_prune_on_delete() {
+        let (dir, cp) = temp_cp("lock-prune");
+        // Nonexistent/invalid coordinates must never grow the lock maps.
+        for i in 0..500 {
+            let _ = cp.repo_mutation_lock("ghost", &format!("missing-{i}"));
+            let _ = cp.repo_shadow_lock(&format!("ghost/missing-{i}"));
+            let _ = cp.repo_epoch_lock(&format!("ghost/missing-{i}"));
+            let _ = cp.repo_mutation_lock("bad..owner", "x");
+        }
+        assert!(cp.mutation_locks.lock().unwrap().is_empty());
+        assert!(cp.shadow_locks.lock().unwrap().is_empty());
+        assert!(cp.epoch_locks.lock().unwrap().is_empty());
+
+        // Existing repos may cache exact locks; admin delete reclaims them.
+        cp.create_repo(RepoConfig::new("o", "live", None)).unwrap();
+        let m = cp.repo_mutation_lock("o", "live");
+        let s = cp.repo_shadow_lock("o/live");
+        let e = cp.repo_epoch_lock("o/live");
+        assert_eq!(cp.mutation_locks.lock().unwrap().len(), 1);
+        assert_eq!(cp.shadow_locks.lock().unwrap().len(), 1);
+        assert_eq!(cp.epoch_locks.lock().unwrap().len(), 1);
+        cp.delete_repo("o", "live").unwrap();
+        assert!(cp.mutation_locks.lock().unwrap().is_empty());
+        assert!(cp.shadow_locks.lock().unwrap().is_empty());
+        assert!(cp.epoch_locks.lock().unwrap().is_empty());
+        // A second lookup for the deleted repo must not re-insert entries.
+        let _ = cp.repo_mutation_lock("o", "live");
+        let _ = cp.repo_shadow_lock("o/live");
+        assert!(cp.mutation_locks.lock().unwrap().is_empty());
+        assert!(cp.shadow_locks.lock().unwrap().is_empty());
+        drop((m, s, e));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -540,6 +540,33 @@ fn http_response(status: u16, body: &[u8]) -> Vec<u8> {
     .collect()
 }
 
+fn mock_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn mock_route(
     state: &Arc<MockGhState>,
     method: &str,
@@ -554,11 +581,11 @@ fn mock_route(
     }
     if method == "GET" && segs.len() == 4 {
         let head = query.get("head").cloned().unwrap_or_default();
-        let branch = head
-            .split_once(':')
-            .map(|(_, b)| b)
-            .unwrap_or(&head)
-            .to_string();
+        let branch = mock_decode_query(
+            head.split_once(':')
+                .map(|(_, b)| b)
+                .unwrap_or(head.as_str()),
+        );
         let prs = state.prs.lock().unwrap_or_else(|e| e.into_inner());
         let matched: Vec<Value> = prs
             .iter()

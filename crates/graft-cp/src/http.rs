@@ -1925,7 +1925,7 @@ fn dispatch(
             );
             return DispatchOutcome::Handled {};
         }
-        return if dispatch_federation(cp, stream, req, owner, repo, &segs[6..]) {
+        return if dispatch_federation(cp, stream, req, owner, repo, &segs[6..], &auth) {
             DispatchOutcome::Handled {}
         } else {
             DispatchOutcome::Unhandled {}
@@ -2321,6 +2321,20 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
+    // POST signed COB projection and spawn attestation (both top-level and
+    // repo-relative aliases) -> Maintainer: these write trust-root bound
+    // change/attestation state and must never be reachable with a Write token.
+    if method == "POST"
+        && segs.len() == 7
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && ((segs[2] == "federation" && segs[3] == "repos" && segs[6] == "cobs")
+            || (segs[2] == "repos" && segs[5] == "federation" && segs[6] == "cobs")
+            || (segs[2] == "spawn" && segs[3] == "repos" && segs[6] == "attest")
+            || (segs[2] == "repos" && segs[5] == "spawn" && segs[6] == "attest"))
+    {
+        return Some(Role::Maintainer);
+    }
     // Attestations / check-runs are proof-gate writers: Maintainer+ only so a
     // plain Write token can never forge a required-check pass.
     if segs.len() >= 6 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "repos" {
@@ -2536,6 +2550,14 @@ fn privileged_repo_patch_field(
     }
     if patch.data_plane_node_id.is_some() || raw_body_field_supplied(raw, "data_plane_node_id") {
         return Some("data_plane_node_id");
+    }
+    if patch.default_branch.is_some() || raw_body_field_supplied(raw, "default_branch") {
+        return Some("default_branch");
+    }
+    if patch.closed_change_retention_seconds.is_some()
+        || raw_body_field_supplied(raw, "closed_change_retention_seconds")
+    {
+        return Some("closed_change_retention_seconds");
     }
     None
 }
@@ -2842,6 +2864,12 @@ fn dispatch_repo(
     let owner = repo_ref.owner;
     let repo = repo_ref.name;
     let m = req.method.as_str();
+    // Validate path segments before any per-repo lock acquisition so
+    // attacker-chosen phantom/illegal coordinates never grow lock maps.
+    if !graft_core::valid_segment(owner) || !graft_core::valid_segment(repo) {
+        send_error(stream, 400, "invalid repository coordinate");
+        return DispatchOutcome::Handled {};
+    }
     // A verified token always wins over any client-supplied actor header.
     let token_principal = match auth {
         HttpAuth::Token(rec) => Some(rec.principal.clone()),
@@ -2902,7 +2930,7 @@ fn dispatch_repo(
 
     // Repo-relative federation alias: /api/v1/repos/{o}/{r}/federation/...
     if tail.first().is_some_and(|t| t == "federation") {
-        return if dispatch_federation(cp, stream, req, owner, repo, &tail[1..]) {
+        return if dispatch_federation(cp, stream, req, owner, repo, &tail[1..], auth) {
             DispatchOutcome::Handled {}
         } else {
             DispatchOutcome::Unhandled {}
@@ -3764,11 +3792,19 @@ fn dispatch_federation(
     owner: &str,
     repo: &str,
     tail: &[String],
+    auth: &HttpAuth,
 ) -> bool {
     let m = req.method.as_str();
     if tail.len() == 1 && tail[0] == "cobs" {
         match m {
             "POST" => {
+                if deny_low_privilege_token(cp, stream, auth, Role::Maintainer) {
+                    return true;
+                }
+                let Some(_principal) = auth.principal() else {
+                    send_auth_error(stream, 401, "authentication required");
+                    return true;
+                };
                 let cob: graft_core::federation::SignedCOB = match serde_json::from_slice(&req.body)
                 {
                     Ok(c) => c,
@@ -3886,6 +3922,13 @@ fn dispatch_spawn(
         return true;
     }
     if tail.len() == 1 && tail[0] == "attest" && m == "POST" {
+        if deny_low_privilege_token(cp, stream, auth, Role::Maintainer) {
+            return true;
+        }
+        let Some(_principal) = auth.principal() else {
+            send_auth_error(stream, 401, "authentication required");
+            return true;
+        };
         let cob: graft_core::federation::SignedCOB = match serde_json::from_slice(&req.body) {
             Ok(c) => c,
             Err(e) => {
@@ -6580,6 +6623,12 @@ fn handle_renew_lease(
     }
 }
 
+/// Clamp the HTTP `max_prs` input into the bounded `1..=200` range; 0/missing
+/// keeps the historical 25-PR default.
+fn clamp_shadow_max_prs(raw: i64) -> i64 {
+    if raw <= 0 { 25 } else { raw.clamp(1, 200) }
+}
+
 fn handle_shadow_sync(
     cp: &ControlPlane,
     stream: &mut TransportStream,
@@ -6625,7 +6674,7 @@ fn handle_shadow_sync(
     }
     let opts = ShadowSyncOptions {
         shallow_depth: v["shallow_depth"].as_i64().unwrap_or(0),
-        max_prs: v["max_prs"].as_i64().unwrap_or(0),
+        max_prs: clamp_shadow_max_prs(v["max_prs"].as_i64().unwrap_or(0)),
         fetch_all_kept: if v["fetch_all_kept"].as_bool().unwrap_or(false) {
             crate::controlplane::FetchAllKept::On
         } else {
@@ -6721,6 +6770,7 @@ fn try_handle_streaming_artifact(
     let repo = segs[4].as_str();
     if !graft_core::valid_segment(owner) || !graft_core::valid_segment(repo) {
         send_error(reader.get_mut(), 400, "invalid repository coordinate");
+        drain_rejected_request_body(reader, head);
         return true;
     }
     let auth = cp.authenticate_http(head_header(head, "Authorization"));
@@ -6740,11 +6790,13 @@ fn try_handle_streaming_artifact(
                 } else {
                     send_auth_error(reader.get_mut(), 401, "authentication required");
                 }
+                drain_rejected_request_body(reader, head);
                 return true;
             }
             HttpAuth::Anonymous { .. } => {
                 cp.record_auth_denied(401, &head.method, path);
                 send_auth_error(reader.get_mut(), 401, "authentication required");
+                drain_rejected_request_body(reader, head);
                 return true;
             }
             HttpAuth::Token(rec) if rec.role < needed => {
@@ -6758,6 +6810,7 @@ fn try_handle_streaming_artifact(
                         needed.as_str()
                     ),
                 );
+                drain_rejected_request_body(reader, head);
                 return true;
             }
             HttpAuth::Token(_) => {}
@@ -6770,6 +6823,7 @@ fn try_handle_streaming_artifact(
             403,
             &format!("token not authorized for repository {owner}/{repo}"),
         );
+        drain_rejected_request_body(reader, head);
         return true;
     }
     if cp.store.get_repo(owner, repo).is_err() {
@@ -6777,6 +6831,7 @@ fn try_handle_streaming_artifact(
             reader.get_mut(),
             &CpError::NotFound(format!("{owner}/{repo}")),
         );
+        drain_rejected_request_body(reader, head);
         return true;
     }
 
@@ -6787,6 +6842,7 @@ fn try_handle_streaming_artifact(
     {
         cp.record_auth_denied(status, &head.method, path);
         send_error(reader.get_mut(), status, msg);
+        drain_rejected_request_body(reader, head);
         return true;
     }
 
@@ -6796,6 +6852,26 @@ fn try_handle_streaming_artifact(
         stream_get_artifact(cp, reader.get_mut(), head, owner, repo, &segs[6]);
     }
     true
+}
+
+/// Best-effort bounded drain of an unread request body after an early
+/// rejection (auth/RBAC/validation). Closing a socket with unread bytes still
+/// queued sends a TCP RST, which can race the client reading the error
+/// response (ECONNRESET / os error 104). Only small Content-Length bodies are
+/// drained; Expect: 100-continue clients never sent one.
+fn drain_rejected_request_body(reader: &mut BufReader<TransportStream>, head: &RawHttpHead) {
+    const MAX_EARLY_REJECT_DRAIN_BYTES: u64 = 64 * 1024;
+    if matches!(head.expect, ExpectContinue::Requested {}) {
+        return;
+    }
+    if let BodyFraming::ContentLength(n) = head.framing
+        && n > 0
+        && n <= MAX_EARLY_REJECT_DRAIN_BYTES
+    {
+        let mut sink = std::io::sink();
+        let mut body = FramedBodyReader::new(reader, head.framing, n);
+        let _ = std::io::copy(&mut body, &mut sink);
+    }
 }
 
 fn stream_put_artifact(
@@ -7371,6 +7447,62 @@ mod link1_route_tests {
         assert_eq!(
             required_api_role("GET", &segs("/api/v1/persona/repos/acme/widgets/events")),
             Some(Role::Read)
+        );
+        // Signed COB projection and spawn attestation are Maintainer+ for both
+        // top-level and repo-relative aliases.
+        for path in [
+            "/api/v1/federation/repos/acme/widgets/cobs",
+            "/api/v1/repos/acme/widgets/federation/cobs",
+            "/api/v1/spawn/repos/acme/widgets/attest",
+            "/api/v1/repos/acme/widgets/spawn/attest",
+        ] {
+            assert_eq!(
+                required_api_role("POST", &segs(path)),
+                Some(Role::Maintainer),
+                "POST {path} must require Maintainer"
+            );
+            assert_ne!(
+                required_api_role("GET", &segs(path)),
+                Some(Role::Maintainer),
+                "GET {path} must not require Maintainer"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_max_prs_is_clamped_and_privileged_patch_fields_include_branch_and_retention() {
+        use super::{clamp_shadow_max_prs, privileged_repo_patch_field};
+        assert_eq!(clamp_shadow_max_prs(-5), 25);
+        assert_eq!(clamp_shadow_max_prs(0), 25);
+        assert_eq!(clamp_shadow_max_prs(1), 1);
+        assert_eq!(clamp_shadow_max_prs(105), 105);
+        assert_eq!(clamp_shadow_max_prs(200), 200);
+        assert_eq!(clamp_shadow_max_prs(100_000), 200);
+
+        let patch: graft_core::model::RepoPatch = serde_json::from_value(serde_json::json!({
+            "default_branch": "develop"
+        }))
+        .unwrap();
+        let raw = serde_json::json!({"default_branch": "develop"});
+        assert_eq!(
+            privileged_repo_patch_field(&raw, &patch),
+            Some("default_branch")
+        );
+        let patch: graft_core::model::RepoPatch = serde_json::from_value(serde_json::json!({
+            "closed_change_retention_seconds": 3600
+        }))
+        .unwrap();
+        let raw = serde_json::json!({"closed_change_retention_seconds": 3600});
+        assert_eq!(
+            privileged_repo_patch_field(&raw, &patch),
+            Some("closed_change_retention_seconds")
+        );
+        // Unknown/raw-only supplied fields still classify from the raw body.
+        let patch = graft_core::model::RepoPatch::default();
+        let raw = serde_json::json!({"default_branch": "main"});
+        assert_eq!(
+            privileged_repo_patch_field(&raw, &patch),
+            Some("default_branch")
         );
     }
 

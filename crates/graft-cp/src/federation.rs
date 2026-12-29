@@ -189,6 +189,12 @@ impl ControlPlane {
         has_delegates: bool,
         cob: &SignedCOB,
     ) -> CpResult<String> {
+        // Serialize COB projection with other per-repo mutation paths in the
+        // declared lock hierarchy (`mutation -> shadow -> epoch -> persist`).
+        // Ingest callers drop their isolated spawn-bundle lock before reaching
+        // here so no lock-order inversion is possible.
+        let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         match cob.kind {
             COBKind::Change => {
                 let mut incoming: Change = crate::compat::change_from_value(cob.payload.clone())?;
@@ -201,6 +207,17 @@ impl ControlPlane {
                     .store
                     .get_change_by_change_id(&cfg.owner, &cfg.name, &change_id)?;
                 let c = if let Some(existing) = existing {
+                    // Terminal changes are immutable history: a signed COB may
+                    // never resurrect or rewrite a Merged/Closed change.
+                    if matches!(
+                        existing.state,
+                        ChangeStateKind::Merged | ChangeStateKind::Closed
+                    ) {
+                        return Err(CpError::Federation(FedError::InvalidSignature(format!(
+                            "change {change_id} is terminal ({}) and cannot be updated by COB projection",
+                            existing.state.as_str()
+                        ))));
+                    }
                     // COBs may update content fields only; state, number,
                     // author, merged commit and speculative train fields are
                     // server-managed and derived from the local store.
@@ -534,7 +551,7 @@ impl ControlPlane {
             )));
         }
         let lock = self.spawn_bundle_lock(&format!("spawn-bundle:{owner}/{name}:{task_slug}"));
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let spawn_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // Spawn fencing is decoupled from the DP `ref_epoch` mutation
         // sequence: the floor is the controller failover term plus this
         // task's own high-water lease epoch. Ordinary PeerReconcile/land/
@@ -689,6 +706,9 @@ impl ControlPlane {
         };
         let (evaluated, _) = self.evaluate_change(owner, name, &[], c)?;
         let saved = self.store.upsert_change(owner, name, evaluated)?;
+        // Release the isolated spawn-bundle lock before COB projection takes
+        // the per-repo mutation lock, avoiding lock-order inversion.
+        drop(spawn_guard);
         let cob_ref = match &req.signed_change {
             Some(cob) => self
                 .record_signed_cob(owner, name, cob.clone())

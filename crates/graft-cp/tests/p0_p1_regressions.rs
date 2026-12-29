@@ -1847,6 +1847,14 @@ fn dev_open_with_tokens_enforces_rbac_on_privileged_repo_patch_and_bulk_node() {
             "data_plane_node_id",
             serde_json::json!({"data_plane_node_id": "dp-a"}),
         ),
+        (
+            "default_branch",
+            serde_json::json!({"default_branch": "develop"}),
+        ),
+        (
+            "closed_change_retention_seconds",
+            serde_json::json!({"closed_change_retention_seconds": 3600}),
+        ),
     ] {
         let (code, body) = srv.call(
             "PATCH",
@@ -1876,29 +1884,37 @@ fn dev_open_with_tokens_enforces_rbac_on_privileged_repo_patch_and_bulk_node() {
         "anonymous privileged PATCH must require auth when tokens exist: {body}"
     );
 
-    // Non-privileged PATCH remains available to Write in DevOpen.
+    // Write may not PATCH default_branch either: it is a privileged security
+    // gate (changes which branch train/land/shadow treat as the base).
     let (code, body) = srv.call(
         "PATCH",
         "/api/v1/repos/o/patchrbac",
         Some("writer-secret"),
         Some(&serde_json::json!({"default_branch": "develop"})),
     );
-    assert_eq!(code, 200, "Write may PATCH default_branch: {body}");
-    assert_eq!(body["default_branch"], "develop");
+    assert_eq!(
+        code, 403,
+        "Write token must not PATCH default_branch: {body}"
+    );
 
-    // Maintainer can change privileged fields, including github_repo/node pin.
+    // Maintainer can change privileged fields, including github_repo/node pin,
+    // default_branch, and closed-change retention.
     let (code, body) = srv.call(
         "PATCH",
         "/api/v1/repos/o/patchrbac",
         Some("maint-secret"),
         Some(&serde_json::json!({
             "github_repo": "o/r",
-            "data_plane_node_id": "dp-a"
+            "data_plane_node_id": "dp-a",
+            "default_branch": "develop",
+            "closed_change_retention_seconds": 3600
         })),
     );
     assert_eq!(code, 200, "maintainer privileged PATCH: {body}");
     assert_eq!(body["github_repo"], "o/r");
     assert_eq!(body["data_plane_node_id"], "dp-a");
+    assert_eq!(body["default_branch"], "develop");
+    assert_eq!(body["closed_change_retention_seconds"], 3600);
 
     // Bulk onboarding pinning data_plane_node_id requires Maintainer+ too.
     let bulk = serde_json::json!({
@@ -2032,6 +2048,26 @@ fn dev_open_with_tokens_enforces_rbac_across_privileged_routes_and_patch_fields(
             "/api/v1/federation/repos/o/rbac/sync".to_string(),
             Some(serde_json::json!({"peer_git_url": "https://example.com/o/r.git"})),
         ),
+        (
+            "POST",
+            "/api/v1/federation/repos/o/rbac/cobs".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/repos/o/rbac/federation/cobs".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/spawn/repos/o/rbac/attest".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/repos/o/rbac/spawn/attest".to_string(),
+            Some(serde_json::json!({})),
+        ),
     ];
     for (method, path, body) in &change_route {
         let (code, resp) = srv.call(method, path, None, body.as_ref());
@@ -2054,6 +2090,8 @@ fn dev_open_with_tokens_enforces_rbac_across_privileged_routes_and_patch_fields(
         ("hotspot_paths", serde_json::json!(["src/x"])),
         ("reject_ai_trailer", serde_json::json!(true)),
         ("lease_enforcement", serde_json::json!("enforce_on_push")),
+        ("default_branch", serde_json::json!("develop")),
+        ("closed_change_retention_seconds", serde_json::json!(3600)),
     ] {
         let patch = serde_json::json!({ field: val });
         let (code, resp) = srv.call("PATCH", "/api/v1/repos/o/rbac", None, Some(&patch));
@@ -2981,6 +3019,21 @@ fn train_guard_miss_keeps_merged_when_branch_revert_fails() {
     );
     let after2 = srv.store.get_change("o", "trainstay", s2.number).unwrap();
     assert_eq!(after2.state, ChangeStateKind::Open, "slot 2 guard missed");
+    // Compensation-failure path still reconciles the landed tip: remaining
+    // open changes get fresh mergeability against `tip` and the train
+    // execution is accounted for before returning the error.
+    assert_eq!(
+        after2.mergeability.kind,
+        graft_core::model::MergeabilityKind::Clean,
+        "mergeability must be recomputed against the landed tip"
+    );
+    assert_eq!(after2.mergeability.base_oid, after2.base_oid);
+    assert_ne!(after2.base_oid, base_oid);
+    let metrics = srv.store.metrics_rows();
+    assert_eq!(
+        metrics[0].snapshot.counters.train_executes, 1,
+        "compensation-failure train execution must still increment train_executes"
+    );
 }
 
 #[test]

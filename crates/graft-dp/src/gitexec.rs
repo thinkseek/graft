@@ -413,12 +413,12 @@ pub fn is_hidden_ref_name(full_ref: &str, hide_ref_prefixes: &[String]) -> bool 
             .any(|p| !p.is_empty() && full_ref.starts_with(p))
 }
 
-/// True when a revision expression (full ref, short branch, or `~`/`^`/`:`
-/// revision syntax over a hidden ref) names a hidden ref. Empty bases
-/// (`@...`, `:...`) fail closed.
-#[must_use]
-pub fn is_hidden_archive_revision(rev: &str, hide_ref_prefixes: &[String]) -> bool {
-    is_hidden_archive_revision_with_head(rev, hide_ref_prefixes, None)
+/// True when a revision uses Git's upstream tracking shorthand
+/// (`@{upstream}`, `@{u}`, `@{push}`), whose target ref is not spelled out
+/// and therefore cannot be proven visible: fail closed.
+fn uses_upstream_shorthand(rev: &str) -> bool {
+    let lower = rev.to_ascii_lowercase();
+    lower.contains("@{upstream}") || lower.contains("@{u}") || lower.contains("@{push}")
 }
 
 fn is_hidden_archive_revision_with_head(
@@ -428,6 +428,9 @@ fn is_hidden_archive_revision_with_head(
 ) -> bool {
     let trimmed = rev.trim().trim_start_matches('/');
     if trimmed.is_empty() {
+        return true;
+    }
+    if uses_upstream_shorthand(trimmed) {
         return true;
     }
     let mut base = trimmed;
@@ -451,6 +454,8 @@ fn is_hidden_archive_revision_with_head(
     is_hidden_ref_name(&format!("refs/{base}"), hide_ref_prefixes)
         || is_hidden_ref_name(&format!("refs/heads/{base}"), hide_ref_prefixes)
         || is_hidden_ref_name(&format!("refs/tags/{base}"), hide_ref_prefixes)
+        || is_hidden_ref_name(&format!("refs/remotes/{base}"), hide_ref_prefixes)
+        || is_hidden_ref_name(&format!("refs/remotes/{base}/HEAD"), hide_ref_prefixes)
 }
 
 fn head_symref_target(git_dir: &Path) -> Option<String> {
@@ -499,24 +504,59 @@ pub fn parse_upload_archive_arguments(body: &[u8]) -> Option<Vec<String>> {
     None
 }
 
+/// Parsed result of a strict `git archive` / `git-upload-archive` argument
+/// list: the first positional tree-ish (if any) and whether `--list`/`-l`
+/// was requested (needed because `--list` legitimately has no tree-ish).
+struct ParsedArchiveArgs<'a> {
+    treeish: Option<&'a str>,
+    list_requested: bool,
+}
+
+/// Long option table for `git archive`: `(canonical name, takes_value,
+/// sets_list)`. Boolean options include their Git-generated `--no-*` negation.
+const ARCHIVE_LONG_OPTIONS: &[(&str, bool, Option<bool>)] = &[
+    ("--format", true, None),
+    ("--prefix", true, None),
+    ("--output", true, None),
+    ("--mtime", true, None),
+    ("--add-file", true, None),
+    ("--add-virtual-file", true, None),
+    ("--exec", true, None),
+    ("--remote", true, None),
+    ("--worktree-attributes", false, None),
+    ("--list", false, Some(true)),
+    ("--verbose", false, None),
+    ("--no-worktree-attributes", false, None),
+    ("--no-list", false, Some(false)),
+    ("--no-verbose", false, None),
+];
+
+/// Resolve an exact or unambiguous Git-style abbreviated long option.
+/// Unknown or ambiguous prefixes fail closed.
+fn resolve_archive_long_option(name: &str) -> Result<(&'static str, bool, Option<bool>), String> {
+    if let Some(exact) = ARCHIVE_LONG_OPTIONS.iter().find(|(n, _, _)| *n == name) {
+        return Ok(*exact);
+    }
+    let matches: Vec<&(&str, bool, Option<bool>)> = ARCHIVE_LONG_OPTIONS
+        .iter()
+        .filter(|(n, _, _)| n.starts_with(name))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(**one),
+        [] => Err(format!("unsupported upload-archive option {name:?}")),
+        _ => Err(format!("ambiguous upload-archive option {name:?}")),
+    }
+}
+
 /// Strict canonical parser for `git archive` / `git-upload-archive` options.
-/// Returns `Ok(Some(treeish))` for a valid request, `Ok(None)` when no
-/// tree-ish is present, and `Err(reason)` for unknown, abbreviated, malformed,
-/// or truncated options (fail closed).
-fn parse_upload_archive_treeish_strict(args: &[String]) -> Result<Option<&str>, String> {
-    const VALUE_LONG_OPTIONS: &[&str] = &[
-        "--format",
-        "--prefix",
-        "--output",
-        "--mtime",
-        "--add-file",
-        "--add-virtual-file",
-        "--exec",
-        "--remote",
-    ];
-    const FLAG_LONG_OPTIONS: &[&str] = &["--worktree-attributes", "--list", "--verbose"];
+/// Supports Git's valid forms: clustered short flags (`-lv`, `-vl`, `-oFILE`),
+/// negated boolean long options (`--no-*`), and unambiguous long-option
+/// abbreviations. Unknown, ambiguous, malformed, or missing-value options fail
+/// closed.
+fn parse_upload_archive_args_strict(args: &[String]) -> Result<ParsedArchiveArgs<'_>, String> {
     let mut i = 0usize;
     let mut end_of_options = false;
+    let mut list_requested = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if !end_of_options {
@@ -526,70 +566,90 @@ fn parse_upload_archive_treeish_strict(args: &[String]) -> Result<Option<&str>, 
                 continue;
             }
             if let Some(rest) = arg.strip_prefix("--") {
-                let (name, inline_value) = match rest.split_once('=') {
+                let (short_name, inline_value) = match rest.split_once('=') {
                     Some((n, v)) => (format!("--{n}"), Some(v)),
                     None => (arg.to_string(), None),
                 };
-                if VALUE_LONG_OPTIONS.contains(&name.as_str()) {
-                    if inline_value.is_none() {
-                        i += 1;
-                        if i >= args.len() {
-                            return Err(format!("option {name} requires a value"));
-                        }
+                let (name, takes_value, list_set) = resolve_archive_long_option(&short_name)?;
+                if let Some(_v) = inline_value {
+                    if !takes_value {
+                        return Err(format!("option {name} does not take a value"));
                     }
+                } else if takes_value {
                     i += 1;
-                    continue;
+                    if i >= args.len() {
+                        return Err(format!("option {name} requires a value"));
+                    }
                 }
-                if inline_value.is_some() {
-                    return Err(format!("option {name} does not take a value"));
+                if let Some(v) = list_set {
+                    list_requested = v;
                 }
-                if FLAG_LONG_OPTIONS.contains(&name.as_str()) {
-                    i += 1;
-                    continue;
-                }
-                return Err(format!("unsupported upload-archive option {arg:?}"));
+                i += 1;
+                continue;
             }
-            if arg.starts_with('-') && arg.len() > 1 {
-                match arg {
-                    "-l" | "-v" | "-0" | "-1" | "-2" | "-3" | "-4" | "-5" | "-6" | "-7" | "-8"
-                    | "-9" => {
-                        i += 1;
-                        continue;
-                    }
-                    "-o" => {
-                        i += 1;
-                        if i >= args.len() {
-                            return Err("option -o requires a value".to_string());
+            if let Some(short) = arg.strip_prefix('-')
+                && !short.is_empty()
+            {
+                let mut j = 0usize;
+                let chars: Vec<char> = short.chars().collect();
+                while j < chars.len() {
+                    match chars[j] {
+                        'l' => {
+                            list_requested = true;
+                            j += 1;
                         }
-                        i += 1;
-                        continue;
+                        'v' | '0'..='9' => {
+                            j += 1;
+                        }
+                        'o' => {
+                            if j + 1 < chars.len() {
+                                // Attached value (`-oFILE`): consume rest of arg.
+                                j = chars.len();
+                            } else {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err("option -o requires a value".to_string());
+                                }
+                                j += 1;
+                            }
+                        }
+                        _ => {
+                            return Err(format!("unsupported upload-archive option {arg:?}"));
+                        }
                     }
-                    _ if arg.starts_with("-o") && arg.len() > 2 => {
-                        i += 1;
-                        continue;
-                    }
-                    _ => return Err(format!("unsupported upload-archive option {arg:?}")),
                 }
+                i += 1;
+                continue;
             }
         }
         // First positional argument is the tree-ish; pathspecs after it are
         // not revision names and are ignored.
-        return Ok(Some(arg));
+        return Ok(ParsedArchiveArgs {
+            treeish: Some(arg),
+            list_requested,
+        });
     }
-    Ok(None)
+    Ok(ParsedArchiveArgs {
+        treeish: None,
+        list_requested,
+    })
 }
 
 /// Extract the valid tree-ish positional argument from `git archive`
 /// arguments (strict parser; returns `None` for malformed/unknown options).
+#[cfg(test)]
 #[must_use]
 pub fn upload_archive_treeish(args: &[String]) -> Option<&str> {
-    parse_upload_archive_treeish_strict(args).ok().flatten()
+    parse_upload_archive_args_strict(args)
+        .ok()
+        .and_then(|p| p.treeish)
 }
 
 /// Return a rejection reason when the default-view `git-upload-archive`
 /// request is malformed or names a hidden ref as its tree-ish. The implicit
 /// `refs/graft/` hiding is always enforced, even with no configured prefixes.
 /// HEAD is rejected conservatively when no repository is supplied.
+#[cfg(test)]
 #[must_use]
 pub fn upload_archive_hidden_ref(body: &[u8], hide_ref_prefixes: &[String]) -> Option<String> {
     upload_archive_hidden_ref_with_dir(None, body, hide_ref_prefixes)
@@ -616,15 +676,18 @@ fn upload_archive_hidden_ref_with_dir(
         Some(args) => args,
         None => return Some("malformed git-upload-archive request".to_string()),
     };
-    let treeish = match parse_upload_archive_treeish_strict(&args) {
-        Ok(Some(treeish)) => treeish,
-        Ok(None) => {
-            if args.iter().any(|a| a == "--list" || a == "-l") {
+    let parsed = match parse_upload_archive_args_strict(&args) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("invalid git-upload-archive request: {e}")),
+    };
+    let treeish = match parsed.treeish {
+        Some(treeish) => treeish,
+        None => {
+            if parsed.list_requested {
                 return None;
             }
             return Some("git-upload-archive request is missing a tree-ish".to_string());
         }
-        Err(e) => return Some(format!("invalid git-upload-archive request: {e}")),
     };
     if treeish.trim().is_empty() {
         return Some("empty tree-ish is not accessible in the default view".to_string());
@@ -4786,16 +4849,68 @@ mod tests {
         let parsed = parse_upload_archive_arguments(&main_body).unwrap();
         assert_eq!(upload_archive_treeish(&parsed), Some("main"));
         assert!(upload_archive_hidden_ref(&main_body, &hides).is_none());
-        // Abbreviated/unknown options fail closed instead of hiding the treeish.
+        // Valid Git archive forms: unambiguous long abbreviations, clustered
+        // short flags, attached -o values, and --no-* negations must parse.
+        for valid in [
+            pkt(&["--form", "tar", "main"]),
+            pkt(&["--form=tar", "main"]),
+            pkt(&["--pref", "x/", "main"]),
+            pkt(&["--mti", "now", "main"]),
+            pkt(&["-lv", "main"]),
+            pkt(&["-vl", "main"]),
+            pkt(&["-lvo", "out.tar", "main"]),
+            pkt(&["-oout.tar", "main"]),
+            pkt(&["--no-verbose", "main"]),
+            pkt(&["--no-worktree-attributes", "main"]),
+            pkt(&["--no-list", "main"]),
+            pkt(&["--no-verb", "main"]),
+            pkt(&["--l"]),
+            pkt(&["--list"]),
+        ] {
+            let args = parse_upload_archive_arguments(&valid).unwrap();
+            assert!(
+                parse_upload_archive_args_strict(&args).is_ok(),
+                "valid option form must parse: {args:?}"
+            );
+            assert!(
+                upload_archive_hidden_ref(&valid, &hides).is_none(),
+                "valid option form must be accepted: {args:?}"
+            );
+        }
+        // Ambiguous abbreviations, unknown options, and unknown --no-* forms
+        // must fail closed instead of hiding the treeish.
         for bad in [
-            pkt(&["--form", "tar", "artifacts/secret"]),
-            pkt(&["--pref", "x/", "artifacts/secret"]),
-            pkt(&["--mti", "now", "artifacts/secret"]),
-            pkt(&["--unknown", "artifacts/secret"]),
+            pkt(&["--add", "x", "main"]),
+            pkt(&["--a", "x", "main"]),
+            pkt(&["--no", "main"]),
+            pkt(&["--no-bogus", "main"]),
+            pkt(&["--unknown", "main"]),
+            pkt(&["--verbose=1", "main"]),
+            pkt(&["--no-verbose=1", "main"]),
+            pkt(&["-lx", "main"]),
+            pkt(&["-o"]),
+            pkt(&["--web", "main"]),
         ] {
             assert!(
                 upload_archive_hidden_ref(&bad, &hides).is_some(),
-                "abbreviated/unknown option must be rejected"
+                "unknown/ambiguous option must be rejected"
+            );
+        }
+        // --list/-l legitimately accepts no tree-ish.
+        assert!(upload_archive_hidden_ref(&pkt(&["-l"]), &hides).is_none());
+        assert!(upload_archive_hidden_ref(&pkt(&["-lv"]), &hides).is_none());
+        assert!(upload_archive_hidden_ref(&pkt(&["--no-list"]), &hides).is_some());
+        // Valid abbreviated/explicit value options must still expose hidden
+        // tree-ish args for rejection.
+        for hidden_abbrev in [
+            pkt(&["--form", "tar", "artifacts/secret"]),
+            pkt(&["--pref", "x/", "artifacts/secret"]),
+            pkt(&["--mti", "now", "artifacts/secret"]),
+            pkt(&["-lv", "artifacts/secret"]),
+        ] {
+            assert!(
+                upload_archive_hidden_ref(&hidden_abbrev, &hides).is_some(),
+                "hidden tree-ish with valid options must still be rejected"
             );
         }
         // Malformed/truncated pkt-lines fail closed too.
@@ -4829,6 +4944,48 @@ mod tests {
         fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         assert!(upload_archive_hidden_ref_in(&dir, &head_req, &hides).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_archive_blocks_remote_tracking_and_upstream_shorthands() {
+        fn pkt(args: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for a in args {
+                let line = format!("argument {a}\n");
+                out.extend_from_slice(format!("{:04x}{line}", line.len() + 4).as_bytes());
+            }
+            out.extend_from_slice(b"0000");
+            out
+        }
+        let remote_hides = vec!["refs/remotes/origin/hidden/".to_string()];
+        for hidden in ["origin/hidden/topic", "origin/hidden/topic~1"] {
+            assert!(
+                upload_archive_hidden_ref(&pkt(&[hidden]), &remote_hides).is_some(),
+                "refs/remotes/<base> must be hidden: {hidden:?}"
+            );
+        }
+        let head_hides = vec!["refs/remotes/origin/HEAD".to_string()];
+        assert!(
+            upload_archive_hidden_ref(&pkt(&["origin"]), &head_hides).is_some(),
+            "refs/remotes/<base>/HEAD candidate must be hidden"
+        );
+        assert!(
+            upload_archive_hidden_ref(&pkt(&["origin/main"]), &remote_hides).is_none(),
+            "public remote-tracking ref stays visible"
+        );
+        let hides = vec!["refs/heads/artifacts/".to_string()];
+        for sh in [
+            "@{upstream}",
+            "@{u}",
+            "@{push}",
+            "main@{upstream}",
+            "main@{u}~1",
+        ] {
+            assert!(
+                upload_archive_hidden_ref(&pkt(&[sh]), &hides).is_some(),
+                "upstream shorthand must fail closed: {sh:?}"
+            );
+        }
     }
 
     #[test]
