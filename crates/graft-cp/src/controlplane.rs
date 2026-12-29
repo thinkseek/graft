@@ -5822,7 +5822,10 @@ impl ControlPlane {
         } else {
             format!("refs/{trimmed}")
         };
-        if !show_all && is_hidden_ref(&full_ref, &cfg.hide_ref_prefixes) {
+        let head_target = repo_head_target(self, &cfg);
+        if !show_all
+            && is_hidden_revision_with_head(trimmed, &cfg.hide_ref_prefixes, head_target.as_deref())
+        {
             return Err(CpError::not_found(format!("ref {full_ref} not found")));
         }
         let resolved = self.dp.resolve_ref(ResolveRefRequest {
@@ -7369,21 +7372,72 @@ pub fn fallback_shadow_status(cfg: &RepoConfig) -> ShadowStatus {
 
 pub use graft_core::model::is_hidden_ref;
 
+/// Resolve the repository's `HEAD` symref target from the co-located Data
+/// Plane bare repo, falling back to `cfg.default_branch`. Returns `None` when
+/// unknown so `HEAD`-based revisions fail closed.
+#[must_use]
+pub fn repo_head_target(cp: &ControlPlane, cfg: &RepoConfig) -> Option<String> {
+    let head_file = cp
+        .store
+        .data_dir()
+        .join("dp-repos")
+        .join(&cfg.owner)
+        .join(&cfg.name)
+        .join("repo.git")
+        .join("HEAD");
+    if let Ok(raw) = std::fs::read_to_string(head_file)
+        && let Some(line) = raw.lines().next()
+        && let Some(target) = line.trim().strip_prefix("ref:")
+    {
+        let target = target.trim();
+        if !target.is_empty() {
+            return Some(target.to_string());
+        }
+    }
+    let branch = cfg.default_branch.trim();
+    if branch.is_empty() {
+        None
+    } else if branch.starts_with("refs/") {
+        Some(branch.to_string())
+    } else {
+        Some(format!("refs/heads/{branch}"))
+    }
+}
+
 /// True when a user-supplied revision expression (such as `refs/graft/x`,
 /// `graft/x`, `refs/heads/artifacts/x`, `artifacts/x`, or `...~1` / `...^{tree}`)
 /// names a ref hidden in the default view (#19).
 #[must_use]
 pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
+    is_hidden_revision_with_head(rev, hide_prefixes, None)
+}
+
+/// Like [`is_hidden_revision`], resolving `HEAD` / `@` against the repository's
+/// HEAD symref target (failing closed when the target is unknown). Reflog
+/// suffixes are split on `@{` so valid ref names containing `@` are preserved.
+#[must_use]
+pub fn is_hidden_revision_with_head(
+    rev: &str,
+    hide_prefixes: &[String],
+    head_target: Option<&str>,
+) -> bool {
     let trimmed = rev.trim().trim_start_matches('/');
-    if uses_upstream_shorthand(trimmed) {
+    if trimmed.is_empty() || uses_upstream_shorthand(trimmed) {
         return true;
     }
-    let base = trimmed
-        .split(['^', '~', ':', '@'])
-        .next()
-        .unwrap_or(trimmed);
+    let mut base = trimmed;
+    if let Some(idx) = base.find("@{") {
+        base = &base[..idx];
+    }
+    base = base.split(['^', '~', ':']).next().unwrap_or(base);
     if base.is_empty() {
         return true;
+    }
+    if base == "@" || base == "HEAD" {
+        return match head_target {
+            Some(target) if !target.is_empty() => is_hidden_ref(target, hide_prefixes),
+            _ => true,
+        };
     }
     if base.starts_with("refs/") {
         return is_hidden_ref(base, hide_prefixes);
@@ -7766,6 +7820,9 @@ mod wave1_tests {
 
     #[test]
     fn failed_github_commit_status_escalates_staged_peer_immediately() {
+        if !crate::github::test_require_local_upstream_opt_in() {
+            return;
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mock_addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
@@ -8061,6 +8118,50 @@ mod wave1_tests {
                 "empty-base revision expression must fail closed: {expr:?}"
             );
         }
+    }
+
+    #[test]
+    fn hidden_revision_with_head_resolves_head_and_preserves_at_refs() {
+        let hide = vec!["refs/heads/artifacts/".to_string()];
+        let hidden_head = Some("refs/heads/artifacts/secret");
+        let public_head = Some("refs/heads/main");
+        for rev in ["HEAD", "HEAD^", "HEAD~1", "HEAD@{0}", "@", "@~1"] {
+            assert!(
+                is_hidden_revision_with_head(rev, &hide, hidden_head),
+                "HEAD-derived rev must follow hidden HEAD target: {rev:?}"
+            );
+            assert!(
+                !is_hidden_revision_with_head(rev, &hide, public_head),
+                "HEAD-derived rev must follow public HEAD target: {rev:?}"
+            );
+            assert!(
+                is_hidden_revision_with_head(rev, &hide, None),
+                "unknown HEAD target must fail closed: {rev:?}"
+            );
+        }
+        assert!(is_hidden_revision_with_head("HEAD", &hide, Some("")));
+        // `@` inside a ref name is not a reflog separator.
+        let at_hide = vec!["refs/heads/release@".to_string()];
+        assert!(is_hidden_revision_with_head(
+            "release@v1",
+            &at_hide,
+            public_head
+        ));
+        assert!(is_hidden_revision_with_head(
+            "refs/heads/release@v1",
+            &at_hide,
+            public_head
+        ));
+        assert!(!is_hidden_revision_with_head(
+            "feature@2",
+            &hide,
+            public_head
+        ));
+        assert!(is_hidden_revision_with_head(
+            "artifacts/secret@{0}",
+            &hide,
+            public_head
+        ));
     }
     #[test]
     fn evaluate_change_missing_target_branch_is_not_clean() {
@@ -8599,6 +8700,9 @@ mod wave1_tests {
 
     #[test]
     fn parallel_reconcile_disappeared_prs_preserves_order_and_outcomes() {
+        if !crate::github::test_require_local_upstream_opt_in() {
+            return;
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mock_addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {

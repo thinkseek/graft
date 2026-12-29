@@ -4130,7 +4130,7 @@ fn handle_git_tree(
         }
     };
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, sha) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4207,7 +4207,7 @@ fn handle_git_blob(
         }
     };
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, sha) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4272,7 +4272,7 @@ fn handle_git_contents(
     }
     let rev = browse_ref(q, &cfg.default_branch);
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, &rev) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4506,6 +4506,17 @@ fn send_rpc_error(stream: &mut TransportStream, err: graft_core::traits::RpcErro
     send_error(stream, status, &err.to_string());
 }
 
+/// Hidden-ref check that also resolves `HEAD` / `@` against the repository's
+/// HEAD symref target (failing closed when unknown).
+fn hidden_revision_in_repo(
+    cp: &ControlPlane,
+    cfg: &graft_core::model::RepoConfig,
+    rev: &str,
+) -> bool {
+    let head = crate::controlplane::repo_head_target(cp, cfg);
+    crate::controlplane::is_hidden_revision_with_head(rev, &cfg.hide_ref_prefixes, head.as_deref())
+}
+
 /// Resolve the requested ref, defaulting to the repo's configured default
 /// branch. An explicit empty `ref=` is treated as absent.
 fn browse_ref<'a>(q: &'a HashMap<String, String>, default_branch: &'a str) -> String {
@@ -4532,7 +4543,7 @@ fn handle_browse_tree(
     };
     let rev = browse_ref(q, &cfg.default_branch);
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, &rev) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4583,7 +4594,7 @@ fn handle_browse_blob(
     };
     let rev = browse_ref(q, &cfg.default_branch);
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, &rev) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4637,7 +4648,7 @@ fn handle_browse_commits(
     };
     let rev = browse_ref(q, &cfg.default_branch);
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(&rev, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, &rev) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4694,7 +4705,7 @@ fn handle_commit_diff(
         }
     };
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, sha) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4783,7 +4794,7 @@ fn handle_git_commit(
         }
     };
     let show_all = q.get("view").map(String::as_str) == Some("all");
-    if !show_all && crate::controlplane::is_hidden_revision(sha, &cfg.hide_ref_prefixes) {
+    if !show_all && hidden_revision_in_repo(cp, &cfg, sha) {
         send_error(stream, 404, "not found");
         return;
     }
@@ -4839,8 +4850,7 @@ fn handle_compare(
         return;
     }
     if !show_all
-        && (crate::controlplane::is_hidden_revision(base_s, &cfg.hide_ref_prefixes)
-            || crate::controlplane::is_hidden_revision(head_s, &cfg.hide_ref_prefixes))
+        && (hidden_revision_in_repo(cp, &cfg, base_s) || hidden_revision_in_repo(cp, &cfg, head_s))
     {
         send_error(stream, 404, "not found");
         return;
@@ -5083,13 +5093,16 @@ fn handle_create_change(
     if crate::controlplane::is_reserved_change_id(&c.change_id) {
         c.change_id.clear();
     }
-    let hide_prefixes = cp
-        .store
-        .get_repo(owner, repo)
-        .map(|cfg| cfg.hide_ref_prefixes)
+    let repo_cfg = cp.store.get_repo(owner, repo).ok();
+    let hide_prefixes = repo_cfg
+        .as_ref()
+        .map(|cfg| cfg.hide_ref_prefixes.clone())
         .unwrap_or_default();
     if !c.source_ref.is_empty()
-        && crate::controlplane::is_hidden_revision(&c.source_ref, &hide_prefixes)
+        && repo_cfg.as_ref().map_or_else(
+            || crate::controlplane::is_hidden_revision(&c.source_ref, &hide_prefixes),
+            |cfg| hidden_revision_in_repo(cp, cfg, &c.source_ref),
+        )
     {
         send_error(stream, 400, "source_ref refers to a hidden ref");
         return;
@@ -6084,12 +6097,11 @@ fn resolve_commit_ref_for_status(
     if is_full_hex_oid(trimmed) {
         return Some(trimmed.to_ascii_lowercase());
     }
-    let hide_prefixes = cp
-        .store
-        .get_repo(owner, repo)
-        .map(|cfg| cfg.hide_ref_prefixes)
-        .unwrap_or_default();
-    if crate::controlplane::is_hidden_revision(trimmed, &hide_prefixes) {
+    let hidden = cp.store.get_repo(owner, repo).map_or_else(
+        |_| crate::controlplane::is_hidden_revision(trimmed, &[]),
+        |cfg| hidden_revision_in_repo(cp, &cfg, trimmed),
+    );
+    if hidden {
         send_error(stream, 404, &format!("ref {trimmed:?} not found"));
         return None;
     }
