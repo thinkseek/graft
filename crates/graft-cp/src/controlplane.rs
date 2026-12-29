@@ -5243,6 +5243,7 @@ impl ControlPlane {
             let mut eval_indices: Vec<usize> = Vec::new();
             let mut merge_jobs: Vec<MergeTreeJob> = Vec::new();
             let mut target_base_cache: HashMap<String, Option<String>> = HashMap::new();
+            let mut diff_jobs: Vec<(usize, String, String)> = Vec::new();
             let base_ready = !fetched.base_oid.is_empty() && fetched.base_oid != ZERO_OID;
 
             for pr in &prs {
@@ -5374,37 +5375,7 @@ impl ControlPlane {
                         ..zero_mergeability()
                     };
                 } else if let Some(resolved_base) = target_base_oid {
-                    let mut has_merge_base = false;
-                    if let Ok(diff) = self.dp.diff(DiffRequest {
-                        owner: owner.to_string(),
-                        name: name.to_string(),
-                        base: resolved_base.clone(),
-                        head: head_oid.clone(),
-                        git_env: Vec::new(),
-                        mode: DiffMode::RequireMergeBase {},
-                    }) && diff.has_merge_base
-                    {
-                        has_merge_base = true;
-                        apply_diff_blast(&tp, &mut c, &diff.all, &diff.deleted);
-                    }
-                    if has_merge_base {
-                        eval_indices.push(upserts.len());
-                        merge_jobs.push(MergeTreeJob {
-                            merge_base: String::new(),
-                            tree_a: resolved_base,
-                            tree_b: head_oid,
-                            resolutions: Vec::new(),
-                        });
-                    } else {
-                        c.mergeability = Mergeability {
-                            kind: MergeabilityKind::Unchecked,
-                            base_oid: resolved_base,
-                            head_oid,
-                            reason: "no common merge-base in local history (shallow or unrelated)"
-                                .to_string(),
-                            ..zero_mergeability()
-                        };
-                    }
+                    diff_jobs.push((upserts.len(), resolved_base, head_oid));
                 } else {
                     c.mergeability = Mergeability {
                         kind: MergeabilityKind::Unchecked,
@@ -5414,6 +5385,33 @@ impl ControlPlane {
                     };
                 }
                 upserts.push(c);
+            }
+
+            if !diff_jobs.is_empty() {
+                let diffs = self.run_shadow_diffs(owner, name, &diff_jobs);
+                for ((idx, resolved_base, head_oid), diff_opt) in diff_jobs.into_iter().zip(diffs) {
+                    if let Some(diff) = diff_opt
+                        && diff.has_merge_base
+                    {
+                        apply_diff_blast(&tp, &mut upserts[idx], &diff.all, &diff.deleted);
+                        eval_indices.push(idx);
+                        merge_jobs.push(MergeTreeJob {
+                            merge_base: String::new(),
+                            tree_a: resolved_base,
+                            tree_b: head_oid,
+                            resolutions: Vec::new(),
+                        });
+                    } else {
+                        upserts[idx].mergeability = Mergeability {
+                            kind: MergeabilityKind::Unchecked,
+                            base_oid: resolved_base,
+                            head_oid,
+                            reason: "no common merge-base in local history (shallow or unrelated)"
+                                .to_string(),
+                            ..zero_mergeability()
+                        };
+                    }
+                }
             }
 
             if !merge_jobs.is_empty() {
@@ -6080,6 +6078,58 @@ impl ControlPlane {
         Ok(GithubPrLookup::Found(Box::new(pr)))
     }
 
+    fn run_shadow_diffs(
+        &self,
+        owner: &str,
+        name: &str,
+        jobs: &[(usize, String, String)],
+    ) -> Vec<Option<DiffResponse>> {
+        const MAX_PARALLEL_SHADOW_DIFFS: usize = 6;
+        let run_one = |(_, base, head): &(usize, String, String)| {
+            self.dp
+                .diff(DiffRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    base: base.clone(),
+                    head: head.clone(),
+                    git_env: Vec::new(),
+                    mode: DiffMode::RequireMergeBase {},
+                })
+                .ok()
+        };
+        if jobs.len() <= 1 {
+            return jobs.iter().map(run_one).collect();
+        }
+        let workers = jobs.len().min(MAX_PARALLEL_SHADOW_DIFFS);
+        let next = AtomicUsize::new(0);
+        let mut out: Vec<Option<DiffResponse>> = (0..jobs.len()).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= jobs.len() {
+                                break;
+                            }
+                            local.push((i, run_one(&jobs[i])));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Ok(results) = h.join() {
+                    for (i, res) in results {
+                        out[i] = res;
+                    }
+                }
+            }
+        });
+        out
+    }
+
     fn reconcile_disappeared_prs(
         &self,
         gh_owner: &str,
@@ -6090,6 +6140,7 @@ impl ControlPlane {
         upserts: &mut Vec<Change>,
     ) -> ReconciledDisappearedPrs {
         const MAX_DISAPPEARED_PR_LOOKUPS: usize = 20;
+        const MAX_PARALLEL_PR_LOOKUPS: usize = 4;
         let mut out = ReconciledDisappearedPrs {
             evicted_open_prs: HashSet::new(),
             not_found_prs: HashSet::new(),
@@ -6105,11 +6156,60 @@ impl ControlPlane {
         // them Open with leases intact until a later sync verifies them.
         disappeared.truncate(MAX_DISAPPEARED_PR_LOOKUPS);
 
-        for pr_num in disappeared {
-            let Some(prev) = existing_by_num.get(&pr_num) else {
+        let targets: Vec<(i64, &Change)> = disappeared
+            .into_iter()
+            .filter_map(|pr_num| existing_by_num.get(&pr_num).map(|prev| (pr_num, prev)))
+            .collect();
+        let lookups: Vec<Option<CpResult<GithubPrLookup>>> = if targets.len() <= 1 {
+            targets
+                .iter()
+                .map(|(pr_num, _)| {
+                    Some(self.fetch_github_pr(gh_owner, gh_repo, *pr_num, repo_api_base))
+                })
+                .collect()
+        } else {
+            let workers = targets.len().min(MAX_PARALLEL_PR_LOOKUPS);
+            let next = AtomicUsize::new(0);
+            let mut results: Vec<Option<CpResult<GithubPrLookup>>> =
+                (0..targets.len()).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                if i >= targets.len() {
+                                    break;
+                                }
+                                let res = self.fetch_github_pr(
+                                    gh_owner,
+                                    gh_repo,
+                                    targets[i].0,
+                                    repo_api_base,
+                                );
+                                local.push((i, res));
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok(batch) = h.join() {
+                        for (i, res) in batch {
+                            results[i] = Some(res);
+                        }
+                    }
+                }
+            });
+            results
+        };
+
+        for ((pr_num, prev), lookup_opt) in targets.into_iter().zip(lookups) {
+            let Some(lookup) = lookup_opt else {
                 continue;
             };
-            let gh_pr = match self.fetch_github_pr(gh_owner, gh_repo, pr_num, repo_api_base) {
+            let gh_pr = match lookup {
                 Ok(GithubPrLookup::Found(pr)) => *pr,
                 Ok(GithubPrLookup::NotFound {}) => {
                     out.not_found_prs.insert(pr_num);
@@ -8291,6 +8391,289 @@ mod wave1_tests {
             cp.store.list_changes("o", "r", None).unwrap().is_empty(),
             "rejected reserved change-id must not create changes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_shadow_diffs_preserve_order_and_handle_errors() {
+        struct ScriptedDiffDp;
+        impl DataPlaneClient for ScriptedDiffDp {
+            fn ensure_repo(&self, _req: EnsureRepoRequest) -> Result<(), RpcError> {
+                Ok(())
+            }
+            fn resolve_ref(
+                &self,
+                _req: ResolveRefRequest,
+            ) -> Result<graft_core::wire::ResolveRefResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn list_refs(&self, _req: RepoKey) -> Result<Vec<Ref>, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn read_blob(
+                &self,
+                _req: ReadBlobRequest,
+            ) -> Result<graft_core::wire::ReadBlobResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn read_blob_preview(
+                &self,
+                _req: graft_core::wire::ReadBlobPreviewRequest,
+            ) -> Result<graft_core::wire::ReadBlobPreviewResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn read_git_blob(
+                &self,
+                _req: graft_core::wire::ReadGitBlobRequest,
+            ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn list_tree(
+                &self,
+                _req: graft_core::wire::ListTreeRequest,
+            ) -> Result<graft_core::wire::ListTreeResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn list_commits(
+                &self,
+                _req: graft_core::wire::ListCommitsRequest,
+            ) -> Result<graft_core::wire::ListCommitsResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn patch_diff(
+                &self,
+                _req: graft_core::wire::PatchDiffRequest,
+            ) -> Result<graft_core::wire::PatchDiffResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
+                if req.head == "err" {
+                    return Err(RpcError::Internal("boom".into()));
+                }
+                if req.head == "nomerge" {
+                    return Ok(DiffResponse {
+                        merge_base: String::new(),
+                        has_merge_base: false,
+                        added: Vec::new(),
+                        modified: Vec::new(),
+                        deleted: Vec::new(),
+                        all: Vec::new(),
+                    });
+                }
+                Ok(DiffResponse {
+                    merge_base: "base".into(),
+                    has_merge_base: true,
+                    added: vec![format!("file-{}.rs", req.head)],
+                    modified: Vec::new(),
+                    deleted: Vec::new(),
+                    all: vec![format!("file-{}.rs", req.head)],
+                })
+            }
+            fn commit_info(
+                &self,
+                _req: CommitInfoRequest,
+            ) -> Result<graft_core::wire::CommitMeta, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn batch_merge_tree(
+                &self,
+                _req: BatchMergeTreeRequest,
+            ) -> Result<graft_core::wire::BatchMergeTreeResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn scan_quarantine(
+                &self,
+                _req: ScanRequest,
+            ) -> Result<graft_core::wire::ScanResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn update_ref(&self, _req: UpdateRefRequest) -> Result<(), RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn land(&self, _req: LandRequest) -> Result<graft_core::wire::LandResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn commit_tree(
+                &self,
+                _req: CommitTreeRequest,
+            ) -> Result<graft_core::wire::CommitTreeResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn shadow_fetch(
+                &self,
+                _req: ShadowFetchRequest,
+            ) -> Result<graft_core::wire::ShadowFetchResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn push_upstream(
+                &self,
+                _req: UpstreamPushRequest,
+            ) -> Result<graft_core::wire::UpstreamPushResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn probe_peer_ref(
+                &self,
+                _req: PeerProbeRequest,
+            ) -> Result<graft_core::wire::PeerProbeResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn sync_peer(
+                &self,
+                _req: graft_core::wire::PeerSyncRequest,
+            ) -> Result<graft_core::wire::PeerSyncResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn maintain(
+                &self,
+                _req: MaintainRequest,
+            ) -> Result<graft_core::wire::MaintainResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn put_artifact(
+                &self,
+                _owner: &str,
+                _name: &str,
+                _filename: &str,
+                _content_type: &str,
+                _change_num: i64,
+                _data: &[u8],
+            ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn get_artifact(
+                &self,
+                _owner: &str,
+                _name: &str,
+                _digest: &str,
+            ) -> Result<(Vec<u8>, graft_core::model::ArtifactMeta), RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn write_cob(
+                &self,
+                _req: graft_core::wire::COBWriteRequest,
+            ) -> Result<graft_core::wire::COBWriteResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn list_cobs(
+                &self,
+                _req: graft_core::wire::COBListRequest,
+            ) -> Result<graft_core::wire::COBListResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn ingest_bundle(
+                &self,
+                _req: graft_core::wire::SpawnBundleIngestDPRequest,
+            ) -> Result<graft_core::wire::SpawnBundleIngestDPResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+            fn apply_failover(
+                &self,
+                _req: graft_core::wire::FailoverRequest,
+            ) -> Result<graft_core::wire::FailoverResponse, RpcError> {
+                Err(RpcError::Internal("unused".into()))
+            }
+        }
+
+        let (dir, mut cp) = temp_cp("pardiff");
+        cp.dp = Arc::new(ScriptedDiffDp);
+        let jobs = vec![
+            (0, "base".into(), "h0".into()),
+            (1, "base".into(), "err".into()),
+            (2, "base".into(), "h2".into()),
+            (3, "base".into(), "nomerge".into()),
+            (4, "base".into(), "h4".into()),
+            (5, "base".into(), "h5".into()),
+            (6, "base".into(), "h6".into()),
+        ];
+        let results = cp.run_shadow_diffs("o", "r", &jobs);
+        assert_eq!(results.len(), jobs.len());
+        assert_eq!(results[0].as_ref().unwrap().all, vec!["file-h0.rs"]);
+        assert!(results[1].is_none());
+        assert_eq!(results[2].as_ref().unwrap().all, vec!["file-h2.rs"]);
+        assert!(!results[3].as_ref().unwrap().has_merge_base);
+        assert_eq!(results[4].as_ref().unwrap().all, vec!["file-h4.rs"]);
+        assert_eq!(results[5].as_ref().unwrap().all, vec!["file-h5.rs"]);
+        assert_eq!(results[6].as_ref().unwrap().all, vec!["file-h6.rs"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_reconcile_disappeared_prs_preserves_order_and_outcomes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                workers.push(std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (status, body) = if req.contains("/pulls/104 ") {
+                        (
+                            "200 OK",
+                            r#"{"number":104,"title":"m","state":"closed","merged_at":"2026-12-29T00:00:00Z","merge_commit_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ref":"feat-104"},"base":{"ref":"main"},"user":{"login":"alice"},"html_url":"https://example/104","updated_at":"2026-12-29T00:00:00Z"}"#,
+                        )
+                    } else if req.contains("/pulls/103 ") {
+                        (
+                            "200 OK",
+                            r#"{"number":103,"title":"c","state":"closed","merged_at":null,"head":{"sha":"cccccccccccccccccccccccccccccccccccccccc","ref":"feat-103"},"base":{"ref":"main"},"user":{"login":"alice"},"html_url":"https://example/103","updated_at":"2026-12-29T00:00:00Z"}"#,
+                        )
+                    } else if req.contains("/pulls/102 ") {
+                        (
+                            "200 OK",
+                            r#"{"number":102,"title":"o","state":"open","merged_at":null,"head":{"sha":"dddddddddddddddddddddddddddddddddddddddd","ref":"feat-102"},"base":{"ref":"main"},"user":{"login":"alice"},"html_url":"https://example/102","updated_at":"2026-12-29T00:00:00Z"}"#,
+                        )
+                    } else {
+                        ("404 Not Found", r#"{"message":"Not Found"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let (dir, mut cp) = temp_cp("parreconcile");
+        cp.github_api_base = format!("http://{mock_addr}");
+        let mut existing = HashMap::new();
+        for num in [101i64, 102, 103, 104] {
+            existing.insert(
+                num,
+                Change {
+                    number: num,
+                    change_id: format!("gh-pr-{num}"),
+                    state: ChangeStateKind::Open,
+                    ..zero_change()
+                },
+            );
+        }
+        let open_nums = HashSet::new();
+        let mut upserts = Vec::new();
+        let out = cp.reconcile_disappeared_prs(
+            "o",
+            "r",
+            &cp.github_api_base,
+            &existing,
+            &open_nums,
+            &mut upserts,
+        );
+        srv.join().unwrap();
+
+        let nums: Vec<i64> = upserts.iter().map(|c| c.number).collect();
+        assert_eq!(nums, vec![104, 103]);
+        assert_eq!(upserts[0].state, ChangeStateKind::Merged);
+        assert_eq!(upserts[0].merged_commit_oid, "a".repeat(40));
+        assert_eq!(upserts[1].state, ChangeStateKind::Closed);
+        assert_eq!(out.evicted_open_prs, HashSet::from([102]));
+        assert_eq!(out.not_found_prs, HashSet::from([101]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

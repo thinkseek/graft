@@ -112,12 +112,12 @@ struct ChangeWalEntry {
 }
 
 /// Opaque snapshot wrapper enforcing at compile time that every full-file
-/// snapshot rewrite advances `RepoState::journal_gen` before cloning.
+/// snapshot rewrite advances `RepoState::journal_gen`.
 struct StateSnapshot(RepoState);
 
-fn take_state_snapshot(st: &mut RepoState) -> StateSnapshot {
+fn take_state_snapshot(mut st: RepoState) -> StateSnapshot {
     st.journal_gen = st.journal_gen.saturating_add(1);
-    StateSnapshot(st.clone())
+    StateSnapshot(st)
 }
 
 /// Maximum deduplicated alert strings retained per drift-ledger record or PR
@@ -491,7 +491,7 @@ impl Store {
         let key = cfg.full_name();
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
-        let mut st = RepoState {
+        let st = RepoState {
             config: cfg.clone(),
             ref_epoch: 1,
             next_change_number: 1,
@@ -521,13 +521,13 @@ impl Store {
                 return Err(CpError::AlreadyExists(format!("repository {key}")));
             }
         }
-        let snap = take_state_snapshot(&mut st);
+        let snap = take_state_snapshot(st);
         self.write_state_file(&snap)?;
         let mut inner = self.inner.write().expect("store lock poisoned");
         if inner.repos.contains_key(&key) {
             return Err(CpError::AlreadyExists(format!("repository {key}")));
         }
-        inner.repos.insert(key.clone(), st);
+        inner.repos.insert(key.clone(), snap.0);
         self.publish_locked(
             &mut inner,
             &key,
@@ -599,7 +599,7 @@ impl Store {
         if !dirty {
             return Ok(result);
         }
-        let snapshot = take_state_snapshot(&mut candidate);
+        let snapshot = take_state_snapshot(candidate);
         self.write_state_file(&snapshot)?;
         let mut inner = self.inner.write().expect("store lock poisoned");
         inner.repos.insert(key.to_string(), snapshot.0);
@@ -1348,7 +1348,7 @@ impl Store {
             let now_unix = timex::now().unix_seconds();
             let _ = prune_expired_closed_changes(&mut candidate, now_unix, None);
             let payload = serde_json::to_value(&saved)?;
-            let snap = take_state_snapshot(&mut candidate);
+            let snap = take_state_snapshot(candidate);
             self.write_state_file(&snap)?;
             let mut inner = self.inner.write().expect("store lock poisoned");
             inner.repos.insert(key.to_string(), snap.0);
@@ -2299,7 +2299,7 @@ impl Store {
         apply_shadow_snapshot_locked(&mut candidate, snap, active_alerts, evicted_open_prs);
         candidate.metrics.shadow_sync_ok += 1;
         let sidecar = RuntimeSidecar::from_state(&candidate);
-        let snapshot = take_state_snapshot(&mut candidate);
+        let snapshot = take_state_snapshot(candidate);
         if let Err(e) = self.write_state_file(&snapshot) {
             self.restore_pending_metrics(&key, drained);
             return Err(e);
