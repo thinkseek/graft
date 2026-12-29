@@ -9,10 +9,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    ArtifactGetArgs, ArtifactListArgs, ArtifactMigrateRefsArgs, ArtifactPutArgs, CheckListArgs,
-    CheckRecordArgs, Command, DoctorArgs, EventsWatchArgs, GlobalOpts, LeaseClaimArgs,
-    LeaseRenewArgs, MaintainArgs, PeerAction, PeerArgs, RepoCreateArgs, RepoUpdateArgs,
-    ShadowSyncArgs,
+    ApprovalCreateArgs, ArtifactGetArgs, ArtifactListArgs, ArtifactMigrateRefsArgs,
+    ArtifactPutArgs, ChangeCreateArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
+    EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseRenewArgs, MaintainArgs, PeerAction,
+    PeerArgs, RepoCreateArgs, RepoUpdateArgs, ReviewAction, ReviewArgs, ShadowSyncArgs,
+    TrainAction,
 };
 use crate::httpclient::{HttpClient, HttpError, Response};
 use crate::render;
@@ -130,6 +131,23 @@ impl Api {
                 let path = repo_suffix(&args.repo, &format!("/pulls/{}", args.number));
                 self.send_and_render("GET", &path, None, command, global)
             }
+            Command::ChangeCreate(args) => self.change_create(args, global, command),
+            Command::ChangeClose(args) => {
+                let path = repo_suffix(&args.repo, &format!("/pulls/{}", args.number));
+                self.send_json_and_render(
+                    "PATCH",
+                    &path,
+                    &json!({ "state": "closed" }),
+                    command,
+                    global,
+                )
+            }
+            Command::ChangeDiff(args) => {
+                let path = repo_suffix(&args.repo, &format!("/pulls/{}/diff", args.number));
+                self.send_and_render("GET", &path, None, command, global)
+            }
+            Command::Review(args) => self.review(args, global, command),
+            Command::ApprovalCreate(args) => self.approval_create(args, global, command),
             Command::Radar(args) => self.send_and_render(
                 "GET",
                 &repo_suffix(&args.repo, "/radar"),
@@ -137,13 +155,20 @@ impl Api {
                 command,
                 global,
             ),
-            Command::Train(args) => self.send_and_render(
-                "GET",
-                &repo_suffix(&args.repo, "/train"),
-                None,
-                command,
-                global,
-            ),
+            Command::Train(args) => {
+                let (method, suffix) = match args.action {
+                    TrainAction::Status => ("GET", "/train"),
+                    TrainAction::Materialize => ("POST", "/train/materialize"),
+                    TrainAction::Execute => ("POST", "/train/execute"),
+                };
+                self.send_and_render(
+                    method,
+                    &repo_suffix(&args.repo, suffix),
+                    None,
+                    command,
+                    global,
+                )
+            }
             Command::Land(args) => {
                 let path = repo_suffix(&args.repo, &format!("/pulls/{}/land", args.number));
                 let payload = (!args.mode.is_default()).then(|| {
@@ -248,6 +273,84 @@ impl Api {
             let _ = write!(path, "?state={}", encode_query(&args.state));
         }
         self.send_and_render("GET", &path, None, command, global)
+    }
+
+    fn change_create(
+        &self,
+        args: &ChangeCreateArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let mut body = with_nonempty(
+            json!({ "title": args.title }),
+            &[
+                ("source_ref", &args.source),
+                ("target_branch", &args.target),
+                ("head_oid", &args.head),
+                ("base_oid", &args.base),
+                ("claim_issue", &args.claim_issue),
+            ],
+        );
+        if args.draft {
+            body["draft"] = json!(true);
+        }
+        self.send_json_and_render(
+            "POST",
+            &repo_suffix(&args.repo, "/pulls"),
+            &body,
+            command,
+            global,
+        )
+    }
+
+    fn review(
+        &self,
+        args: &ReviewArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let (suffix, mut body) = match &args.action {
+            ReviewAction::Approve => (
+                "reviews",
+                with_nonempty(json!({ "event": "approve" }), &[("body", &args.body)]),
+            ),
+            ReviewAction::RequestChanges => (
+                "reviews",
+                json!({ "event": "request_changes", "body": args.body }),
+            ),
+            ReviewAction::Comment { path, line } => {
+                let mut m = with_nonempty(json!({ "body": args.body }), &[("path", path)]);
+                if let Some(n) = line {
+                    m["line"] = json!(n);
+                }
+                ("comments", m)
+            }
+        };
+        body = with_nonempty(body, &[("commit_id", &args.commit)]);
+        let path = repo_suffix(&args.repo, &format!("/pulls/{}/{suffix}", args.number));
+        self.send_json_and_render("POST", &path, &body, command, global)
+    }
+
+    fn approval_create(
+        &self,
+        args: &ApprovalCreateArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let mut body = with_nonempty(
+            json!({ "ref": args.ref_name, "head_oid": args.head_oid }),
+            &[("reason", &args.reason)],
+        );
+        if let Some(ttl) = args.ttl_secs {
+            body["ttl_secs"] = json!(ttl);
+        }
+        self.send_json_and_render(
+            "POST",
+            &repo_suffix(&args.repo, "/approvals"),
+            &body,
+            command,
+            global,
+        )
     }
 
     fn lease_claim(
@@ -824,6 +927,15 @@ impl Api {
     }
 }
 
+fn with_nonempty(mut body: Value, opts: &[(&str, &str)]) -> Value {
+    for &(k, v) in opts {
+        if !v.is_empty() {
+            body[k] = json!(v);
+        }
+    }
+    body
+}
+
 fn check_status(response: Response) -> Result<Vec<u8>, CliError> {
     if response.status >= 400 {
         return Err(CliError::Status {
@@ -1295,5 +1407,81 @@ mod tests {
             parse(&["-h".to_owned()], Env::from_values(None, None)).unwrap(),
             Command::Help
         );
+    }
+
+    #[test]
+    fn roundtrip_train_change_review_and_approval_workflows() {
+        let oid = "a".repeat(40);
+        let mock = MockServer::start(|req| {
+            let body = match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/api/v1/repos/o/r/train/materialize") => {
+                    r#"{"repo":"o/r","clean_count":1,"entries":[{"position":1,"change_number":3,"status":"clean","title":"t","speculative_commit_oid":"1111111111111111"}]}"#
+                }
+                ("POST", "/api/v1/repos/o/r/train/execute") => {
+                    r#"{"repo":"o/r","base_branch":"main","old_base_oid":"1111111111111111","new_base_oid":"2222222222222222","policy_hash":"3333333333333333","landed_numbers":[3],"evicted_numbers":[]}"#
+                }
+                ("POST", "/api/v1/repos/o/r/pulls") => {
+                    r#"{"number":7,"state":"open","title":"Add"}"#
+                }
+                ("PATCH", "/api/v1/repos/o/r/pulls/7") => {
+                    r#"{"number":7,"state":"closed","title":"Add"}"#
+                }
+                ("GET", "/api/v1/repos/o/r/pulls/7/diff") => {
+                    r#"{"base":"1111111111111111","head":"2222222222222222","files_changed":1,"truncated_at":512,"diff":"+hi"}"#
+                }
+                ("POST", "/api/v1/repos/o/r/pulls/7/reviews") => {
+                    r#"{"id":"r1","change_number":7,"state":"approved","author":{"login":"bob"},"body":"ok"}"#
+                }
+                ("POST", "/api/v1/repos/o/r/pulls/7/comments") => {
+                    r#"{"id":"c1","change_number":7,"body":"nit","path":"a.rs","line":9,"author":{"login":"bob"}}"#
+                }
+                ("POST", "/api/v1/repos/o/r/approvals") => {
+                    r#"{"id":"a1","token":"tok-1","repo":"o/r","ref":"refs/heads/main","head_oid":"1111111111111111","issued_by":{"login":"bob"}}"#
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            MockReply::json(200, body)
+        });
+        let api = api_for(&mock);
+        for (line, needle) in [
+            ("train materialize o/r", "spec="),
+            ("train execute o/r", "landed: #3  evicted: none"),
+            ("train execute o/r --json", "\"landed_numbers\""),
+            (
+                "change create o/r --title Add --source refs/heads/f --target main --draft --claim-issue 12",
+                "Created change #7",
+            ),
+            ("change close 7 o/r", "Closed change #7"),
+            ("change diff 7 o/r", "truncated at 512 bytes"),
+            (
+                &format!("review approve 7 o/r --body lgtm --commit {oid}"),
+                "Review r1 on #7 [approved] by bob",
+            ),
+            ("review request-changes 7 o/r --body fix", "Review r1 on #7"),
+            (
+                &format!("review comment 7 o/r --body nit --path a.rs --line 9 --commit {oid}"),
+                "Comment c1 on #7 a.rs:9 by bob",
+            ),
+            (
+                &format!(
+                    "approval create o/r --ref refs/heads/main --head {oid} --ttl 600 --reason hotfix"
+                ),
+                "token: tok-1",
+            ),
+        ] {
+            let argv: Vec<&str> = line.split_whitespace().collect();
+            let out = api.execute(&parse_cmd(&argv, &mock.base_url)).unwrap();
+            assert!(out.ok && out.text.contains(needle), "{line}: {}", out.text);
+        }
+        for (idx, exp) in [
+            (3, r#"{"title":"Add","source_ref":"refs/heads/f","target_branch":"main","draft":true,"claim_issue":"12"}"#.to_owned()),
+            (4, r#"{"state":"closed"}"#.to_owned()),
+            (6, format!(r#"{{"event":"approve","body":"lgtm","commit_id":"{oid}"}}"#)),
+            (7, r#"{"event":"request_changes","body":"fix"}"#.to_owned()),
+            (8, format!(r#"{{"body":"nit","path":"a.rs","line":9,"commit_id":"{oid}"}}"#)),
+            (9, format!(r#"{{"ref":"refs/heads/main","head_oid":"{oid}","ttl_secs":600,"reason":"hotfix"}}"#)),
+        ] {
+            assert_eq!(recorded_json(&mock, idx), serde_json::from_str::<Value>(&exp).unwrap());
+        }
     }
 }
