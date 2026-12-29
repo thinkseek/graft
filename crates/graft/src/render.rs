@@ -1131,6 +1131,9 @@ mod tests {
                 name: "r".to_owned(),
             },
             state: String::new(),
+            limit: None,
+            offset: 0,
+            compact: false,
         });
         assert_eq!(render(&changes_cmd, b"null", false), "No changes.\n");
     }
