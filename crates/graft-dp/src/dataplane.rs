@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -102,7 +102,7 @@ impl DataPlane {
         fs::create_dir_all(&artifacts_root).map_err(|e| format!("mkdir dp-artifacts: {e}"))?;
 
         let hook_binary = graftd_bin.unwrap_or_else(hooks::default_hook_binary);
-        let hook_token = random_hex_token();
+        let hook_token = random_hex_token()?;
 
         let dp = DataPlane {
             data_dir,
@@ -702,23 +702,13 @@ pub fn hook_env_assignments(
     ]
 }
 
-fn random_hex_token() -> String {
+fn random_hex_token() -> Result<String, String> {
     let mut bytes = [0u8; 24];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = f.read_exact(&mut bytes);
-    } else {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut hasher = Sha256::new();
-        hasher.update(nanos.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        let digest = hasher.finalize();
-        bytes.copy_from_slice(&digest[..24]);
-    }
-    hex_encode(&bytes)
+    let mut f = fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom for hook token: {e}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("read /dev/urandom for hook token: {e}"))?;
+    Ok(hex_encode(&bytes))
 }
 
 fn internal_err<E: std::fmt::Display>(e: E) -> RpcError {

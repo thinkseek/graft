@@ -5137,6 +5137,12 @@ fn handle_create_change(
     }
     c.number = 0;
     c.state = graft_core::model::ChangeStateKind::Open;
+    // Reserved change-id namespaces are server-managed: ignore caller-supplied
+    // values so clients cannot squat GitHub PR sync, peer diverge, or
+    // store-generated `chg-*` identifiers.
+    if crate::controlplane::is_reserved_change_id(&c.change_id) {
+        c.change_id.clear();
+    }
     let hide_prefixes = cp
         .store
         .get_repo(owner, repo)
@@ -7321,7 +7327,9 @@ fn run_events_sse(
     // Bound blocking writes on stalled SSE subscribers so disconnected clients
     // reap cleanly instead of pinning a thread indefinitely.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
-    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\n\
+                Connection: close\r\n\r\n";
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }

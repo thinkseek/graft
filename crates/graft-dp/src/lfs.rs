@@ -142,6 +142,81 @@ pub fn is_valid_lfs_oid(oid: &str) -> bool {
     oid.len() == 64 && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+const LFS_POINTER_VERSION: &str = "version https://git-lfs.github.com/spec/v1";
+const MAX_LFS_POINTER_BYTES: usize = 4096;
+
+/// Parsed canonical Git LFS pointer (`oid sha256:<hex>` + `size <n>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LfsPointer {
+    pub oid: String,
+    pub size: u64,
+}
+
+/// Parse a canonical Git LFS v1 pointer blob. Returns `None` for anything
+/// that is not an exact pointer (so ordinary files containing the marker are
+/// still scanned as blob content).
+#[must_use]
+pub fn parse_lfs_pointer(data: &[u8]) -> Option<LfsPointer> {
+    if data.is_empty() || data.len() > MAX_LFS_POINTER_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != LFS_POINTER_VERSION {
+        return None;
+    }
+    let mut oid: Option<String> = None;
+    let mut size: Option<u64> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once(' ')?;
+        match key {
+            "oid" => {
+                if oid.is_some() {
+                    return None;
+                }
+                let hex = value.strip_prefix("sha256:")?;
+                if !is_valid_lfs_oid(hex) {
+                    return None;
+                }
+                oid = Some(hex.to_string());
+            }
+            "size" => {
+                if size.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                size = Some(value.parse::<u64>().ok()?);
+            }
+            _ => return None,
+        }
+    }
+    Some(LfsPointer {
+        oid: oid?,
+        size: size?,
+    })
+}
+
+/// Validated `<data_dir>/dp-lfs/<owner>/<repo>` directory for LFS objects.
+#[must_use]
+pub fn lfs_repo_dir(data_dir: &Path, owner: &str, repo: &str) -> Option<PathBuf> {
+    if !valid_segment(owner) || !valid_segment(repo) {
+        return None;
+    }
+    Some(data_dir.join("dp-lfs").join(owner).join(repo))
+}
+
+/// Validated `<repo_dir>/<oid[0..2]>/<oid>` path for one LFS object.
+#[must_use]
+pub fn lfs_object_path_in(repo_dir: &Path, oid: &str) -> Option<PathBuf> {
+    if !is_valid_lfs_oid(oid) {
+        return None;
+    }
+    Some(repo_dir.join(&oid[..2]).join(oid))
+}
+
 /// Classify a Git LFS HTTP path (`/{owner}/{repo}[.git]/info/lfs/...`).
 #[must_use]
 pub fn classify_lfs_path(path: &str) -> Option<LfsRoute> {
@@ -176,17 +251,7 @@ pub fn classify_lfs_path(path: &str) -> Option<LfsRoute> {
 }
 
 fn lfs_object_path(dp: &DataPlane, owner: &str, repo: &str, oid: &str) -> Option<PathBuf> {
-    if !valid_segment(owner) || !valid_segment(repo) || !is_valid_lfs_oid(oid) {
-        return None;
-    }
-    Some(
-        dp.data_dir()
-            .join("dp-lfs")
-            .join(owner)
-            .join(repo)
-            .join(&oid[..2])
-            .join(oid),
-    )
+    lfs_object_path_in(&lfs_repo_dir(dp.data_dir(), owner, repo)?, oid)
 }
 
 fn lfs_json_reply<T: Serialize>(status: u16, value: &T) -> Reply {
@@ -691,7 +756,7 @@ fn write_and_hash_tmp<S: Read + Write>(
     expected_oid: &str,
 ) -> Result<(), StreamError> {
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -876,5 +941,36 @@ mod tests {
         assert!(omitted.is_empty());
         lfs_echo_auth_header(None, &mut omitted);
         assert!(omitted.is_empty());
+    }
+
+    #[test]
+    fn parses_only_strict_lfs_pointers() {
+        let oid = "b".repeat(64);
+        let valid =
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 12345\n");
+        assert_eq!(
+            parse_lfs_pointer(valid.as_bytes()),
+            Some(LfsPointer {
+                oid: oid.clone(),
+                size: 12345,
+            })
+        );
+        let traversal =
+            "version https://git-lfs.github.com/spec/v1\noid sha256:../../etc/passwd\nsize 1\n";
+        assert!(parse_lfs_pointer(traversal.as_bytes()).is_none());
+        let uppercase = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 1\n",
+            "B".repeat(64)
+        );
+        assert!(parse_lfs_pointer(uppercase.as_bytes()).is_none());
+        let missing_size =
+            format!("version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\n");
+        assert!(parse_lfs_pointer(missing_size.as_bytes()).is_none());
+        let extra = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize 1\nextra value\n"
+        );
+        assert!(parse_lfs_pointer(extra.as_bytes()).is_none());
+        assert!(parse_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\n").is_none());
+        assert!(parse_lfs_pointer(b"ordinary file\n").is_none());
     }
 }

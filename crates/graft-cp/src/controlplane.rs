@@ -4151,6 +4151,18 @@ impl ControlPlane {
             }
         };
         let opts = parse_push_options(&req.push_options);
+        if opts
+            .get("change-id")
+            .is_some_and(|id| is_reserved_change_id(id))
+        {
+            return HookResponse {
+                allowed: false,
+                messages: vec![
+                    "[graft] REJECT: change-id uses a reserved server-managed prefix".to_string(),
+                ],
+                results: Vec::new(),
+            };
+        }
         // Identity is server-bound: prefer the DP-forwarded verified
         // principal; never trust the client `actor`/push-option identity.
         let principal = principal_for_hook(req, &opts);
@@ -4549,6 +4561,19 @@ impl ControlPlane {
         let mut results: Vec<HookRefResult> = Vec::new();
 
         for u in &req.updates {
+            if opts
+                .get("change-id")
+                .is_some_and(|id| is_reserved_change_id(id))
+            {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason: "reserved change-id namespace is server-managed".to_string(),
+                });
+                continue;
+            }
             let Some(target) = u.ref_name.strip_prefix("refs/for/") else {
                 results.push(HookRefResult {
                     ref_name: u.ref_name.clone(),
@@ -4659,6 +4684,16 @@ impl ControlPlane {
                 && let Some(m) = &meta
             {
                 change_id = extract_trailer(&m.body, "Change-Id:");
+            }
+            if is_reserved_change_id(&change_id) {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason: format!("reserved change-id {change_id:?} is server-managed"),
+                });
+                continue;
             }
             let c = Change {
                 change_id,
@@ -4857,8 +4892,20 @@ impl ControlPlane {
             {
                 title = m.subject.clone();
             }
+            let change_id = opts.get("change-id").cloned().unwrap_or_default();
+            if is_reserved_change_id(&change_id)
+                || meta
+                    .as_ref()
+                    .is_some_and(|m| is_reserved_change_id(&extract_trailer(&m.body, "Change-Id:")))
+            {
+                msgs.push(
+                    "[graft] change rejected: reserved change-id namespace is server-managed"
+                        .to_string(),
+                );
+                continue;
+            }
             let c = Change {
-                change_id: opts.get("change-id").cloned().unwrap_or_default(),
+                change_id,
                 title,
                 source_ref: u.ref_name.clone(),
                 target_branch: cfg.default_branch.clone(),
@@ -5199,13 +5246,14 @@ impl ControlPlane {
 
             for pr in &prs {
                 let change_id = format!("gh-pr-{}", pr.number);
-                // Never resurrect/overwrite a local terminal gh-pr-* change;
-                // skip already Merged/Closed PRs instead of aborting the batch.
+                // Skip terminal synced PR changes (Merged, or Closed with
+                // GitHub provenance); a local Closed row without upstream
+                // provenance must not suppress mirroring the upstream PR.
                 if let Some(existing) = existing_by_change_id.get(&change_id)
-                    && matches!(
-                        existing.state,
-                        ChangeStateKind::Merged | ChangeStateKind::Closed
-                    )
+                    && (existing.state == ChangeStateKind::Merged
+                        || (existing.state == ChangeStateKind::Closed
+                            && (!existing.upstream_url.is_empty()
+                                || existing.upstream_pr_number > 0)))
                 {
                     continue;
                 }
@@ -6532,6 +6580,19 @@ fn hook_change_mutation_auth(principal: &Principal) -> crate::store::ChangeMutat
             principal: principal.clone(),
         }
     }
+}
+
+/// Reserved server-managed `change_id` prefixes (GitHub PR sync, peer
+/// divergence tracking, and auto-generated store ids).
+const RESERVED_CHANGE_ID_PREFIXES: [&str; 3] = ["gh-pr-", "peer-diverged-", "chg-"];
+
+/// True when `change_id` is in a server-managed namespace that clients may
+/// never supply via HTTP create, push options, or commit trailers.
+#[must_use]
+pub fn is_reserved_change_id(change_id: &str) -> bool {
+    RESERVED_CHANGE_ID_PREFIXES
+        .iter()
+        .any(|prefix| change_id.starts_with(prefix))
 }
 
 #[must_use]
@@ -8068,6 +8129,74 @@ mod wave1_tests {
         assert!(cp.mutation_locks.lock().unwrap().is_empty());
         assert!(cp.shadow_locks.lock().unwrap().is_empty());
         drop((m, s, e));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_change_ids_are_rejected_from_hook_push_options() {
+        assert!(is_reserved_change_id("gh-pr-1"));
+        assert!(is_reserved_change_id("peer-diverged-abc"));
+        assert!(is_reserved_change_id("chg-9"));
+        assert!(!is_reserved_change_id("Igerrit123"));
+        assert!(!is_reserved_change_id("owned-1"));
+
+        let (dir, cp) = temp_cp("reserved-change-id");
+        cp.create_repo(RepoConfig::new("o", "r", None)).unwrap();
+        let principal = Principal {
+            kind: PrincipalKind::Human,
+            login: "alice".into(),
+            role: Some(Role::Write),
+            ..zero_principal()
+        };
+        for (kind, ref_name) in [
+            ("pre-receive", "refs/heads/feature"),
+            ("proc-receive", "refs/for/main"),
+        ] {
+            let req = HookRequest {
+                kind: kind.into(),
+                repo: "o/r".into(),
+                actor: "alice".into(),
+                updates: vec![graft_core::wire::HookRefUpdate {
+                    old_oid: ZERO_OID.into(),
+                    new_oid: "1".repeat(40),
+                    ref_name: ref_name.into(),
+                }],
+                push_options: vec!["change-id=gh-pr-1".into()],
+                git_env: Vec::new(),
+                principal: Some(principal.clone()),
+            };
+            let resp = cp.handle_hook(req).unwrap();
+            let rejected = !resp.allowed
+                || resp
+                    .results
+                    .iter()
+                    .any(|r| !r.ok && r.reason.contains("reserved"));
+            assert!(rejected, "{kind} must reject reserved change-id: {resp:?}");
+        }
+        let post = HookRequest {
+            kind: "post-receive".into(),
+            repo: "o/r".into(),
+            actor: "alice".into(),
+            updates: vec![graft_core::wire::HookRefUpdate {
+                old_oid: ZERO_OID.into(),
+                new_oid: "2".repeat(40),
+                ref_name: "refs/heads/feature".into(),
+            }],
+            push_options: vec!["change-id=chg-7".into()],
+            git_env: Vec::new(),
+            principal: Some(principal),
+        };
+        let resp = cp.handle_hook(post).unwrap();
+        assert!(
+            resp.messages
+                .iter()
+                .any(|m| m.contains("reserved change-id")),
+            "post-receive must reject reserved change-id: {resp:?}"
+        );
+        assert!(
+            cp.store.list_changes("o", "r", None).unwrap().is_empty(),
+            "rejected reserved change-id must not create changes"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

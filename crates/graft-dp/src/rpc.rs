@@ -1206,7 +1206,8 @@ impl DataPlane {
                     let safe_fname = sanitize_header_val(&s.meta.filename, "artifact.bin");
                     let mut head = format!(
                         "{status_line}\r\nContent-Type: {safe_ct}\r\nAccept-Ranges: bytes\r\n\
-                         ETag: \"{}\"\r\nX-Graft-Digest: {}\r\nX-Graft-Filename: {safe_fname}\r\n",
+                         ETag: \"{}\"\r\nX-Graft-Digest: {}\r\nX-Graft-Filename: {safe_fname}\r\n\
+                         X-Content-Type-Options: nosniff\r\n",
                         s.meta.digest, s.meta.digest
                     );
                     if s.is_partial {
@@ -1488,15 +1489,22 @@ impl DataPlane {
         } else if parts.len() == 3 && method == "GET" {
             let (owner, repo, digest) = (parts[0], parts[1], parts[2]);
             match self.get_artifact(owner, repo, digest) {
-                Ok((data, meta)) => Reply::buf(
-                    200,
-                    vec![
-                        h("Content-Type", meta.content_type.as_str()),
-                        h("X-Graft-Digest", meta.digest.as_str()),
-                        h("X-Graft-Filename", meta.filename.as_str()),
-                    ],
-                    data,
-                ),
+                Ok((data, meta)) => {
+                    let safe_ct =
+                        sanitize_header_val(&meta.content_type, "application/octet-stream");
+                    let safe_fname = sanitize_header_val(&meta.filename, "artifact.bin");
+                    let safe_digest = sanitize_header_val(&meta.digest, "");
+                    Reply::buf(
+                        200,
+                        vec![
+                            h("Content-Type", safe_ct),
+                            h("X-Graft-Digest", safe_digest),
+                            h("X-Graft-Filename", safe_fname),
+                            h("X-Content-Type-Options", "nosniff".to_string()),
+                        ],
+                        data,
+                    )
+                }
                 Err(e) => rpc_error_reply(e),
             }
         } else {

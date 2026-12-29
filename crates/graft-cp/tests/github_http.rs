@@ -521,3 +521,84 @@ fn reconcile_disappeared_prs_preserves_truncated_and_transient_error_prs_and_lea
     let _ = std::fs::remove_dir_all(&dir);
     drop(handle);
 }
+
+#[test]
+fn shadow_sync_reopens_unsynced_local_closed_gh_pr_change() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let handle = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            let body = format!("[{}]", pr_json(5));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "graft-cp-gh-local-closed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let dp = MockDp::new();
+    let cp = ControlPlane::new(store.clone(), dp, "", "control-plane").with_github_api_base(base);
+    cp.create_repo(graft_core::model::RepoConfig::new(
+        "o",
+        "r",
+        Some("https://github.com/o/r.git".to_string()),
+    ))
+    .unwrap();
+
+    // A local (non-synced) Closed row squatting gh-pr-5 must not suppress
+    // mirroring the live upstream PR #5.
+    let mut local = graft_cp::controlplane::zero_change();
+    local.change_id = "gh-pr-5".into();
+    local.title = "local closed".into();
+    local.source_ref = "refs/heads/old".into();
+    local.target_branch = "main".into();
+    local.head_oid = "a".repeat(40);
+    local.state = graft_core::model::ChangeStateKind::Closed;
+    store.upsert_change("o", "r", local).unwrap();
+
+    let status = cp
+        .shadow_sync("o", "r", ShadowSyncOptions::default())
+        .unwrap();
+    assert_eq!(status.last_error, "");
+    let changes = store.list_changes("o", "r", None).unwrap();
+    let mirrored = changes
+        .iter()
+        .find(|c| c.change_id == "gh-pr-5")
+        .expect("upstream PR #5 must be mirrored");
+    assert_eq!(
+        mirrored.state,
+        graft_core::model::ChangeStateKind::Open,
+        "local closed row must not suppress upstream PR mirroring: {mirrored:?}"
+    );
+    assert!(
+        !mirrored.upstream_url.is_empty(),
+        "mirrored PR must carry upstream provenance: {mirrored:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(handle);
+}

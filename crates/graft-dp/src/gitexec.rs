@@ -21,12 +21,14 @@ use graft_core::policy::{
     secret_rule_id,
 };
 use graft_core::process::{MAX_TIMEOUT_SECS, parse_timeout_secs, run_command_with_timeout};
+use graft_core::text::hex_encode;
 use graft_core::wire::{
     BlobPayload, CommitMeta, CommitSummary, ListCommitsRequest, ListCommitsResponse,
     ListTreeRequest, ListTreeResponse, MergeTreeJob, MergeTreeResult, PatchDiffRequest,
     PatchDiffResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, Ref, TreeEntry,
     TreeEntryKind, UpstreamPushPolicy,
 };
+use sha2::{Digest, Sha256};
 
 /// The all-zero object id used as the "no parent / empty tree boundary".
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -1819,6 +1821,12 @@ fn scan_blob_contents(
                 )));
             }
         }
+        if let Some(pointer) = crate::lfs::parse_lfs_pointer(&data)
+            && let Some(finding) =
+                scan_lfs_pointer_object(params, &pointer, path, rules, &mut total_scanned)?
+        {
+            return Ok(Some(finding));
+        }
     }
     if let Some(handle) = writer {
         let _ = handle.join();
@@ -1829,6 +1837,165 @@ fn scan_blob_contents(
         .map_err(|e| format!("git cat-file wait: {e}"))?;
     if !status.success() {
         return Err("git cat-file --batch failed while scanning blobs".to_string());
+    }
+    Ok(None)
+}
+
+/// Derive `<data>/dp-lfs/<owner>/<repo>` from the canonical bare repo layout
+/// `<data>/dp-repos/<owner>/<repo>/repo.git`.
+fn lfs_repo_root_for_git_dir(git_dir: &str) -> Option<PathBuf> {
+    let git_dir = Path::new(git_dir);
+    if git_dir.file_name()? != "repo.git" {
+        return None;
+    }
+    let repo_dir = git_dir.parent()?;
+    let repo = repo_dir.file_name()?.to_str()?;
+    let owner_dir = repo_dir.parent()?;
+    let owner = owner_dir.file_name()?.to_str()?;
+    let dp_repos = owner_dir.parent()?;
+    if dp_repos.file_name()? != "dp-repos" {
+        return None;
+    }
+    let data_dir = dp_repos.parent()?;
+    crate::lfs::lfs_repo_dir(data_dir, owner, repo)
+}
+
+/// Dereference a pushed Git LFS pointer against the repo's LFS object store
+/// and apply the same size/budget/secret/custom-rule scan as inline blobs.
+/// Missing, mismatched, or corrupted objects fail closed.
+fn scan_lfs_pointer_object(
+    params: &QuarantineScanParams<'_>,
+    pointer: &crate::lfs::LfsPointer,
+    pointer_path: &str,
+    rules: &[CompiledCustomRule],
+    total_scanned: &mut u64,
+) -> Result<Option<QuarantineFinding>, String> {
+    let display = if pointer_path.is_empty() {
+        pointer.oid.as_str()
+    } else {
+        pointer_path
+    };
+    let fail =
+        |code: &str, rule: &str, summary: String| -> Result<Option<QuarantineFinding>, String> {
+            Ok(Some(reject(
+                code,
+                rule,
+                summary,
+                vec![pointer_path.to_string()],
+            )))
+        };
+    let Some(root) = lfs_repo_root_for_git_dir(params.git_dir) else {
+        return fail(
+            "lfs_object_missing",
+            "lfs-quarantine",
+            format!(
+                "LFS pointer {display} references oid {} without an LFS store",
+                pointer.oid
+            ),
+        );
+    };
+    let Some(obj_path) = crate::lfs::lfs_object_path_in(&root, &pointer.oid) else {
+        return fail(
+            "lfs_object_missing",
+            "lfs-quarantine",
+            format!(
+                "LFS pointer {display} references invalid oid {}",
+                pointer.oid
+            ),
+        );
+    };
+    let Ok(meta) = fs::symlink_metadata(&obj_path) else {
+        return fail(
+            "lfs_object_missing",
+            "lfs-quarantine",
+            format!(
+                "LFS object {} referenced by {display} is missing",
+                pointer.oid
+            ),
+        );
+    };
+    if !meta.file_type().is_file() {
+        return fail(
+            "lfs_object_missing",
+            "lfs-quarantine",
+            format!(
+                "LFS object {} referenced by {display} is not a regular file",
+                pointer.oid
+            ),
+        );
+    }
+    let actual = meta.len();
+    if actual != pointer.size {
+        return fail(
+            "lfs_object_size_mismatch",
+            "lfs-quarantine",
+            format!(
+                "LFS object {} size mismatch for {display}: pointer declares {} bytes, stored object is {actual} bytes",
+                pointer.oid, pointer.size
+            ),
+        );
+    }
+    if actual > params.max_blob_bytes {
+        return fail(
+            "blob_too_large",
+            "max-blob-bytes",
+            format!(
+                "LFS object {} referenced by {display} is {actual} bytes which exceeds max_blob_bytes={}",
+                pointer.oid, params.max_blob_bytes
+            ),
+        );
+    }
+    if total_scanned.saturating_add(actual) > params.max_scan_bytes {
+        return fail(
+            "scan_budget_exceeded",
+            "max-scan-bytes",
+            format!(
+                "LFS object {} referenced by {display} exceeds max_scan_bytes={}; aborting fail-closed",
+                pointer.oid, params.max_scan_bytes
+            ),
+        );
+    }
+    let data = fs::read(&obj_path).map_err(|e| format!("read LFS object {}: {e}", pointer.oid))?;
+    if data.len() as u64 != actual {
+        return fail(
+            "lfs_object_size_mismatch",
+            "lfs-quarantine",
+            format!(
+                "LFS object {} changed size while reading for {display}",
+                pointer.oid
+            ),
+        );
+    }
+    *total_scanned = total_scanned.saturating_add(data.len() as u64);
+    if hex_encode(&Sha256::digest(&data)) != pointer.oid {
+        return fail(
+            "lfs_object_digest_mismatch",
+            "lfs-quarantine",
+            format!(
+                "LFS object {} storage digest mismatch while scanning {display}",
+                pointer.oid
+            ),
+        );
+    }
+    let text = String::from_utf8_lossy(&data);
+    if let Some(rule_id) = secret_rule_id(&text, params.privacy_literals) {
+        return fail(
+            "privacy_violation",
+            rule_id,
+            format!("LFS object content matched secret/privacy rule {rule_id} in {display}"),
+        );
+    }
+    for rule in rules {
+        if rule.matches(&text) {
+            return fail(
+                "custom_rule",
+                &rule.rule.id,
+                format!(
+                    "LFS object content matched custom scan rule {} in {display}",
+                    rule.rule.id
+                ),
+            );
+        }
     }
     Ok(None)
 }
@@ -4722,6 +4889,96 @@ mod tests {
             custom_rules: &[],
             exclude_globs: &[],
         }
+    }
+
+    #[test]
+    fn quarantine_scan_dereferences_lfs_pointer_and_fails_closed() {
+        let (root, work) = work_repo("scan-lfs");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let lfs_repo = root.join("dp-lfs").join("o").join("r");
+        fs::create_dir_all(&lfs_repo).unwrap();
+        let secret = format!("lfs-payload ghp_{}", "Z".repeat(36));
+        let secret_oid = hex_encode(&Sha256::digest(secret.as_bytes()));
+        let secret_path = lfs_repo.join(&secret_oid[..2]).join(&secret_oid);
+        fs::create_dir_all(secret_path.parent().unwrap()).unwrap();
+        fs::write(&secret_path, secret.as_bytes()).unwrap();
+
+        git_in(&work, &["checkout", "-b", "lfs-secret", &base]);
+        fs::write(
+            work.join("assets.bin"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{secret_oid}\nsize {}\n",
+                secret.len()
+            ),
+        )
+        .unwrap();
+        git_in(&work, &["add", "assets.bin"]);
+        git_in(&work, &["commit", "-m", "add lfs pointer"]);
+        let secret_head = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let missing_oid = "e".repeat(64);
+        git_in(&work, &["checkout", "-b", "lfs-missing", &base]);
+        fs::write(
+            work.join("assets.bin"),
+            format!(
+                "version https://git-lfs.github.com/spec/v1\noid sha256:{missing_oid}\nsize 10\n"
+            ),
+        )
+        .unwrap();
+        git_in(&work, &["add", "assets.bin"]);
+        git_in(&work, &["commit", "-m", "add missing lfs pointer"]);
+        let missing_head = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("dp-repos").join("o").join("r").join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_str = bare.to_str().unwrap().to_string();
+        must_run(
+            &bare_str,
+            &[],
+            &[
+                "fetch".into(),
+                work.to_str().unwrap().into(),
+                "main".into(),
+                "lfs-secret".into(),
+                "lfs-missing".into(),
+            ],
+        )
+        .unwrap();
+        let base_s = must_run(&bare_str, &[], &["rev-parse".into(), base])
+            .unwrap()
+            .trim()
+            .to_string();
+        let secret_s = must_run(&bare_str, &[], &["rev-parse".into(), secret_head])
+            .unwrap()
+            .trim()
+            .to_string();
+        let missing_s = must_run(&bare_str, &[], &["rev-parse".into(), missing_head])
+            .unwrap()
+            .trim()
+            .to_string();
+        let finding =
+            streaming_quarantine_scan(&base_params(&bare_str, &base_s, &secret_s)).unwrap();
+        assert!(
+            !finding.allowed && finding.code == "privacy_violation",
+            "secret inside referenced LFS object must be rejected: {finding:?}"
+        );
+        assert!(
+            finding.paths.iter().any(|p| p == "assets.bin"),
+            "finding must name the LFS pointer path: {finding:?}"
+        );
+
+        let missing_finding =
+            streaming_quarantine_scan(&base_params(&bare_str, &base_s, &missing_s)).unwrap();
+        assert!(
+            !missing_finding.allowed && missing_finding.code == "lfs_object_missing",
+            "missing LFS object must fail closed: {missing_finding:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
