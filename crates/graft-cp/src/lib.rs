@@ -15,6 +15,7 @@ pub mod error;
 pub mod federation;
 pub mod github;
 pub mod http;
+mod http_cache;
 pub mod nodes;
 pub mod store;
 pub mod timex;
