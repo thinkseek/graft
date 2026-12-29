@@ -28,7 +28,7 @@ html[data-theme="light"]{
   --accent:#0d6f44; --accent-ink:#ffffff; --accent-soft:rgba(13,111,68,.10); --action:var(--accent);
   --amber:#8a5710; --amber-soft:rgba(180,120,20,.13);
   --red:#c0392b; --red-soft:rgba(192,57,43,.10);
-  --blue:#1f6fb2; --blue-soft:rgba(31,111,178,.10);
+  --blue:#175996; --blue-soft:rgba(23,89,150,.10);
   --shadow:0 18px 44px rgba(20,25,23,.10);
   --code-bg:#f6f8f6; --code-border:#e2e7e3;
   color-scheme:light;
@@ -250,7 +250,7 @@ pre.code{margin:0; padding:14px 0; font-size:13px; line-height:1.65; tab-size:4;
 .tok-n{color:#f2b866} .tok-f{color:#7fb4e8} .tok-t{color:#79d29f}
 html[data-theme="light"] .tok-k{color:#7b1fa2} html[data-theme="light"] .tok-s{color:#2e7d32}
 html[data-theme="light"] .tok-c{color:var(--faint)} html[data-theme="light"] .tok-n{color:var(--amber)}
-html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{color:#0f7b4c}
+html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok-t{color:#0f7b4c}
 
 .banner{display:flex; gap:11px; align-items:flex-start; padding:13px 18px; font-size:13.5px; border-bottom:1px solid var(--border)}
 .banner.ok{background:var(--accent-soft); color:var(--accent)}
@@ -403,7 +403,37 @@ html[data-theme="light"] .tok-f{color:#1f6fb2} html[data-theme="light"] .tok-t{c
 .modal .input[readonly]{color:var(--muted); cursor:default}
 .approve-head{background:var(--code-bg); border:1px solid var(--code-border); border-radius:9px; padding:9px 12px;
   font-size:12px; color:var(--muted); word-break:break-all; margin:2px 0 14px}
-.change-actions{display:flex; gap:10px; flex-wrap:wrap; margin-top:16px}
+.change-actions{display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:16px}
+.land-group{display:inline-flex; align-items:stretch; gap:6px; flex-wrap:wrap}
+.land-mode-select{width:auto; min-width:108px; padding:8px 11px; font-size:13.5px; font-weight:600}
+.risk-strip{display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap; padding:11px 16px; margin-bottom:14px}
+.risk-strip-label{font-size:11.5px; font-weight:750; text-transform:uppercase; letter-spacing:.06em; color:var(--muted)}
+.risk-strip-items{display:flex; align-items:center; gap:7px; flex-wrap:wrap; flex:1; min-width:0}
+.radar-subhead{font-size:11.5px; font-weight:750; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:14px 0 8px}
+.radar-item,.train-entry{border:1px solid var(--border); border-radius:10px; padding:10px 12px; margin-top:8px}
+.path-chip{display:inline-flex; align-items:center; font-family:var(--mono); font-size:11.5px; font-weight:600;
+  padding:2px 8px; border-radius:7px; max-width:100%; overflow-wrap:anywhere; white-space:normal;
+  background:var(--surface-2); color:var(--muted)}
+.path-chip.ok{color:var(--accent); background:var(--accent-soft)}
+.path-chip.warn{color:var(--amber); background:var(--amber-soft)}
+.path-chip.bad{color:var(--red); background:var(--red-soft)}
+.path-chip.info{color:var(--blue); background:var(--blue-soft)}
+.review-item,.comment-item{padding:12px 0; border-bottom:1px solid var(--border)}
+.review-item:last-child,.comment-item:last-child{border-bottom:0; padding-bottom:0}
+.review-item:first-child,.comment-item:first-child{padding-top:0}
+.comment-meta{display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12.5px; color:var(--muted)}
+.comment-body{margin:6px 0 0; white-space:pre-wrap; word-break:break-word; color:var(--ink); font-size:13.5px; line-height:1.58}
+.inline-form{display:flex; flex-direction:column; gap:10px; margin-top:14px; padding-top:14px; border-top:1px solid var(--border)}
+.inline-form textarea.input{font-family:var(--sans); resize:vertical}
+.form-actions{display:flex; gap:8px; flex-wrap:wrap; align-items:center}
+.diff-ln-btn{all:unset; display:inline-flex; align-items:center; justify-content:flex-end; gap:2px; width:100%;
+  padding-right:10px; color:var(--faint); cursor:pointer; font:inherit; box-sizing:border-box}
+.diff-ln-btn::before{content:"+"; color:var(--accent); opacity:0; font-weight:700; transition:opacity .12s}
+.diff-line:hover .diff-ln-btn::before,.diff-ln-btn:focus-visible::before{opacity:1}
+.diff-ln-btn:hover,.diff-ln-btn:focus-visible{color:var(--accent)}
+.diff-thread,.diff-composer{background:var(--surface); border-top:1px solid var(--border); border-bottom:1px solid var(--border);
+  padding:11px 14px; font-family:var(--sans); font-size:13.5px; position:sticky; left:0; max-width:min(100%,calc(100vw - 36px))}
+.diff-composer textarea.input{font-family:var(--sans); margin:8px 0; resize:vertical}
 .appr-match{color:var(--accent); font-weight:700}
 .appr-status{font-weight:700; text-transform:uppercase; font-size:11px; letter-spacing:.05em}
 .appr-status.live{color:var(--accent)} .appr-status.consumed{color:var(--muted)} .appr-status.expired{color:var(--amber)}
@@ -419,7 +449,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 @media (max-width:720px), (pointer:coarse){
   .health summary{min-height:44px; padding:11px 0}
   .tab{display:inline-flex; align-items:center; justify-content:center; min-height:44px}
-  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px}
+  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px}
   .icon-btn{min-width:44px; min-height:44px; width:44px; height:44px}
   .filter-chip{display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 16px}
   .ref-select,.search-input,.input{min-height:44px}
@@ -456,7 +486,10 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .topbar-inner{gap:10px; height:56px}
   .who{gap:6px}
   .who .login{max-width:14ch}
-  .diff-line{grid-template-columns:34px 34px 20px minmax(0,1fr); font-size:11.5px}
+  .diff-line{grid-template-columns:34px 36px 20px minmax(0,1fr); font-size:11.5px}
+  .diff-ln-btn{padding-right:5px}
+  .land-group{width:100%}
+  .land-group .btn{flex:1}
   .login-card{padding:30px 24px 26px}
   .clone-box{flex:1 1 0; min-width:0; min-height:44px; padding:2px 2px 2px 10px; gap:6px}
   .clone-box .btn-sm{min-width:44px; min-height:44px; padding:0 10px}
@@ -890,9 +923,10 @@ if (BASE === "/") BASE = "";
 var state = {
   token: null, me:null,
   repos: [], metrics:null,
-  configs: {}, refs: {}, peers: {},
+  configs: {}, refs: {}, refsInflight: {}, peers: {},
   commitPage: null,
   changesPage: null,
+  changeCtx: null,
   blobRawText: "",
   blobMdRaw: false,
   routeGen: 0,
@@ -1023,6 +1057,7 @@ window.addEventListener("hashchange", route);
 function route(){
   if(!state.me) return; // login gate handles boot
   if(state.sse){ try{ state.sse.abort(); }catch(e){} state.sse=null; }
+  state.changeCtx=null;
   state.routeGen++;
   var gen=state.routeGen;
   var r=parseHash();
@@ -1059,6 +1094,13 @@ function gitCloneUrl(o,r){
 /* ============================================================
    Shared repo data
    ============================================================ */
+function isShadowReadOnly(cfg){ return kindOf(cfg && cfg.mode)==="shadow_read_only"; }
+function settleApi(path){
+  return api(path).then(
+    function(data){ return {ok:true, data:data}; },
+    function(err){ return {ok:false, err:err}; }
+  );
+}
 async function getConfig(o,r){
   var key=o+"/"+r;
   if(state.configs[key]) return state.configs[key];
@@ -1068,8 +1110,22 @@ async function getConfig(o,r){
 async function getRefs(o,r){
   var key=o+"/"+r;
   if(state.refs[key]) return state.refs[key];
-  var refs=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/refs");
-  state.refs[key]=Array.isArray(refs)?refs:[]; return state.refs[key];
+  if(state.refsInflight[key]) return state.refsInflight[key];
+  state.refsInflight[key]=api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/refs")
+    .then(function(refs){
+      state.refs[key]=Array.isArray(refs)?refs:[];
+      delete state.refsInflight[key];
+      return state.refs[key];
+    }, function(e){
+      delete state.refsInflight[key];
+      throw e;
+    });
+  return state.refsInflight[key];
+}
+function invalidateRefs(o,r){
+  var key=o+"/"+r;
+  delete state.refs[key];
+  delete state.refsInflight[key];
 }
 function branchList(refs){ return refs.filter(function(x){return x.name.indexOf("refs/heads/")===0;})
   .map(function(x){return {name:x.name.slice("refs/heads/".length), oid:x.oid, full:x.name};}); }
@@ -1077,7 +1133,7 @@ function tagList(refs){ return refs.filter(function(x){return x.name.indexOf("re
   .map(function(x){return {name:x.name.slice("refs/tags/".length), oid:x.oid, full:x.name};}); }
 
 function repoTabs(o,r,active,ref){
-  var tabs=[["code","Code"],["commits","Commits"],["changes","Changes"],["ops","Peer & Ops"]];
+  var tabs=[["code","Code"],["commits","Commits"],["changes","Changes"],["radar","Radar & Train"],["ops","Ops"]];
   return '<nav class="tabs" role="tablist" aria-label="Repository sections">'+tabs.map(function(t){
     var href = t[0]==="code" ? repoHref(o,r,ref)
       : t[0]==="commits" ? tabHref(o,r,"commits",ref)
@@ -1125,6 +1181,7 @@ async function renderOverview(view, gen){
     var metrics = results[0].status==="fulfilled"?results[0].value:null;
     var repos = results[1].status==="fulfilled"?results[1].value:[];
     state.metrics=metrics; state.repos=Array.isArray(repos)?repos:[];
+    state.repos.forEach(function(c){ if(c && c.owner && c.name) state.configs[c.owner+"/"+c.name]=c; });
     paintHealth(metrics);
     // Reuse peer snapshots already included in /api/v1/metrics (eliminates N+1 requests).
     var seenPeers={};
@@ -1256,31 +1313,57 @@ function paintRepos(){
    ============================================================ */
 async function routeRepo(view,o,r,rest,query,gen){
   renderLoading(view);
+  var section=rest[0]||"code";
+  var cfgPromise=getConfig(o,r);
+  var preContent=null;
+  // Prefetch refs and browse payload alongside config so cold deep links
+  // resolve in a single RTT wave instead of config -> refs -> content.
+  if(section==="tree" || section==="code"){
+    getRefs(o,r).catch(function(){});
+    var preRef=section==="tree"?(rest[1]||""):"";
+    var prePath=section==="tree"?rest.slice(2).join("/"):"";
+    var cachedRefs=state.refs[o+"/"+r];
+    if(!(!prePath && Array.isArray(cachedRefs) && !cachedRefs.length)){
+      preContent=settleApi("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/tree?ref="+enc(preRef)+"&path="+enc(prePath));
+    }
+  } else if(section==="blob"){
+    getRefs(o,r).catch(function(){});
+    var preBPath=rest.slice(2).join("/");
+    if(preBPath){
+      preContent=settleApi("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(rest[1]||"")+"&path="+enc(preBPath));
+    }
+  } else if(section==="commits"){
+    getRefs(o,r).catch(function(){});
+    var preFilter=(query && query.path)||"";
+    preContent=settleApi("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits?ref="+enc(rest[1]||"")+"&limit=30&skip=0"+(preFilter?"&path="+enc(preFilter):""));
+  }
+
   var cfg;
-  try{ cfg=await getConfig(o,r); }
+  try{ cfg=await cfgPromise; }
   catch(e){ if(gen===state.routeGen) renderError(view,e,function(){route();}); return; }
   if(gen!==state.routeGen) return;
 
-  var section=rest[0]||"code";
   try{
     if(section==="tree" || section==="code" || section===undefined){
       var ref = section==="tree" ? (rest[1]||cfg.default_branch) : cfg.default_branch;
       // parseHash() already URI-decoded every path segment; do not double-decode.
       var pathParts = section==="tree" ? rest.slice(2) : [];
-      await renderTree(view,o,r,cfg,ref,pathParts,gen);
+      await renderTree(view,o,r,cfg,ref,pathParts,gen,preContent);
     } else if(section==="blob"){
       var bref=rest[1]||cfg.default_branch;
       var bpath=rest.slice(2).join("/");
-      await renderBlob(view,o,r,cfg,bref,bpath,query,gen);
+      await renderBlob(view,o,r,cfg,bref,bpath,query,gen,preContent);
     } else if(section==="commits"){
       var cref=rest[1]||cfg.default_branch;
-      await renderCommits(view,o,r,cfg,cref,query,gen);
+      await renderCommits(view,o,r,cfg,cref,query,gen,preContent);
     } else if(section==="commit"){
       await renderCommitDetail(view,o,r,cfg,rest[1],gen);
     } else if(section==="changes"){
       await renderChanges(view,o,r,cfg,query,gen);
     } else if(section==="change"){
       await renderChangeDetail(view,o,r,cfg,rest[1],gen);
+    } else if(section==="radar" || section==="train"){
+      await renderRadarTrain(view,o,r,cfg,gen);
     } else if(section==="ops"){
       await renderOps(view,o,r,cfg,gen);
     } else {
@@ -1324,32 +1407,41 @@ async function refBar(o,r,cfg,currentRef,mode){
 /* ============================================================
    View 2a — Tree
    ============================================================ */
-async function renderTree(view,o,r,cfg,ref,pathParts,gen){
+async function renderTree(view,o,r,cfg,ref,pathParts,gen,preTree){
   var path=pathParts.join("/");
   if(path) document.title=path+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"code",ref);
   view.innerHTML = head + '<div id="refBarHost"></div><div id="treeBody"><div class="loading"><div class="spinner"></div></div></div>'+
     '<div id="readmeHost" style="margin-top:18px"></div>';
-  var barHtml=await refBar(o,r,cfg,ref,"tree");
+
+  var cachedRefs=state.refs[o+"/"+r];
+  if(!path && Array.isArray(cachedRefs) && !cachedRefs.length){
+    var emptyBar=await refBar(o,r,cfg,ref,"tree");
+    if(gen!==state.routeGen) return;
+    $("#refBarHost").innerHTML = emptyBar;
+    paintEmptyRepo(o,r,cfg);
+    return;
+  }
+
+  var treePromise = preTree || settleApi("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/tree?ref="+enc(ref)+"&path="+enc(path));
+  var both = await Promise.all([refBar(o,r,cfg,ref,"tree"), treePromise]);
   if(gen!==state.routeGen) return;
-  $("#refBarHost").innerHTML = barHtml;
+  $("#refBarHost").innerHTML = both[0];
 
   // A brand-new repository has no refs at all: render push guidance instead
-  // of issuing a tree request that would 404 on the missing default branch.
+  // of showing a 404 error for the missing default branch.
   var refsCache=state.refs[o+"/"+r];
   if(!path && Array.isArray(refsCache) && !refsCache.length){
     paintEmptyRepo(o,r,cfg);
     return;
   }
 
-  var data;
-  try{
-    data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/tree?ref="+enc(ref)+"&path="+enc(path));
-  }catch(e){
-    if(gen===state.routeGen) $("#treeBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+  var treeRes=both[1];
+  if(!treeRes.ok){
+    $("#treeBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(treeRes.err.message)+"</div></div>";
     return;
   }
-  if(gen!==state.routeGen) return;
+  var data=treeRes.data;
   paintTree(o,r,cfg,ref,path,data);
   maybeReadme(o,r,cfg,ref,path,data.entries||[],gen);
 }
@@ -1457,22 +1549,21 @@ async function maybeReadme(o,r,cfg,ref,path,entries,gen){
 /* ============================================================
    View 2b — Blob
    ============================================================ */
-async function renderBlob(view,o,r,cfg,ref,path,query,gen){
+async function renderBlob(view,o,r,cfg,ref,path,query,gen,preBlob){
   document.title=(path||"blob")+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"code",ref);
   view.innerHTML = head + '<div id="refBarHost"></div><div id="blobBody"><div class="loading"><div class="spinner"></div></div></div>';
-  var barHtml=await refBar(o,r,cfg,ref,"blob");
+  var blobPromise = preBlob || settleApi("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(ref)+"&path="+enc(path));
+  var both = await Promise.all([refBar(o,r,cfg,ref,"blob"), blobPromise]);
   if(gen!==state.routeGen) return;
-  $("#refBarHost").innerHTML = barHtml;
+  $("#refBarHost").innerHTML = both[0];
 
-  var data;
-  try{
-    data=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/blob?ref="+enc(ref)+"&path="+enc(path));
-  }catch(e){
-    if(gen===state.routeGen) $("#blobBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>";
+  var blobRes=both[1];
+  if(!blobRes.ok){
+    $("#blobBody").innerHTML='<div class="card card-pad"><div class="empty">'+esc(blobRes.err.message)+"</div></div>";
     return;
   }
-  if(gen!==state.routeGen) return;
+  var data=blobRes.data;
   var payload=data.payload||{};
   var pk=kindOf(payload.kind);
   var dirPath=path.split("/").slice(0,-1).join("/");
@@ -1780,18 +1871,30 @@ function renderMarkdown(src, ctx){
 /* ============================================================
    View 3 — Commits
    ============================================================ */
-async function renderCommits(view,o,r,cfg,ref,query,gen){
+async function renderCommits(view,o,r,cfg,ref,query,gen,preCommits){
   var filterPath=(query && query.path)||"";
   document.title="Commits · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"commits",ref);
   view.innerHTML=head+'<div id="refBarHost"></div>'+
     (filterPath?'<div class="banner info" style="border-radius:10px;margin-bottom:14px"><span>Filtering history for <span class="mono">'+esc(filterPath)+'</span></span><a class="btn btn-sm" style="margin-left:auto" href="#/repo/'+enc(o)+"/"+enc(r)+"/commits/"+enc(ref)+'">Clear filter</a></div>':"")+
     '<div id="commitsBody"><div class="loading"><div class="spinner"></div></div></div>';
-  var barHtml=await refBar(o,r,cfg,ref,"commits");
+  var firstUrl="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/commits?ref="+enc(ref)+"&limit=30&skip=0"+(filterPath?"&path="+enc(filterPath):"");
+  var commitsPromise = preCommits || settleApi(firstUrl);
+  var both = await Promise.all([refBar(o,r,cfg,ref,"commits"), commitsPromise]);
   if(gen!==state.routeGen) return;
-  $("#refBarHost").innerHTML=barHtml;
+  $("#refBarHost").innerHTML=both[0];
   state.commitPage={o:o,r:r,ref:ref,path:filterPath,skip:0,items:[],next:null,loading:false,gen:gen};
-  await loadCommitsPage(true);
+  var res=both[1];
+  if(!res.ok){
+    var body=$("#commitsBody");
+    if(body) body.innerHTML='<div class="card card-pad"><div class="empty">'+esc(res.err.message)+"</div></div>";
+    return;
+  }
+  var data=res.data||{};
+  state.commitPage.items=data.commits||[];
+  state.commitPage.next=data.next_skip;
+  state.commitPage.skip=(data.next_skip!=null)?data.next_skip:0;
+  paintCommits(state.commitPage);
 }
 async function loadCommitsPage(reset){
   var cp=state.commitPage; if(!cp || cp.loading) return;
@@ -1874,8 +1977,45 @@ async function renderCommitDetail(view,o,r,cfg,sha,gen){
 /* ============================================================
    Diff renderer
    ============================================================ */
-function renderDiff(diffText, truncatedAt){
+function canDeleteComment(cm, canMaintain, canWrite, readOnly){
+  if(readOnly) return false;
+  if(canMaintain) return true;
+  if(!canWrite || !state.me || !cm || !cm.author) return false;
+  return Boolean(cm.author.login && cm.author.login===state.me.login);
+}
+
+function renderCommentItemHtml(cm, opts, showLoc){
+  var who=(cm.author && cm.author.login) || "unknown";
+  var loc=(showLoc && cm.path) ? '<span class="path-chip info">'+esc(cm.path)+(cm.line?":"+Number(cm.line):"")+"</span>" : "";
+  var delBtn=canDeleteComment(cm, opts.canMaintain, opts.canWrite, opts.readOnly)
+    ? '<button class="btn btn-sm btn-ghost" style="margin-left:auto" type="button" data-act="delete-comment" data-id="'+esc(cm.id||"")+'">Delete</button>' : "";
+  return '<div class="comment-item" data-comment-id="'+esc(cm.id||"")+'">'+
+    '<div class="comment-meta"><strong>'+esc(who)+'</strong>'+loc+
+      '<span title="'+esc(fmtTime(cm.created_at))+'">'+esc(fmtAgo(cm.created_at))+"</span>"+delBtn+
+    "</div>"+
+    '<div class="comment-body">'+esc(cm.body||"")+"</div>"+
+  "</div>";
+}
+
+function renderDiff(diffText, truncatedAt, opts){
+  opts=opts||{};
   if(!diffText) return '<div class="card card-pad"><div class="empty">No diff content.</div></div>';
+  var byLoc={};
+  var shownIds={};
+  (opts.comments||[]).forEach(function(cm){
+    if(!cm || !cm.path) return;
+    var k=cm.path+":"+(cm.line?Number(cm.line):0);
+    if(!byLoc[k]) byLoc[k]=[];
+    byLoc[k].push(cm);
+  });
+  function threadHtml(path, line){
+    var list=byLoc[path+":"+line];
+    if(!list || !list.length) return "";
+    list.forEach(function(cm){ if(cm.id) shownIds[cm.id]=true; });
+    return '<div class="diff-thread" data-thread-path="'+esc(path)+'" data-thread-line="'+line+'">'+
+      list.map(function(cm){ return renderCommentItemHtml(cm, opts, false); }).join("")+"</div>";
+  }
+
   var files=[];
   var current=null;
   diffText.split("\n").forEach(function(line){
@@ -1898,16 +2038,26 @@ function renderDiff(diffText, truncatedAt){
     var m=/^diff --git a\/(.*?) b\/(.*)$/.exec(f.header);
     var label=m?m[2]:f.header.replace("diff --git ","");
     var rows=[];
+    var fileThread=threadHtml(label, 0);
+    if(fileThread) rows.push(fileThread);
     var oldN=null, newN=null;
     f.lines.forEach(function(line){
       var hm=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if(hm){ oldN=Number(hm[1]); newN=Number(hm[2]); rows.push(diffRow("hunk","","",line)); return; }
-      if(line.indexOf("+++ ")===0 || line.indexOf("--- ")===0){ rows.push(diffRow("meta","","",line)); return; }
-      if(line.indexOf("\\ No newline")===0){ rows.push(diffRow("nonl","","",line)); return; }
-      if(line.charAt(0)==="+"){ rows.push(diffRow("add","",newN,line)); if(newN!=null)newN++; }
-      else if(line.charAt(0)==="-"){ rows.push(diffRow("del",oldN,"",line)); if(oldN!=null)oldN++; }
-      else if(line.charAt(0)===" "){ rows.push(diffRow("ctx",oldN,newN,line)); if(oldN!=null)oldN++; if(newN!=null)newN++; }
-      else { rows.push(diffRow("meta","","",line)); }
+      if(hm){ oldN=Number(hm[1]); newN=Number(hm[2]); rows.push(diffRow("hunk","","",line,label,false)); return; }
+      if(line.indexOf("+++ ")===0 || line.indexOf("--- ")===0){ rows.push(diffRow("meta","","",line,label,false)); return; }
+      if(line.indexOf("\\ No newline")===0){ rows.push(diffRow("nonl","","",line,label,false)); return; }
+      if(line.charAt(0)==="+"){
+        var curNew=newN;
+        rows.push(diffRow("add","",curNew,line,label,Boolean(opts.canComment)));
+        if(curNew!=null){ var t=threadHtml(label, curNew); if(t) rows.push(t); newN++; }
+      }else if(line.charAt(0)==="-"){
+        rows.push(diffRow("del",oldN,"",line,label,false)); if(oldN!=null)oldN++;
+      }else if(line.charAt(0)===" "){
+        var curCtx=newN;
+        rows.push(diffRow("ctx",oldN,curCtx,line,label,Boolean(opts.canComment)));
+        if(oldN!=null)oldN++;
+        if(curCtx!=null){ var tc=threadHtml(label, curCtx); if(tc) rows.push(tc); newN++; }
+      }else { rows.push(diffRow("meta","","",line,label,false)); }
     });
     return '<section class="diff-file" id="diff-file-'+idx+'"><div class="diff-file-head" data-act="toggle-diff" title="Collapse/expand file diff">'+
       '<span class="fp">'+esc(label)+'</span><span style="flex:1"></span>'+
@@ -1915,14 +2065,18 @@ function renderDiff(diffText, truncatedAt){
       "</div>"+
       '<div class="diff-body"><div>'+rows.join("")+"</div></div></section>";
   }).join("");
+  if(opts.shownIds){ Object.keys(shownIds).forEach(function(k){ opts.shownIds[k]=true; }); }
   return truncBanner+jumpBar+body;
 }
-function diffRow(cls,oldN,newN,line){
+function diffRow(cls,oldN,newN,line,filePath,canComment){
   var sign = cls==="add"?"+":cls==="del"?"−":cls==="ctx"?" ":"";
   var content = line;
   if(cls==="add"||cls==="del"||cls==="ctx") content=line.slice(1);
+  var newCell = (canComment && typeof newN==="number" && newN>=1)
+    ? '<button class="diff-ln-btn" type="button" data-act="open-inline-comment" data-path="'+esc(filePath)+'" data-line="'+newN+'" title="Comment on line '+newN+'" aria-label="Comment on '+esc(filePath)+' line '+newN+'">'+newN+"</button>"
+    : (newN!=null?String(newN):"");
   return '<div class="diff-line '+cls+'"><span class="old">'+(oldN!=null?oldN:"")+'</span>'+
-    '<span class="new">'+(newN!=null?newN:"")+'</span><span class="sign">'+esc(sign)+"</span>"+
+    '<span class="new">'+newCell+'</span><span class="sign">'+esc(sign)+"</span>"+
     '<span class="code">'+esc(content)+"</span></div>";
 }
 
@@ -1937,11 +2091,56 @@ async function renderChanges(view,o,r,cfg,query,gen){
   changeFilter=active;
   var head=repoHeader(o,r,cfg,"changes",cfg.default_branch);
   view.innerHTML=head+
+    '<div id="riskStrip"></div>'+
     '<div class="filter-bar" id="stateFilter">'+["open","queued","merged","closed","all"].map(function(s){
       return '<button class="filter-chip'+(s===active?" active":"")+'" data-act="change-filter" data-state="'+s+'">'+s+"</button>";
     }).join("")+'</div><div id="changesBody"><div class="loading"><div class="spinner"></div></div></div>';
   state.changesPage={o:o, r:r, st:active, offset:0, items:[], hasMore:false, loading:false, gen:gen};
+  loadRiskStrip(o,r,gen);
   await loadChangesPage(true);
+}
+
+async function loadRiskStrip(o,r,gen){
+  var host=$("#riskStrip"); if(!host) return;
+  var res=await Promise.allSettled([
+    api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/radar"),
+    api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/train")
+  ]);
+  if(gen!==state.routeGen) return;
+  host=$("#riskStrip"); if(!host) return;
+  var radar=res[0].status==="fulfilled"?res[0].value:null;
+  var train=res[1].status==="fulfilled"?res[1].value:null;
+  if(!radar && !train) return;
+  var pills=[];
+  if(radar){
+    var overlaps=radar.pair_overlaps||[];
+    var semConflicts=overlaps.filter(function(p){ return Boolean(p.merge_conflict && !p.mechanical_only); }).length;
+    var mechConflicts=overlaps.filter(function(p){ return Boolean(p.merge_conflict && p.mechanical_only); }).length;
+    var dangling=(radar.dangling_deletions||[]).length;
+    var budgets=(radar.budget_alerts||[]).length;
+    if(semConflicts) pills.push('<span class="pill bad"><span class="dot"></span>'+semConflicts+' conflict'+(semConflicts===1?"":"s")+"</span>");
+    else if(mechConflicts) pills.push('<span class="pill warn"><span class="dot"></span>'+mechConflicts+" auto-mergeable</span>");
+    else if(overlaps.length) pills.push('<span class="pill info"><span class="dot"></span>'+overlaps.length+' overlap'+(overlaps.length===1?"":"s")+"</span>");
+    else pills.push('<span class="pill ok"><span class="dot"></span>No conflicts</span>');
+    if(dangling) pills.push('<span class="pill bad">'+dangling+' dangling deletion'+(dangling===1?"":"s")+"</span>");
+    if(budgets) pills.push('<span class="pill warn">'+budgets+' budget alert'+(budgets===1?"":"s")+"</span>");
+  }
+  if(train){
+    var entries=train.entries||[];
+    var autoCount=entries.reduce(function(acc,e){ return acc+((e.auto_resolved_paths&&e.auto_resolved_paths.length)?1:0); },0);
+    if(!entries.length){
+      pills.push('<span class="pill">Train empty</span>');
+    }else{
+      var tCls=(train.blocked_count>0)?"warn":"ok";
+      pills.push('<span class="pill '+tCls+'">Train: '+(train.clean_count||0)+' clean'+(train.blocked_count?' · '+train.blocked_count+' blocked':"")+"</span>");
+      if(autoCount) pills.push('<span class="pill info">'+autoCount+" auto-resolved</span>");
+    }
+  }
+  host.innerHTML='<div class="card risk-strip">'+
+    '<span class="risk-strip-label">Risk &amp; Train</span>'+
+    '<div class="risk-strip-items">'+pills.join("")+'</div>'+
+    '<a class="btn btn-sm" href="#/repo/'+enc(o)+"/"+enc(r)+'/radar">Radar &amp; Train</a>'+
+  "</div>";
 }
 async function loadChangesPage(reset){
   var pg=state.changesPage; if(!pg || pg.loading) return;
@@ -1992,6 +2191,92 @@ function paintChanges(pg){
   body.innerHTML=html;
 }
 
+function reviewBadge(st){
+  var k=kindOf(st)||st||"commented";
+  if(k==="approved") return {cls:"ok", text:"Approved"};
+  if(k==="changes_requested") return {cls:"bad", text:"Changes requested"};
+  if(k==="dismissed") return {cls:"", text:"Dismissed"};
+  return {cls:"info", text:"Commented"};
+}
+
+function renderReviewsCard(ctx){
+  var reviews=Array.isArray(ctx.reviews)?ctx.reviews:[];
+  var canReview=ctx.canWrite && !ctx.readOnly;
+  var listHtml=reviews.length ? reviews.map(function(rv){
+    var b=reviewBadge(rv.state);
+    var who=(rv.author && rv.author.login) || "unknown";
+    return '<div class="review-item">'+
+      '<div class="comment-meta">'+
+        '<strong>'+esc(who)+'</strong>'+
+        '<span class="pill '+b.cls+'">'+esc(b.text)+'</span>'+
+        (rv.commit_id?'<span class="mono faint" title="'+esc(rv.commit_id)+'">'+esc(shortOid(rv.commit_id))+"</span>":"")+
+        '<span title="'+esc(fmtTime(rv.submitted_at))+'">'+esc(fmtAgo(rv.submitted_at))+"</span>"+
+      "</div>"+
+      (rv.body?'<div class="comment-body">'+esc(rv.body)+"</div>":"")+
+    "</div>";
+  }).join("") : '<div class="muted" style="font-size:13.5px">No reviews submitted yet.</div>';
+
+  var formHtml = canReview ?
+    '<form class="inline-form" id="reviewForm" novalidate>'+
+      '<label for="reviewBody" class="sr-only">Review comment</label>'+
+      '<textarea class="input" id="reviewBody" rows="3" maxlength="65536" placeholder="Leave a review note (required for Request Changes or Comment)…"></textarea>'+
+      '<div class="field-err" id="reviewFormErr" role="alert" hidden></div>'+
+      '<div class="form-actions">'+
+        '<button class="btn btn-sm btn-primary" type="button" data-act="submit-review" data-event="approve">Approve</button>'+
+        '<button class="btn btn-sm btn-danger" type="button" data-act="submit-review" data-event="request_changes">Request Changes</button>'+
+        '<button class="btn btn-sm" type="button" data-act="submit-review" data-event="comment">Comment</button>'+
+      "</div>"+
+    "</form>" : "";
+
+  return '<div class="section-title">Reviews ('+reviews.length+")</div>"+listHtml+formHtml;
+}
+
+function renderCommentsCard(ctx, shownInlineIds){
+  var comments=Array.isArray(ctx.comments)?ctx.comments:[];
+  var conv=comments.filter(function(cm){ return !cm.path; });
+  var unshownInline=comments.filter(function(cm){ return cm.path && !(shownInlineIds && cm.id && shownInlineIds[cm.id]); });
+  var inlineCount=comments.length - conv.length;
+  var opts={canMaintain:ctx.canMaintain, canWrite:ctx.canWrite, readOnly:ctx.readOnly};
+  var listHtml=conv.length
+    ? conv.map(function(cm){ return renderCommentItemHtml(cm, opts, false); }).join("")
+    : '<div class="muted" style="font-size:13.5px">No conversation comments yet.</div>';
+  var extraHtml=unshownInline.length
+    ? '<div class="radar-subhead">Diff Comments ('+unshownInline.length+')</div>'+
+      unshownInline.map(function(cm){ return renderCommentItemHtml(cm, opts, true); }).join("")
+    : "";
+  var formHtml=(ctx.canWrite && !ctx.readOnly) ?
+    '<form class="inline-form" id="commentForm" novalidate>'+
+      '<label for="commentBody" class="sr-only">Conversation comment</label>'+
+      '<textarea class="input" id="commentBody" rows="3" maxlength="65536" placeholder="Add a conversation comment…"></textarea>'+
+      '<div class="field-err" id="commentFormErr" role="alert" hidden></div>'+
+      '<div class="form-actions">'+
+        '<button class="btn btn-sm btn-primary" type="button" data-act="submit-comment">Post Comment</button>'+
+      "</div>"+
+    "</form>" : "";
+
+  var title="Conversation ("+conv.length+(inlineCount?" · "+inlineCount+" inline":"")+")";
+  return '<div class="section-title">'+title+"</div>"+listHtml+extraHtml+formHtml;
+}
+
+function paintChangeCommentsAndDiff(ctx){
+  var diffHost=$("#diffHost");
+  var commentsCard=$("#commentsCard");
+  var shownIds={};
+  if(diffHost){
+    diffHost.innerHTML=renderDiff(ctx.diff.diff||"", ctx.diff.truncated_at, {
+      comments: ctx.comments,
+      canComment: ctx.canWrite && !ctx.readOnly,
+      canMaintain: ctx.canMaintain,
+      canWrite: ctx.canWrite,
+      readOnly: ctx.readOnly,
+      shownIds: shownIds
+    });
+  }
+  if(commentsCard){
+    commentsCard.innerHTML=renderCommentsCard(ctx, shownIds);
+  }
+}
+
 async function renderChangeDetail(view,o,r,cfg,n,gen){
   document.title="#"+n+" · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"changes",cfg.default_branch);
@@ -1999,26 +2284,65 @@ async function renderChangeDetail(view,o,r,cfg,n,gen){
   try{
     var results=await Promise.all([
       api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)),
-      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/diff").catch(function(){return {diff:"",files_changed:0};})
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/diff").catch(function(){return {diff:"",files_changed:0};}),
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/reviews").catch(function(){return [];}),
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes/"+enc(n)+"/comments").catch(function(){return [];})
     ]);
     if(gen!==state.routeGen) return;
     var detail=results[0], diff=results[1];
+    var reviews=Array.isArray(results[2])?results[2]:[];
+    var comments=Array.isArray(results[3])?results[3]:[];
     var c=detail.change||detail;
     var atts=detail.attestations||[];
     var st=kindOf(c.state)||c.state||"open";
+    var modeKind=kindOf(cfg && cfg.mode);
+    var readOnly=isShadowReadOnly(cfg);
     var actionable=(st==="open"||st==="queued");
+    var canWrite=atLeast(state.me&&state.me.role,"write");
     var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
-    var canLand = canMaintain && actionable;
-    var canApprove = canMaintain && actionable;
+    var isAuthor=Boolean(c.author && state.me && c.author.login && c.author.login===state.me.login);
+    var canPatch=!readOnly && st!=="merged" && (canMaintain || (canWrite && isAuthor));
+    var canLand=!readOnly && modeKind!=="shadow_write_through" && canMaintain && actionable;
+    var canApprove=!readOnly && canMaintain && actionable;
     var checksHtml = renderChecks(atts);
     var approvalsHtml = renderApprovals(detail.approvals||[], c);
-    var actionsHtml = (canLand||canApprove) ?
+    var ctx={
+      o:o, r:r, n:String(n), cfg:cfg, change:c, diff:diff,
+      reviews:reviews, comments:comments, readOnly:readOnly,
+      canWrite:canWrite, canMaintain:canMaintain, gen:gen
+    };
+    state.changeCtx=ctx;
+
+    var patchBtns="";
+    if(canPatch){
+      if(actionable){
+        patchBtns+='<button class="btn" type="button" data-act="patch-change" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'" data-field="draft" data-val="'+(c.draft?"false":"true")+'">'+(c.draft?"Mark ready":"Mark draft")+"</button>";
+        patchBtns+='<button class="btn btn-danger" type="button" data-act="patch-change" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'" data-field="state" data-val="closed">Close</button>';
+      }else if(st==="closed"){
+        patchBtns+='<button class="btn" type="button" data-act="patch-change" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'" data-field="state" data-val="open">Reopen</button>';
+      }
+    }
+    var actionsHtml = (canLand||canApprove||patchBtns) ?
       '<div class="change-actions">'+
+        (canLand ? '<div class="land-group">'+
+          '<select class="input land-mode-select" id="landModeSelect" aria-label="Land mode">'+
+            '<option value="squash" selected>squash</option>'+
+            '<option value="merge">merge</option>'+
+            '<option value="ff_only">ff_only</option>'+
+          '</select>'+
+          '<button class="btn btn-primary" type="button" data-act="land" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'">Land Change</button>'+
+        "</div>" : "")+
         (canApprove ? '<button class="btn" data-act="approve-change" type="button" '+
           'data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'" '+
-          'data-head="'+esc(c.head_oid||"")+'" data-ref="'+esc(c.source_ref||"")+'" data-target="'+esc(c.target_branch||"")+'">Approve</button>' : "")+
-        (canLand ? '<button class="btn btn-primary" data-act="land" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-n="'+esc(n)+'">Land Change</button>' : "")+
+          'data-head="'+esc(c.head_oid||"")+'" data-ref="'+esc(c.source_ref||"")+'" data-target="'+esc(c.target_branch||"")+'">Push Approval</button>' : "")+
+        patchBtns+
       "</div>" : "";
+
+    var readOnlyBanner = readOnly
+      ? '<div class="banner info" style="margin-top:14px;border-radius:10px">Read-only mirror (shadow_read_only): review, status, and landing controls are disabled because upstream owns the default branch.</div>'
+      : (modeKind==="shadow_write_through" && actionable && canMaintain
+        ? '<div class="banner warn" style="margin-top:14px;border-radius:10px">Local landing is disabled in shadow_write_through mode because upstream owns the default branch.</div>'
+        : "");
     var mk=c.mergeability&&kindOf(c.mergeability.kind);
     var mergeBannerCls = mk==="clean"?"ok":mk==="conflict"?"bad":"warn";
     var mergeExtra = (c.mergeability&&c.mergeability.conflict_paths&&c.mergeability.conflict_paths.length)
@@ -2030,6 +2354,7 @@ async function renderChangeDetail(view,o,r,cfg,n,gen){
     (c.blast_modules||[]).slice(0,8).forEach(function(m){ pills.push('<span class="pill info">mod: '+esc(m)+"</span>"); });
     var upLink = (c.upstream_url && /^https?:\/\//i.test(c.upstream_url))
       ? '<span><a href="'+esc(c.upstream_url)+'" rel="noopener noreferrer" target="_blank">upstream ↗</a></span>' : "";
+    var diffHint = (canWrite && !readOnly) ? ' <span class="faint" style="text-transform:none;letter-spacing:0;font-weight:500">· click a new line number to comment</span>' : "";
 
     $("#changeDetail").innerHTML=
       '<div class="card change-detail-head" style="padding:20px 22px">'+
@@ -2047,15 +2372,22 @@ async function renderChangeDetail(view,o,r,cfg,n,gen){
           (c.train_position?'<span>train #'+c.train_position+"</span>":"")+
           upLink+
         "</div>"+
+        readOnlyBanner+
         (mk? '<div class="banner '+mergeBannerCls+'" style="margin-top:14px;border-radius:10px">mergeability: '+esc(mk)+esc(mergeExtra)+"</div>":"")+
         (pills.length?'<div class="pill-row">'+pills.join("")+"</div>":"")+
         actionsHtml+
       "</div>"+
       '<div style="height:18px"></div>'+
-      '<div class="grid" style="grid-template-columns:1fr;gap:16px">'+checksHtml+approvalsHtml+"</div>"+
+      '<div class="grid" style="grid-template-columns:1fr;gap:16px">'+
+        '<section class="card card-pad" id="reviewsCard">'+renderReviewsCard(ctx)+"</section>"+
+        '<section class="card card-pad" id="commentsCard"></section>'+
+        checksHtml+approvalsHtml+
+      "</div>"+
       '<div style="height:18px"></div>'+
-      '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+"</div>"+
-      renderDiff(diff.diff||"",diff.truncated_at);
+      '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+diffHint+"</div>"+
+      '<div id="diffHost"></div>';
+
+    paintChangeCommentsAndDiff(ctx);
   }catch(e){ if(gen===state.routeGen) $("#changeDetail").innerHTML='<div class="card card-pad"><div class="empty">'+esc(e.message)+"</div></div>"; }
 }
 
@@ -2116,7 +2448,25 @@ function renderChecks(atts){
 }
 
 /* ============================================================
-   View 5 — Ops
+   View 5 — Radar & Merge Train (first-class top-level tab)
+   ============================================================ */
+async function renderRadarTrain(view,o,r,cfg,gen){
+  document.title="Radar & Train · "+o+"/"+r+" · graft";
+  var head=repoHeader(o,r,cfg,"radar",cfg.default_branch);
+  var roBanner=isShadowReadOnly(cfg)
+    ? '<div class="banner info" style="border-radius:12px;margin-bottom:16px">Read-only mirror (shadow_read_only): merge train execution is disabled because upstream owns the default branch.</div>' : "";
+  view.innerHTML=head+roBanner+
+    '<div class="ops-grid">'+
+      '<section class="card card-pad"><div class="section-title">Conflict Radar</div><div id="radarBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad"><div class="section-title">Merge Train</div><div id="trainBody"><div class="spinner"></div></div></section>'+
+    "</div>";
+  loadRadar(o,r,gen);
+  loadTrain(o,r,gen);
+  connectEvents(o,r,gen,{types:"change.*,train.*,attestation.*,repo.*,post-receive"});
+}
+
+/* ============================================================
+   View 6 — Ops
    ============================================================ */
 async function renderOps(view,o,r,cfg,gen){
   document.title="Ops · "+o+"/"+r+" · graft";
@@ -2125,8 +2475,6 @@ async function renderOps(view,o,r,cfg,gen){
     '<div class="ops-grid">'+
       '<section class="card card-pad" id="peerCard"><div class="section-title">PeerReconcile</div><div id="peerBody"><div class="spinner"></div></div></section>'+
       '<section class="card card-pad"><div class="section-title">Active Leases</div><div id="leasesBody"><div class="spinner"></div></div></section>'+
-      '<section class="card card-pad"><div class="section-title">Conflict Radar</div><div id="radarBody"><div class="spinner"></div></div></section>'+
-      '<section class="card card-pad"><div class="section-title">Merge Train</div><div id="trainBody"><div class="spinner"></div></div></section>'+
     "</div>"+
     '<div style="height:16px"></div>'+
     '<section class="card card-pad"><div class="section-title">Live Event Log</div>'+
@@ -2135,8 +2483,6 @@ async function renderOps(view,o,r,cfg,gen){
 
   loadPeer(o,r,gen);
   loadLeases(o,r,gen);
-  loadRadar(o,r,gen);
-  loadTrain(o,r,gen);
   connectEvents(o,r,gen);
 }
 
@@ -2146,8 +2492,9 @@ async function loadPeer(o,r,gen){
     var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/peer");
     if(gen!==undefined && gen!==state.routeGen) return;
     state.peers[o+"/"+r]=p;
-    var pill=peerPill(p, state.configs[o+"/"+r]);
-    var canWrite=atLeast(state.me&&state.me.role,"write");
+    var cfg=state.configs[o+"/"+r];
+    var pill=peerPill(p, cfg);
+    var canWrite=atLeast(state.me&&state.me.role,"write") && !isShadowReadOnly(cfg);
     var divRow = (p.diverged_change_number>0)
       ? kv("Diverged PR", '<a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+p.diverged_change_number+'">#'+p.diverged_change_number+"</a>"+(p.diverged_archive_ref?' <span class="mono faint">'+esc(p.diverged_archive_ref)+"</span>":""))
       : "";
@@ -2190,14 +2537,14 @@ async function loadLeases(o,r,gen){
     var list=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/leases");
     if(gen!==undefined && gen!==state.routeGen) return;
     if(!Array.isArray(list)||!list.length){ host.innerHTML='<div class="empty" style="padding:20px">No active leases.</div>'; return; }
-    var canWrite=atLeast(state.me&&state.me.role,"write");
+    var canWrite=atLeast(state.me&&state.me.role,"write") && !isShadowReadOnly(state.configs[o+"/"+r]);
     host.innerHTML=list.map(function(l){
       var lid=l.id||l.lease_id||"lease";
       var scopeKind=kindOf(l.scope_kind)||l.scope_kind||"scope";
       var scopeVal=l.scope_value||"";
       return '<div class="lease-item" style="display:flex;align-items:flex-start;gap:10px">'+
         '<div style="flex:1;min-width:0">'+
-          '<div><span class="pill info" style="font-size:11px;padding:2px 8px">'+esc(scopeKind)+': '+esc(scopeVal)+'</span> <span class="mono faint" style="font-size:11.5px">'+esc(lid)+"</span></div>"+
+          '<div><span class="path-chip info">'+esc(scopeKind)+': '+esc(scopeVal)+'</span> <span class="mono faint" style="font-size:11.5px">'+esc(lid)+"</span></div>"+
           '<div class="muted" style="font-size:12.5px;margin-top:4px">'+esc(formatHolder(l.holder))+" · expires "+esc(fmtTime(l.expires_at))+"</div>"+
         "</div>"+
         (canWrite?'<button class="btn btn-sm btn-danger" type="button" data-act="release-lease" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-id="'+esc(lid)+'">Release</button>':"")+
@@ -2206,12 +2553,34 @@ async function loadLeases(o,r,gen){
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 
+function budgetKindLabel(k){
+  var map={
+    hotspot_contention:"Hotspot contention",
+    cumulative_touched_paths:"Files touched budget",
+    cumulative_deletions:"Deletions budget",
+    core_blast_spread:"Core module spread"
+  };
+  return map[k] || String(k||"Alert").replace(/_/g," ");
+}
+
+function renderPathChips(paths, cls, maxShow){
+  maxShow=maxShow||6;
+  var shown=paths.slice(0,maxShow).map(function(x){
+    return '<span class="path-chip '+(cls||"")+'">'+esc(x)+"</span>";
+  }).join("");
+  if(paths.length>maxShow) shown+='<span class="faint" style="font-size:11.5px">+'+(paths.length-maxShow)+" more</span>";
+  return shown;
+}
+
 async function loadRadar(o,r,gen){
   var host=$("#radarBody"); if(!host) return;
   try{
     var rep=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/radar");
     if(gen!==undefined && gen!==state.routeGen) return;
-    var overlaps=rep.pair_overlaps||[]; var hot=rep.hotspot_contention||[];
+    var overlaps=rep.pair_overlaps||[];
+    var hot=rep.hotspot_contention||[];
+    var dangling=rep.dangling_deletions||[];
+    var budgets=rep.budget_alerts||[];
     var conflictsCount=overlaps.filter(function(p){
       return Boolean(p.merge_conflict);
     }).length;
@@ -2219,31 +2588,74 @@ async function loadRadar(o,r,gen){
       kv("Active changes",String(rep.active_changes||0))+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+
       kv("Overlapping pairs",String(overlaps.length)+(conflictsCount?' (<span style="color:var(--red)">'+conflictsCount+" conflicts</span>)":""))+
+      kv("Dangling deletions",dangling.length?('<span style="color:var(--red)">'+dangling.length+"</span>"):"0")+
+      kv("Budget alerts",budgets.length?('<span style="color:var(--amber)">'+budgets.length+"</span>"):"0")+
       kv("Hotspot contention",String(hot.length))+"</div>";
+
     if(overlaps.length){
-      html+='<div style="margin-top:12px;display:flex;flex-direction:column;gap:8px">'+overlaps.slice(0,10).map(function(p){
+      html+='<div class="radar-subhead">Pairwise Overlaps</div>'+overlaps.slice(0,10).map(function(p){
         var isMech=Boolean(p.merge_conflict && p.mechanical_only);
         var isSem=Boolean(p.merge_conflict && !p.mechanical_only);
         var pillCls=isSem?"bad":isMech?"warn":"info";
-        var pillTxt=isSem?"conflict":isMech?"mechanical":"overlap";
+        var pillTxt=isSem?"Conflict":isMech?"Auto-mergeable":"Overlap";
         var paths=(p.conflict_paths&&p.conflict_paths.length)?p.conflict_paths:(p.shared_paths||[]);
-        return '<div class="lease-item" style="border:1px solid var(--border);border-radius:10px;padding:10px 12px">'+
-          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">'+
+        return '<div class="radar-item">'+
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px">'+
             '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_a+'">#'+p.change_a+'</a> <span class="faint">×</span> '+
             '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+p.change_b+'">#'+p.change_b+'</a>'+
-            '<span class="pill '+pillCls+'" style="font-size:10.5px;padding:1px 7px">'+pillTxt+"</span>"+
+            '<span class="pill '+pillCls+'" style="font-size:11px;padding:1px 8px">'+pillTxt+"</span>"+
           "</div>"+
-          '<div class="muted" style="font-size:12px;margin-top:4px">'+esc(p.title_a||"")+' <span class="faint">/</span> '+esc(p.title_b||"")+'</div>'+
-          (paths.length?'<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:5px">'+paths.slice(0,6).map(function(x){
-            return '<span class="pill '+pillCls+'" style="font-size:10.5px;padding:2px 8px">'+esc(x)+"</span>";
-          }).join("")+(paths.length>6?'<span class="faint" style="font-size:11px">+'+(paths.length-6)+"</span>":"")+"</div>":"")+
+          '<div class="muted" style="font-size:12.5px;margin-top:4px">'+esc(p.title_a||"")+' <span class="faint">/</span> '+esc(p.title_b||"")+'</div>'+
+          (paths.length?'<div class="pill-row">'+renderPathChips(paths, pillCls, 6)+"</div>":"")+
         "</div>";
-      }).join("")+"</div>";
+      }).join("");
+    }
+    if(dangling.length){
+      html+='<div class="radar-subhead">Dangling Deletions</div>'+dangling.slice(0,10).map(function(d){
+        var rk=kindOf(d.reason);
+        var refPath=(rk==="content_reference" && d.reason && d.reason.referencing_path) ? d.reason.referencing_path : "";
+        var detail=refPath
+          ? 'referenced in <span class="path-chip warn">'+esc(refPath)+"</span>"
+          : "modifies the deleted path directly";
+        return '<div class="radar-item">'+
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+
+            '<span class="path-chip bad">'+esc(d.deleted_path||"")+"</span>"+
+            '<span class="pill bad" style="font-size:11px;padding:1px 8px">Deleted</span>'+
+          "</div>"+
+          '<div class="muted" style="font-size:12.5px;margin-top:6px">'+
+            'Deleted by <a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+d.deleted_by+'">#'+d.deleted_by+'</a> · '+
+            'still used by <a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+d.referenced_by+'">#'+d.referenced_by+'</a> ('+detail+")"+
+          "</div>"+
+        "</div>";
+      }).join("");
+    }
+    if(budgets.length){
+      html+='<div class="radar-subhead">Budget Alerts</div>'+budgets.slice(0,10).map(function(b){
+        var kind=kindOf(b.kind)||b.kind||"";
+        var chLinks=(b.changes||[]).map(function(num){
+          return '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+num+'">#'+num+"</a>";
+        }).join(", ");
+        return '<div class="radar-item">'+
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+
+            '<span class="pill warn" style="font-size:11px;padding:1px 8px">'+esc(budgetKindLabel(kind))+"</span>"+
+            '<span class="mono" style="font-size:12.5px">'+esc(b.current)+' / '+esc(b.threshold)+"</span>"+
+            (b.target?'<span class="path-chip">'+esc(b.target)+"</span>":"")+
+          "</div>"+
+          (b.summary?'<div class="muted" style="font-size:12.5px;margin-top:5px">'+esc(b.summary)+"</div>":"")+
+          (chLinks?'<div class="faint" style="font-size:12px;margin-top:4px">Changes: '+chLinks+"</div>":"")+
+        "</div>";
+      }).join("");
     }
     if(hot.length){
-      html+='<div style="margin-top:12px">'+hot.slice(0,8).map(function(h){
-        return '<div class="lease-item" style="font-size:12.5px"><span class="mono">'+esc(h.hotspot)+'</span> <span class="faint">changes '+(h.changes||[]).join(", ")+"</span></div>";
-      }).join("")+"</div>";
+      html+='<div class="radar-subhead">Contested Hotspots</div>'+hot.slice(0,8).map(function(h){
+        var links=(h.changes||[]).map(function(num){
+          return '<a href="#/repo/'+enc(o)+'/'+enc(r)+'/change/'+num+'">#'+num+"</a>";
+        }).join(", ");
+        return '<div class="lease-item" style="font-size:12.5px"><span class="path-chip warn">'+esc(h.hotspot)+'</span> <span class="muted">changes '+links+"</span></div>";
+      }).join("");
+    }
+    if(!overlaps.length && !dangling.length && !budgets.length && !hot.length){
+      html+='<div class="muted" style="margin-top:14px;font-size:13.5px">No conflicts, dangling deletions, or budget alerts across active changes.</div>';
     }
     host.innerHTML=html;
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
@@ -2255,22 +2667,36 @@ async function loadTrain(o,r,gen){
     var rep=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/train");
     if(gen!==undefined && gen!==state.routeGen) return;
     var entries=rep.entries||[];
-    var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
-    var html=(canMaintain && entries.length ? '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">'+
-      '<button class="btn btn-sm" type="button" data-act="train-materialize" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Materialize</button>'+
-      '<button class="btn btn-sm btn-primary" type="button" data-act="train-execute" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Execute Train</button>'+
+    var cfg=state.configs[o+"/"+r];
+    var readOnly=isShadowReadOnly(cfg);
+    var modeKind=kindOf(cfg && cfg.mode);
+    var canWrite=atLeast(state.me&&state.me.role,"write") && !readOnly;
+    var canMaintain=atLeast(state.me&&state.me.role,"maintainer") && !readOnly && modeKind!=="shadow_write_through";
+    var html=((canWrite || canMaintain) && entries.length ? '<div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">'+
+      (canWrite ? '<button class="btn btn-sm" type="button" data-act="train-materialize" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Materialize</button>' : "")+
+      (canMaintain ? '<button class="btn btn-sm btn-primary" type="button" data-act="train-execute" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Execute Train</button>' : "")+
     "</div>" : "")+
     '<div class="kv">'+
       kv("Clean",String(rep.clean_count||0))+kv("Blocked",String(rep.blocked_count||0))+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+"</div>";
     if(entries.length){
-      html+='<div class="table-wrap" style="margin-top:10px"><table class="data-table"><thead><tr><th>#</th><th>Change</th><th>Status</th></tr></thead><tbody>'+
-        entries.map(function(e){
-          var st=kindOf(e.status)||e.status||"";
-          var cls=st==="clean"?"ok":st==="blocked"?"bad":"warn";
-          var detail=e.reason?' <span class="faint" style="font-size:11.5px">'+esc(e.reason)+"</span>":"";
-          return "<tr><td>"+e.position+'</td><td><a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+e.change_number+" "+esc(e.title||"")+"</a>"+detail+'</td><td><span class="pill '+cls+'" style="font-size:10.5px;padding:1px 7px">'+esc(st)+"</span></td></tr>";
-        }).join("")+"</tbody></table></div>";
+      html+='<div style="margin-top:10px">'+entries.map(function(e){
+        var st=kindOf(e.status)||e.status||"";
+        var cls=st==="clean"?"ok":st==="blocked"?"bad":"warn";
+        var autoPaths=Array.isArray(e.auto_resolved_paths)?e.auto_resolved_paths:[];
+        var conflictPaths=Array.isArray(e.conflict_paths)?e.conflict_paths:[];
+        return '<div class="train-entry">'+
+          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13.5px">'+
+            '<span class="mono faint">'+(e.position>0?("#"+e.position):"—")+"</span>"+
+            '<a style="font-weight:650" href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+e.change_number+" "+esc(e.title||"(untitled)")+"</a>"+
+            '<span class="pill '+cls+'" style="font-size:11px;padding:1px 8px;margin-left:auto">'+esc(st)+"</span>"+
+            (e.mechanical_only?'<span class="pill warn" style="font-size:11px;padding:1px 8px">mechanical</span>':"")+
+          "</div>"+
+          (e.reason?'<div class="muted" style="font-size:12.5px;margin-top:5px">'+esc(e.reason)+"</div>":"")+
+          (autoPaths.length?'<div class="pill-row"><span class="muted" style="font-size:12px">Auto-resolved:</span>'+renderPathChips(autoPaths,"ok",6)+"</div>":"")+
+          (conflictPaths.length?'<div class="pill-row"><span class="muted" style="font-size:12px">Conflicts:</span>'+renderPathChips(conflictPaths,"bad",6)+"</div>":"")+
+        "</div>";
+      }).join("")+"</div>";
     }else{
       html+='<div class="empty" style="padding:18px">Train is empty.</div>';
     }
@@ -2278,25 +2704,53 @@ async function loadTrain(o,r,gen){
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 
-function connectEvents(o,r,gen){
-  var log=$("#eventLog"); if(!log) return;
+function classifyEventTargets(evType){
+  var t=String(evType||"").toLowerCase();
+  if(!t) return [];
+  if(t.indexOf("peer.")===0 || t.indexOf("shadow.")===0) return ["peer"];
+  if(t.indexOf("lease.")===0) return ["leases"];
+  if(t.indexOf("train.")===0) return ["train","radar"];
+  if(t==="change.closed" || t==="change.deleted") return ["radar","train","leases"];
+  if(t.indexOf("change.")===0 || t.indexOf("attestation.")===0 || t.indexOf("check.")===0) return ["radar","train"];
+  if(t==="post-receive" || t.indexOf("repo.")===0) return ["peer","radar","train"];
+  return [];
+}
+
+function connectEvents(o,r,gen,opts){
+  opts=opts||{};
   var lastSeq=0;
   var refreshTimer=null;
-  function scheduleOpsRefresh(){
-    if(refreshTimer) return;
+  var dirty={peer:false, leases:false, radar:false, train:false};
+  function scheduleFilteredRefresh(evType){
+    var targets=classifyEventTargets(evType);
+    var any=false;
+    targets.forEach(function(k){
+      if(k==="peer" && $("#peerBody")){ dirty.peer=true; any=true; }
+      else if(k==="leases" && $("#leasesBody")){ dirty.leases=true; any=true; }
+      else if(k==="radar" && $("#radarBody")){ dirty.radar=true; any=true; }
+      else if(k==="train" && $("#trainBody")){ dirty.train=true; any=true; }
+    });
+    if(!any) return;
+    if(refreshTimer) clearTimeout(refreshTimer);
     refreshTimer=setTimeout(function(){
       refreshTimer=null;
       if(gen!==state.routeGen) return;
-      loadPeer(o,r,gen);
-      loadLeases(o,r,gen);
-      loadRadar(o,r,gen);
-      loadTrain(o,r,gen);
-    }, 600);
+      if(dirty.peer){ dirty.peer=false; loadPeer(o,r,gen); }
+      if(dirty.leases){ dirty.leases=false; loadLeases(o,r,gen); }
+      if(dirty.radar){ dirty.radar=false; loadRadar(o,r,gen); }
+      if(dirty.train){ dirty.train=false; loadTrain(o,r,gen); }
+    }, 250);
   }
   function openStream(){
     if(gen!==state.routeGen) return;
     var controller=new AbortController(); state.sse=controller;
-    var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/events"+(lastSeq>0?"?since="+lastSeq:"");
+    controller.signal.addEventListener("abort",function(){
+      if(refreshTimer){ clearTimeout(refreshTimer); refreshTimer=null; }
+    });
+    var params=[];
+    if(lastSeq>0) params.push("since="+lastSeq);
+    if(opts.types) params.push("types="+enc(opts.types));
+    var url="/api/v1/repos/"+enc(o)+"/"+enc(r)+"/events"+(params.length?"?"+params.join("&"):"");
     fetch(BASE+url,{credentials:"same-origin", headers:authHeaders({Accept:"text/event-stream"}), signal:controller.signal})
       .then(function(res){
         if(!res.ok) throw new Error("events "+res.status);
@@ -2315,11 +2769,16 @@ function connectEvents(o,r,gen){
               var lines=frame.split("\n");
               var idLine=lines.find(function(l){return l.indexOf("id:")===0;});
               if(idLine){ var n=Number(idLine.slice(3).trim()); if(n>lastSeq) lastSeq=n; }
+              var evLine=lines.find(function(l){return l.indexOf("event:")===0;});
+              var evName=evLine ? evLine.slice(6).trim() : "";
               var dataLines=lines.filter(function(l){return l.indexOf("data:")===0;})
                 .map(function(l){return l.slice(5).trim();});
               if(dataLines.length){
-                appendLog(dataLines.join(" "));
-                scheduleOpsRefresh();
+                var raw=dataLines.join(" ");
+                appendLog(raw);
+                var evType=evName;
+                try{ var parsed=JSON.parse(raw); if(parsed && typeof parsed.type==="string") evType=parsed.type; }catch(_){}
+                scheduleFilteredRefresh(evType);
               }
             });
             return pump();
@@ -2436,7 +2895,7 @@ document.addEventListener("click", async function(e){
       var nLanded=Array.isArray(eresp.landed_numbers)?eresp.landed_numbers.length:0;
       var nEvicted=Array.isArray(eresp.evicted_numbers)?eresp.evicted_numbers.length:0;
       toast("Train executed: "+nLanded+" landed"+(nEvicted?(", "+nEvicted+" evicted"):""));
-      delete state.refs[eo+"/"+er];
+      invalidateRefs(eo,er);
       await loadTrain(eo,er);
     }catch(err){ toast("Execute failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Execute Train"; }
   }
@@ -2445,20 +2904,158 @@ document.addEventListener("click", async function(e){
     actEl.disabled=true; actEl.textContent="Syncing…";
     try{
       var p=await api("/api/v1/repos/"+enc(o)+"/"+enc(rr)+"/peer/sync",{method:"POST"});
-      delete state.refs[o+"/"+rr];
+      invalidateRefs(o,rr);
       toast("Peer sync complete: "+(kindOf(p.state)||kindOf(p.relation)||"ok"));
       await loadPeer(o,rr);
     }catch(err){ toast("Sync failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Sync Peer Now"; }
   }
+  else if(act==="patch-change"){
+    var po=actEl.dataset.o, pr=actEl.dataset.r, pn=actEl.dataset.n;
+    var pfield=actEl.dataset.field, pval=actEl.dataset.val;
+    var payload={};
+    if(pfield==="draft") payload.draft=(pval==="true");
+    else if(pfield==="state") payload.state=pval;
+    var prevLabel=actEl.textContent;
+    actEl.disabled=true; actEl.textContent="Updating…";
+    try{
+      await api("/api/v1/repos/"+enc(po)+"/"+enc(pr)+"/changes/"+enc(pn),{method:"PATCH", json:payload});
+      toast(pfield==="draft" ? (payload.draft?"Marked as draft":"Marked ready for review") : ("Change #"+pn+" "+pval));
+      route();
+    }catch(err){
+      toast("Update failed: "+err.message,"error");
+      actEl.disabled=false; actEl.textContent=prevLabel;
+    }
+  }
+  else if(act==="submit-review"){
+    var rctx=state.changeCtx; if(!rctx) return;
+    var ev=actEl.dataset.event||"comment";
+    var rbody=($("#reviewBody")&&$("#reviewBody").value)||"";
+    var rerr=$("#reviewFormErr");
+    if((ev==="request_changes" || ev==="comment") && !rbody.trim()){
+      if(rerr){ rerr.textContent="A review note is required for Request Changes or Comment."; rerr.hidden=false; }
+      if($("#reviewBody")) $("#reviewBody").focus();
+      return;
+    }
+    if(rerr){ rerr.textContent=""; rerr.hidden=true; }
+    var rbtns=$$("#reviewForm button"); rbtns.forEach(function(b){ b.disabled=true; });
+    var rpay={event:ev, body:rbody};
+    if(rctx.change && /^[0-9a-fA-F]{40}$/.test(String(rctx.change.head_oid||""))) rpay.commit_id=rctx.change.head_oid;
+    try{
+      await api("/api/v1/repos/"+enc(rctx.o)+"/"+enc(rctx.r)+"/changes/"+enc(rctx.n)+"/reviews",{method:"POST", json:rpay});
+      toast("Review submitted");
+      var freshRev=await api("/api/v1/repos/"+enc(rctx.o)+"/"+enc(rctx.r)+"/changes/"+enc(rctx.n)+"/reviews");
+      if(rctx.gen!==state.routeGen) return;
+      rctx.reviews=Array.isArray(freshRev)?freshRev:[];
+      var rc=$("#reviewsCard"); if(rc) rc.innerHTML=renderReviewsCard(rctx);
+    }catch(err){
+      if(rerr){ rerr.textContent=err.message||"Review failed"; rerr.hidden=false; }
+      rbtns.forEach(function(b){ b.disabled=false; });
+    }
+  }
+  else if(act==="submit-comment"){
+    var cctx=state.changeCtx; if(!cctx) return;
+    var cbody=($("#commentBody")&&$("#commentBody").value)||"";
+    var cerr=$("#commentFormErr");
+    if(!cbody.trim()){
+      if(cerr){ cerr.textContent="Comment body cannot be empty."; cerr.hidden=false; }
+      if($("#commentBody")) $("#commentBody").focus();
+      return;
+    }
+    if(cerr){ cerr.textContent=""; cerr.hidden=true; }
+    actEl.disabled=true; actEl.textContent="Posting…";
+    var cpay={body:cbody};
+    if(cctx.change && /^[0-9a-fA-F]{40}$/.test(String(cctx.change.head_oid||""))) cpay.commit_id=cctx.change.head_oid;
+    try{
+      await api("/api/v1/repos/"+enc(cctx.o)+"/"+enc(cctx.r)+"/changes/"+enc(cctx.n)+"/comments",{method:"POST", json:cpay});
+      toast("Comment posted");
+      var freshCm=await api("/api/v1/repos/"+enc(cctx.o)+"/"+enc(cctx.r)+"/changes/"+enc(cctx.n)+"/comments");
+      if(cctx.gen!==state.routeGen) return;
+      cctx.comments=Array.isArray(freshCm)?freshCm:[];
+      paintChangeCommentsAndDiff(cctx);
+    }catch(err){
+      if(cerr){ cerr.textContent=err.message||"Comment failed"; cerr.hidden=false; }
+      actEl.disabled=false; actEl.textContent="Post Comment";
+    }
+  }
+  else if(act==="open-inline-comment"){
+    var ictx=state.changeCtx; if(!ictx || ictx.readOnly) return;
+    var ipath=actEl.dataset.path||"", iline=Number(actEl.dataset.line)||0;
+    if(!ipath || iline<1) return;
+    var rowEl=actEl.closest(".diff-line"); if(!rowEl) return;
+    var existing=$(".diff-composer");
+    if(existing){
+      var same=existing.dataset.path===ipath && Number(existing.dataset.line)===iline;
+      existing.remove();
+      if(same) return;
+    }
+    var box=el("div","diff-composer");
+    box.dataset.path=ipath; box.dataset.line=String(iline);
+    box.innerHTML=
+      '<div class="comment-meta"><span>Inline comment on <span class="mono">'+esc(ipath)+":"+iline+"</span></span></div>"+
+      '<textarea class="input" rows="2" maxlength="65536" placeholder="Write a comment on this line…"></textarea>'+
+      '<div class="field-err" role="alert" hidden></div>'+
+      '<div class="form-actions">'+
+        '<button class="btn btn-sm btn-primary" type="button" data-act="submit-inline-comment">Add comment</button>'+
+        '<button class="btn btn-sm" type="button" data-act="cancel-inline-comment">Cancel</button>'+
+      "</div>";
+    rowEl.insertAdjacentElement("afterend", box);
+    var ta=$("textarea", box); if(ta) ta.focus();
+  }
+  else if(act==="cancel-inline-comment"){
+    var cmp=actEl.closest(".diff-composer"); if(cmp) cmp.remove();
+  }
+  else if(act==="submit-inline-comment"){
+    var sctx=state.changeCtx; if(!sctx) return;
+    var scmp=actEl.closest(".diff-composer"); if(!scmp) return;
+    var spath=scmp.dataset.path||"", sline=Number(scmp.dataset.line)||0;
+    var sbody=($("textarea",scmp)&&$("textarea",scmp).value)||"";
+    var serr=$(".field-err",scmp);
+    if(!sbody.trim()){
+      if(serr){ serr.textContent="Comment body cannot be empty."; serr.hidden=false; }
+      return;
+    }
+    if(serr){ serr.textContent=""; serr.hidden=true; }
+    actEl.disabled=true; actEl.textContent="Adding…";
+    var spay={body:sbody, path:spath, line:sline};
+    if(sctx.change && /^[0-9a-fA-F]{40}$/.test(String(sctx.change.head_oid||""))) spay.commit_id=sctx.change.head_oid;
+    try{
+      await api("/api/v1/repos/"+enc(sctx.o)+"/"+enc(sctx.r)+"/changes/"+enc(sctx.n)+"/comments",{method:"POST", json:spay});
+      toast("Inline comment added");
+      var freshIn=await api("/api/v1/repos/"+enc(sctx.o)+"/"+enc(sctx.r)+"/changes/"+enc(sctx.n)+"/comments");
+      if(sctx.gen!==state.routeGen) return;
+      sctx.comments=Array.isArray(freshIn)?freshIn:[];
+      paintChangeCommentsAndDiff(sctx);
+    }catch(err){
+      if(serr){ serr.textContent=err.message||"Failed to add comment"; serr.hidden=false; }
+      actEl.disabled=false; actEl.textContent="Add comment";
+    }
+  }
+  else if(act==="delete-comment"){
+    var dctx=state.changeCtx; if(!dctx) return;
+    var cid=actEl.dataset.id||""; if(!cid) return;
+    var okDel=await confirmDialog({title:"Delete comment?", body:"This comment will be permanently removed.", confirmText:"Delete", danger:true});
+    if(!okDel) return;
+    actEl.disabled=true;
+    try{
+      await api("/api/v1/repos/"+enc(dctx.o)+"/"+enc(dctx.r)+"/changes/"+enc(dctx.n)+"/comments/"+enc(cid),{method:"DELETE"});
+      toast("Comment deleted");
+      var freshDel=await api("/api/v1/repos/"+enc(dctx.o)+"/"+enc(dctx.r)+"/changes/"+enc(dctx.n)+"/comments");
+      if(dctx.gen!==state.routeGen) return;
+      dctx.comments=Array.isArray(freshDel)?freshDel:[];
+      paintChangeCommentsAndDiff(dctx);
+    }catch(err){ toast("Delete failed: "+err.message,"error"); actEl.disabled=false; }
+  }
   else if(act==="land"){
     var lo=actEl.dataset.o, lr=actEl.dataset.r, ln=actEl.dataset.n;
-    var ok=await confirmDialog({title:"Land change #"+ln+"?", body:"This will merge the change into the target branch and update the Data Plane. This action is recorded.", confirmText:"Land Change"});
+    var modeSel=$("#landModeSelect");
+    var landMode=(modeSel && modeSel.value) || "squash";
+    var ok=await confirmDialog({title:"Land change #"+ln+" ("+landMode+")?", body:"This will merge the change into the target branch using "+landMode+" mode and update the Data Plane. This action is recorded.", confirmText:"Land Change"});
     if(!ok) return;
     actEl.disabled=true; actEl.textContent="Landing…";
     try{
-      await api("/api/v1/repos/"+enc(lo)+"/"+enc(lr)+"/changes/"+enc(ln)+"/land",{method:"POST", json:{}});
-      delete state.refs[lo+"/"+lr];
-      toast("Change #"+ln+" landed");
+      await api("/api/v1/repos/"+enc(lo)+"/"+enc(lr)+"/changes/"+enc(ln)+"/land",{method:"POST", json:{mode:landMode}});
+      invalidateRefs(lo,lr);
+      toast("Change #"+ln+" landed ("+landMode+")");
       route();
     }catch(err){
       toast("Land failed: "+err.message,"error");

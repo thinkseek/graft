@@ -413,6 +413,28 @@ fn web_ui_shell_and_browse_e2e() {
         html.contains("p.staged_oid"),
         "web_ui.html peer panel must surface staged_oid"
     );
+    // Track G-UI parity guards: review/comment/land-mode/PATCH/read-only controls,
+    // promoted Radar & Train view with extended fields, parallel browse, and filtered SSE.
+    for needle in [
+        "submit-review",
+        "submit-comment",
+        "open-inline-comment",
+        "landModeSelect",
+        "ff_only",
+        "patch-change",
+        "isShadowReadOnly",
+        "renderRadarTrain",
+        "dangling_deletions",
+        "budget_alerts",
+        "auto_resolved_paths",
+        "conflict_paths",
+        "classifyEventTargets",
+    ] {
+        assert!(
+            html.contains(needle),
+            "web_ui.html must include Track G-UI symbol {needle:?}"
+        );
+    }
 
     // /index.html is the same shell.
     let (sc2, _, body2) = http_call(addr, "GET", "/index.html", &[], None, &[]).unwrap();
@@ -920,6 +942,144 @@ fn web_ui_shell_and_browse_e2e() {
             .any(|a| a["head_oid"] == feature_oid && a["issued_by"]["login"] == "webui-maintainer"),
         "expected maintainer approval in detail: {approvals:#?}"
     );
+
+    // =====================================================================
+    // 7c. Change Detail review, comments, PATCH lifecycle, radar/train, land
+    // =====================================================================
+    let (code, rev) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/reviews"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "event": "approve",
+            "body": "LGTM from e2e",
+            "commit_id": feature_oid,
+        })),
+    );
+    assert_eq!(code, 201, "create review: {rev}");
+    assert_eq!(rev["state"], "approved");
+
+    let (code, revs) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/reviews"),
+        Some(READ_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "list reviews: {revs}");
+    assert_eq!(revs.as_array().expect("reviews array").len(), 1);
+
+    let (code, conv_cm) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/comments"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"body": "Conversation note"})),
+    );
+    assert_eq!(code, 201, "create conversation comment: {conv_cm}");
+    let conv_id = conv_cm["id"].as_str().expect("comment id").to_string();
+
+    let (code, line_cm) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/comments"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "body": "Inline diff note",
+            "path": "src/feature.rs",
+            "line": 1,
+            "commit_id": feature_oid,
+        })),
+    );
+    assert_eq!(code, 201, "create inline comment: {line_cm}");
+    assert_eq!(line_cm["path"], "src/feature.rs");
+    assert_eq!(line_cm["line"], 1);
+
+    let (code, comments) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/comments"),
+        Some(READ_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "list comments: {comments}");
+    assert_eq!(comments.as_array().expect("comments array").len(), 2);
+
+    let (code, del_cm) = api(
+        addr,
+        "DELETE",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/comments/{conv_id}"),
+        Some(MAINTAINER_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "delete comment: {del_cm}");
+
+    // Draft toggle + close/reopen lifecycle via PATCH.
+    let (code, patched_draft) = api(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"draft": true})),
+    );
+    assert_eq!(code, 200, "patch draft=true: {patched_draft}");
+    assert_eq!(patched_draft["draft"], true);
+
+    let (code, patched_closed) = api(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"state": "closed", "draft": false})),
+    );
+    assert_eq!(code, 200, "patch closed: {patched_closed}");
+    assert_eq!(patched_closed["state"], "closed");
+
+    let (code, patched_reopen) = api(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"state": "open"})),
+    );
+    assert_eq!(code, 200, "patch reopen: {patched_reopen}");
+    assert_eq!(patched_reopen["state"], "open");
+
+    // Radar and Train endpoints expose active change cleanly.
+    let (code, radar) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/radar"),
+        Some(READ_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "radar: {radar}");
+    assert!(
+        radar["active_changes"].as_i64().unwrap_or(0) >= 1,
+        "expected >= 1 active change in radar: {radar}"
+    );
+
+    let (code, train) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train"),
+        Some(READ_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "train: {train}");
+    assert!(train["entries"].is_array());
+
+    // Land with explicit LandMode (`merge`).
+    let (code, landed) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num}/land"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"mode": "merge"})),
+    );
+    assert_eq!(code, 200, "land change with mode=merge: {landed}");
+    assert_eq!(landed["state"], "merged");
 
     // =====================================================================
     // 8. Smart HTTP git clone still works (no route hijack)

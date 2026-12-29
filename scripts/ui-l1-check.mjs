@@ -153,7 +153,39 @@ async function main() {
     ].join('\n'));
     git(seedDir, ['init', '-b', 'main']); git(seedDir, ['add', '.']);
     git(seedDir, ['-c', 'user.name=L1', '-c', 'user.email=l1@local', 'commit', '-m', 'seed l1 fixture']);
+    const baseOid = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: seedDir, env: cleanEnv, encoding: 'utf8' }).stdout.trim();
     git(seedDir, ['push', `http://${token}@127.0.0.1:${port}/uiowner/webdemo.git`, 'main']);
+
+    // Seed a feature branch + open change with review & inline diff comment so
+    // Radar & Train and Change Detail views are exercised under real Chromium.
+    git(seedDir, ['checkout', '-b', 'feature-l1']);
+    fs.writeFileSync(path.join(seedDir, 'src/main.rs'), 'fn main() {\n    println!("hi l1");\n}\n');
+    git(seedDir, ['add', 'src/main.rs']);
+    git(seedDir, ['-c', 'user.name=L1', '-c', 'user.email=l1@local', 'commit', '-m', 'update greeting']);
+    const headOid = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: seedDir, env: cleanEnv, encoding: 'utf8' }).stdout.trim();
+    git(seedDir, ['push', `http://${token}@127.0.0.1:${port}/uiowner/webdemo.git`, 'HEAD:refs/heads/feature-l1']);
+    const authJson = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const chRes = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/changes`, {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ title: 'Update greeting output', source_ref: 'refs/heads/feature-l1', target_branch: 'main', base_oid: baseOid, head_oid: headOid, state: 'open' }),
+    });
+    if (!chRes.ok) throw new Error(`create change failed: ${chRes.status}`);
+    const chNum = (await chRes.json()).number;
+    const revRes = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/changes/${chNum}/reviews`, {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ event: 'approve', body: 'Looks clean and ready to land.', commit_id: headOid }),
+    });
+    if (!revRes.ok) throw new Error(`create review failed: ${revRes.status}`);
+    const cmRes = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/changes/${chNum}/comments`, {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ body: 'Tracking merge readiness in conversation.' }),
+    });
+    if (!cmRes.ok) throw new Error(`create comment failed: ${cmRes.status}`);
+    const inRes = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/changes/${chNum}/comments`, {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({ body: 'Inline diff note on greeting.', path: 'src/main.rs', line: 2, commit_id: headOid }),
+    });
+    if (!inRes.ok) throw new Error(`create inline comment failed: ${inRes.status}`);
 
     const cdp = await connectCdp(cdpPort);
     await cdp.send('Page.enable'); await cdp.send('Runtime.enable');
@@ -165,7 +197,9 @@ async function main() {
     const routes = [
       { name: 'overview', hash: '#/', ready: '!!document.querySelector("#repoList .repo-card")' },
       { name: 'repo', hash: '#/repo/uiowner/webdemo', ready: '!!document.querySelector("#readmeHost .md .prose-poetry")' },
-      { name: 'changes', hash: '#/repo/uiowner/webdemo/changes', ready: '!!document.querySelector("#stateFilter .filter-chip")' },
+      { name: 'changes', hash: '#/repo/uiowner/webdemo/changes', ready: '!!document.querySelector("#stateFilter .filter-chip") && !!document.querySelector("#riskStrip .risk-strip")' },
+      { name: 'radar', hash: '#/repo/uiowner/webdemo/radar', ready: '!!document.querySelector("#radarBody .kv") && !!document.querySelector("#trainBody .kv")' },
+      { name: 'change', hash: `#/repo/uiowner/webdemo/change/${chNum}`, ready: '!!document.querySelector("#reviewsCard .review-item") && !!document.querySelector("#diffHost .diff-thread") && !!document.querySelector("#landModeSelect")' },
     ];
     for (const theme of ['dark', 'light']) {
       for (const [w, h] of [[1440, 900], [390, 844]]) {
