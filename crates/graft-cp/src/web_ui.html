@@ -71,8 +71,8 @@ code,pre,.mono{font-family:var(--mono);font-variant-ligatures:none;font-feature-
 .brand:hover{text-decoration:none}
 .brand .mark{width:30px;height:30px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;flex:none}
 .brand .mark svg{width:100%;height:100%;display:block}
-.brand .sub{font-weight:500; color:var(--muted); letter-spacing:-.01em}
-.brand .sep{color:var(--faint); font-weight:400; margin:0 2px}
+.brand .sub{font-weight:520; color:var(--muted); letter-spacing:-.01em}
+.brand .sep{color:var(--faint); font-weight:400; margin:0 6px}
 .login-card .brand{font-size:21px}
 .login-sub{color:var(--muted); margin:10px 0 26px; font-size:14.5px}
 .field{display:flex; flex-direction:column; gap:7px; margin-bottom:16px}
@@ -186,11 +186,14 @@ main{flex:1 0 auto; padding:26px 0 70px}
 .repo-meta{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:7px; font-size:12.5px; color:var(--muted)}
 .repo-meta .mono{color:var(--faint)}
 .repo-status{margin-top:8px; font-size:13px; color:var(--muted); overflow-wrap:anywhere}
-.repo-head{display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; margin-bottom:4px; font-size:13px; min-width:0}
+.repo-head{display:flex; align-items:center; gap:4px 6px; flex-wrap:wrap; margin-bottom:4px; font-size:13px; min-width:0}
 .repo-head-subj{color:var(--ink); font-weight:560; min-width:0; max-width:min(100%,46ch); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .repo-head-subj:hover,.repo-head-subj:focus-visible{color:var(--accent); text-decoration:underline}
 .repo-head-meta{color:var(--faint); font-size:12px; white-space:nowrap}
 .repo-activity{margin-top:3px; font-size:12px; color:var(--faint)}
+.pill-hit{display:inline-flex; align-items:center; text-decoration:none}
+.pill-hit:hover{text-decoration:none}
+.pill-hit:hover .pill{filter:brightness(1.08)}
 @media (min-width:1080px){
   .repo-main{display:grid; grid-template-columns:minmax(0,clamp(240px,24vw,320px)) minmax(0,1fr); column-gap:22px}
   .repo-status{grid-column:2; grid-row:1 / 4; align-self:center; margin:0}
@@ -474,6 +477,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .ref-select,.search-input,.input{min-height:44px}
   .topbar .brand{min-height:44px; min-width:44px}
   .repo-name a,.repo-status a,.commit-subject a,.change-title a,.sha-chip,.diff-jump-chip{display:inline-flex; align-items:center; min-height:44px; min-width:44px}
+  .repo-head-subj{max-width:100%}
   .crumbs a,.path-crumbs a{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px; padding:0 4px}
   .tree-row{min-height:44px}
   .tree-name a{display:block; flex:1; min-width:0; line-height:44px; min-height:44px; max-width:100%}
@@ -517,7 +521,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 @media (max-width:420px){
   .grid-stats{grid-template-columns:1fr 1fr}
   .stat .v{font-size:19px}
-  .topbar .brand span.txt{display:none}
+  .topbar .brand .parent{display:none}
+  .topbar .brand .sub{color:var(--ink); font-weight:660; font-size:15.5px}
 }
 @media (prefers-reduced-motion:reduce){
   *{animation-duration:.001ms !important; transition-duration:.001ms !important}
@@ -529,7 +534,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 <!-- Sign in -->
 <div id="loginView" class="login-shell" hidden>
   <form class="login-card" id="loginForm" autocomplete="off">
-    <div class="brand"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg></span><span>ThinkSeek<span class="sep">/</span><span class="sub">Graft</span></span></div>
+    <div class="brand"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg></span><span><span class="parent">ThinkSeek<span class="sep">/</span></span><span class="sub">Graft</span></span></div>
     <p class="login-sub">ThinkSeek Lab · Decentralized Git Platform</p>
     <div class="login-error" id="loginError" role="alert"></div>
     <div class="field">
@@ -546,7 +551,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 <div id="appView" hidden>
   <header class="topbar">
     <div class="wrap topbar-inner">
-      <a class="brand" href="#/" aria-label="ThinkSeek Graft home"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="txt">ThinkSeek<span class="sep">/</span><span class="sub">Graft</span></span></a>
+      <a class="brand" href="#/" aria-label="ThinkSeek Graft home"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="txt"><span class="parent">ThinkSeek<span class="sep">/</span></span><span class="sub">Graft</span></span></a>
       <div class="topbar-spacer"></div>
       <div class="who">
         <span class="login mono" id="whoLogin"></span>
@@ -1323,7 +1328,7 @@ function paintRepos(){
     var commitHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/commits/"+enc(ref);
     var changesHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/changes";
     var status=open>0
-      ? '<a class="pill warn" href="'+changesHref+'">'+esc(open)+' open change'+(open===1?'':'s')+' · review</a>'
+      ? '<a class="pill-hit" href="'+changesHref+'"><span class="pill warn">'+esc(open)+' open change'+(open===1?'':'s')+' · review</span></a>'
       : open===0 ? 'No pending reviews'+(m.merged_changes>0?' · '+esc(m.merged_changes)+' merged':'') : 'Review status unavailable';
     var sync=repoSyncDetail(p,c.upstream_url);
     var headHtml='';
