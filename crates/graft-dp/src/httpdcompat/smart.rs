@@ -17,6 +17,7 @@ use graft_core::http_body::{
 };
 
 use crate::httpmod::{Request, http_date, write_response};
+use crate::read_cache::{self, BoundedCache, FileStamp, RefTableStamp};
 use crate::reply::{Reply, h};
 
 const MAX_BUFFERED_GZIP_BYTES: u64 = 256 << 20;
@@ -495,6 +496,71 @@ fn http_error(message: &str) -> Reply {
     Reply::buf(500, headers, body.into_bytes())
 }
 
+type InfoRefsKey = (
+    PathBuf,
+    RefTableStamp,
+    Option<FileStamp>,
+    String,
+    u8,
+    Vec<String>,
+    String,
+);
+
+type InfoRefsVal = (WatchedConfigStamps, Arc<Vec<u8>>);
+type InfoRefsCache = BoundedCache<InfoRefsKey, InfoRefsVal>;
+
+fn info_refs_cache() -> &'static InfoRefsCache {
+    static CACHE: OnceLock<InfoRefsCache> = OnceLock::new();
+    CACHE.get_or_init(|| BoundedCache::new(256, 8 * 1024 * 1024, 2 * 1024 * 1024))
+}
+
+fn build_info_refs_cache_key(
+    req: &Request,
+    git_dir: &Path,
+    service: &str,
+    opts: &SmartGitOptions,
+) -> Option<(InfoRefsKey, Vec<PathBuf>)> {
+    if service != "git-upload-pack"
+        || !cfg!(unix)
+        || opts.extra_env.iter().any(|(k, _)| !k.starts_with("GRAFT_"))
+        || !opts.namespace.is_empty()
+        || req.header("Accept-Language").is_some()
+        || has_git_config_env_overrides(|k| std::env::var_os(k).is_some())
+    {
+        return None;
+    }
+    let ref_stamp = read_cache::reftable_stamp(git_dir)?;
+    let force_v0 = opts.flags.has(SmartFlags::FORCE_V0);
+    let flags = u8::from(force_v0) | (u8::from(opts.flags.has(SmartFlags::SHOW_ALL)) << 1);
+    let proto = if force_v0 {
+        ""
+    } else {
+        req.header("Git-Protocol").unwrap_or("")
+    };
+    Some((
+        (
+            git_dir.to_path_buf(),
+            ref_stamp,
+            read_cache::shallow_stamp(git_dir),
+            proto.to_string(),
+            flags,
+            opts.hide_ref_prefixes.clone(),
+            opts.bundle_uri.clone(),
+        ),
+        standard_config_paths(git_dir),
+    ))
+}
+
+fn reusable_watched_config_stamps(git_dir: &Path, bp: &[PathBuf]) -> Option<WatchedConfigStamps> {
+    http_config_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(git_dir)
+        .filter(|e| watched_stamps_match(&e.0, bp))
+        .map(|e| e.0.clone())
+        .or_else(|| collect_watched_config_stamps(git_dir, bp))
+}
+
 /// GET /.../info/refs.
 pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) -> Reply {
     if !repo_accessible(git_dir, opts.flags.has(SmartFlags::ENFORCE_EXPORT_OK)) {
@@ -540,6 +606,18 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
     ) {
         return Reply::buf(403, no_cache_headers(), Vec::new());
     }
+
+    let content_type = format!("application/x-{service}-advertisement");
+    let cache_lookup = build_info_refs_cache_key(req, git_dir, service, opts);
+    if let Some((ref key, ref base_paths)) = cache_lookup
+        && let Some((watched_cfg, cached)) = info_refs_cache().get(key)
+        && watched_stamps_match(&watched_cfg, base_paths)
+    {
+        return smart_reply(&content_type, &cached, opts);
+    }
+    let pre_watched = cache_lookup
+        .as_ref()
+        .and_then(|(_, bp)| reusable_watched_config_stamps(git_dir, bp));
 
     let subcmd = service.trim_start_matches("git-");
     let mut args = build_service_args(subcmd, opts);
@@ -587,7 +665,6 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
         }
     };
 
-    let content_type = format!("application/x-{service}-advertisement");
     let preamble = format!("# service={service}\n");
     let mut body: Vec<u8> = Vec::with_capacity(git_out.len() + preamble.len() + 8);
     let len_field = preamble.len() + 4;
@@ -595,6 +672,16 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
     body.extend_from_slice(preamble.as_bytes());
     body.extend_from_slice(b"0000");
     body.extend_from_slice(&git_out);
+
+    if let Some((key, base_paths)) = cache_lookup
+        && let Some(watched_cfg) = pre_watched
+        && watched_stamps_match(&watched_cfg, &base_paths)
+        && read_cache::reftable_stamp(git_dir).as_ref() == Some(&key.1)
+        && read_cache::shallow_stamp(git_dir) == key.2
+    {
+        let bytes = body.len() + 256;
+        info_refs_cache().put(key, (watched_cfg, Arc::new(body.clone())), bytes);
+    }
 
     smart_reply(&content_type, &body, opts)
 }

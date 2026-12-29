@@ -15,6 +15,7 @@ pub mod httpc;
 pub mod httpdcompat;
 pub mod httpmod;
 pub mod lfs;
+pub(crate) mod read_cache;
 pub mod reply;
 pub mod rpc;
 pub mod ssh;

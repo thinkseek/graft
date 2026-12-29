@@ -35,6 +35,45 @@ use graft_core::wire::{
 
 use crate::gitexec::{self, ZERO_OID};
 use crate::hooks;
+use crate::read_cache::{self, OdbKey, OdbOp, OdbReadCache, RefKind};
+
+fn str_vec_bytes(v: &[String]) -> usize {
+    v.iter().map(|s| s.len() + 24).sum()
+}
+
+fn diff_mode_tag(mode: DiffMode) -> u8 {
+    match mode {
+        DiffMode::FallbackTwoDot {} => 0,
+        DiffMode::RequireMergeBase {} => 1,
+        DiffMode::MergeBaseOnly {} => 2,
+    }
+}
+
+/// Resolve `rev` to a canonical OID without spawning extra subprocesses on
+/// legacy `files`-backend repos: hex OIDs pass through directly (only validated
+/// entries ever populate the cache), while reftable repos resolve through the
+/// atomic `tables.list`-stamped cache.
+fn resolve_cache_oid(
+    git_dir_path: &Path,
+    git_dir: &str,
+    rev: &str,
+    kind: RefKind,
+) -> Option<String> {
+    if gitexec::is_hex_oid(rev) {
+        return Some(rev.to_string());
+    }
+    read_cache::reftable_stamp(git_dir_path)?;
+    match kind {
+        RefKind::Ref {} => match gitexec::resolve_ref(git_dir, &[], rev) {
+            Ok((oid, true)) if !oid.is_empty() => Some(oid),
+            _ => None,
+        },
+        RefKind::Commit {} => gitexec::resolve_commit_oid(git_dir, &[], rev).ok(),
+        RefKind::Tree {} => gitexec::resolve_commit_oid(git_dir, &[], rev)
+            .or_else(|_| gitexec::resolve_tree_oid(git_dir, &[], rev))
+            .ok(),
+    }
+}
 
 /// Emit one RFC3339-prefixed runtime warning to stderr (same format as the CP
 /// log helper) so the all-in-one `graftd.log` is fully time-searchable.
@@ -84,6 +123,7 @@ pub struct DataPlane {
     shadow_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     ensured_repos: Mutex<HashMap<String, (String, String, String)>>,
+    read_cache: OdbReadCache,
 }
 
 impl DataPlane {
@@ -122,6 +162,7 @@ impl DataPlane {
             shadow_locks: Mutex::new(BTreeMap::new()),
             epoch_locks: Mutex::new(BTreeMap::new()),
             ensured_repos: Mutex::new(HashMap::new()),
+            read_cache: read_cache::new_odb_cache(),
         };
         dp.load_persisted_epochs();
         Ok(dp)
@@ -137,6 +178,32 @@ impl DataPlane {
     pub fn set_base_url(&self, base_url: String) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.base_url = base_url.trim_end_matches('/').to_string();
+    }
+
+    fn get_odb<T: Clone + Send + Sync + 'static>(&self, key: &OdbKey) -> Option<T> {
+        self.read_cache
+            .get(key)
+            .and_then(|v| v.downcast_ref::<T>().cloned())
+    }
+
+    fn odb_cached<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: Option<OdbKey>,
+        size_of: impl FnOnce(&T) -> usize,
+        compute: impl FnOnce() -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
+        if let Some(ref k) = key
+            && let Some(hit) = self.get_odb::<T>(k)
+        {
+            return Ok(hit);
+        }
+        let val = compute()?;
+        if let Some(k) = key
+            && read_cache::repo_env_stamp(&k.0.git_dir).as_ref() == Some(&k.0)
+        {
+            self.read_cache.put(k, Arc::new(val.clone()), size_of(&val));
+        }
+        Ok(val)
     }
 
     /// Update the externally reachable public origin (e.g. `https://...` in
@@ -839,89 +906,205 @@ impl DataPlaneClient for DataPlane {
 
     fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
         gitexec::validate_rev(&req.rev).map_err(browse_err)?;
-        gitexec::commit_info(
-            &self.git_dir(&req.owner, &req.name).display().to_string(),
-            &req.git_env,
-            &req.rev,
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let key = req
+            .git_env
+            .is_empty()
+            .then(|| {
+                Some(OdbKey(
+                    read_cache::repo_env_stamp(&path)?,
+                    OdbOp::CommitInfo(resolve_cache_oid(
+                        &path,
+                        &dir,
+                        &req.rev,
+                        RefKind::Commit {},
+                    )?),
+                ))
+            })
+            .flatten();
+        self.odb_cached(
+            key,
+            |r: &CommitMeta| {
+                r.body.len()
+                    + r.subject.len()
+                    + r.author_name.len()
+                    + r.author_email.len()
+                    + r.author_date.len()
+                    + str_vec_bytes(&r.parents)
+                    + 352
+            },
+            || gitexec::commit_info(&dir, &req.git_env, &req.rev).map_err(internal_err),
         )
-        .map_err(internal_err)
     }
 
     fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
-        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
         gitexec::validate_rev(&req.head).map_err(browse_err)?;
         let has_base = !req.base.is_empty() && req.base != ZERO_OID;
         if has_base {
             gitexec::validate_rev(&req.base).map_err(browse_err)?;
         }
-        let mut merge_base = String::new();
-        let mut has_merge_base = false;
-        let mut diff_base = req.base.clone();
-        if has_base
-            && let Ok((mb, ok)) = gitexec::merge_base(&git_dir, &req.git_env, &req.base, &req.head)
-            && ok
-            && !mb.is_empty()
-        {
-            merge_base = mb.clone();
-            has_merge_base = true;
-            diff_base = mb;
-        }
-        let skip_diff_stat = match req.mode {
-            DiffMode::MergeBaseOnly {} => true,
-            DiffMode::RequireMergeBase {} => has_base && !has_merge_base,
-            DiffMode::FallbackTwoDot {} => false,
-        };
-        if skip_diff_stat {
-            return Ok(DiffResponse {
-                merge_base,
-                has_merge_base,
-                added: Vec::new(),
-                modified: Vec::new(),
-                deleted: Vec::new(),
-                all: Vec::new(),
-            });
-        }
-        let ds = match req.mode {
-            DiffMode::RequireMergeBase {} => {
-                gitexec::diff_stat_endpoints(&git_dir, &req.git_env, &diff_base, &req.head)
-            }
-            DiffMode::FallbackTwoDot {} | DiffMode::MergeBaseOnly {} => {
-                gitexec::diff_stat(&git_dir, &req.git_env, &diff_base, &req.head)
-            }
-        }
-        .map_err(internal_err)?;
-        Ok(DiffResponse {
-            merge_base,
-            has_merge_base,
-            added: ds.added,
-            modified: ds.modified,
-            deleted: ds.deleted,
-            all: ds.all,
-        })
+        let key = req
+            .git_env
+            .is_empty()
+            .then(|| {
+                let env = read_cache::repo_env_stamp(&path)?;
+                let head = resolve_cache_oid(&path, &dir, &req.head, RefKind::Ref {})?;
+                let base = if has_base {
+                    resolve_cache_oid(&path, &dir, &req.base, RefKind::Ref {})?
+                } else {
+                    String::new()
+                };
+                Some(OdbKey(
+                    env,
+                    OdbOp::DiffStat(base, head, diff_mode_tag(req.mode)),
+                ))
+            })
+            .flatten();
+        self.odb_cached(
+            key,
+            |r: &DiffResponse| {
+                r.merge_base.len()
+                    + str_vec_bytes(&r.added)
+                    + str_vec_bytes(&r.modified)
+                    + str_vec_bytes(&r.deleted)
+                    + str_vec_bytes(&r.all)
+                    + 256
+            },
+            || {
+                let mut merge_base = String::new();
+                let mut has_merge_base = false;
+                let mut diff_base = req.base.clone();
+                if has_base
+                    && let Ok((mb, ok)) =
+                        gitexec::merge_base(&dir, &req.git_env, &req.base, &req.head)
+                    && ok
+                    && !mb.is_empty()
+                {
+                    merge_base = mb.clone();
+                    has_merge_base = true;
+                    diff_base = mb;
+                }
+                let skip = match req.mode {
+                    DiffMode::MergeBaseOnly {} => true,
+                    DiffMode::RequireMergeBase {} => has_base && !has_merge_base,
+                    DiffMode::FallbackTwoDot {} => false,
+                };
+                if skip {
+                    return Ok(DiffResponse {
+                        merge_base,
+                        has_merge_base,
+                        added: Vec::new(),
+                        modified: Vec::new(),
+                        deleted: Vec::new(),
+                        all: Vec::new(),
+                    });
+                }
+                let ds = match req.mode {
+                    DiffMode::RequireMergeBase {} => {
+                        gitexec::diff_stat_endpoints(&dir, &req.git_env, &diff_base, &req.head)
+                    }
+                    DiffMode::FallbackTwoDot {} | DiffMode::MergeBaseOnly {} => {
+                        gitexec::diff_stat(&dir, &req.git_env, &diff_base, &req.head)
+                    }
+                }
+                .map_err(internal_err)?;
+                Ok(DiffResponse {
+                    merge_base,
+                    has_merge_base,
+                    added: ds.added,
+                    modified: ds.modified,
+                    deleted: ds.deleted,
+                    all: ds.all,
+                })
+            },
+        )
     }
 
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
-        let (content, found) = gitexec::read_blob(
-            &self.git_dir(&req.owner, &req.name).display().to_string(),
-            &req.git_env,
-            &req.rev,
-            &req.path,
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let key = req.git_env.is_empty().then(|| {
+            Some(OdbKey(
+                read_cache::repo_env_stamp(&path)?,
+                OdbOp::ReadBlob(
+                    resolve_cache_oid(&path, &dir, &req.rev, RefKind::Ref {})?,
+                    req.path.clone(),
+                ),
+            ))
+        });
+        self.odb_cached(
+            key.flatten(),
+            |r: &ReadBlobResponse| {
+                if r.found {
+                    r.content.len() + 128
+                } else {
+                    usize::MAX
+                }
+            },
+            || {
+                let (content, found) = gitexec::read_blob(&dir, &req.git_env, &req.rev, &req.path)
+                    .map_err(internal_err)?;
+                Ok(ReadBlobResponse { content, found })
+            },
         )
-        .map_err(internal_err)?;
-        Ok(ReadBlobResponse { content, found })
     }
 
     fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
-        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
-        gitexec::list_tree(&git_dir, &[], &req).map_err(browse_err)
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let norm = gitexec::validate_rel_path(&req.path, true).map_err(browse_err)?;
+        let key = read_cache::repo_env_stamp(&path).and_then(|e| {
+            let oid = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Tree {})?;
+            Some(OdbKey(
+                e,
+                OdbOp::ListTree(oid, norm, u8::from(req.recursive)),
+            ))
+        });
+        let mut out = self.odb_cached(
+            key,
+            |r: &ListTreeResponse| {
+                r.rev.len()
+                    + r.path.len()
+                    + r.entries
+                        .iter()
+                        .map(|e| e.name.len() + e.path.len() + 192)
+                        .sum::<usize>()
+                    + 320
+            },
+            || gitexec::list_tree(&dir, &[], &req).map_err(browse_err),
+        )?;
+        out.rev = req.rev;
+        Ok(out)
     }
 
     fn read_blob_preview(
         &self,
         req: ReadBlobPreviewRequest,
     ) -> Result<ReadBlobPreviewResponse, RpcError> {
-        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
-        gitexec::read_blob_preview(&git_dir, &[], &req).map_err(browse_err)
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let norm = gitexec::validate_rel_path(&req.path, false).map_err(browse_err)?;
+        let cap = req.max_bytes.clamp(1, 1_048_576);
+        let key = read_cache::repo_env_stamp(&path).and_then(|e| {
+            let oid = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Commit {})?;
+            Some(OdbKey(e, OdbOp::BlobPreview(oid, norm, cap)))
+        });
+        let mut out = self.odb_cached(
+            key,
+            |r: &ReadBlobPreviewResponse| {
+                let body = match &r.payload {
+                    graft_core::wire::BlobPayload::Text { text, .. } => text.len(),
+                    graft_core::wire::BlobPayload::Binary {} => 0,
+                };
+                r.rev.len() + r.resolved_oid.len() + r.path.len() + body + 256
+            },
+            || gitexec::read_blob_preview(&dir, &[], &req).map_err(browse_err),
+        )?;
+        out.rev = req.rev;
+        Ok(out)
     }
 
     fn read_git_blob(
@@ -933,13 +1116,73 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
-        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
-        gitexec::list_commits(&git_dir, &[], &req).map_err(browse_err)
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let norm = gitexec::validate_rel_path(&req.path, true).map_err(browse_err)?;
+        let limit = req.limit.clamp(1, 100);
+        let key = (|| {
+            let env = read_cache::repo_env_stamp(&path)?;
+            let oid = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Commit {})?;
+            let ex = if req.exclude.trim().is_empty() {
+                String::new()
+            } else {
+                resolve_cache_oid(&path, &dir, req.exclude.trim(), RefKind::Commit {})?
+            };
+            Some(OdbKey(
+                env,
+                OdbOp::ListCommits(oid, ex, norm, req.skip, limit),
+            ))
+        })();
+        let mut out = self.odb_cached(
+            key,
+            |r: &ListCommitsResponse| {
+                r.rev.len()
+                    + r.commits
+                        .iter()
+                        .map(|c| {
+                            c.subject.len()
+                                + c.body.len()
+                                + c.author_name.len()
+                                + c.author_email.len()
+                                + c.authored_at.len()
+                                + str_vec_bytes(&c.parents)
+                                + 320
+                        })
+                        .sum::<usize>()
+                    + 256
+            },
+            || gitexec::list_commits(&dir, &[], &req).map_err(browse_err),
+        )?;
+        out.rev = req.rev;
+        Ok(out)
     }
 
     fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
-        let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
-        gitexec::patch_diff(&git_dir, &[], &req).map_err(browse_err)
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        let cap = if req.max_bytes == 0 {
+            524_288
+        } else {
+            req.max_bytes.clamp(1, 1_048_576)
+        };
+        let key = (|| {
+            let env = read_cache::repo_env_stamp(&path)?;
+            let head = resolve_cache_oid(&path, &dir, &req.head, RefKind::Commit {})?;
+            let base = if req.base.is_empty() {
+                String::new()
+            } else {
+                resolve_cache_oid(&path, &dir, &req.base, RefKind::Commit {})?
+            };
+            Some(OdbKey(env, OdbOp::PatchDiff(base, head, cap)))
+        })();
+        let mut out = self.odb_cached(
+            key,
+            |r: &PatchDiffResponse| r.base.len() + r.head.len() + r.diff.len() + 256,
+            || gitexec::patch_diff(&dir, &[], &req).map_err(browse_err),
+        )?;
+        out.base = req.base;
+        out.head = req.head;
+        Ok(out)
     }
 
     fn batch_merge_tree(
@@ -1454,6 +1697,8 @@ impl DataPlaneClient for DataPlane {
         let start = Instant::now();
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
+        self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
+        read_cache::invalidate_repo_refs(&git_dir_path);
         let repo_lock = {
             let mut map = self
                 .shadow_locks
