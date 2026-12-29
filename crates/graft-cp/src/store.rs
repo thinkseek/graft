@@ -330,7 +330,7 @@ pub struct MergeabilityUpdate {
 }
 
 /// Detail level for [`Store::list_changes_paged`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChangeDetailLevel {
     Full {},
     Compact {},
@@ -350,10 +350,19 @@ type SubMap = HashMap<u64, SyncSender<Event>>;
 
 struct Inner {
     repos: HashMap<String, RepoState>,
+    repo_revs: HashMap<String, u64>,
+    rev_seq: u64,
     events: HashMap<String, Vec<Event>>,
     subs: HashMap<String, SubMap>,
     seq: i64,
     next_sub: u64,
+}
+
+impl Inner {
+    fn bump_repo_rev(&mut self, key: &str) {
+        self.rev_seq = self.rev_seq.wrapping_add(1).max(1);
+        self.repo_revs.insert(key.to_string(), self.rev_seq);
+    }
 }
 
 /// Thread-safe coordination store.
@@ -402,6 +411,8 @@ impl Store {
             root,
             inner: RwLock::new(Inner {
                 repos,
+                repo_revs: HashMap::new(),
+                rev_seq: 1,
                 events: HashMap::new(),
                 subs: HashMap::new(),
                 seq: 0,
@@ -619,6 +630,7 @@ impl Store {
             return Err(CpError::AlreadyExists(format!("repository {key}")));
         }
         inner.repos.insert(key.clone(), snap.0);
+        inner.bump_repo_rev(&key);
         self.publish_locked(
             &mut inner,
             &key,
@@ -651,6 +663,51 @@ impl Store {
             .map(|st| st.config.data_plane_node_id.clone())
     }
 
+    /// Monotonic per-repository revision bumped on every durable repo/change/shadow
+    /// state mutation (used to stamp pre-encoded HTTP read caches).
+    #[must_use]
+    pub fn repo_revision(&self, owner: &str, name: &str) -> Option<u64> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        inner
+            .repos
+            .contains_key(&key)
+            .then(|| inner.repo_revs.get(&key).copied().unwrap_or(1))
+    }
+
+    /// Lightweight `(repo_rev, default_branch)` lookup without cloning `RepoConfig`.
+    #[must_use]
+    pub fn repo_rev_and_branch(&self, owner: &str, name: &str) -> Option<(u64, String)> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner.repos.get(&key)?;
+        let rev = inner.repo_revs.get(&key).copied().unwrap_or(1);
+        Some((rev, st.config.default_branch.clone()))
+    }
+
+    /// Fetch `(repo_rev, base_oid, head_oid)` for a change without cloning its
+    /// `touched_paths` / `deleted_paths` arrays.
+    pub fn get_change_diff_coords(
+        &self,
+        owner: &str,
+        name: &str,
+        number: i64,
+    ) -> CpResult<(u64, String, String)> {
+        let key = repo_key(owner, name);
+        let inner = self.inner.read().expect("store lock poisoned");
+        let st = inner
+            .repos
+            .get(&key)
+            .ok_or_else(|| CpError::NotFound(key.clone()))?;
+        let rev = inner.repo_revs.get(&key).copied().unwrap_or(1);
+        let c = st
+            .changes
+            .iter()
+            .find(|c| c.number == number)
+            .ok_or_else(|| CpError::NotFound(format!("change #{number}")))?;
+        Ok((rev, c.base_oid.clone(), c.head_oid.clone()))
+    }
+
     /// List all repositories sorted by full name.
     #[must_use]
     pub fn list_repos(&self) -> Vec<RepoConfig> {
@@ -674,6 +731,7 @@ impl Store {
         self.write_state_file(&snapshot)?;
         let mut inner = self.inner.write().expect("store lock poisoned");
         inner.repos.insert(key.to_string(), snapshot.0);
+        inner.bump_repo_rev(key);
         for (kind, payload) in events {
             self.publish_locked(&mut inner, key, kind, payload);
         }
@@ -783,10 +841,11 @@ impl Store {
         self.append_wal_record(&owner, &name, &record)?;
         {
             let mut inner = self.inner.write().expect("store lock poisoned");
-            if let Some(st) = inner.repos.get_mut(key)
-                && let Err(e) = apply_wal_op(st, record.op)
-            {
-                timex::log_line(format!("store wal live apply {key} failed: {e}"));
+            if let Some(st) = inner.repos.get_mut(key) {
+                if let Err(e) = apply_wal_op(st, record.op) {
+                    timex::log_line(format!("store wal live apply {key} failed: {e}"));
+                }
+                inner.bump_repo_rev(key);
             }
             for (kind, payload) in events {
                 self.publish_locked(&mut inner, key, kind, payload);
@@ -1076,6 +1135,8 @@ impl Store {
         {
             let mut inner = self.inner.write().expect("store lock poisoned");
             inner.repos.remove(&key);
+            inner.repo_revs.remove(&key);
+            inner.rev_seq = inner.rev_seq.wrapping_add(1).max(1);
             inner.events.remove(&key);
             inner.subs.remove(&key);
         }
@@ -1810,11 +1871,10 @@ impl Store {
         };
         let mut out = Vec::with_capacity(slice.len());
         for c in slice {
-            let mut item = c.clone();
-            if query.detail == (ChangeDetailLevel::Compact {}) {
-                item.touched_paths.clear();
-                item.deleted_paths.clear();
-            }
+            let item = match query.detail {
+                ChangeDetailLevel::Compact {} => compact_change_clone(c),
+                ChangeDetailLevel::Full {} => c.clone(),
+            };
             out.push(item);
         }
         Ok(out)
@@ -3052,6 +3112,37 @@ fn compact_archived_change(c: &mut Change) {
         c.hotspot_hits.shrink_to_fit();
         c.protected_hits.clear();
         c.protected_hits.shrink_to_fit();
+    }
+}
+
+fn compact_change_clone(c: &Change) -> Change {
+    Change {
+        number: c.number,
+        change_id: c.change_id.clone(),
+        title: c.title.clone(),
+        source_ref: c.source_ref.clone(),
+        target_branch: c.target_branch.clone(),
+        base_oid: c.base_oid.clone(),
+        head_oid: c.head_oid.clone(),
+        state: c.state,
+        draft: c.draft,
+        author: c.author.clone(),
+        claim_issue: c.claim_issue.clone(),
+        touched_paths: Vec::new(),
+        deleted_paths: Vec::new(),
+        blast_modules: c.blast_modules.clone(),
+        core_paths: c.core_paths.clone(),
+        hotspot_hits: c.hotspot_hits.clone(),
+        protected_hits: c.protected_hits.clone(),
+        mergeability: c.mergeability.clone(),
+        train_position: c.train_position,
+        speculative_tree_oid: c.speculative_tree_oid.clone(),
+        speculative_commit_oid: c.speculative_commit_oid.clone(),
+        train_evicted_head_oid: c.train_evicted_head_oid.clone(),
+        merged_commit_oid: c.merged_commit_oid.clone(),
+        upstream_url: c.upstream_url.clone(),
+        upstream_pr_number: c.upstream_pr_number,
+        updated_at: c.updated_at.clone(),
     }
 }
 

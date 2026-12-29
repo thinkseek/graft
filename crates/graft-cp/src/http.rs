@@ -41,6 +41,7 @@ use crate::auth::{HttpAuth, repo_scope_allows};
 use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
 use crate::controlplane::{ControlPlane, PersonaGate, ShadowSyncOptions, parse_change_state};
 use crate::error::CpError;
+use crate::http_cache::{HttpCacheKey, HttpReadCache, WireEncoding};
 
 /// Parsed HTTP request handed to CP handlers and to the all-in-one fallback.
 #[derive(Debug, Clone)]
@@ -131,12 +132,19 @@ pub fn serve_with_tls(
 
 struct ServerCtx {
     cp: Arc<ControlPlane>,
+    read_cache: HttpReadCache,
     fallback: Option<FallbackHandler>,
     stream_fallback: Option<StreamFallbackHandler>,
     tls: Option<Arc<graft_core::rustls::ServerConfig>>,
     overflow_active: Arc<AtomicUsize>,
     sse_active: Arc<AtomicUsize>,
     timeouts: HttpTimeouts,
+}
+
+#[derive(Clone, Copy)]
+struct DispatchCtx<'a> {
+    cp: &'a ControlPlane,
+    cache: &'a HttpReadCache,
 }
 
 const DEFAULT_MAX_SSE_CONNS: usize = 512;
@@ -224,6 +232,7 @@ pub fn serve_with_timeouts(
         overflow_active: Arc::clone(&cp.telemetry.overflow_active),
         sse_active: Arc::clone(&cp.telemetry.sse_active),
         cp,
+        read_cache: HttpReadCache::new(),
         fallback,
         stream_fallback,
         tls,
@@ -306,12 +315,6 @@ enum KeepAliveMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResponseEncoding {
-    Identity {},
-    Gzip {},
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamFate {
     Reusable {},
     MustClose {},
@@ -320,7 +323,7 @@ enum StreamFate {
 #[derive(Debug, Clone, Copy)]
 struct ConnCtx {
     keep_alive: KeepAliveMode,
-    encoding: ResponseEncoding,
+    encoding: WireEncoding,
     fate: StreamFate,
 }
 
@@ -328,7 +331,7 @@ impl Default for ConnCtx {
     fn default() -> Self {
         Self {
             keep_alive: KeepAliveMode::Close {},
-            encoding: ResponseEncoding::Identity {},
+            encoding: WireEncoding::Identity {},
             fate: StreamFate::MustClose {},
         }
     }
@@ -556,9 +559,9 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
             && !is_git_smart_http_path_decoded(&req_decoded_path)
             && !is_git_bundle_path_decoded(&req_decoded_path);
         let encoding = if client_accepts_gzip(&req) {
-            ResponseEncoding::Gzip {}
+            WireEncoding::Gzip {}
         } else {
-            ResponseEncoding::Identity {}
+            WireEncoding::Identity {}
         };
         set_conn_ctx(ConnCtx {
             keep_alive: if can_keep {
@@ -573,7 +576,14 @@ fn handle_connection(ctx: Arc<ServerCtx>, stream: TcpStream) -> Result<(), ()> {
                 StreamFate::MustClose {}
             },
         });
-        let outcome = dispatch(&ctx.cp, reader.get_mut(), &req);
+        let outcome = dispatch(
+            DispatchCtx {
+                cp: &ctx.cp,
+                cache: &ctx.read_cache,
+            },
+            reader.get_mut(),
+            &req,
+        );
         match outcome {
             DispatchOutcome::UpgradeSse {
                 owner,
@@ -1122,37 +1132,24 @@ fn connection_header_lines() -> &'static str {
     }
 }
 
-fn send_bytes(
+fn write_http_response(
     stream: &mut TransportStream,
     status: u16,
     content_type: &str,
     extra_headers: &[(String, String)],
-    body: &[u8],
+    wire_body: &[u8],
+    wire: WireEncoding,
 ) {
-    let already_encoded = extra_headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding"));
     let has_vary = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("Vary"));
-    let compressed = if !already_encoded
-        && get_conn_ctx().encoding == (ResponseEncoding::Gzip {})
-        && body.len() >= GZIP_MIN_BYTES
-        && is_compressible_type(content_type)
-    {
-        gzip_bytes(body).filter(|gz| gz.len() < body.len())
-    } else {
-        None
-    };
-    let wire_body = compressed.as_deref().unwrap_or(body);
-
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{}",
         reason_phrase(status),
         wire_body.len(),
         connection_header_lines(),
     );
-    if compressed.is_some() {
+    if wire == (WireEncoding::Gzip {}) {
         head.push_str("Content-Encoding: gzip\r\n");
         if !has_vary {
             head.push_str("Vary: Accept-Encoding\r\n");
@@ -1167,6 +1164,77 @@ fn send_bytes(
         || stream.flush().is_err()
     {
         mark_stream_must_close();
+    }
+}
+
+fn send_bytes(
+    stream: &mut TransportStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) {
+    let already_encoded = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding"));
+    let compressed = if !already_encoded
+        && get_conn_ctx().encoding == (WireEncoding::Gzip {})
+        && body.len() >= GZIP_MIN_BYTES
+        && is_compressible_type(content_type)
+    {
+        gzip_bytes(body).filter(|gz| gz.len() < body.len())
+    } else {
+        None
+    };
+    let wire = if compressed.is_some() {
+        WireEncoding::Gzip {}
+    } else {
+        WireEncoding::Identity {}
+    };
+    let wire_body = compressed.as_deref().unwrap_or(body);
+    write_http_response(stream, status, content_type, extra_headers, wire_body, wire);
+}
+
+fn try_send_cached(
+    cache: &HttpReadCache,
+    stream: &mut TransportStream,
+    key: &HttpCacheKey,
+    extra_headers: &[(String, String)],
+) -> bool {
+    let accept = get_conn_ctx().encoding;
+    let Some((body, wire)) = cache.get(key, accept) else {
+        return false;
+    };
+    write_http_response(stream, 200, "application/json", extra_headers, &body, wire);
+    true
+}
+
+fn send_and_cache_json<T: Serialize>(
+    cache: &HttpReadCache,
+    stream: &mut TransportStream,
+    key: Option<HttpCacheKey>,
+    extra_headers: &[(String, String)],
+    value: &T,
+) {
+    let accept = get_conn_ctx().encoding;
+    let raw = match serde_json::to_vec(value) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 500, &e.to_string());
+            return;
+        }
+    };
+    let (body, wire) = if accept == (WireEncoding::Gzip {})
+        && raw.len() >= GZIP_MIN_BYTES
+        && let Some(gz) = gzip_bytes(&raw).filter(|g| g.len() < raw.len())
+    {
+        (Arc::new(gz), WireEncoding::Gzip {})
+    } else {
+        (Arc::new(raw), WireEncoding::Identity {})
+    };
+    write_http_response(stream, 200, "application/json", extra_headers, &body, wire);
+    if let Some(k) = key {
+        cache.insert(k, accept, body, wire);
     }
 }
 
@@ -1302,8 +1370,7 @@ fn serve_web_ui(stream: &mut TransportStream, req: &RawHttpRequest, head_only: b
         send_head_only(stream, 304, "text/html; charset=utf-8", &headers, 0);
         return;
     }
-    let use_gzip =
-        get_conn_ctx().encoding == (ResponseEncoding::Gzip {}) && !assets.gzipped.is_empty();
+    let use_gzip = get_conn_ctx().encoding == (WireEncoding::Gzip {}) && !assets.gzipped.is_empty();
     let body = if use_gzip {
         headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
         assets.gzipped.as_slice()
@@ -1531,10 +1598,11 @@ fn csrf_rejection_with_form(
 }
 
 fn dispatch(
-    cp: &ControlPlane,
+    dctx: DispatchCtx<'_>,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
 ) -> DispatchOutcome {
+    let cp = dctx.cp;
     let (path, query) = split_target(&req.target);
     let segs = path_segments(path);
     let q = query_map(query);
@@ -1911,7 +1979,7 @@ fn dispatch(
             return DispatchOutcome::Handled {};
         }
         let repo_ref = RepoRef { owner, name };
-        return dispatch_repo(cp, stream, req, repo_ref, &segs[5..], &q, &auth);
+        return dispatch_repo(dctx, stream, req, repo_ref, &segs[5..], &q, &auth);
     }
 
     // -- persona code-host adapter (repo-scope enforced) --------------------
@@ -2885,7 +2953,7 @@ struct RepoRef<'a> {
 }
 
 fn dispatch_repo(
-    cp: &ControlPlane,
+    dctx: DispatchCtx<'_>,
     stream: &mut TransportStream,
     req: &RawHttpRequest,
     repo_ref: RepoRef<'_>,
@@ -2893,6 +2961,8 @@ fn dispatch_repo(
     q: &HashMap<String, String>,
     auth: &HttpAuth,
 ) -> DispatchOutcome {
+    let cp = dctx.cp;
+    let cache = dctx.cache;
     let owner = repo_ref.owner;
     let repo = repo_ref.name;
     let m = req.method.as_str();
@@ -2994,11 +3064,11 @@ fn dispatch_repo(
 
     // -- read-only code browser ---------------------------------------------
     if m == "GET" && tail.len() == 1 && tail[0] == "tree" {
-        handle_browse_tree(cp, stream, owner, repo, q);
+        handle_browse_tree(cp, cache, stream, owner, repo, q);
         return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 1 && tail[0] == "blob" {
-        handle_browse_blob(cp, stream, owner, repo, q);
+        handle_browse_blob(cp, cache, stream, owner, repo, q);
         return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 1 && tail[0] == "commits" {
@@ -3014,14 +3084,14 @@ fn dispatch_repo(
         && matches!(tail[0].as_str(), "changes" | "pulls")
         && tail[2] == "diff"
     {
-        handle_change_diff(cp, stream, owner, repo, &tail[1]);
+        handle_change_diff(cp, cache, stream, owner, repo, &tail[1]);
         return DispatchOutcome::Handled {};
     }
 
     // changes / pulls collection
     if tail.len() == 1 && (tail[0] == "changes" || tail[0] == "pulls") {
         match m {
-            "GET" => handle_list_changes(cp, stream, owner, repo, q),
+            "GET" => handle_list_changes(cp, cache, stream, owner, repo, q),
             "POST" => handle_create_change(cp, stream, req, owner, repo, auth),
             _ => send_error(stream, 405, "method not allowed"),
         }
@@ -3212,17 +3282,11 @@ fn dispatch_repo(
 
     // radar / train
     if tail.len() == 1 && tail[0] == "radar" && m == "GET" {
-        match cp.build_radar(owner, repo) {
-            Ok(r) => send_json(stream, 200, &r),
-            Err(e) => send_store_error(stream, &e),
-        }
+        handle_radar(cp, cache, stream, owner, repo);
         return DispatchOutcome::Handled {};
     }
     if tail.len() == 1 && tail[0] == "train" && m == "GET" {
-        match cp.simulate_train(owner, repo) {
-            Ok(r) => send_json(stream, 200, &r),
-            Err(e) => send_store_error(stream, &e),
-        }
+        handle_train(cp, cache, stream, owner, repo);
         return DispatchOutcome::Handled {};
     }
     if tail.len() == 2 && tail[0] == "train" {
@@ -3250,15 +3314,8 @@ fn dispatch_repo(
     if tail[0] == "shadow" && tail.len() == 2 {
         match tail[1].as_str() {
             "sync" if m == "POST" => handle_shadow_sync(cp, stream, req, owner, repo, auth),
-            "status" if m == "GET" => match cp.store.stored_shadow(owner, repo) {
-                Ok(Some(s)) => send_json(stream, 200, &s),
-                Ok(None) => send_error(stream, 404, "no shadow status for repository"),
-                Err(e) => send_store_error(stream, &e),
-            },
-            "report" if m == "GET" => match cp.store.get_shadow_report(owner, repo) {
-                Ok(r) => send_json(stream, 200, &r),
-                Err(e) => send_store_error(stream, &e),
-            },
+            "status" if m == "GET" => handle_shadow_status(cp, cache, stream, owner, repo),
+            "report" if m == "GET" => handle_shadow_report(cp, cache, stream, owner, repo),
             _ => send_error(stream, 404, "not found"),
         }
         return DispatchOutcome::Handled {};
@@ -4527,8 +4584,36 @@ fn browse_ref<'a>(q: &'a HashMap<String, String>, default_branch: &'a str) -> St
         .to_string()
 }
 
+fn resolve_cache_oid(cp: &ControlPlane, owner: &str, repo: &str, rev: &str) -> Option<String> {
+    if is_full_hex_oid(rev) {
+        return Some(rev.to_string());
+    }
+    let res = cp
+        .dp
+        .resolve_ref(graft_core::wire::ResolveRefRequest {
+            owner: owner.to_string(),
+            name: repo.to_string(),
+            rev: rev.to_string(),
+            git_env: Vec::new(),
+        })
+        .ok()?;
+    (res.found && is_full_hex_oid(&res.oid)).then_some(res.oid)
+}
+
+fn immutable_cache_headers(immutable: bool) -> Vec<(String, String)> {
+    if immutable {
+        vec![(
+            "Cache-Control".to_string(),
+            "private, max-age=31536000, immutable".to_string(),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
 fn handle_browse_tree(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -4549,30 +4634,50 @@ fn handle_browse_tree(
     }
     let path = q.get("path").cloned().unwrap_or_default();
     let immutable = is_full_hex_oid(&rev);
+    let extra_headers = immutable_cache_headers(immutable);
+    let cache_key = cp.store.repo_revision(owner, repo).and_then(|repo_rev| {
+        let resolved_oid = resolve_cache_oid(cp, owner, repo, &rev)?;
+        Some((
+            repo_rev,
+            resolved_oid.clone(),
+            HttpCacheKey::BrowseTree {
+                repo: cfg.full_name(),
+                rev: repo_rev,
+                req_rev: rev.clone(),
+                resolved_oid,
+                path: path.clone(),
+            },
+        ))
+    });
+    if let Some((_, _, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &extra_headers)
+    {
+        return;
+    }
     let req = graft_core::wire::ListTreeRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev,
+        rev: rev.clone(),
         path,
         recursive: false,
     };
     match cp.dp.list_tree(req) {
-        Ok(resp) if immutable => send_json_with_headers(
-            stream,
-            200,
-            &[(
-                "Cache-Control".to_string(),
-                "private, max-age=31536000, immutable".to_string(),
-            )],
-            &resp,
-        ),
-        Ok(resp) => send_json(stream, 200, &resp),
+        Ok(resp) => {
+            let commit_key = cache_key.and_then(|(repo_rev, oid, key)| {
+                let rev_ok = cp.store.repo_revision(owner, repo) == Some(repo_rev);
+                let oid_ok =
+                    immutable || resolve_cache_oid(cp, owner, repo, &rev).as_deref() == Some(&oid);
+                (rev_ok && oid_ok).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &extra_headers, &resp);
+        }
         Err(e) => send_rpc_error(stream, e),
     }
 }
 
 fn handle_browse_blob(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -4610,24 +4715,44 @@ fn handle_browse_blob(
         None => 524_288,
     };
     let immutable = is_full_hex_oid(&rev);
+    let extra_headers = immutable_cache_headers(immutable);
+    let cache_key = cp.store.repo_revision(owner, repo).and_then(|repo_rev| {
+        let resolved_oid = resolve_cache_oid(cp, owner, repo, &rev)?;
+        Some((
+            repo_rev,
+            resolved_oid.clone(),
+            HttpCacheKey::BrowseBlob {
+                repo: cfg.full_name(),
+                rev: repo_rev,
+                req_rev: rev.clone(),
+                resolved_oid,
+                path: path.clone(),
+                max_bytes,
+            },
+        ))
+    });
+    if let Some((_, _, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &extra_headers)
+    {
+        return;
+    }
     let req = graft_core::wire::ReadBlobPreviewRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev,
+        rev: rev.clone(),
         path,
         max_bytes,
     };
     match cp.dp.read_blob_preview(req) {
-        Ok(resp) if immutable => send_json_with_headers(
-            stream,
-            200,
-            &[(
-                "Cache-Control".to_string(),
-                "private, max-age=31536000, immutable".to_string(),
-            )],
-            &resp,
-        ),
-        Ok(resp) => send_json(stream, 200, &resp),
+        Ok(resp) => {
+            let commit_key = cache_key.and_then(|(repo_rev, oid, key)| {
+                let rev_ok = cp.store.repo_revision(owner, repo) == Some(repo_rev);
+                let oid_ok =
+                    immutable || resolve_cache_oid(cp, owner, repo, &rev).as_deref() == Some(&oid);
+                (rev_ok && oid_ok).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &extra_headers, &resp);
+        }
         Err(e) => send_rpc_error(stream, e),
     }
 }
@@ -4749,6 +4874,7 @@ fn handle_commit_diff(
 /// Diff for a change/pull request using its persisted base/head OIDs.
 fn handle_change_diff(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -4758,22 +4884,41 @@ fn handle_change_diff(
         send_error(stream, 400, "invalid change number");
         return;
     };
-    let change = match cp.store.get_change(owner, repo, num) {
-        Ok(c) => c,
+    let (repo_rev, base_oid, head_oid) = match cp.store.get_change_diff_coords(owner, repo, num) {
+        Ok(coords) => coords,
         Err(e) => {
             send_store_error(stream, &e);
             return;
         }
     };
+    let max_bytes = 524_288;
+    let cache_key = (is_full_hex_oid(&head_oid)
+        && (base_oid.is_empty() || is_full_hex_oid(&base_oid)))
+    .then(|| HttpCacheKey::ChangeDiff {
+        repo: format!("{owner}/{repo}"),
+        rev: repo_rev,
+        base_oid: base_oid.clone(),
+        head_oid: head_oid.clone(),
+        max_bytes,
+    });
+    if let Some(key) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
     let req = graft_core::wire::PatchDiffRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        base: change.base_oid,
-        head: change.head_oid,
-        max_bytes: 524_288,
+        base: base_oid,
+        head: head_oid,
+        max_bytes,
     };
     match cp.dp.patch_diff(req) {
-        Ok(resp) => send_json(stream, 200, &resp),
+        Ok(resp) => {
+            let commit_key =
+                cache_key.filter(|_| cp.store.repo_revision(owner, repo) == Some(repo_rev));
+            send_and_cache_json(cache, stream, commit_key, &[], &resp);
+        }
         Err(e) => send_rpc_error(stream, e),
     }
 }
@@ -4957,8 +5102,152 @@ fn handle_compare(
     );
 }
 
+fn handle_radar(
+    cp: &ControlPlane,
+    cache: &HttpReadCache,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+) {
+    let cache_key = cp
+        .store
+        .repo_rev_and_branch(owner, repo)
+        .and_then(|(rev, branch)| {
+            let base_oid = resolve_cache_oid(cp, owner, repo, &format!("refs/heads/{branch}"))?;
+            Some((
+                rev,
+                base_oid.clone(),
+                HttpCacheKey::Radar {
+                    repo: format!("{owner}/{repo}"),
+                    rev,
+                    base_oid,
+                },
+            ))
+        });
+    if let Some((_, _, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
+    match cp.build_radar(owner, repo) {
+        Ok(r) => {
+            let commit_key = cache_key.and_then(|(rev, base_oid, key)| {
+                (r.base_oid == base_oid && cp.store.repo_revision(owner, repo) == Some(rev))
+                    .then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &[], &r);
+        }
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_train(
+    cp: &ControlPlane,
+    cache: &HttpReadCache,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+) {
+    let cache_key = cp
+        .store
+        .repo_rev_and_branch(owner, repo)
+        .and_then(|(rev, branch)| {
+            let base_oid = resolve_cache_oid(cp, owner, repo, &format!("refs/heads/{branch}"))?;
+            Some((
+                rev,
+                base_oid.clone(),
+                HttpCacheKey::Train {
+                    repo: format!("{owner}/{repo}"),
+                    rev,
+                    base_oid,
+                },
+            ))
+        });
+    if let Some((_, _, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
+    match cp.simulate_train(owner, repo) {
+        Ok(r) => {
+            let commit_key = cache_key.and_then(|(rev, base_oid, key)| {
+                (r.base_oid == base_oid && cp.store.repo_revision(owner, repo) == Some(rev))
+                    .then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &[], &r);
+        }
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_shadow_status(
+    cp: &ControlPlane,
+    cache: &HttpReadCache,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+) {
+    let cache_key = cp.store.repo_revision(owner, repo).map(|rev| {
+        (
+            rev,
+            HttpCacheKey::ShadowStatus {
+                repo: format!("{owner}/{repo}"),
+                rev,
+            },
+        )
+    });
+    if let Some((_, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
+    match cp.store.stored_shadow(owner, repo) {
+        Ok(Some(s)) => {
+            let commit_key = cache_key.and_then(|(rev, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(rev)).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &[], &s);
+        }
+        Ok(None) => send_error(stream, 404, "no shadow status for repository"),
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
+fn handle_shadow_report(
+    cp: &ControlPlane,
+    cache: &HttpReadCache,
+    stream: &mut TransportStream,
+    owner: &str,
+    repo: &str,
+) {
+    let cache_key = cp.store.repo_revision(owner, repo).map(|rev| {
+        (
+            rev,
+            HttpCacheKey::ShadowReport {
+                repo: format!("{owner}/{repo}"),
+                rev,
+            },
+        )
+    });
+    if let Some((_, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
+    match cp.store.get_shadow_report(owner, repo) {
+        Ok(r) => {
+            let commit_key = cache_key.and_then(|(rev, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(rev)).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &[], &r);
+        }
+        Err(e) => send_store_error(stream, &e),
+    }
+}
+
 fn handle_list_changes(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -4992,6 +5281,24 @@ fn handle_list_changes(
     } else {
         crate::store::ChangeDetailLevel::Full {}
     };
+    let cache_key = cp.store.repo_revision(owner, repo).map(|rev| {
+        (
+            rev,
+            HttpCacheKey::ListChanges {
+                repo: format!("{owner}/{repo}"),
+                rev,
+                state: state_filter.map(|s| s.as_str()),
+                offset,
+                limit,
+                detail,
+            },
+        )
+    });
+    if let Some((_, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
     let result = cp.store.list_changes_paged(
         owner,
         repo,
@@ -5003,7 +5310,12 @@ fn handle_list_changes(
         },
     );
     match result {
-        Ok(changes) => send_json(stream, 200, &changes),
+        Ok(changes) => {
+            let commit_key = cache_key.and_then(|(rev, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(rev)).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &[], &changes);
+        }
         Err(e) => send_store_error(stream, &e),
     }
 }
