@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use graft_core::model::Timestamp;
+use graft_core::model::{Timestamp, normalize_authority};
 use graft_core::process::{MAX_TIMEOUT_SECS, parse_timeout_secs, run_command_with_timeout};
 use graft_core::text::find_subslice;
 
@@ -700,53 +700,9 @@ fn origin_of_url(url: &str) -> Option<String> {
     if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return None;
     }
-    let authority = normalize_authority(authority, &scheme)?;
-    Some(format!("{scheme}://{authority}"))
-}
-
-fn normalize_authority(authority: &str, scheme: &str) -> Option<String> {
-    let mut auth = authority.trim().to_ascii_lowercase();
-    if auth.is_empty() {
-        return None;
-    }
-    if let Some(rest) = auth.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        if host.is_empty() {
-            return None;
-        }
-        if tail.is_empty() {
-            return Some(format!("[{host}]"));
-        }
-        let port = tail.strip_prefix(':')?;
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let default_port = if scheme == "http" { "80" } else { "443" };
-        if port == default_port {
-            return Some(format!("[{host}]"));
-        }
-        return Some(format!("[{host}]:{port}"));
-    }
-    let (host, port) = match auth.rsplit_once(':') {
-        Some((h, p)) => {
-            if h.is_empty() || p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (h.to_string(), Some(p.to_string()))
-        }
-        None => (auth.clone(), None),
-    };
-    if host.contains(':') {
-        return None;
-    }
     let default_port = if scheme == "http" { "80" } else { "443" };
-    let normalized = match port {
-        Some(p) if p == default_port => host,
-        Some(p) => format!("{host}:{p}"),
-        None => host,
-    };
-    auth = normalized;
-    Some(auth)
+    let authority = normalize_authority(authority, default_port)?;
+    Some(format!("{scheme}://{authority}"))
 }
 
 /// One individual status entry from GitHub Combined Commit Status.
