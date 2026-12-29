@@ -1245,6 +1245,11 @@ impl ControlPlane {
         } else {
             c.target_branch.clone()
         };
+        if is_hidden_target_branch(&target, &cfg.hide_ref_prefixes) {
+            return Err(CpError::invalid(format!(
+                "target branch {target} is in a reserved or hidden namespace"
+            )));
+        }
         let base_res = self.dp.resolve_ref(ResolveRefRequest {
             owner: owner.to_string(),
             name: name.to_string(),
@@ -2038,6 +2043,11 @@ impl ControlPlane {
         } else {
             c.target_branch.clone()
         };
+        if is_hidden_target_branch(&target, &cfg.hide_ref_prefixes) {
+            return Err(CpError::invalid(format!(
+                "target branch {target} is in a reserved or hidden namespace"
+            )));
+        }
         let base_oid = if matches!(c.state, ChangeStateKind::Merged | ChangeStateKind::Closed)
             && !c.base_oid.is_empty()
         {
@@ -2861,6 +2871,11 @@ impl ControlPlane {
         } else {
             c.target_branch.clone()
         };
+        if is_hidden_target_branch(&target, &cfg.hide_ref_prefixes) {
+            return Err(CpError::invalid(format!(
+                "target branch {target} is in a reserved or hidden namespace"
+            )));
+        }
         let base_res = self.dp.resolve_ref(ResolveRefRequest {
             owner: owner.to_string(),
             name: name.to_string(),
@@ -3983,6 +3998,18 @@ impl ControlPlane {
                     results: Vec::new(),
                 };
             }
+            if let Some(target) = u.ref_name.strip_prefix("refs/for/")
+                && (target.is_empty() || is_hidden_target_branch(target, &cfg.hide_ref_prefixes))
+            {
+                return HookResponse {
+                    allowed: false,
+                    messages: vec![format!(
+                        "[graft] REJECT {}: target branch is in a reserved or hidden namespace",
+                        u.ref_name
+                    )],
+                    results: Vec::new(),
+                };
+            }
             if u.ref_name == default_ref {
                 if u.new_oid == ZERO_OID && principal_role < Role::Maintainer {
                     return HookResponse {
@@ -4322,6 +4349,16 @@ impl ControlPlane {
                     actual_ref: String::new(),
                     new_oid: String::new(),
                     reason: "unsupported virtual ref".to_string(),
+                });
+                continue;
+            }
+            if is_hidden_target_branch(target, &cfg.hide_ref_prefixes) {
+                results.push(HookRefResult {
+                    ref_name: u.ref_name.clone(),
+                    ok: false,
+                    actual_ref: String::new(),
+                    new_oid: String::new(),
+                    reason: "target branch is in a reserved or hidden namespace".to_string(),
                 });
                 continue;
             }
@@ -5141,7 +5178,7 @@ impl ControlPlane {
                 }
             }
 
-            let evicted_open_prs = self.reconcile_disappeared_prs(
+            let reconciled = self.reconcile_disappeared_prs(
                 &gh_owner,
                 &gh_repo,
                 &cfg.github_api_base,
@@ -5153,12 +5190,12 @@ impl ControlPlane {
                 owner,
                 name,
                 upserts,
-                Some(&open_nums),
-                Some(&evicted_open_prs),
+                Some(&reconciled.not_found_prs),
+                Some(&reconciled.evicted_open_prs),
             ) {
                 return Err(self.record_shadow_err(owner, name, &cfg, e));
             }
-            evicted_open_prs_out = evicted_open_prs;
+            evicted_open_prs_out = reconciled.evicted_open_prs;
         } else if opts.fetch_all_kept == FetchAllKept::On {
             let mut upserts: Vec<Change> = Vec::new();
             for r in &fetched.kept_refs {
@@ -5698,7 +5735,7 @@ impl ControlPlane {
         repo: &str,
         number: i64,
         repo_api_base: &str,
-    ) -> CpResult<GithubPR> {
+    ) -> CpResult<GithubPrLookup> {
         let (use_gh, base_url) = self.github_transport(repo_api_base);
         let path = format!("repos/{owner}/{repo}/pulls/{number}");
         let resp = if use_gh {
@@ -5707,6 +5744,9 @@ impl ControlPlane {
             let url = format!("{base_url}/{path}");
             github::fetch_via_http(&url, "", &github::github_token())?
         };
+        if resp.status == 404 {
+            return Ok(GithubPrLookup::NotFound {});
+        }
         if resp.status != 200 {
             return Err(CpError::Upstream(format!(
                 "github api HTTP {}: {}",
@@ -5714,8 +5754,9 @@ impl ControlPlane {
                 String::from_utf8_lossy(&resp.body).trim()
             )));
         }
-        serde_json::from_slice::<GithubPR>(&resp.body)
-            .map_err(|e| CpError::Upstream(format!("decode github pull #{number}: {e}")))
+        let pr = serde_json::from_slice::<GithubPR>(&resp.body)
+            .map_err(|e| CpError::Upstream(format!("decode github pull #{number}: {e}")))?;
+        Ok(GithubPrLookup::Found(Box::new(pr)))
     }
 
     fn reconcile_disappeared_prs(
@@ -5726,24 +5767,38 @@ impl ControlPlane {
         existing_by_num: &HashMap<i64, Change>,
         open_nums: &HashSet<i64>,
         upserts: &mut Vec<Change>,
-    ) -> HashSet<i64> {
+    ) -> ReconciledDisappearedPrs {
         const MAX_DISAPPEARED_PR_LOOKUPS: usize = 20;
-        let mut evicted_open_prs: HashSet<i64> = HashSet::new();
+        let mut out = ReconciledDisappearedPrs {
+            evicted_open_prs: HashSet::new(),
+            not_found_prs: HashSet::new(),
+        };
         let mut disappeared: Vec<i64> = existing_by_num
             .iter()
             .filter(|(num, c)| c.change_id.starts_with("gh-pr-") && !open_nums.contains(num))
             .map(|(num, _)| *num)
             .collect();
         disappeared.sort_unstable_by(|a, b| b.cmp(a));
+        // Unverified PRs beyond the per-sync lookup cap stay omitted from both
+        // `not_found_prs` and `evicted_open_prs` so `sync_changes_batch` keeps
+        // them Open with leases intact until a later sync verifies them.
         disappeared.truncate(MAX_DISAPPEARED_PR_LOOKUPS);
 
         for pr_num in disappeared {
             let Some(prev) = existing_by_num.get(&pr_num) else {
                 continue;
             };
-            let Ok(gh_pr) = self.fetch_github_pr(gh_owner, gh_repo, pr_num, repo_api_base) else {
-                // Leave omitted so sync_changes_batch falls back to Closed cleanly.
-                continue;
+            let gh_pr = match self.fetch_github_pr(gh_owner, gh_repo, pr_num, repo_api_base) {
+                Ok(GithubPrLookup::Found(pr)) => *pr,
+                Ok(GithubPrLookup::NotFound {}) => {
+                    out.not_found_prs.insert(pr_num);
+                    continue;
+                }
+                Err(_) => {
+                    // Transient GitHub/transport failure: keep Open with leases
+                    // intact rather than fabricating a close.
+                    continue;
+                }
             };
             let is_merged = gh_pr
                 .merged_at
@@ -5752,7 +5807,7 @@ impl ControlPlane {
             if !is_merged && gh_pr.state.eq_ignore_ascii_case("open") {
                 // Still open on GitHub (evicted from the bounded open-PR page);
                 // drop from the active snapshot without fabricating a close.
-                evicted_open_prs.insert(pr_num);
+                out.evicted_open_prs.insert(pr_num);
                 continue;
             }
             let mut next = prev.clone();
@@ -5772,7 +5827,7 @@ impl ControlPlane {
             }
             upserts.push(next);
         }
-        evicted_open_prs
+        out
     }
 
     fn fetch_github_open_prs(
@@ -6930,6 +6985,24 @@ pub fn is_hidden_revision(rev: &str, hide_prefixes: &[String]) -> bool {
         || is_hidden_ref(&format!("refs/tags/{base}"), hide_prefixes)
         || is_hidden_ref(&format!("refs/remotes/{base}"), hide_prefixes)
         || is_hidden_ref(&format!("refs/remotes/{base}/HEAD"), hide_prefixes)
+}
+
+/// True when a `refs/for/<target>` or change `target_branch` names a hidden
+/// branch or internal namespace.
+fn is_hidden_target_branch(target: &str, hide_prefixes: &[String]) -> bool {
+    let trimmed = target.trim();
+    is_hidden_revision(trimmed, hide_prefixes)
+        || is_hidden_ref(&format!("refs/heads/{trimmed}"), hide_prefixes)
+}
+
+enum GithubPrLookup {
+    Found(Box<GithubPR>),
+    NotFound {},
+}
+
+struct ReconciledDisappearedPrs {
+    evicted_open_prs: HashSet<i64>,
+    not_found_prs: HashSet<i64>,
 }
 
 /// Reference list helper used by the HTTP refs endpoint.

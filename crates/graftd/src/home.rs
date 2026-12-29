@@ -312,9 +312,8 @@ fn init_home_dir(home: &Path, listen: &str, mode: InitMode) -> Result<(), String
         home.join("tmp"),
         config_dir.clone(),
     ] {
-        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        create_private_dir(&dir)?;
     }
-    set_dir_mode_0700(&config_dir)?;
 
     let graftd_cfg_path = config_dir.join("graftd.json");
     if !graftd_cfg_path.exists() || matches!(mode, InitMode::OverwriteCredentials {}) {
@@ -434,6 +433,20 @@ pub(crate) fn loopback_client_url(listen: &str) -> String {
     } else {
         format!("http://{trimmed}")
     }
+}
+
+fn create_private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    set_dir_mode_0700(path)
 }
 
 fn set_dir_mode_0700(path: &Path) -> Result<(), String> {

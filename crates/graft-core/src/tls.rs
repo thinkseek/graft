@@ -12,11 +12,39 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
+
+/// Default aggregate wall-clock deadline for a server-side TLS handshake.
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default aggregate wall-clock deadline for reading an HTTP/1.1 request head.
+pub const DEFAULT_HTTP_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default aggregate wall-clock deadline for reading a buffered HTTP/1.1 body.
+pub const DEFAULT_HTTP_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Aggregate wall-clock deadlines for HTTP/1.1 ingress phases.
+///
+/// Streaming paths (Git Smart HTTP RPCs, LFS, bundles, CAS artifacts, SSE)
+/// clear the read deadline once the request head has been parsed.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpTimeouts {
+    pub tls_handshake: Duration,
+    pub head: Duration,
+    pub body: Duration,
+}
+
+impl Default for HttpTimeouts {
+    fn default() -> Self {
+        Self {
+            tls_handshake: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            head: DEFAULT_HTTP_HEAD_TIMEOUT,
+            body: DEFAULT_HTTP_BODY_TIMEOUT,
+        }
+    }
+}
 
 /// Load a Rustls server config from a PEM certificate chain and private key.
 ///
@@ -51,47 +79,147 @@ pub fn load_server_config(
     Ok(Arc::new(cfg))
 }
 
-/// A TCP stream that is either plain HTTP or a completed Rustls TLS session.
-///
-/// This closed ADT lets the CP/DP HTTP engines run one code path over both
-/// transports without `Box<dyn ReadWrite>` and without any unsafe code.
-pub enum TransportStream {
+/// TCP socket wrapper that enforces optional aggregate wall-clock deadlines on
+/// every underlying `read`/`write` call so byte-trickling Slowloris peers
+/// cannot reset `SO_RCVTIMEO` indefinitely.
+struct DeadlineTcpStream {
+    sock: TcpStream,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
+}
+
+impl DeadlineTcpStream {
+    fn new(sock: TcpStream) -> Self {
+        Self {
+            sock,
+            read_deadline: None,
+            write_deadline: None,
+        }
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.read_deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "read deadline exceeded",
+                ));
+            }
+            // Clamp to >=1ms so sub-microsecond remainders never turn into a
+            // zero timeval (infinite SO_RCVTIMEO on Unix).
+            let _ = self
+                .sock
+                .set_read_timeout(Some(rem.max(Duration::from_millis(1))));
+        }
+        let res = self.sock.read(buf);
+        if let Err(ref e) = res
+            && self.read_deadline.is_some()
+            && matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "read deadline exceeded",
+            ));
+        }
+        res
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.write_deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "write deadline exceeded",
+                ));
+            }
+            let _ = self
+                .sock
+                .set_write_timeout(Some(rem.max(Duration::from_millis(1))));
+        }
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+enum TransportInner {
     /// Unencrypted TCP (loopback, reverse-proxy hop, Apache-compat plain).
-    Plain(TcpStream),
+    Plain(DeadlineTcpStream),
     /// Handshake-completed TLS stream backed by the same TCP socket.
-    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, DeadlineTcpStream>>),
+}
+
+/// A TCP stream that is either plain HTTP or a completed Rustls TLS session,
+/// with optional aggregate wall-clock read deadline enforcement.
+pub struct TransportStream {
+    inner: TransportInner,
 }
 
 impl TransportStream {
+    /// Wrap a plain TCP socket as a [`TransportStream`].
+    #[must_use]
+    pub fn plain(stream: TcpStream) -> Self {
+        Self {
+            inner: TransportInner::Plain(DeadlineTcpStream::new(stream)),
+        }
+    }
+
+    /// Arm or clear an aggregate wall-clock deadline enforced on every
+    /// underlying socket `read` (both plain TCP and inside TLS record reads).
+    pub fn set_read_deadline(&mut self, deadline: Option<Instant>) {
+        match &mut self.inner {
+            TransportInner::Plain(s) => s.read_deadline = deadline,
+            TransportInner::Tls(t) => t.sock.read_deadline = deadline,
+        }
+    }
+
+    /// Clear any active aggregate read deadline and restore the underlying
+    /// socket `SO_RCVTIMEO` to `timeout`.
+    pub fn clear_read_deadline(&mut self, timeout: Option<Duration>) {
+        self.set_read_deadline(None);
+        let _ = self.set_read_timeout(timeout);
+    }
+
     /// Peer socket address, independent of transport.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        match self {
-            TransportStream::Plain(s) => s.peer_addr(),
-            TransportStream::Tls(t) => t.sock.peer_addr(),
+        match &self.inner {
+            TransportInner::Plain(s) => s.sock.peer_addr(),
+            TransportInner::Tls(t) => t.sock.sock.peer_addr(),
         }
     }
 
     /// Set the read timeout on the underlying socket.
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        match self {
-            TransportStream::Plain(s) => s.set_read_timeout(dur),
-            TransportStream::Tls(t) => t.sock.set_read_timeout(dur),
+        match &self.inner {
+            TransportInner::Plain(s) => s.sock.set_read_timeout(dur),
+            TransportInner::Tls(t) => t.sock.sock.set_read_timeout(dur),
         }
     }
 
     /// Set the write timeout on the underlying socket.
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
-        match self {
-            TransportStream::Plain(s) => s.set_write_timeout(dur),
-            TransportStream::Tls(t) => t.sock.set_write_timeout(dur),
+        match &self.inner {
+            TransportInner::Plain(s) => s.sock.set_write_timeout(dur),
+            TransportInner::Tls(t) => t.sock.sock.set_write_timeout(dur),
         }
     }
 
     /// Negotiated ALPN protocol (e.g. `Some(b"h2")`), or `None` for plain.
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
-        match self {
-            TransportStream::Plain(_) => None,
-            TransportStream::Tls(t) => t.conn.alpn_protocol(),
+        match &self.inner {
+            TransportInner::Plain(_) => None,
+            TransportInner::Tls(t) => t.conn.alpn_protocol(),
         }
     }
 
@@ -100,60 +228,82 @@ impl TransportStream {
     /// Used only by HTTP `CONNECT` tunnelling, which is defined for the
     /// unencrypted proxy path.
     pub fn plain_tcp_mut(&mut self) -> Option<&mut TcpStream> {
-        match self {
-            TransportStream::Plain(s) => Some(s),
-            TransportStream::Tls(_) => None,
+        match &mut self.inner {
+            TransportInner::Plain(s) => Some(&mut s.sock),
+            TransportInner::Tls(_) => None,
         }
     }
 
     /// Borrow the inner plain TCP socket immutably when plain.
     pub fn plain_tcp(&self) -> Option<&TcpStream> {
-        match self {
-            TransportStream::Plain(s) => Some(s),
-            TransportStream::Tls(_) => None,
+        match &self.inner {
+            TransportInner::Plain(s) => Some(&s.sock),
+            TransportInner::Tls(_) => None,
         }
     }
 }
 
 impl Read for TransportStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            TransportStream::Plain(s) => s.read(buf),
-            TransportStream::Tls(t) => t.read(buf),
+        match &mut self.inner {
+            TransportInner::Plain(s) => s.read(buf),
+            TransportInner::Tls(t) => t.read(buf),
         }
     }
 }
 
 impl Write for TransportStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            TransportStream::Plain(s) => s.write(buf),
-            TransportStream::Tls(t) => t.write(buf),
+        match &mut self.inner {
+            TransportInner::Plain(s) => s.write(buf),
+            TransportInner::Tls(t) => t.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            TransportStream::Plain(s) => s.flush(),
-            TransportStream::Tls(t) => t.flush(),
+        match &mut self.inner {
+            TransportInner::Plain(s) => s.flush(),
+            TransportInner::Tls(t) => t.flush(),
         }
     }
 }
 
-/// Complete a server-side TLS handshake.
+/// Complete a server-side TLS handshake bounded by an aggregate wall-clock
+/// `deadline`.
 ///
 /// Readiness probes and aggressive health checks may connect and close
-/// immediately; such EOF/handshake failures are returned as an error string
-/// and the caller's accept loop drops the connection silently (no panic).
-pub fn accept_tls(stream: TcpStream, cfg: Arc<ServerConfig>) -> Result<TransportStream, String> {
+/// immediately; such EOF/handshake/deadline failures are returned as an error
+/// string and the caller's accept loop drops the connection silently.
+pub fn accept_tls_with_deadline(
+    stream: TcpStream,
+    cfg: Arc<ServerConfig>,
+    deadline: Instant,
+) -> Result<TransportStream, String> {
+    let orig_read_timeout = stream.read_timeout().ok().flatten();
+    let orig_write_timeout = stream.write_timeout().ok().flatten();
     let conn = rustls::ServerConnection::new(cfg).map_err(|e| format!("tls conn: {e}"))?;
-    let mut tls = rustls::StreamOwned::new(conn, stream);
-    // Drive the handshake to completion. `complete_io` performs reads/writes
-    // as needed and returns once the handshake is done (or the peer closes).
+    let mut dstream = DeadlineTcpStream::new(stream);
+    dstream.read_deadline = Some(deadline);
+    dstream.write_deadline = Some(deadline);
+    let mut tls = rustls::StreamOwned::new(conn, dstream);
+    // Drive the handshake to completion under the aggregate wall-clock
+    // deadline. `complete_io` performs reads/writes as needed through
+    // `DeadlineTcpStream` and aborts once `deadline` elapses.
     tls.conn
         .complete_io(&mut tls.sock)
         .map_err(|e| format!("tls handshake: {e}"))?;
-    Ok(TransportStream::Tls(Box::new(tls)))
+    tls.sock.read_deadline = None;
+    tls.sock.write_deadline = None;
+    let _ = tls.sock.sock.set_read_timeout(orig_read_timeout);
+    let _ = tls.sock.sock.set_write_timeout(orig_write_timeout);
+    Ok(TransportStream {
+        inner: TransportInner::Tls(Box::new(tls)),
+    })
+}
+
+/// Complete a server-side TLS handshake using [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`].
+pub fn accept_tls(stream: TcpStream, cfg: Arc<ServerConfig>) -> Result<TransportStream, String> {
+    accept_tls_with_deadline(stream, cfg, Instant::now() + DEFAULT_TLS_HANDSHAKE_TIMEOUT)
 }
 
 /// A client TCP stream that is either plain HTTP or a completed Rustls TLS
@@ -257,4 +407,49 @@ pub fn connect_tls(stream: TcpStream, host: &str) -> Result<ClientTransportStrea
         .complete_io(&mut tls.sock)
         .map_err(|e| format!("tls client handshake: {e}"))?;
     Ok(ClientTransportStream::Tls(Box::new(tls)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::net::TcpListener;
+
+    #[test]
+    fn transport_read_deadline_cuts_off_byte_trickler_and_clears_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+
+        let mut transport = TransportStream::plain(server);
+        transport.set_read_deadline(Some(Instant::now() + Duration::from_millis(250)));
+        let mut reader = io::BufReader::new(transport);
+
+        let writer = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+
+        let started = Instant::now();
+        let mut line = String::new();
+        let err = reader
+            .read_line(&mut line)
+            .expect_err("trickler without newline must hit aggregate deadline");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "aggregate deadline took too long: {elapsed:?}"
+        );
+        reader
+            .get_mut()
+            .clear_read_deadline(Some(Duration::from_secs(5)));
+        drop(reader);
+        let _ = writer.join();
+    }
 }

@@ -653,7 +653,7 @@ mod tests {
 
     fn test_conn(server: TcpStream) -> H2Conn {
         H2Conn {
-            reader: BufReader::new(TransportStream::Plain(server)),
+            reader: BufReader::new(TransportStream::plain(server)),
             decoder: Decoder::default(),
             streams: HashMap::new(),
             conn_send_window: INITIAL_WINDOW,

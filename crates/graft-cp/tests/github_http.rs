@@ -310,3 +310,214 @@ fn shadow_sync_falls_back_to_cfg_github_repo_when_opts_empty() {
     let _ = std::fs::remove_dir_all(&dir);
     drop(handle);
 }
+
+#[test]
+fn reconcile_disappeared_prs_preserves_truncated_and_transient_error_prs_and_leases() {
+    use graft_core::model::{ChangeStateKind, Lease, LeaseScopeKind, Principal, PrincipalKind};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    // Serve 2 syncs:
+    // - Sync 1: /pulls?state=open -> [], individual /pulls/{6..=25} -> 200 closed (20 lookups)
+    // - Sync 2: /pulls?state=open -> [], /pulls/101 -> 503, /pulls/102 -> 404, /pulls/103 -> 200 closed
+    let handle = std::thread::spawn(move || {
+        let mut served = 0usize;
+        while served < 64 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            served += 1;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            let target = req_line.split_whitespace().nth(1).unwrap_or("");
+            let (status_line, body) = if target.contains("/pulls?") {
+                ("HTTP/1.1 200 OK", "[]".to_string())
+            } else if target.ends_with("/pulls/101") {
+                (
+                    "HTTP/1.1 503 Service Unavailable",
+                    r#"{"message":"transient upstream outage"}"#.to_string(),
+                )
+            } else if target.ends_with("/pulls/102") {
+                (
+                    "HTTP/1.1 404 Not Found",
+                    r#"{"message":"Not Found"}"#.to_string(),
+                )
+            } else if let Some(num_str) = target.rsplit('/').next()
+                && let Ok(num) = num_str.parse::<i64>()
+            {
+                let closed = format!(
+                    "{{\"number\":{num},\"title\":\"PR {num}\",\"state\":\"closed\",\"draft\":false,\
+\"html_url\":\"https://github.com/o/r/pull/{num}\",\
+\"updated_at\":\"2026-01-02T00:00:00Z\",\"user\":{{\"login\":\"dev{num}\"}},\
+\"head\":{{\"ref\":\"branch-{num}\",\"sha\":\"head{num}\"}},\
+\"base\":{{\"ref\":\"main\",\"sha\":\"base{num}\"}}}}"
+                );
+                ("HTTP/1.1 200 OK", closed)
+            } else {
+                ("HTTP/1.1 404 Not Found", "{}".to_string())
+            };
+            let head = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "graft-cp-gh-disappeared-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let dp = MockDp::new();
+    let cp = ControlPlane::new(store.clone(), dp, "", "control-plane").with_github_api_base(base);
+
+    let seed_pr_with_lease = |repo: &str, pr_num: i64| {
+        let holder = Principal {
+            kind: PrincipalKind::Agent,
+            login: format!("agent-{pr_num}"),
+            agent_id: String::new(),
+            machine_id: String::new(),
+            session_id: String::new(),
+            role: None,
+        };
+        let mut c = graft_cp::controlplane::zero_change();
+        c.change_id = format!("gh-pr-{pr_num}");
+        c.title = format!("PR {pr_num}");
+        c.source_ref = format!("refs/heads/branch-{pr_num}");
+        c.target_branch = "main".into();
+        c.head_oid = format!("{pr_num:040x}");
+        c.state = ChangeStateKind::Open;
+        c.author = holder.clone();
+        let saved = store.upsert_change("o", repo, c).unwrap();
+        let lease = Lease {
+            id: String::new(),
+            scope_kind: LeaseScopeKind::Issue,
+            scope_value: saved.number.to_string(),
+            holder,
+            acquired_at: graft_core::model::Timestamp::now_utc(),
+            expires_at: graft_core::model::Timestamp::now_utc(),
+        };
+        store
+            .claim_lease("o", repo, lease, Duration::from_secs(600))
+            .unwrap();
+        saved.number
+    };
+
+    // Part A: >20 disappeared PRs — top 20 (#6..=#25) verified closed, remaining 5 (#1..=#5) preserved Open + leases intact.
+    cp.create_repo(graft_core::model::RepoConfig::new(
+        "o",
+        "cap20",
+        Some("https://github.com/o/cap20.git".to_string()),
+    ))
+    .unwrap();
+    let mut num_to_change = std::collections::HashMap::new();
+    for pr_num in 1..=25 {
+        let ch_num = seed_pr_with_lease("cap20", pr_num);
+        num_to_change.insert(pr_num, ch_num);
+    }
+    let status = cp
+        .shadow_sync("o", "cap20", ShadowSyncOptions::default())
+        .unwrap();
+    assert_eq!(status.last_error, "");
+    let changes = store.list_changes("o", "cap20", None).unwrap();
+    let leases = store.list_leases("o", "cap20").unwrap();
+    for pr_num in 1..=5 {
+        let ch = changes
+            .iter()
+            .find(|c| c.change_id == format!("gh-pr-{pr_num}"))
+            .unwrap();
+        assert_eq!(
+            ch.state,
+            ChangeStateKind::Open,
+            "unverified PR #{pr_num} beyond 20-lookup cap must remain Open"
+        );
+        let ch_num = num_to_change[&pr_num].to_string();
+        assert!(
+            leases.iter().any(|l| l.scope_value == ch_num),
+            "lease for preserved PR #{pr_num} must not be released"
+        );
+    }
+    for pr_num in 6..=25 {
+        let ch = changes
+            .iter()
+            .find(|c| c.change_id == format!("gh-pr-{pr_num}"))
+            .unwrap();
+        assert_eq!(
+            ch.state,
+            ChangeStateKind::Closed,
+            "GitHub-confirmed closed PR #{pr_num} must be Closed"
+        );
+        let ch_num = num_to_change[&pr_num].to_string();
+        assert!(
+            !leases.iter().any(|l| l.scope_value == ch_num),
+            "lease for confirmed closed PR #{pr_num} must be released"
+        );
+    }
+
+    // Part B: transient 503 preserves PR #101 Open + lease intact; 404 (#102) and confirmed closed (#103) close + release leases.
+    cp.create_repo(graft_core::model::RepoConfig::new(
+        "o",
+        "transient",
+        Some("https://github.com/o/transient.git".to_string()),
+    ))
+    .unwrap();
+    let ch101 = seed_pr_with_lease("transient", 101);
+    let ch102 = seed_pr_with_lease("transient", 102);
+    let ch103 = seed_pr_with_lease("transient", 103);
+    let status = cp
+        .shadow_sync("o", "transient", ShadowSyncOptions::default())
+        .unwrap();
+    assert_eq!(status.last_error, "");
+    assert_eq!(
+        store.get_change("o", "transient", ch101).unwrap().state,
+        ChangeStateKind::Open,
+        "PR #101 with transient 503 fetch error must remain Open"
+    );
+    assert_eq!(
+        store.get_change("o", "transient", ch102).unwrap().state,
+        ChangeStateKind::Closed,
+        "PR #102 confirmed 404 must be Closed"
+    );
+    assert_eq!(
+        store.get_change("o", "transient", ch103).unwrap().state,
+        ChangeStateKind::Closed,
+        "PR #103 confirmed closed must be Closed"
+    );
+    let leases_b = store.list_leases("o", "transient").unwrap();
+    assert!(
+        leases_b.iter().any(|l| l.scope_value == ch101.to_string()),
+        "lease on transient-error PR #101 must remain intact"
+    );
+    assert!(
+        !leases_b.iter().any(|l| l.scope_value == ch102.to_string()),
+        "lease on 404 PR #102 must be released"
+    );
+    assert!(
+        !leases_b.iter().any(|l| l.scope_value == ch103.to_string()),
+        "lease on closed PR #103 must be released"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(handle);
+}

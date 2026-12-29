@@ -273,7 +273,10 @@ impl Store {
         let root = data_dir.as_ref().to_path_buf();
         let base = root.join("cp-state");
         let runtime_base = root.join("cp-runtime");
-        fs::create_dir_all(&base)?;
+        create_private_dir_all(&base)?;
+        if runtime_base.exists() {
+            tighten_private_dir(&runtime_base)?;
+        }
         let (repos, journal_counts) = load_all(&base, &runtime_base)?;
         Ok(Self {
             root,
@@ -344,7 +347,12 @@ impl Store {
         let dir = path
             .parent()
             .ok_or_else(|| CpError::storage("state path has no parent"))?;
-        fs::create_dir_all(dir)?;
+        create_private_dir_all(dir)?;
+        if let Some(parent) = dir.parent()
+            && (parent == self.root.join("cp-state") || parent == self.root.join("cp-runtime"))
+        {
+            tighten_private_dir(parent)?;
+        }
         let n = self.tmp_counter.fetch_add(1, atomic::Ordering::Relaxed);
         let tmp_name = format!(
             "state-{}-{}-{n}.tmp",
@@ -353,11 +361,18 @@ impl Store {
         );
         let tmp = dir.join(tmp_name);
         let write_res = (|| -> CpResult<()> {
-            let f = fs::File::create(&tmp)?;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let f = opts.open(&tmp)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
             let mut w = BufWriter::with_capacity(64 * 1024, f);
             serde_json::to_writer(&mut w, value)?;
@@ -389,13 +404,22 @@ impl Store {
         let dir = jp
             .parent()
             .ok_or_else(|| CpError::storage("journal path has no parent"))?;
-        fs::create_dir_all(dir)?;
+        create_private_dir_all(dir)?;
         let existed = jp.exists();
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(&jp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
         #[cfg(unix)]
-        if !existed {
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&jp)?;
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+            if !existed || (f.metadata()?.permissions().mode() & 0o077) != 0 {
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
         }
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
@@ -1211,17 +1235,19 @@ impl Store {
         })
     }
 
-    /// Batch-upsert open shadow PRs and close disappeared `gh-pr-*` changes in
-    /// one atomic persist-before-commit state write. Leases belonging to newly
-    /// closed or window-evicted PRs are released atomically before closed
-    /// changes are compacted. Window-evicted open PRs are dropped without
-    /// emitting a fake `Closed` state transition.
+    /// Batch-upsert open shadow PRs and apply confirmed disappearance outcomes
+    /// (`close_gh_pr_nums` for 404/deleted PRs and `evicted_gh_pr_nums` for
+    /// still-open PRs evicted from the bounded page) in one atomic
+    /// persist-before-commit state write. Leases belonging to newly closed,
+    /// merged, or window-evicted PRs are released atomically before closed
+    /// changes are compacted. Any open `gh-pr-*` change not explicitly closed
+    /// or evicted remains `Open` with its leases intact.
     pub fn sync_changes_batch(
         &self,
         owner: &str,
         name: &str,
         upserts: Vec<Change>,
-        open_gh_pr_nums: Option<&HashSet<i64>>,
+        close_gh_pr_nums: Option<&HashSet<i64>>,
         evicted_gh_pr_nums: Option<&HashSet<i64>>,
     ) -> CpResult<()> {
         let key = repo_key(owner, name);
@@ -1251,27 +1277,28 @@ impl Store {
                     }
                 }
             }
-            if let Some(open_nums) = open_gh_pr_nums {
+            if close_gh_pr_nums.is_some() || evicted_gh_pr_nums.is_some() {
                 let mut closed_full: Vec<Change> = Vec::new();
                 let mut evicted_indices: Vec<usize> = Vec::new();
                 for (idx, existing) in st.changes.iter_mut().enumerate() {
-                    if existing.state == ChangeStateKind::Open
-                        && existing.change_id.starts_with("gh-pr-")
-                        && gh_pr_number(&existing.change_id).is_none_or(|n| !open_nums.contains(&n))
+                    if existing.state != ChangeStateKind::Open
+                        || !existing.change_id.starts_with("gh-pr-")
                     {
-                        if evicted_gh_pr_nums.is_some_and(|s| {
-                            gh_pr_number(&existing.change_id).is_some_and(|n| s.contains(&n))
-                        }) {
-                            archived_for_leases.push(existing.clone());
-                            evicted_indices.push(idx);
-                            dirty = true;
-                        } else {
-                            existing.state = ChangeStateKind::Closed;
-                            existing.updated_at = now.clone();
-                            closed_full.push(existing.clone());
-                            compact_archived_change(existing);
-                            dirty = true;
-                        }
+                        continue;
+                    }
+                    let Some(pr_num) = gh_pr_number(&existing.change_id) else {
+                        continue;
+                    };
+                    if evicted_gh_pr_nums.is_some_and(|s| s.contains(&pr_num)) {
+                        archived_for_leases.push(existing.clone());
+                        evicted_indices.push(idx);
+                        dirty = true;
+                    } else if close_gh_pr_nums.is_some_and(|s| s.contains(&pr_num)) {
+                        existing.state = ChangeStateKind::Closed;
+                        existing.updated_at = now.clone();
+                        closed_full.push(existing.clone());
+                        compact_archived_change(existing);
+                        dirty = true;
                     }
                 }
                 for idx in evicted_indices.into_iter().rev() {
@@ -2578,6 +2605,32 @@ impl Store {
 
 /// Best-effort parent directory fsync so newly created or renamed state/WAL
 /// directory entries survive sudden host power loss.
+fn tighten_private_dir(dir: &Path) -> CpResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir)?.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn create_private_dir_all(dir: &Path) -> CpResult<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    tighten_private_dir(dir)
+}
+
 fn sync_parent_dir(dir: &Path) {
     if let Ok(df) = fs::File::open(dir) {
         let _ = df.sync_all();
@@ -4942,5 +4995,74 @@ mod tests {
         );
         assert_eq!(sink.len, 128);
         assert!(sink.syncs >= 1, "truncation must be followed by sync");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_dirs_are_0700_and_state_and_wal_files_are_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        // Pre-create cp-state with overly broad 0755 permissions to verify Store::open tightens it.
+        let cp_state = dir.join("cp-state");
+        fs::create_dir_all(&cp_state).unwrap();
+        fs::set_permissions(&cp_state, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(
+            fs::metadata(&cp_state).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "cp-state must be tightened to 0700"
+        );
+
+        let cfg = RepoConfig::new("acme", "sec", None);
+        store.create_repo(cfg).unwrap();
+        let owner_state_dir = cp_state.join("acme");
+        let state_file = owner_state_dir.join("sec.json");
+        assert_eq!(
+            fs::metadata(&owner_state_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "cp-state/<owner> must be 0700"
+        );
+        assert_eq!(
+            fs::metadata(&state_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "state json file must be 0600"
+        );
+
+        // Trigger WAL creation + runtime sidecar creation.
+        let mut ch = crate::controlplane::zero_change();
+        ch.change_id = "wal-perm-check".into();
+        ch.title = "wal perm check".into();
+        ch.head_oid = "a".repeat(40);
+        store.upsert_change("acme", "sec", ch).unwrap();
+        let wal_file = owner_state_dir.join("sec.changes.jsonl");
+        assert_eq!(
+            fs::metadata(&wal_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "WAL file must be 0600"
+        );
+
+        let _ = store.next_ref_epoch("acme", "sec").unwrap();
+        let cp_runtime = dir.join("cp-runtime");
+        let owner_rt_dir = cp_runtime.join("acme");
+        let rt_file = owner_rt_dir.join("sec.json");
+        assert_eq!(
+            fs::metadata(&cp_runtime).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "cp-runtime must be 0700"
+        );
+        assert_eq!(
+            fs::metadata(&owner_rt_dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "cp-runtime/<owner> must be 0700"
+        );
+        assert_eq!(
+            fs::metadata(&rt_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "runtime sidecar json must be 0600"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

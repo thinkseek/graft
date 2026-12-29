@@ -1016,3 +1016,74 @@ fn test_issue31_lease_boundary_overlap_enforcement_and_auto_release() {
         "agent-b should acquire api after release: {acquired}"
     );
 }
+
+#[test]
+fn hidden_refs_for_push_rejected_over_git_smart_http() {
+    let scratch = ScratchDir::new("hidden-refs-for");
+    let tokens = [TokenSpec {
+        id: "admin",
+        raw: "hidden-refs-for-admin-0001",
+        login: "admin",
+        kind: "human",
+        role: "admin",
+        agent_id: "",
+    }];
+    let tokens_file = write_tokens_file(scratch.path(), &tokens);
+    let (addr, _data, _guard) = spawn_aio(&scratch, &tokens_file, "hidden-internal", &[]);
+
+    let (code, created) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(tokens[0].raw),
+        Some(&json!({
+            "owner": "sec",
+            "name": "hidden",
+            "default_branch": "main",
+            "mode": "primary",
+            "hide_ref_prefixes": ["refs/heads/artifacts/"]
+        })),
+    );
+    assert_eq!(code, 201, "create hidden repo: {created}");
+
+    let work = scratch.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    git_ok(&work, &["init", "-b", "main"]);
+    git_ok(&work, &["config", "user.name", "admin"]);
+    git_ok(&work, &["config", "user.email", "admin@localhost"]);
+    fs::write(work.join("README.md"), "init\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "initial"]);
+    let url = http_repo_url(addr, "sec", "hidden", tokens[0].raw);
+    git_ok(&work, &["remote", "add", "origin", &url]);
+    git_ok(&work, &["push", "-u", "origin", "main"]);
+
+    fs::write(work.join("payload.txt"), "secret\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "hidden target attempt"]);
+    let push_out = git_out(
+        &work,
+        &["push", "origin", "HEAD:refs/for/artifacts/internal"],
+    );
+    assert!(
+        !push_out.status.success(),
+        "push to hidden refs/for/artifacts/internal must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&push_out.stderr);
+    assert!(
+        stderr.contains("REJECT") || stderr.contains("reserved or hidden namespace"),
+        "expected hidden namespace rejection message: {stderr}"
+    );
+    let (c_code, changes) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/sec/hidden/changes",
+        Some(tokens[0].raw),
+        None,
+    );
+    assert_eq!(c_code, 200);
+    assert!(
+        changes.as_array().unwrap().is_empty(),
+        "rejected hidden refs/for push must not create a change: {changes}"
+    );
+}

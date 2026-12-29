@@ -132,10 +132,15 @@ fn graftd_init_is_idempotent_and_graft_home_boots_strict_auth() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        assert_eq!(
-            fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        for d in ["data", "logs", "tmp", "config"] {
+            let p = home.join(d);
+            assert_eq!(
+                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "expected 0700 on {}",
+                p.display()
+            );
+        }
         for f in [
             &graftd_cfg_path,
             &tokens_path,
