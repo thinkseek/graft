@@ -35,7 +35,11 @@ use graft_core::wire::{
 
 use crate::gitexec::{self, ZERO_OID};
 use crate::hooks;
-use crate::read_cache::{self, OdbKey, OdbReadCache, RefKind};
+use crate::read_cache::{self, OdbKey, OdbOp, OdbReadCache, RefKind};
+
+fn str_vec_bytes(v: &[String]) -> usize {
+    v.iter().map(|s| s.len() + 24).sum()
+}
 
 fn diff_mode_tag(mode: DiffMode) -> u8 {
     match mode {
@@ -194,9 +198,10 @@ impl DataPlane {
             return Ok(hit);
         }
         let val = compute()?;
-        if let Some(k) = key {
-            let bytes = size_of(&val);
-            self.read_cache.put(k, Arc::new(val.clone()), bytes);
+        if let Some(k) = key
+            && read_cache::repo_env_stamp(k.git_dir()).as_ref() == Some(k.env_stamp())
+        {
+            self.read_cache.put(k, Arc::new(val.clone()), size_of(&val));
         }
         Ok(val)
     }
@@ -907,15 +912,28 @@ impl DataPlaneClient for DataPlane {
             .git_env
             .is_empty()
             .then(|| {
-                Some(OdbKey::CommitInfo(
-                    read_cache::repo_identity(&path)?,
-                    resolve_cache_oid(&path, &dir, &req.rev, RefKind::Commit {})?,
+                Some(OdbKey(
+                    read_cache::repo_env_stamp(&path)?,
+                    OdbOp::CommitInfo(resolve_cache_oid(
+                        &path,
+                        &dir,
+                        &req.rev,
+                        RefKind::Commit {},
+                    )?),
                 ))
             })
             .flatten();
         self.odb_cached(
             key,
-            |r: &CommitMeta| r.subject.len() + r.author_name.len() + 256,
+            |r: &CommitMeta| {
+                r.body.len()
+                    + r.subject.len()
+                    + r.author_name.len()
+                    + r.author_email.len()
+                    + r.author_date.len()
+                    + str_vec_bytes(&r.parents)
+                    + 352
+            },
             || gitexec::commit_info(&dir, &req.git_env, &req.rev).map_err(internal_err),
         )
     }
@@ -932,25 +950,29 @@ impl DataPlaneClient for DataPlane {
             .git_env
             .is_empty()
             .then(|| {
-                let repo = read_cache::repo_identity(&path)?;
+                let env = read_cache::repo_env_stamp(&path)?;
                 let head = resolve_cache_oid(&path, &dir, &req.head, RefKind::Ref {})?;
                 let base = if has_base {
                     resolve_cache_oid(&path, &dir, &req.base, RefKind::Ref {})?
                 } else {
                     String::new()
                 };
-                Some(OdbKey::DiffStat(
-                    repo,
-                    base,
-                    head,
-                    diff_mode_tag(req.mode),
-                    read_cache::shallow_stamp(&path),
+                Some(OdbKey(
+                    env,
+                    OdbOp::DiffStat(base, head, diff_mode_tag(req.mode)),
                 ))
             })
             .flatten();
         self.odb_cached(
             key,
-            |r: &DiffResponse| r.all.iter().map(|s| s.len() + 24).sum::<usize>() + 256,
+            |r: &DiffResponse| {
+                r.merge_base.len()
+                    + str_vec_bytes(&r.added)
+                    + str_vec_bytes(&r.modified)
+                    + str_vec_bytes(&r.deleted)
+                    + str_vec_bytes(&r.all)
+                    + 256
+            },
             || {
                 let mut merge_base = String::new();
                 let mut has_merge_base = false;
@@ -1004,60 +1026,58 @@ impl DataPlaneClient for DataPlane {
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
         let path = self.git_dir(&req.owner, &req.name);
         let dir = path.display().to_string();
-        let key = req
-            .git_env
-            .is_empty()
-            .then(|| {
-                Some(OdbKey::ReadBlob(
-                    read_cache::repo_identity(&path)?,
+        let key = req.git_env.is_empty().then(|| {
+            Some(OdbKey(
+                read_cache::repo_env_stamp(&path)?,
+                OdbOp::ReadBlob(
                     resolve_cache_oid(&path, &dir, &req.rev, RefKind::Ref {})?,
                     req.path.clone(),
-                ))
-            })
-            .flatten();
-        if let Some(ref k) = key
-            && let Some(hit) = self.get_odb::<ReadBlobResponse>(k)
-        {
-            return Ok(hit);
-        }
-        let (content, found) =
-            gitexec::read_blob(&dir, &req.git_env, &req.rev, &req.path).map_err(internal_err)?;
-        let resp = ReadBlobResponse { content, found };
-        if found && let Some(k) = key {
-            let bytes = resp.content.len() + 128;
-            self.read_cache.put(k, Arc::new(resp.clone()), bytes);
-        }
-        Ok(resp)
+                ),
+            ))
+        });
+        self.odb_cached(
+            key.flatten(),
+            |r: &ReadBlobResponse| {
+                if r.found {
+                    r.content.len() + 128
+                } else {
+                    usize::MAX
+                }
+            },
+            || {
+                let (content, found) = gitexec::read_blob(&dir, &req.git_env, &req.rev, &req.path)
+                    .map_err(internal_err)?;
+                Ok(ReadBlobResponse { content, found })
+            },
+        )
     }
 
     fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
         let path = self.git_dir(&req.owner, &req.name);
         let dir = path.display().to_string();
         let norm = gitexec::validate_rel_path(&req.path, true).map_err(browse_err)?;
-        let rec = u8::from(req.recursive);
-        let repo = read_cache::repo_identity(&path);
-        if let Some(ref r) = repo
-            && let Some(oid) = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Tree {})
-            && let Some(mut hit) = self.get_odb::<ListTreeResponse>(&OdbKey::ListTree(
-                r.clone(),
-                oid,
-                norm.clone(),
-                rec,
+        let key = read_cache::repo_env_stamp(&path).and_then(|e| {
+            let oid = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Tree {})?;
+            Some(OdbKey(
+                e,
+                OdbOp::ListTree(oid, norm, u8::from(req.recursive)),
             ))
-        {
-            hit.rev = req.rev;
-            return Ok(hit);
-        }
-        let resp = gitexec::list_tree(&dir, &[], &req).map_err(browse_err)?;
-        if let Some(r) = repo {
-            let bytes = resp.entries.len() * 160 + 256;
-            self.read_cache.put(
-                OdbKey::ListTree(r, resp.resolved_oid.clone(), norm, rec),
-                Arc::new(resp.clone()),
-                bytes,
-            );
-        }
-        Ok(resp)
+        });
+        let mut out = self.odb_cached(
+            key,
+            |r: &ListTreeResponse| {
+                r.rev.len()
+                    + r.path.len()
+                    + r.entries
+                        .iter()
+                        .map(|e| e.name.len() + e.path.len() + 192)
+                        .sum::<usize>()
+                    + 320
+            },
+            || gitexec::list_tree(&dir, &[], &req).map_err(browse_err),
+        )?;
+        out.rev = req.rev;
+        Ok(out)
     }
 
     fn read_blob_preview(
@@ -1068,32 +1088,23 @@ impl DataPlaneClient for DataPlane {
         let dir = path.display().to_string();
         let norm = gitexec::validate_rel_path(&req.path, false).map_err(browse_err)?;
         let cap = req.max_bytes.clamp(1, 1_048_576);
-        let repo = read_cache::repo_identity(&path);
-        if let Some(ref r) = repo
-            && let Some(oid) = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Commit {})
-            && let Some(mut hit) = self.get_odb::<ReadBlobPreviewResponse>(&OdbKey::BlobPreview(
-                r.clone(),
-                oid,
-                norm.clone(),
-                cap,
-            ))
-        {
-            hit.rev = req.rev;
-            return Ok(hit);
-        }
-        let resp = gitexec::read_blob_preview(&dir, &[], &req).map_err(browse_err)?;
-        if let Some(r) = repo {
-            let bytes = match &resp.payload {
-                graft_core::wire::BlobPayload::Text { text, .. } => text.len() + 256,
-                graft_core::wire::BlobPayload::Binary {} => 256,
-            };
-            self.read_cache.put(
-                OdbKey::BlobPreview(r, resp.resolved_oid.clone(), norm, cap),
-                Arc::new(resp.clone()),
-                bytes,
-            );
-        }
-        Ok(resp)
+        let key = read_cache::repo_env_stamp(&path).and_then(|e| {
+            let oid = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Commit {})?;
+            Some(OdbKey(e, OdbOp::BlobPreview(oid, norm, cap)))
+        });
+        let mut out = self.odb_cached(
+            key,
+            |r: &ReadBlobPreviewResponse| {
+                let body = match &r.payload {
+                    graft_core::wire::BlobPayload::Text { text, .. } => text.len(),
+                    graft_core::wire::BlobPayload::Binary {} => 0,
+                };
+                r.rev.len() + r.resolved_oid.len() + r.path.len() + body + 256
+            },
+            || gitexec::read_blob_preview(&dir, &[], &req).map_err(browse_err),
+        )?;
+        out.rev = req.rev;
+        Ok(out)
     }
 
     fn read_git_blob(
@@ -1103,20 +1114,21 @@ impl DataPlaneClient for DataPlane {
         let path = self.git_dir(&req.owner, &req.name);
         let dir = path.display().to_string();
         let cap = req.max_bytes.clamp(1, 4 * 1024 * 1024);
-        let key = read_cache::repo_identity(&path).and_then(|repo| match &req.lookup {
-            graft_core::wire::BlobLookup::Oid { oid } if gitexec::is_hex_oid(oid) => {
-                Some(OdbKey::ReadGitBlob(repo, oid.clone(), String::new(), cap))
-            }
+        let key = read_cache::repo_env_stamp(&path).and_then(|env| match &req.lookup {
+            graft_core::wire::BlobLookup::Oid { oid } if gitexec::is_hex_oid(oid) => Some(OdbKey(
+                env,
+                OdbOp::ReadGitBlob(oid.clone(), String::new(), cap),
+            )),
             graft_core::wire::BlobLookup::Path { rev, path: p } => {
                 let clean = gitexec::validate_rel_path(p, false).ok()?;
                 let oid = resolve_cache_oid(&path, &dir, rev, RefKind::Commit {})?;
-                Some(OdbKey::ReadGitBlob(repo, oid, clean, cap))
+                Some(OdbKey(env, OdbOp::ReadGitBlob(oid, clean, cap)))
             }
             _ => None,
         });
         self.odb_cached(
             key,
-            |r: &graft_core::wire::ReadGitBlobResponse| r.content_base64.len() + 256,
+            |r: &graft_core::wire::ReadGitBlobResponse| r.oid.len() + r.content_base64.len() + 256,
             || gitexec::read_git_blob(&dir, &[], &req).map_err(browse_err),
         )
     }
@@ -1127,30 +1139,34 @@ impl DataPlaneClient for DataPlane {
         let norm = gitexec::validate_rel_path(&req.path, true).map_err(browse_err)?;
         let limit = req.limit.clamp(1, 100);
         let key = (|| {
-            let repo = read_cache::repo_identity(&path)?;
+            let env = read_cache::repo_env_stamp(&path)?;
             let oid = resolve_cache_oid(&path, &dir, &req.rev, RefKind::Commit {})?;
             let ex = if req.exclude.trim().is_empty() {
                 String::new()
             } else {
                 resolve_cache_oid(&path, &dir, req.exclude.trim(), RefKind::Commit {})?
             };
-            Some(OdbKey::ListCommits(
-                repo,
-                oid,
-                ex,
-                norm,
-                req.skip,
-                limit,
-                read_cache::shallow_stamp(&path),
+            Some(OdbKey(
+                env,
+                OdbOp::ListCommits(oid, ex, norm, req.skip, limit),
             ))
         })();
         let mut out = self.odb_cached(
             key,
             |r: &ListCommitsResponse| {
-                r.commits
-                    .iter()
-                    .map(|c| c.subject.len() + c.body.len() + 192)
-                    .sum::<usize>()
+                r.rev.len()
+                    + r.commits
+                        .iter()
+                        .map(|c| {
+                            c.subject.len()
+                                + c.body.len()
+                                + c.author_name.len()
+                                + c.author_email.len()
+                                + c.authored_at.len()
+                                + str_vec_bytes(&c.parents)
+                                + 256
+                        })
+                        .sum::<usize>()
                     + 256
             },
             || gitexec::list_commits(&dir, &[], &req).map_err(browse_err),
@@ -1168,24 +1184,18 @@ impl DataPlaneClient for DataPlane {
             req.max_bytes.clamp(1, 1_048_576)
         };
         let key = (|| {
-            let repo = read_cache::repo_identity(&path)?;
+            let env = read_cache::repo_env_stamp(&path)?;
             let head = resolve_cache_oid(&path, &dir, &req.head, RefKind::Commit {})?;
             let base = if req.base.is_empty() {
                 String::new()
             } else {
                 resolve_cache_oid(&path, &dir, &req.base, RefKind::Commit {})?
             };
-            Some(OdbKey::PatchDiff(
-                repo,
-                base,
-                head,
-                cap,
-                read_cache::shallow_stamp(&path),
-            ))
+            Some(OdbKey(env, OdbOp::PatchDiff(base, head, cap)))
         })();
         let mut out = self.odb_cached(
             key,
-            |r: &PatchDiffResponse| r.diff.len() + 256,
+            |r: &PatchDiffResponse| r.base.len() + r.head.len() + r.diff.len() + 256,
             || gitexec::patch_diff(&dir, &[], &req).map_err(browse_err),
         )?;
         out.base = req.base;

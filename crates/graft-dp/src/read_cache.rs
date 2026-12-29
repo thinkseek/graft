@@ -1,12 +1,4 @@
 //! Bounded zero-staleness ref-resolution and content-addressed ODB read caches.
-//!
-//! 1. **Reftable stamp**: reads `(dev, ino, len, mtime, bytes)` of
-//!    `reftable/tables.list` (~50 B, ~3 us). Git commits every reftable ref
-//!    update by atomically renaming `tables.list`, guaranteeing zero staleness.
-//! 2. **Content-addressed ODB cache**: keyed strictly by canonical resolved Git
-//!    OIDs plus `RepoIdentity` `(dev, ino)` and `shallow_stamp`. Only positive
-//!    results with empty `extra_env` are cached, bounded by entry/byte caps,
-//!    and invalidated per-repo on ODB maintenance.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -20,7 +12,15 @@ pub(crate) type FileStamp = (u64, u64, u64, i64, i64);
 pub(crate) type RefTableStamp = (FileStamp, Vec<u8>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct RepoIdentity(pub(crate) PathBuf, u64, u64);
+pub(crate) struct RepoEnvStamp {
+    pub(crate) git_dir: PathBuf,
+    dir_id: (u64, u64),
+    reftable: RefTableStamp,
+    shallow: Option<FileStamp>,
+    config: Option<FileStamp>,
+    info_attrs: Option<FileStamp>,
+    pack_dir: Option<FileStamp>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RefKind {
@@ -41,49 +41,73 @@ pub(crate) fn file_stamp(_path: &Path) -> Option<FileStamp> {
     None
 }
 
-#[cfg(unix)]
-pub(crate) fn repo_identity(git_dir: &Path) -> Option<RepoIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    let m = fs::metadata(git_dir).ok()?;
-    Some(RepoIdentity(git_dir.to_path_buf(), m.dev(), m.ino()))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn repo_identity(_git_dir: &Path) -> Option<RepoIdentity> {
-    None
-}
-
 pub(crate) fn reftable_stamp(git_dir: &Path) -> Option<RefTableStamp> {
     let path = git_dir.join("reftable").join("tables.list");
     let meta = file_stamp(&path)?;
-    if meta.2 > 64 * 1024 {
-        return None;
-    }
-    Some((meta, fs::read(&path).ok()?))
+    (meta.2 <= 64 * 1024).then(|| fs::read(&path).ok().map(|b| (meta, b)))?
 }
 
 pub(crate) fn shallow_stamp(git_dir: &Path) -> Option<FileStamp> {
     file_stamp(&git_dir.join("shallow"))
 }
 
-struct CacheSlot<V> {
-    val: V,
-    bytes: usize,
-    last_used: AtomicU64,
+/// Only direct reftable-resident refs (`HEAD`, explicit `refs/...`, or plain
+/// branch/tag shorthands) are safe to cache under `tables.list`.
+pub(crate) fn is_cacheable_reftable_ref(rev: &str) -> bool {
+    if rev == "HEAD" {
+        return true;
+    }
+    if rev.is_empty()
+        || rev.contains("..")
+        || rev.bytes().any(|b| {
+            b <= 0x20 || matches!(b, b'~' | b'^' | b':' | b'@' | b'\\' | b'*' | b'?' | b'[')
+        })
+    {
+        return false;
+    }
+    let pseudo = rev.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+    let hex_abbrev = (4..=64).contains(&rev.len()) && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    rev.starts_with("refs/") || (!pseudo && !hex_abbrev)
 }
 
-struct CacheMap<K, V> {
-    entries: HashMap<K, CacheSlot<V>>,
-    total_bytes: usize,
+/// Snapshot of repo-local inputs affecting isolated `gitexec` ODB reads.
+/// Returns `None` on legacy `files`-backend repos or external config/attributes.
+pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
+    let dm = file_stamp(git_dir)?;
+    let reftable = reftable_stamp(git_dir)?;
+    let cfg_path = git_dir.join("config");
+    let config = file_stamp(&cfg_path);
+    if let Some(meta) = config {
+        if meta.2 > 64 * 1024 {
+            return None;
+        }
+        let lower = String::from_utf8_lossy(&fs::read(&cfg_path).ok()?).to_ascii_lowercase();
+        if ["include", "attributesfile", "textconv", "external"]
+            .iter()
+            .any(|n| lower.contains(n))
+        {
+            return None;
+        }
+    }
+    Some(RepoEnvStamp {
+        git_dir: git_dir.to_path_buf(),
+        dir_id: (dm.0, dm.1),
+        reftable,
+        shallow: shallow_stamp(git_dir),
+        config,
+        info_attrs: file_stamp(&git_dir.join("info").join("attributes")),
+        pack_dir: file_stamp(&git_dir.join("objects").join("pack")),
+    })
 }
 
-/// Thread-safe, read-lock-on-hit LRU cache bounded by entry count and total bytes.
+type Slot<V> = (V, usize, AtomicU64);
+
 pub(crate) struct BoundedCache<K, V> {
     max_entries: usize,
     max_bytes: usize,
     max_entry_bytes: usize,
     clock: AtomicU64,
-    state: RwLock<CacheMap<K, V>>,
+    state: RwLock<(HashMap<K, Slot<V>>, usize)>,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
@@ -93,21 +117,18 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
             max_bytes,
             max_entry_bytes,
             clock: AtomicU64::new(1),
-            state: RwLock::new(CacheMap {
-                entries: HashMap::new(),
-                total_bytes: 0,
-            }),
+            state: RwLock::new((HashMap::new(), 0)),
         }
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<V> {
-        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let slot = guard.entries.get(key)?;
-        slot.last_used.store(
+        let g = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let slot = g.0.get(key)?;
+        slot.2.store(
             self.clock.fetch_add(1, Ordering::Relaxed),
             Ordering::Relaxed,
         );
-        Some(slot.val.clone())
+        Some(slot.0.clone())
     }
 
     pub(crate) fn put(&self, key: K, val: V, bytes: usize) {
@@ -115,122 +136,107 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
             return;
         }
         let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = guard.entries.remove(&key) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes);
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = g.0.remove(&key) {
+            g.1 = g.1.saturating_sub(prev.1);
         }
-        if guard.entries.len() >= self.max_entries
-            || guard.total_bytes.saturating_add(bytes) > self.max_bytes
+        while !g.0.is_empty()
+            && (g.0.len() >= self.max_entries || g.1.saturating_add(bytes) > self.max_bytes)
         {
-            let mut order: Vec<(u64, K)> = guard
-                .entries
-                .iter()
-                .map(|(k, v)| (v.last_used.load(Ordering::Relaxed), k.clone()))
-                .collect();
-            order.sort_unstable_by_key(|(t, _)| *t);
-            for (_, old_k) in order {
-                if guard.entries.len() < self.max_entries
-                    && guard.total_bytes.saturating_add(bytes) <= self.max_bytes
-                {
-                    break;
-                }
-                if let Some(removed) = guard.entries.remove(&old_k) {
-                    guard.total_bytes = guard.total_bytes.saturating_sub(removed.bytes);
-                }
+            let v =
+                g.0.iter()
+                    .min_by_key(|(_, s)| s.2.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+            let Some(v) = v else { break };
+            if let Some(r) = g.0.remove(&v) {
+                g.1 = g.1.saturating_sub(r.1);
             }
         }
-        guard.total_bytes = guard.total_bytes.saturating_add(bytes);
-        guard.entries.insert(
-            key,
-            CacheSlot {
-                val,
-                bytes,
-                last_used: AtomicU64::new(tick),
-            },
-        );
+        g.1 = g.1.saturating_add(bytes);
+        g.0.insert(key, (val, bytes, AtomicU64::new(tick)));
     }
 
     pub(crate) fn retain(&self, mut keep: impl FnMut(&K) -> bool) {
-        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let mut removed = 0usize;
-        guard.entries.retain(|k, v| {
-            if keep(k) {
-                true
-            } else {
-                removed = removed.saturating_add(v.bytes);
+        let mut g = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (map, total) = &mut *g;
+        map.retain(|k, s| {
+            keep(k) || {
+                *total = total.saturating_sub(s.1);
                 false
             }
         });
-        guard.total_bytes = guard.total_bytes.saturating_sub(removed);
     }
 }
 
 type RefCacheKey = (PathBuf, String, RefKind);
 
-fn global_ref_cache() -> &'static BoundedCache<RefCacheKey, (RefTableStamp, String)> {
-    static CACHE: OnceLock<BoundedCache<RefCacheKey, (RefTableStamp, String)>> = OnceLock::new();
-    CACHE.get_or_init(|| BoundedCache::new(4_096, 2 * 1024 * 1024, 16 * 1024))
+fn ref_cache() -> &'static BoundedCache<RefCacheKey, (RefTableStamp, String)> {
+    static C: OnceLock<BoundedCache<RefCacheKey, (RefTableStamp, String)>> = OnceLock::new();
+    C.get_or_init(|| BoundedCache::new(4_096, 2 * 1024 * 1024, 16 * 1024))
 }
 
 pub(crate) fn get_cached_ref(
-    git_dir: &Path,
+    dir: &Path,
     rev: &str,
     kind: RefKind,
     stamp: &RefTableStamp,
 ) -> Option<String> {
-    let key = (git_dir.to_path_buf(), rev.to_string(), kind);
-    let (cached_stamp, oid) = global_ref_cache().get(&key)?;
-    (cached_stamp == *stamp).then_some(oid)
+    let (cached, oid) = ref_cache().get(&(dir.to_path_buf(), rev.to_string(), kind))?;
+    (cached == *stamp).then_some(oid)
 }
 
-pub(crate) fn put_cached_ref(
-    git_dir: &Path,
+pub(crate) fn reftable_ref_stamp(
+    dir: &Path,
+    extra_env: &[String],
+    rev: &str,
+) -> Option<RefTableStamp> {
+    (extra_env.is_empty() && is_cacheable_reftable_ref(rev))
+        .then(|| reftable_stamp(dir))
+        .flatten()
+}
+
+pub(crate) fn put_cached_ref_if_fresh(
+    dir: &Path,
     rev: &str,
     kind: RefKind,
     stamp: RefTableStamp,
     oid: String,
 ) {
-    let cost = stamp.1.len() + oid.len() + rev.len() + 128;
-    let key = (git_dir.to_path_buf(), rev.to_string(), kind);
-    global_ref_cache().put(key, (stamp, oid), cost);
+    if !oid.is_empty() && reftable_stamp(dir).as_ref() == Some(&stamp) {
+        let cost = stamp.1.len() + oid.len() + rev.len() + 128;
+        ref_cache().put(
+            (dir.to_path_buf(), rev.to_string(), kind),
+            (stamp, oid),
+            cost,
+        );
+    }
 }
 
-pub(crate) fn invalidate_repo_refs(git_dir: &Path) {
-    global_ref_cache().retain(|(dir, _, _)| dir != git_dir);
+pub(crate) fn invalidate_repo_refs(dir: &Path) {
+    ref_cache().retain(|(d, _, _)| d != dir);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum OdbKey {
-    PatchDiff(RepoIdentity, String, String, usize, Option<FileStamp>),
-    ListTree(RepoIdentity, String, String, u8),
-    BlobPreview(RepoIdentity, String, String, usize),
-    ListCommits(
-        RepoIdentity,
-        String,
-        String,
-        String,
-        usize,
-        usize,
-        Option<FileStamp>,
-    ),
-    CommitInfo(RepoIdentity, String),
-    ReadBlob(RepoIdentity, String, String),
-    ReadGitBlob(RepoIdentity, String, String, usize),
-    DiffStat(RepoIdentity, String, String, u8, Option<FileStamp>),
+pub(crate) enum OdbOp {
+    PatchDiff(String, String, usize),
+    ListTree(String, String, u8),
+    BlobPreview(String, String, usize),
+    ListCommits(String, String, String, usize, usize),
+    CommitInfo(String),
+    ReadBlob(String, String),
+    ReadGitBlob(String, String, usize),
+    DiffStat(String, String, u8),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct OdbKey(pub(crate) RepoEnvStamp, pub(crate) OdbOp);
+
 impl OdbKey {
+    pub(crate) fn env_stamp(&self) -> &RepoEnvStamp {
+        &self.0
+    }
     pub(crate) fn git_dir(&self) -> &Path {
-        match self {
-            Self::PatchDiff(r, ..)
-            | Self::ListTree(r, ..)
-            | Self::BlobPreview(r, ..)
-            | Self::ListCommits(r, ..)
-            | Self::CommitInfo(r, ..)
-            | Self::ReadBlob(r, ..)
-            | Self::ReadGitBlob(r, ..)
-            | Self::DiffStat(r, ..) => &r.0,
-        }
+        &self.0.git_dir
     }
 }
 

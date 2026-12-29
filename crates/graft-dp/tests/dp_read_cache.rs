@@ -223,6 +223,79 @@ fn reftable_ref_odb_and_info_refs_caches_invalidate_atomically_and_accelerate() 
         })
         .unwrap();
     assert_eq!(meta.subject, "c2");
+    assert_eq!(meta.parents, vec![c1.clone()]);
+
+    // Blocking #1 regression: file-backed pseudorefs (`FETCH_HEAD`) bypass the
+    // reftable cache so edits with unchanged `tables.list` are never stale.
+    fs::write(
+        git_dir.join("FETCH_HEAD"),
+        format!("{c1}\t\tbranch 'main'\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        gitexec::resolve_ref(&gstr, &[], "FETCH_HEAD").unwrap(),
+        (c1.clone(), true)
+    );
+    fs::write(
+        git_dir.join("FETCH_HEAD"),
+        format!("{c2}\t\tbranch 'main'\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        gitexec::resolve_ref(&gstr, &[], "FETCH_HEAD").unwrap(),
+        (c2.clone(), true)
+    );
+    let _ = fs::remove_file(git_dir.join("FETCH_HEAD"));
+
+    // Blocking #2 regression: `.git/shallow` changes invalidate `commit_info`.
+    fs::write(git_dir.join("shallow"), format!("{c2}\n")).unwrap();
+    let meta_shallow = dp
+        .commit_info(CommitInfoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: c2.clone(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert!(meta_shallow.parents.is_empty());
+    fs::remove_file(git_dir.join("shallow")).unwrap();
+    let meta_unshallowed = dp
+        .commit_info(CommitInfoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: c2.clone(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(meta_unshallowed.parents, vec![c1.clone()]);
+
+    // Blocking #2 regression: `refs/replace/*` updates invalidate ODB cache.
+    git(
+        &git_dir,
+        &["update-ref", &format!("refs/replace/{c2}"), &c1],
+    );
+    let meta_replaced = dp
+        .commit_info(CommitInfoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: c2.clone(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(meta_replaced.subject, "c1");
+    git(
+        &git_dir,
+        &["update-ref", "-d", &format!("refs/replace/{c2}")],
+    );
+    let meta_restored = dp
+        .commit_info(CommitInfoRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            rev: c2.clone(),
+            git_env: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(meta_restored.subject, "c2");
 
     // Config change invalidates info/refs cache immediately.
     git(

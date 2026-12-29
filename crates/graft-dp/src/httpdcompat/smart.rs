@@ -621,6 +621,9 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
     {
         return smart_reply(&content_type, &cached, opts);
     }
+    let pre_watched = cache_lookup
+        .as_ref()
+        .and_then(|(_, bp)| reusable_watched_config_stamps(git_dir, bp));
 
     let subcmd = service.trim_start_matches("git-");
     let mut args = build_service_args(subcmd, opts);
@@ -677,7 +680,10 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
     body.extend_from_slice(&git_out);
 
     if let Some((key, base_paths)) = cache_lookup
-        && let Some(watched_cfg) = reusable_watched_config_stamps(git_dir, &base_paths)
+        && let Some(watched_cfg) = pre_watched
+        && watched_stamps_match(&watched_cfg, &base_paths)
+        && read_cache::reftable_stamp(git_dir).as_ref() == Some(&key.1)
+        && read_cache::shallow_stamp(git_dir) == key.2
     {
         let bytes = body.len() + 256;
         info_refs_cache().put(key, (watched_cfg, Arc::new(body.clone())), bytes);

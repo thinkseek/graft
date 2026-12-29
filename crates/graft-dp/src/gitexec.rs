@@ -1196,11 +1196,7 @@ pub fn resolve_ref(
 ) -> Result<(String, bool), String> {
     validate_git_rev_arg(rev)?;
     let dir = Path::new(git_dir);
-    let rt_stamp = if extra_env.is_empty() {
-        crate::read_cache::reftable_stamp(dir)
-    } else {
-        None
-    };
+    let rt_stamp = crate::read_cache::reftable_ref_stamp(dir, extra_env, rev);
     if let Some(ref stamp) = rt_stamp
         && let Some(oid) =
             crate::read_cache::get_cached_ref(dir, rev, crate::read_cache::RefKind::Ref {}, stamp)
@@ -1236,10 +1232,8 @@ pub fn resolve_ref(
         return Err(out.stderr_lossy());
     }
     let oid = out.stdout_lossy().trim().to_string();
-    if let Some(stamp) = rt_stamp
-        && !oid.is_empty()
-    {
-        crate::read_cache::put_cached_ref(
+    if let Some(stamp) = rt_stamp {
+        crate::read_cache::put_cached_ref_if_fresh(
             dir,
             rev,
             crate::read_cache::RefKind::Ref {},
@@ -4257,11 +4251,7 @@ fn resolve_peeled_oid(
 ) -> Result<String, BrowseError> {
     validate_rev(rev)?;
     let dir = Path::new(git_dir);
-    let rt_stamp = if extra_env.is_empty() {
-        crate::read_cache::reftable_stamp(dir)
-    } else {
-        None
-    };
+    let rt_stamp = crate::read_cache::reftable_ref_stamp(dir, extra_env, rev);
     if let Some(ref stamp) = rt_stamp
         && let Some(oid) = crate::read_cache::get_cached_ref(dir, rev, kind, stamp)
     {
@@ -4291,7 +4281,7 @@ fn resolve_peeled_oid(
         )));
     }
     if let Some(stamp) = rt_stamp {
-        crate::read_cache::put_cached_ref(dir, rev, kind, stamp, oid.clone());
+        crate::read_cache::put_cached_ref_if_fresh(dir, rev, kind, stamp, oid.clone());
     }
     Ok(oid)
 }
