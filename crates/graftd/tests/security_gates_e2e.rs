@@ -61,10 +61,10 @@ struct DaemonGuard {
 }
 
 impl DaemonGuard {
-    fn spawn(args: &[&str], addr: SocketAddr, log: &Path) -> Self {
+    fn spawn(args: &[&str], addr: SocketAddr, log: &Path, allow_local_upstream: bool) -> Self {
         let log_file = fs::File::create(log).expect("create daemon log");
-        let child = Command::new(graftd_bin())
-            .args(args)
+        let mut cmd = Command::new(graftd_bin());
+        cmd.args(args)
             // Verify the compiled-in CLI default rather than a host env override.
             .env_remove("GRAFT_AUTH_MODE")
             .env_remove("GRAFT_UPSTREAM_TOKEN")
@@ -77,7 +77,13 @@ impl DaemonGuard {
             .env("no_proxy", "127.0.0.1,localhost,::1")
             // Synthetic token used to prove push_upstream never leaks it to an
             // arbitrary non-allowlisted HTTP host.
-            .env("GITHUB_TOKEN", "ghp_E2E_EXFIL_PROBE_TOKEN")
+            .env("GITHUB_TOKEN", "ghp_E2E_EXFIL_PROBE_TOKEN");
+        if allow_local_upstream {
+            cmd.env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1");
+        } else {
+            cmd.env_remove("GRAFT_ALLOW_LOCAL_UPSTREAM");
+        }
+        let child = cmd
             .stdout(Stdio::from(log_file.try_clone().unwrap()))
             .stderr(Stdio::from(log_file))
             .spawn()
@@ -260,7 +266,11 @@ impl TokenSet {
     }
 }
 
-fn spawn_strict(scratch: &ScratchDir, tokens: &TokenSet) -> (SocketAddr, DaemonGuard, PathBuf) {
+fn spawn_strict_with_local_upstream(
+    scratch: &ScratchDir,
+    tokens: &TokenSet,
+    allow_local_upstream: bool,
+) -> (SocketAddr, DaemonGuard, PathBuf) {
     let addr = free_addr();
     let data_dir = scratch.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
@@ -284,8 +294,13 @@ fn spawn_strict(scratch: &ScratchDir, tokens: &TokenSet) -> (SocketAddr, DaemonG
         ],
         addr,
         &log,
+        allow_local_upstream,
     );
     (addr, guard, data_dir)
+}
+
+fn spawn_strict(scratch: &ScratchDir, tokens: &TokenSet) -> (SocketAddr, DaemonGuard, PathBuf) {
+    spawn_strict_with_local_upstream(scratch, tokens, false)
 }
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
@@ -959,6 +974,12 @@ fn test_audit40_write_token_privileged_create_and_upstream_token_not_exfiltrated
         "file:// upstream must be rejected by default: {body}"
     );
 
+    // Loopback HTTP upstreams require the explicit test opt-in; spawn a
+    // second daemon with GRAFT_ALLOW_LOCAL_UPSTREAM=1 for the exfil proof.
+    let exfil_scratch = ScratchDir::new("audit40-exfil");
+    let (exfil_addr, _exfil_guard, _exfil_data) =
+        spawn_strict_with_local_upstream(&exfil_scratch, &tokens, true);
+
     // Arbitrary HTTP listener that captures whatever push_upstream sends.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
     let laddr = listener.local_addr().expect("listener addr");
@@ -1007,7 +1028,7 @@ fn test_audit40_write_token_privileged_create_and_upstream_token_not_exfiltrated
 
     let upstream_url = format!("http://{laddr}/upstream.git");
     create_repo(
-        addr,
+        exfil_addr,
         &tokens.admin,
         "nwverse",
         "a40-exfil",
@@ -1016,8 +1037,8 @@ fn test_audit40_write_token_privileged_create_and_upstream_token_not_exfiltrated
             "upstream_url": upstream_url,
         })),
     );
-    let work = init_work(&scratch.path().join("exfil-work"));
-    let url = auth_url(addr, "nwverse", "a40-exfil", &tokens.writer);
+    let work = init_work(&exfil_scratch.path().join("exfil-work"));
+    let url = auth_url(exfil_addr, "nwverse", "a40-exfil", &tokens.writer);
     git_ok(&work, &["checkout", "-b", "feat/exfil"]);
     fs::write(work.join("probe.txt"), "hello\n").unwrap();
     git_ok(&work, &["add", "."]);

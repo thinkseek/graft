@@ -2,13 +2,15 @@
 //! webhook delivery for Graft Control Plane (#22).
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
-use graft_core::model::{Event, Timestamp};
+pub use graft_core::model::is_forbidden_ip as is_forbidden_webhook_ip;
+pub use graft_core::model::is_loopback_ip;
+use graft_core::model::{Event, Timestamp, host_is_loopback_literal};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -112,88 +114,6 @@ fn loopback_webhooks_allowed() -> bool {
             "1" | "true" | "yes" | "on"
         )
     })
-}
-
-/// True when `ip` is loopback or an IPv4-mapped loopback address.
-#[must_use]
-pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6 == Ipv6Addr::LOCALHOST || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-/// Closed SSRF denylist for webhook destinations: loopback, RFC1918 private,
-/// link-local/metadata, CGNAT, multicast, unspecified, reserved, and
-/// IPv4-mapped IPv6 forms of any forbidden IPv4 address.
-#[must_use]
-pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_webhook_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_webhook_ipv4(mapped);
-            }
-            let segs = v6.segments();
-            let is_unspecified = v6 == Ipv6Addr::UNSPECIFIED;
-            let is_loopback = v6 == Ipv6Addr::LOCALHOST;
-            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_multicast = (segs[0] & 0xff00) == 0xff00;
-            // Deprecated site-local fec0::/10.
-            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-            // NAT64 well-known prefix 64:ff9b::/96 and RFC 8215 local-use
-            // prefix 64:ff9b:1::/48.
-            let is_nat64 =
-                segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0);
-            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
-            // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0/96).
-            let is_v4_translated = segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0;
-            // 6to4 2002::/16 and Teredo 2001::/32 transition prefixes.
-            let is_6to4 = segs[0] == 0x2002;
-            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
-            // IPv4-compatible ::a.b.c.d (deprecated but still routable on some stacks).
-            let is_compat_v4 =
-                segs[0..6] == [0, 0, 0, 0, 0, 0] && !segs[6..8].iter().all(|s| *s == 0);
-            is_unspecified
-                || is_loopback
-                || is_unique_local
-                || is_link_local
-                || is_multicast
-                || is_site_local
-                || is_nat64
-                || is_nat64_local
-                || is_v4_translated
-                || is_6to4
-                || is_teredo
-                || (is_compat_v4
-                    && is_forbidden_webhook_ipv4(Ipv4Addr::new(
-                        (segs[6] >> 8) as u8,
-                        segs[6] as u8,
-                        (segs[7] >> 8) as u8,
-                        segs[7] as u8,
-                    )))
-        }
-    }
-}
-
-fn is_forbidden_webhook_ipv4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_multicast()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || o[0] == 0
-        || (o[0] == 100 && (64..=127).contains(&o[1]))
-        || o[0] >= 240
-}
-
-fn host_is_loopback_literal(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost")
 }
 
 /// Validate a webhook URL fail-closed: only `http://` or `https://`, printable

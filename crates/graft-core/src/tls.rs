@@ -18,7 +18,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 
-/// Default aggregate wall-clock deadline for a server-side TLS handshake.
+/// Default aggregate wall-clock deadline for a TLS handshake.
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default aggregate wall-clock deadline for reading an HTTP/1.1 request head.
 pub const DEFAULT_HTTP_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -395,18 +395,43 @@ fn default_client_config() -> Result<Arc<ClientConfig>, String> {
     CACHED.get_or_init(|| build_client_config(None)).clone()
 }
 
-/// Complete a client-side TLS handshake over an already-connected `TcpStream`.
-pub fn connect_tls(stream: TcpStream, host: &str) -> Result<ClientTransportStream, String> {
+/// Complete a client-side TLS handshake over an already-connected `TcpStream`
+/// bounded by an aggregate wall-clock `deadline`.
+///
+/// The socket is wrapped in [`DeadlineTcpStream`] during the handshake so a
+/// stalled or byte-trickling TLS server cannot hang the client indefinitely;
+/// after the handshake completes, original socket timeouts are restored.
+pub fn connect_tls_with_deadline(
+    stream: TcpStream,
+    host: &str,
+    deadline: Instant,
+) -> Result<ClientTransportStream, String> {
     let cfg = default_client_config()?;
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| format!("invalid TLS server name {host:?}: {e}"))?;
     let conn = rustls::ClientConnection::new(cfg, server_name)
         .map_err(|e| format!("tls client conn: {e}"))?;
-    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let orig_read_timeout = stream.read_timeout().ok().flatten();
+    let orig_write_timeout = stream.write_timeout().ok().flatten();
+    let mut sock = DeadlineTcpStream::new(stream);
+    sock.read_deadline = Some(deadline);
+    sock.write_deadline = Some(deadline);
+    let mut tls = rustls::StreamOwned::new(conn, sock);
     tls.conn
         .complete_io(&mut tls.sock)
         .map_err(|e| format!("tls client handshake: {e}"))?;
-    Ok(ClientTransportStream::Tls(Box::new(tls)))
+    let rustls::StreamOwned { conn, sock } = tls;
+    let raw = sock.sock;
+    let _ = raw.set_read_timeout(orig_read_timeout);
+    let _ = raw.set_write_timeout(orig_write_timeout);
+    Ok(ClientTransportStream::Tls(Box::new(
+        rustls::StreamOwned::new(conn, raw),
+    )))
+}
+
+/// Complete a client-side TLS handshake using [`DEFAULT_TLS_HANDSHAKE_TIMEOUT`].
+pub fn connect_tls(stream: TcpStream, host: &str) -> Result<ClientTransportStream, String> {
+    connect_tls_with_deadline(stream, host, Instant::now() + DEFAULT_TLS_HANDSHAKE_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -451,5 +476,35 @@ mod tests {
             .clear_read_deadline(Some(Duration::from_secs(5)));
         drop(reader);
         let _ = writer.join();
+    }
+
+    #[test]
+    fn client_tls_handshake_enforces_aggregate_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept");
+            std::thread::sleep(Duration::from_millis(600));
+        });
+        let stream = TcpStream::connect(addr).expect("connect");
+        let started = Instant::now();
+        let err = match connect_tls_with_deadline(
+            stream,
+            "localhost",
+            Instant::now() + Duration::from_millis(150),
+        ) {
+            Ok(_) => panic!("stalled TLS server must not hang"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("tls client handshake") && err.contains("deadline"),
+            "expected handshake deadline error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "client handshake deadline took too long: {elapsed:?}"
+        );
+        let _ = server.join();
     }
 }
