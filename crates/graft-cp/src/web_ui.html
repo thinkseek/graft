@@ -77,13 +77,15 @@ html[data-theme="light"] .brand .mark{background-color:var(--accent); background
 input::placeholder,textarea::placeholder{color:var(--muted); opacity:1}
 .input:focus{outline:none; border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft)}
 .btn{display:inline-flex; align-items:center; justify-content:center; gap:8px; cursor:pointer;
-  border:1px solid var(--border); background:var(--surface-2); color:var(--ink);
+  border:1px solid var(--border); background:var(--surface-2); color:var(--ink); text-decoration:none;
   border-radius:var(--radius-sm); padding:10px 16px; font-size:14px; font-weight:600;
   transition:transform .05s ease, background .15s, border-color .15s, opacity .15s; white-space:nowrap;}
-.btn:hover{border-color:var(--faint)} .btn:active{transform:translateY(1px)}
+.btn:hover{border-color:var(--faint); text-decoration:none} .btn:active{transform:translateY(1px)}
 .btn:disabled{opacity:.55; cursor:not-allowed}
-.btn-primary,.btn-pending{background:var(--action); border-color:var(--action); color:var(--accent-ink); font-weight:700}
-.btn-primary:hover{filter:brightness(1.05)}
+.btn-primary{background:var(--action); border-color:var(--action); color:var(--accent-ink); font-weight:700}
+.btn-primary:hover{border-color:var(--action); filter:brightness(1.05)}
+.btn-pending{background:var(--amber-soft); border-color:color-mix(in srgb,var(--amber) 48%,transparent); color:var(--amber); font-weight:700; font-variant-numeric:tabular-nums}
+.btn-pending:hover,.btn-pending:focus-visible{border-color:var(--amber); background:color-mix(in srgb,var(--amber) 18%,transparent)}
 .btn-danger{background:var(--red-soft); border-color:color-mix(in srgb,var(--red) 45%,transparent); color:var(--red)}
 .btn-ghost{background:transparent}
 .btn-sm{padding:6px 11px; font-size:12.5px; border-radius:8px}
@@ -172,13 +174,14 @@ main{flex:1 0 auto; padding:26px 0 70px}
 .repo-card{padding:17px 20px; display:flex; align-items:center; gap:18px; flex-wrap:wrap}
 .repo-main{flex:1 1 280px; min-width:0}
 .repo-name{font-size:16.5px; font-weight:720; letter-spacing:-.015em; display:flex; align-items:center; gap:10px; flex-wrap:wrap}
-.repo-name a{max-width:100%; overflow-wrap:anywhere; text-decoration:underline; text-underline-offset:.18em; text-decoration-color:color-mix(in srgb,var(--accent) 50%,transparent)}
-.repo-name a:hover,.repo-name a:focus-visible{text-decoration-color:currentColor}
+.repo-name a{max-width:100%; overflow-wrap:anywhere; text-decoration:none}
+.repo-name a:hover,.repo-name a:focus-visible{text-decoration:underline; text-underline-offset:.18em}
 .repo-meta{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:7px; font-size:12.5px; color:var(--muted)}
 .repo-meta .mono{color:var(--faint)}
 .repo-status{margin-top:8px; font-size:13px; color:var(--muted); overflow-wrap:anywhere}
+.repo-activity{margin-top:3px; font-size:12px; color:var(--faint)}
 @media (min-width:1080px){
-  .repo-main{display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,1fr); column-gap:18px}
+  .repo-main{display:grid; grid-template-columns:minmax(0,clamp(240px,26vw,340px)) minmax(0,1fr); column-gap:18px}
   .repo-status{grid-column:2; grid-row:1 / 3; align-self:center; margin:0}
 }
 .repo-stats{display:flex; gap:18px; flex-wrap:wrap}
@@ -1190,7 +1193,7 @@ function repoSyncDetail(p, upstream){
 }
 
 function repoStat(label, count, activeClass){
-  var cls=count===0?" is-zero":count>0 && activeClass?" "+activeClass:"";
+  var cls=(count==null||count===0)?" is-zero":count>0 && activeClass?" "+activeClass:"";
   return '<div class="repo-stat'+cls+'"><div class="n">'+(count==null?"—":esc(count))+'</div><div class="l">'+label+'</div></div>';
 }
 
@@ -1216,6 +1219,7 @@ function paintRepos(){
     var key=c.owner+"/"+c.name;
     var m=metricsByRepo[key];
     var counters=(m && m.counters)||{};
+    var hasActivity=(Number(counters.lands_ok)||0)>0 || (Number(counters.lands_failed)||0)>0 || (Number(counters.peer_pushes)||0)>0;
     var p=state.peers[key];
     var pill=peerPill(p, c);
     var localOid=p && p.local_oid;
@@ -1228,6 +1232,14 @@ function paintRepos(){
       ? '<a class="pill warn" href="'+changesHref+'">'+esc(open)+' open change'+(open===1?'':'s')+' · review</a>'
       : open===0 ? 'No pending reviews'+(m.merged_changes>0?' · '+esc(m.merged_changes)+' merged':'') : 'Review status unavailable';
     var sync=repoSyncDetail(p,c.upstream_url);
+    var idleNote=!hasActivity && m
+      ? '<div class="repo-activity">'+(open>0?'No landings yet':'Idle · no landings yet')+'</div>'
+      : '';
+    var statsHtml=hasActivity
+      ? '<div class="repo-stats">'+
+          repoStat("lands ok",counters.lands_ok)+repoStat("failed",counters.lands_failed,"has-failures")+repoStat("peer sync",counters.peer_pushes)+
+        '</div>'
+      : '';
     return '<article class="card repo-card">'+
       '<div class="repo-main">'+
         '<div class="repo-name"><a href="'+codeHref+'">'+esc(c.owner)+' / '+esc(c.name)+'</a>'+
@@ -1237,11 +1249,9 @@ function paintRepos(){
           '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+'</span>'+
           (localOid?'<span class="mono" title="'+esc(localOid)+'">'+esc(shortOid(localOid))+'</span>':'')+
         '</div>'+
-        '<div class="repo-status">'+status+(sync?' · '+esc(sync):'')+'</div>'+
+        '<div class="repo-status"><div>'+status+(sync?' · '+esc(sync):'')+'</div>'+idleNote+'</div>'+
       '</div>'+
-      '<div class="repo-stats">'+
-        repoStat("lands ok",counters.lands_ok)+repoStat("failed",counters.lands_failed,"has-failures")+repoStat("peer sync",counters.peer_pushes)+
-      '</div>'+
+      statsHtml+
       '<div class="repo-actions">'+
         '<a class="btn btn-sm" href="'+codeHref+'">Code</a>'+
         '<a class="btn btn-sm" href="'+commitHref+'">Commits</a>'+
