@@ -2,12 +2,13 @@
 //! shells out to the real `git` (via PATH, which resolves through the
 //! graft-git overlay) exactly like the Go reference.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use graft_core::http_body::{
@@ -163,21 +164,211 @@ pub fn config_bool(git_dir: &Path, key: &str) -> Option<bool> {
     }
 }
 
+const HTTP_CONFIG_CACHE_MAX_REPOS: usize = 4_096;
+const GIT_CONFIG_OVERRIDE_VARS: [&str; 6] = [
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+];
+const HTTP_CONFIG_KEYS: [&str; 4] = [
+    "http.uploadpack",
+    "http.receivepack",
+    "http.uploadarchive",
+    "http.getanyfile",
+];
+const CFG_UPLOAD_PACK: usize = 0;
+const CFG_RECEIVE_PACK: usize = 1;
+const CFG_UPLOAD_ARCHIVE: usize = 2;
+const CFG_GET_ANY_FILE: usize = 3;
+
+/// `(ino, len, mtime_sec, mtime_nsec)` stat fingerprint of a config file.
+type ConfigStatStamp = (u64, u64, i64, i64);
+/// Watched config files (local, global/XDG, system, plus any `[include]` / `[includeIf]` targets).
+type WatchedConfigStamps = Vec<(PathBuf, Option<ConfigStatStamp>)>;
+/// Cached `(watched_files_and_stamps, [uploadpack, receivepack, uploadarchive, getanyfile])`.
+type CachedHttpConfig = (WatchedConfigStamps, [Option<Option<bool>>; 4]);
+
+static HTTP_CONFIG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHttpConfig>>> = OnceLock::new();
+
+fn http_config_cache() -> &'static Mutex<HashMap<PathBuf, CachedHttpConfig>> {
+    HTTP_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn has_git_config_env_overrides(mut has_var: impl FnMut(&str) -> bool) -> bool {
+    GIT_CONFIG_OVERRIDE_VARS.iter().any(|k| has_var(k))
+}
+
+#[cfg(unix)]
+fn file_stat_stamp(path: &Path) -> Option<ConfigStatStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn file_stat_stamp(_path: &Path) -> Option<ConfigStatStamp> {
+    None
+}
+
+fn standard_config_paths(git_dir: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![git_dir.join("config"), git_dir.join("config.worktree")];
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(xdg).join("git/config"));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(home).join(".config/git/config"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(home).join(".gitconfig"));
+    }
+    paths.push(PathBuf::from("/etc/gitconfig"));
+    paths
+}
+
+fn resolve_include_path(origin_file: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        return Some(PathBuf::from(home).join(rest));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        Some(origin_file.parent().unwrap_or(Path::new(".")).join(p))
+    }
+}
+
+fn collect_watched_config_stamps(
+    git_dir: &Path,
+    base_paths: &[PathBuf],
+) -> Option<WatchedConfigStamps> {
+    file_stat_stamp(&git_dir.join("config"))?;
+    let out = run_git(
+        &[
+            "--git-dir".to_string(),
+            git_dir.display().to_string(),
+            "config".to_string(),
+            "--includes".to_string(),
+            "--show-origin".to_string(),
+            "--null".to_string(),
+            "--list".to_string(),
+        ],
+        None,
+    );
+    if !out.status_ok {
+        return None;
+    }
+    let mut paths = base_paths.to_vec();
+    let mut push_unique = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+    let mut fields = out.stdout.split(|&b| b == 0);
+    while let (Some(origin_raw), Some(kv_raw)) = (fields.next(), fields.next()) {
+        if origin_raw.is_empty() {
+            continue;
+        }
+        let origin_str = std::str::from_utf8(origin_raw).ok();
+        let origin_file = origin_str
+            .and_then(|s| s.strip_prefix("file:"))
+            .map(PathBuf::from);
+        if let Some(ref p) = origin_file {
+            push_unique(p.clone());
+        }
+        if let Some(nl) = kv_raw.iter().position(|&b| b == b'\n')
+            && let (Ok(key), Ok(val)) = (
+                std::str::from_utf8(&kv_raw[..nl]),
+                std::str::from_utf8(&kv_raw[nl + 1..]),
+            )
+        {
+            let lower = key.to_ascii_lowercase();
+            let is_include = lower == "include.path"
+                || (lower.starts_with("includeif.") && lower.ends_with(".path"));
+            if is_include
+                && let Some(ref parent_file) = origin_file
+                && let Some(target) = resolve_include_path(parent_file, val)
+            {
+                push_unique(target);
+            }
+        }
+    }
+    Some(
+        paths
+            .into_iter()
+            .map(|p| {
+                let st = file_stat_stamp(&p);
+                (p, st)
+            })
+            .collect(),
+    )
+}
+
+fn watched_stamps_match(watched: &WatchedConfigStamps, base_paths: &[PathBuf]) -> bool {
+    watched.len() >= base_paths.len()
+        && watched
+            .iter()
+            .zip(base_paths)
+            .all(|((p, _), base)| p == base)
+        && watched
+            .iter()
+            .all(|(p, expected)| file_stat_stamp(p) == *expected)
+}
+
+fn cached_http_config_bool(git_dir: &Path, idx: usize) -> Option<bool> {
+    let key = HTTP_CONFIG_KEYS[idx];
+    if !cfg!(unix) || has_git_config_env_overrides(|k| std::env::var_os(k).is_some()) {
+        return config_bool(git_dir, key);
+    }
+    let base_paths = standard_config_paths(git_dir);
+    if let Some(val) = http_config_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(git_dir)
+        .filter(|e| watched_stamps_match(&e.0, &base_paths))
+        .and_then(|e| e.1[idx])
+    {
+        return val;
+    }
+    let Some(watched) = collect_watched_config_stamps(git_dir, &base_paths) else {
+        return config_bool(git_dir, key);
+    };
+    let val = config_bool(git_dir, key);
+    let mut cache = http_config_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !cache.contains_key(git_dir) && cache.len() >= HTTP_CONFIG_CACHE_MAX_REPOS {
+        cache.clear();
+    }
+    let entry = cache
+        .entry(git_dir.to_path_buf())
+        .or_insert_with(|| (watched.clone(), [None; 4]));
+    if entry.0 != watched {
+        *entry = (watched, [None; 4]);
+    }
+    entry.1[idx] = Some(val);
+    val
+}
+
 pub fn get_any_file_enabled(git_dir: &Path) -> bool {
-    config_bool(git_dir, "http.getanyfile") != Some(false)
+    cached_http_config_bool(git_dir, CFG_GET_ANY_FILE) != Some(false)
 }
 
 pub fn service_enabled(git_dir: &Path, service: &str, enforce_rec_pack: bool) -> bool {
     match service {
-        "git-upload-pack" => config_bool(git_dir, "http.uploadpack") != Some(false),
-        "git-receive-pack" => match config_bool(git_dir, "http.receivepack") {
-            Some(v) => v,
-            None => !enforce_rec_pack,
-        },
-        "git-upload-archive" => match config_bool(git_dir, "http.uploadarchive") {
-            Some(v) => v,
-            None => !enforce_rec_pack,
-        },
+        "git-upload-pack" => cached_http_config_bool(git_dir, CFG_UPLOAD_PACK) != Some(false),
+        "git-receive-pack" => {
+            cached_http_config_bool(git_dir, CFG_RECEIVE_PACK).unwrap_or(!enforce_rec_pack)
+        }
+        "git-upload-archive" => {
+            cached_http_config_bool(git_dir, CFG_UPLOAD_ARCHIVE).unwrap_or(!enforce_rec_pack)
+        }
         _ => false,
     }
 }
@@ -1455,6 +1646,72 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&duplex.output);
         assert!(text.starts_with("HTTP/1.1 413"), "gzip bomb got: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_config_cache_hits_and_invalidates_on_stat_change() {
+        use super::{
+            CFG_RECEIVE_PACK, get_any_file_enabled, has_git_config_env_overrides,
+            http_config_cache, service_enabled,
+        };
+        assert!(
+            super::GIT_CONFIG_OVERRIDE_VARS
+                .iter()
+                .all(|key| has_git_config_env_overrides(|k| k == *key))
+        );
+        assert!(!has_git_config_env_overrides(|_| false));
+
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("graft-smart-cfg-{}-{ns}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |a: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&dir)
+                    .args(a)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        git(&["init", "--bare", "-q"]);
+        assert!(!service_enabled(&dir, "git-receive-pack", true));
+        assert!(service_enabled(&dir, "git-upload-pack", true));
+        assert!(get_any_file_enabled(&dir));
+
+        // Sentinel override proves the next call returns from cache without spawning git.
+        http_config_cache()
+            .lock()
+            .unwrap()
+            .get_mut(&dir)
+            .expect("cache populated")
+            .1[CFG_RECEIVE_PACK] = Some(Some(true));
+        assert!(service_enabled(&dir, "git-receive-pack", true));
+
+        // `git config` atomically replaces $GIT_DIR/config, changing stat stamp immediately.
+        git(&["config", "http.receivepack", "false"]);
+        git(&["config", "http.uploadpack", "false"]);
+        git(&["config", "http.uploadarchive", "true"]);
+        git(&["config", "http.getanyfile", "false"]);
+        assert!(!service_enabled(&dir, "git-receive-pack", true));
+        assert!(!service_enabled(&dir, "git-upload-pack", true));
+        assert!(service_enabled(&dir, "git-upload-archive", true));
+        assert!(!get_any_file_enabled(&dir));
+
+        // Editing an `[include]` target invalidates cache even when `$GIT_DIR/config` is untouched.
+        let inc_path = dir.join("included.conf");
+        std::fs::write(&inc_path, "[http]\n\treceivepack = true\n").unwrap();
+        git(&["config", "include.path", inc_path.to_str().unwrap()]);
+        assert!(service_enabled(&dir, "git-receive-pack", true));
+        std::fs::write(&inc_path, "[http]\n\treceivepack = false\n").unwrap();
+        assert!(!service_enabled(&dir, "git-receive-pack", true));
+
+        // Missing config file falls back cleanly to uncached git config --bool.
+        std::fs::remove_file(dir.join("config")).unwrap();
+        assert!(get_any_file_enabled(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -366,7 +366,7 @@ pub struct ControlPlane {
     /// Token registry (records hold only SHA-256 digests).
     pub tokens: Arc<TokenRegistry>,
     pr_cache: Mutex<HashMap<String, CachedGithubPrs>>,
-    policy_cache: Mutex<HashMap<PolicyCacheKey, TrustedPolicy>>,
+    policy_cache: Mutex<PolicyCache>,
     radar_cache: RwLock<HashMap<String, (RadarCacheKey, Arc<RadarReport>)>>,
     train_cache: RwLock<HashMap<String, (TrainCacheKey, Arc<TrainReport>)>>,
     /// Per-repo singleflight locks preventing cold-cache stampedes on `/radar`
@@ -402,6 +402,58 @@ pub struct ControlPlane {
     started_at: Instant,
     /// Shared live HTTP/SSE runtime gauges & error counters.
     pub telemetry: RuntimeTelemetry,
+}
+
+/// Maximum cached `(repo, base_oid, policy_config)` entries held in RAM;
+/// overflows evict only the single least-recently-used entry.
+const POLICY_CACHE_MAX_ENTRIES: usize = 1_024;
+
+#[derive(Default)]
+struct PolicyCache {
+    entries: HashMap<PolicyCacheKey, (u64, TrustedPolicy)>,
+    tick: u64,
+}
+
+impl PolicyCache {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&mut self, key: &PolicyCacheKey) -> Option<TrustedPolicy> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: PolicyCacheKey, value: TrustedPolicy) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = self.tick;
+            entry.1 = value;
+            return;
+        }
+        if self.entries.len() >= POLICY_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (self.tick, value));
+    }
+
+    fn remove_repo(&mut self, repo: &str) {
+        self.entries.retain(|k, _| k.repo != repo);
+    }
 }
 
 /// Fixed number of lock stripes for spawn-bundle task locks; per-key locks
@@ -447,7 +499,7 @@ impl ControlPlane {
             dp_http_base: String::new(),
             trust_proxy: false,
             pr_cache: Mutex::new(HashMap::new()),
-            policy_cache: Mutex::new(HashMap::new()),
+            policy_cache: Mutex::new(PolicyCache::default()),
             radar_cache: RwLock::new(HashMap::new()),
             train_cache: RwLock::new(HashMap::new()),
             radar_locks: Mutex::new(HashMap::new()),
@@ -620,7 +672,7 @@ impl ControlPlane {
         self.policy_cache
             .lock()
             .expect("policy cache poisoned")
-            .retain(|k, _| k.repo != key);
+            .remove_repo(&key);
     }
 
     /// Execute one DP mutation under the per-repo epoch lock: assign the next
@@ -971,7 +1023,6 @@ impl ControlPlane {
                 .lock()
                 .expect("policy cache poisoned")
                 .get(&key)
-                .cloned()
             {
                 return hit;
             }
@@ -1017,11 +1068,10 @@ impl ControlPlane {
         }
         let tp = build_trusted_policy(cfg, &core_raw, &attrs_raw, &overlay_raw);
         if let Some(key) = cache_key {
-            let mut cache = self.policy_cache.lock().expect("policy cache poisoned");
-            if cache.len() >= 128 {
-                cache.clear();
-            }
-            cache.insert(key, tp.clone());
+            self.policy_cache
+                .lock()
+                .expect("policy cache poisoned")
+                .insert(key, tp.clone());
         }
         tp
     }
@@ -7908,6 +7958,40 @@ mod wave1_tests {
         assert_ne!(tp1.policy_hash, tp2.policy_hash);
         assert_eq!(tp2.required_checks, vec!["spawn-gate".to_string()]);
         assert_eq!(tp2.scan_exclude_globs, vec!["tests/**".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_cache_evicts_single_lru_entry_at_capacity_without_flush_all() {
+        let (dir, cp) = temp_cp("polcache-lru");
+        let cfg = RepoConfig::new("thinkseek", "lru", None);
+        // Start at 1 because ZERO_OID (0) is intentionally non-cacheable.
+        let make_oid = |i: usize| format!("{i:040x}");
+
+        for i in 1..=POLICY_CACHE_MAX_ENTRIES {
+            let _ = cp.load_trusted_policy(&cfg, &make_oid(i), &[]);
+        }
+        assert_eq!(
+            cp.policy_cache.lock().unwrap().len(),
+            POLICY_CACHE_MAX_ENTRIES
+        );
+
+        // Touch entry #1 so entry #2 becomes the sole least-recently-used key.
+        let _ = cp.load_trusted_policy(&cfg, &make_oid(1), &[]);
+        // Inserting entry #1,025 must evict only entry #2, not clear all 1,024.
+        let _ = cp.load_trusted_policy(&cfg, &make_oid(POLICY_CACHE_MAX_ENTRIES + 1), &[]);
+
+        let cache = cp.policy_cache.lock().unwrap();
+        assert_eq!(cache.len(), POLICY_CACHE_MAX_ENTRIES);
+        assert!(cache.entries.keys().any(|k| k.base_oid == make_oid(1)));
+        assert!(!cache.entries.keys().any(|k| k.base_oid == make_oid(2)));
+        assert!(cache.entries.keys().any(|k| k.base_oid == make_oid(3)));
+        assert!(
+            cache
+                .entries
+                .keys()
+                .any(|k| k.base_oid == make_oid(POLICY_CACHE_MAX_ENTRIES + 1))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

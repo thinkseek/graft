@@ -166,20 +166,19 @@ impl NodeRegistry {
         Ok(node)
     }
 
-    /// Refresh the heartbeat; a draining node stays draining, otherwise it
-    /// returns to `Active` (so an unhealthy node recovers on heartbeat).
-    pub fn heartbeat(&self, id: &str) -> CpResult<DataPlaneNode> {
+    fn mutate_node(
+        &self,
+        id: &str,
+        update: impl FnOnce(&mut DataPlaneNode),
+    ) -> CpResult<DataPlaneNode> {
         let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (candidate, updated) = {
             let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
-            let node = nodes
+            let mut updated = nodes
                 .get(id)
-                .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
-            let mut updated = node.clone();
-            updated.last_heartbeat = Timestamp::now_utc();
-            if !matches!(updated.status, DataPlaneNodeStatus::Draining {}) {
-                updated.status = DataPlaneNodeStatus::Active {};
-            }
+                .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?
+                .clone();
+            update(&mut updated);
             let mut candidate = nodes.clone();
             candidate.insert(id.to_string(), updated.clone());
             (candidate, updated)
@@ -192,28 +191,24 @@ impl NodeRegistry {
         Ok(updated)
     }
 
+    /// Refresh the heartbeat; a draining node stays draining, otherwise it
+    /// returns to `Active` (so an unhealthy node recovers on heartbeat).
+    pub fn heartbeat(&self, id: &str) -> CpResult<DataPlaneNode> {
+        self.mutate_node(id, |updated| {
+            updated.last_heartbeat = Timestamp::now_utc();
+            if !matches!(updated.status, DataPlaneNodeStatus::Draining {}) {
+                updated.status = DataPlaneNodeStatus::Active {};
+            }
+        })
+    }
+
     /// Mark a node `Draining`. Existing repos keep serving; only new pins are
     /// rejected.
     pub fn drain(&self, id: &str) -> CpResult<DataPlaneNode> {
-        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (candidate, updated) = {
-            let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
-            let node = nodes
-                .get(id)
-                .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
-            let mut updated = node.clone();
+        self.mutate_node(id, |updated| {
             updated.status = DataPlaneNodeStatus::Draining {};
             updated.last_heartbeat = Timestamp::now_utc();
-            let mut candidate = nodes.clone();
-            candidate.insert(id.to_string(), updated.clone());
-            (candidate, updated)
-        };
-        self.persist_map(&candidate)?;
-        self.nodes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), updated.clone());
-        Ok(updated)
+        })
     }
 
     pub fn get(&self, id: &str) -> CpResult<DataPlaneNode> {
@@ -321,172 +316,68 @@ impl DataPlaneRouter {
     }
 }
 
-macro_rules! route_simple {
-    ($this:expr, $method:ident, $req:expr) => {{
-        let client = $this.client_for(&$req.owner, &$req.name)?;
-        client.$method($req)
-    }};
+macro_rules! delegate_dp_methods {
+    (
+        unary {
+            $($unary_fn:ident($req_ty:ty) -> $unary_ret:ty),* $(,)?
+        }
+        scoped {
+            $($scoped_fn:ident($($arg:ident: $arg_ty:ty),*) -> $scoped_ret:ty),* $(,)?
+        }
+    ) => {
+        $(
+            fn $unary_fn(&self, req: $req_ty) -> Result<$unary_ret, RpcError> {
+                self.client_for(&req.owner, &req.name)?.$unary_fn(req)
+            }
+        )*
+        $(
+            fn $scoped_fn(
+                &self,
+                owner: &str,
+                name: &str,
+                $($arg: $arg_ty),*
+            ) -> Result<$scoped_ret, RpcError> {
+                self.client_for(owner, name)?.$scoped_fn(owner, name, $($arg),*)
+            }
+        )*
+    };
 }
 
 impl DataPlaneClient for DataPlaneRouter {
-    fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError> {
-        route_simple!(self, ensure_repo, req)
-    }
-
-    fn list_refs(&self, key: RepoKey) -> Result<Vec<Ref>, RpcError> {
-        let client = self.client_for(&key.owner, &key.name)?;
-        client.list_refs(key)
-    }
-
-    fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
-        route_simple!(self, resolve_ref, req)
-    }
-
-    fn commit_info(&self, req: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
-        route_simple!(self, commit_info, req)
-    }
-
-    fn diff(&self, req: DiffRequest) -> Result<DiffResponse, RpcError> {
-        route_simple!(self, diff, req)
-    }
-
-    fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
-        route_simple!(self, read_blob, req)
-    }
-
-    fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
-        route_simple!(self, list_tree, req)
-    }
-
-    fn read_blob_preview(
-        &self,
-        req: ReadBlobPreviewRequest,
-    ) -> Result<ReadBlobPreviewResponse, RpcError> {
-        route_simple!(self, read_blob_preview, req)
-    }
-
-    fn read_git_blob(
-        &self,
-        req: graft_core::wire::ReadGitBlobRequest,
-    ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
-        route_simple!(self, read_git_blob, req)
-    }
-
-    fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
-        route_simple!(self, list_commits, req)
-    }
-
-    fn patch_diff(&self, req: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
-        route_simple!(self, patch_diff, req)
-    }
-
-    fn batch_merge_tree(
-        &self,
-        req: BatchMergeTreeRequest,
-    ) -> Result<BatchMergeTreeResponse, RpcError> {
-        route_simple!(self, batch_merge_tree, req)
-    }
-
-    fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
-        route_simple!(self, scan_quarantine, req)
-    }
-
-    fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
-        route_simple!(self, update_ref, req)
-    }
-
-    fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {
-        route_simple!(self, commit_tree, req)
-    }
-
-    fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
-        route_simple!(self, push_upstream, req)
-    }
-
-    fn land(&self, req: LandRequest) -> Result<LandResponse, RpcError> {
-        route_simple!(self, land, req)
-    }
-
-    fn probe_peer_ref(&self, req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
-        route_simple!(self, probe_peer_ref, req)
-    }
-
-    fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
-        route_simple!(self, shadow_fetch, req)
-    }
-
-    fn maintain(&self, req: MaintainRequest) -> Result<MaintainResponse, RpcError> {
-        route_simple!(self, maintain, req)
-    }
-
-    fn write_cob(&self, req: COBWriteRequest) -> Result<COBWriteResponse, RpcError> {
-        route_simple!(self, write_cob, req)
-    }
-
-    fn list_cobs(&self, req: COBListRequest) -> Result<COBListResponse, RpcError> {
-        route_simple!(self, list_cobs, req)
-    }
-
-    fn sync_peer(&self, req: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
-        route_simple!(self, sync_peer, req)
-    }
-
-    fn apply_failover(&self, req: FailoverRequest) -> Result<FailoverResponse, RpcError> {
-        route_simple!(self, apply_failover, req)
-    }
-
-    fn ingest_bundle(
-        &self,
-        req: SpawnBundleIngestDPRequest,
-    ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
-        route_simple!(self, ingest_bundle, req)
-    }
-
-    fn put_artifact(
-        &self,
-        owner: &str,
-        name: &str,
-        filename: &str,
-        content_type: &str,
-        change_num: i64,
-        data: &[u8],
-    ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
-        let client = self.client_for(owner, name)?;
-        client.put_artifact(owner, name, filename, content_type, change_num, data)
-    }
-
-    fn get_artifact(
-        &self,
-        owner: &str,
-        name: &str,
-        digest: &str,
-    ) -> Result<(Vec<u8>, graft_core::model::ArtifactMeta), RpcError> {
-        let client = self.client_for(owner, name)?;
-        client.get_artifact(owner, name, digest)
-    }
-
-    fn put_artifact_stream(
-        &self,
-        owner: &str,
-        name: &str,
-        filename: &str,
-        content_type: &str,
-        change_num: i64,
-        reader: &mut dyn std::io::Read,
-    ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
-        let client = self.client_for(owner, name)?;
-        client.put_artifact_stream(owner, name, filename, content_type, change_num, reader)
-    }
-
-    fn open_artifact_stream(
-        &self,
-        owner: &str,
-        name: &str,
-        digest: &str,
-        range: Option<&str>,
-    ) -> Result<graft_core::traits::ArtifactOpenOutcome, RpcError> {
-        let client = self.client_for(owner, name)?;
-        client.open_artifact_stream(owner, name, digest, range)
+    delegate_dp_methods! {
+        unary {
+            ensure_repo(EnsureRepoRequest) -> (),
+            list_refs(RepoKey) -> Vec<Ref>,
+            resolve_ref(ResolveRefRequest) -> ResolveRefResponse,
+            commit_info(CommitInfoRequest) -> CommitMeta,
+            diff(DiffRequest) -> DiffResponse,
+            read_blob(ReadBlobRequest) -> ReadBlobResponse,
+            list_tree(ListTreeRequest) -> ListTreeResponse,
+            read_blob_preview(ReadBlobPreviewRequest) -> ReadBlobPreviewResponse,
+            read_git_blob(graft_core::wire::ReadGitBlobRequest) -> graft_core::wire::ReadGitBlobResponse,
+            list_commits(ListCommitsRequest) -> ListCommitsResponse,
+            patch_diff(PatchDiffRequest) -> PatchDiffResponse,
+            batch_merge_tree(BatchMergeTreeRequest) -> BatchMergeTreeResponse,
+            scan_quarantine(ScanRequest) -> ScanResponse,
+            update_ref(UpdateRefRequest) -> (),
+            commit_tree(CommitTreeRequest) -> CommitTreeResponse,
+            push_upstream(UpstreamPushRequest) -> UpstreamPushResponse,
+            land(LandRequest) -> LandResponse,
+            probe_peer_ref(PeerProbeRequest) -> PeerProbeResponse,
+            shadow_fetch(ShadowFetchRequest) -> ShadowFetchResponse,
+            maintain(MaintainRequest) -> MaintainResponse,
+            write_cob(COBWriteRequest) -> COBWriteResponse,
+            list_cobs(COBListRequest) -> COBListResponse,
+            sync_peer(PeerSyncRequest) -> PeerSyncResponse,
+            apply_failover(FailoverRequest) -> FailoverResponse,
+            ingest_bundle(SpawnBundleIngestDPRequest) -> SpawnBundleIngestDPResponse,
+        }
+        scoped {
+            put_artifact(filename: &str, content_type: &str, change_num: i64, data: &[u8]) -> graft_core::model::ArtifactMeta,
+            get_artifact(digest: &str) -> (Vec<u8>, graft_core::model::ArtifactMeta),
+            put_artifact_stream(filename: &str, content_type: &str, change_num: i64, reader: &mut dyn std::io::Read) -> graft_core::model::ArtifactMeta,
+            open_artifact_stream(digest: &str, range: Option<&str>) -> graft_core::traits::ArtifactOpenOutcome,
+        }
     }
 }
 
@@ -495,112 +386,46 @@ mod tests {
     use super::*;
 
     struct DummyDp(String);
+
+    macro_rules! stub_dp_methods {
+        ($($fn_name:ident($($arg_ty:ty),*) -> $ret_ty:ty),* $(,)?) => {
+            $(
+                fn $fn_name(&self, $(_: $arg_ty),*) -> Result<$ret_ty, RpcError> {
+                    Err(RpcError::Internal(self.0.clone()))
+                }
+            )*
+        };
+    }
+
     impl DataPlaneClient for DummyDp {
-        fn ensure_repo(&self, _: EnsureRepoRequest) -> Result<(), RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn list_refs(&self, _: RepoKey) -> Result<Vec<Ref>, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn resolve_ref(&self, _: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn update_ref(&self, _: UpdateRefRequest) -> Result<(), RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn read_blob(&self, _: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn read_blob_preview(
-            &self,
-            _: ReadBlobPreviewRequest,
-        ) -> Result<ReadBlobPreviewResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn read_git_blob(
-            &self,
-            _: graft_core::wire::ReadGitBlobRequest,
-        ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn list_tree(&self, _: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn list_commits(&self, _: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn commit_info(&self, _: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn commit_tree(&self, _: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn diff(&self, _: DiffRequest) -> Result<DiffResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn patch_diff(&self, _: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn batch_merge_tree(
-            &self,
-            _: BatchMergeTreeRequest,
-        ) -> Result<BatchMergeTreeResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn land(&self, _: LandRequest) -> Result<LandResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn scan_quarantine(&self, _: ScanRequest) -> Result<ScanResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn write_cob(&self, _: COBWriteRequest) -> Result<COBWriteResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn list_cobs(&self, _: COBListRequest) -> Result<COBListResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn apply_failover(&self, _: FailoverRequest) -> Result<FailoverResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn sync_peer(&self, _: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn probe_peer_ref(&self, _: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn shadow_fetch(&self, _: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn push_upstream(&self, _: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn maintain(&self, _: MaintainRequest) -> Result<MaintainResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn ingest_bundle(
-            &self,
-            _: SpawnBundleIngestDPRequest,
-        ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn put_artifact(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: i64,
-            _: &[u8],
-        ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
-        }
-        fn get_artifact(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-        ) -> Result<(Vec<u8>, graft_core::model::ArtifactMeta), RpcError> {
-            Err(RpcError::Internal(self.0.clone()))
+        stub_dp_methods! {
+            ensure_repo(EnsureRepoRequest) -> (),
+            list_refs(RepoKey) -> Vec<Ref>,
+            resolve_ref(ResolveRefRequest) -> ResolveRefResponse,
+            update_ref(UpdateRefRequest) -> (),
+            read_blob(ReadBlobRequest) -> ReadBlobResponse,
+            read_blob_preview(ReadBlobPreviewRequest) -> ReadBlobPreviewResponse,
+            read_git_blob(graft_core::wire::ReadGitBlobRequest) -> graft_core::wire::ReadGitBlobResponse,
+            list_tree(ListTreeRequest) -> ListTreeResponse,
+            list_commits(ListCommitsRequest) -> ListCommitsResponse,
+            commit_info(CommitInfoRequest) -> CommitMeta,
+            commit_tree(CommitTreeRequest) -> CommitTreeResponse,
+            diff(DiffRequest) -> DiffResponse,
+            patch_diff(PatchDiffRequest) -> PatchDiffResponse,
+            batch_merge_tree(BatchMergeTreeRequest) -> BatchMergeTreeResponse,
+            land(LandRequest) -> LandResponse,
+            scan_quarantine(ScanRequest) -> ScanResponse,
+            write_cob(COBWriteRequest) -> COBWriteResponse,
+            list_cobs(COBListRequest) -> COBListResponse,
+            apply_failover(FailoverRequest) -> FailoverResponse,
+            sync_peer(PeerSyncRequest) -> PeerSyncResponse,
+            probe_peer_ref(PeerProbeRequest) -> PeerProbeResponse,
+            shadow_fetch(ShadowFetchRequest) -> ShadowFetchResponse,
+            push_upstream(UpstreamPushRequest) -> UpstreamPushResponse,
+            maintain(MaintainRequest) -> MaintainResponse,
+            ingest_bundle(SpawnBundleIngestDPRequest) -> SpawnBundleIngestDPResponse,
+            put_artifact(&str, &str, &str, &str, i64, &[u8]) -> graft_core::model::ArtifactMeta,
+            get_artifact(&str, &str, &str) -> (Vec<u8>, graft_core::model::ArtifactMeta),
         }
     }
 
