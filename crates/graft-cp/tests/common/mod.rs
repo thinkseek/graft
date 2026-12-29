@@ -236,6 +236,7 @@ impl DataPlaneClient for MockDp {
 
     fn list_commits(&self, req: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
         self.record("list_commits");
+        self.browse_revs.lock().unwrap().push(req.rev.clone());
         Ok(ListCommitsResponse {
             rev: req.rev,
             commits: Vec::new(),

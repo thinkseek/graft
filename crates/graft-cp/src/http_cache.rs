@@ -73,6 +73,36 @@ pub(crate) enum HttpCacheKey {
         path: String,
         max_bytes: usize,
     },
+    BrowseCommits {
+        repo: String,
+        rev: u64,
+        req_rev: String,
+        resolved_oid: String,
+        path: String,
+        skip: usize,
+        limit: usize,
+    },
+    CommitDiff {
+        repo: String,
+        rev: u64,
+        resolved_oid: String,
+    },
+    ChangeFiles {
+        repo: String,
+        rev: u64,
+        num: i64,
+        base_oid: String,
+        head_oid: String,
+    },
+    ChangeCommits {
+        repo: String,
+        rev: u64,
+        num: i64,
+        base_oid: String,
+        head_oid: String,
+        skip: usize,
+        limit: usize,
+    },
 }
 
 type FullKey = (HttpCacheKey, WireEncoding);
