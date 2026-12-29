@@ -1250,3 +1250,127 @@ fn spawn_bundle_ingest_rejects_reverted_intermediate_protected_path_edit() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn shadow_fetch_combines_branch_and_pr_refs_and_falls_back_on_missing_pr() {
+    if std::env::var("GRAFT_TEST_COMBINED_SHADOW_FETCH_CHILD").as_deref() != Ok("1") {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "shadow_fetch_combines_branch_and_pr_refs_and_falls_back_on_missing_pr",
+                "--nocapture",
+            ])
+            .env("GRAFT_TEST_COMBINED_SHADOW_FETCH_CHILD", "1")
+            .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let root = temp_root("shadow-combined");
+    let upstream = root.join("upstream");
+    let dp_root = root.join("dp");
+    std::fs::create_dir_all(&upstream).unwrap();
+    std::fs::create_dir_all(&dp_root).unwrap();
+    git(&upstream, &["init", "-q", "-b", "main"]);
+    git(&upstream, &["config", "user.email", "t@example.com"]);
+    git(&upstream, &["config", "user.name", "Test"]);
+    std::fs::write(upstream.join("README.md"), "v1\n").unwrap();
+    git(&upstream, &["add", "README.md"]);
+    git(&upstream, &["commit", "-q", "-m", "v1"]);
+
+    git(&upstream, &["checkout", "-q", "-b", "pr1"]);
+    std::fs::write(upstream.join("pr1.txt"), "1\n").unwrap();
+    git(&upstream, &["add", "pr1.txt"]);
+    git(&upstream, &["commit", "-q", "-m", "pr1"]);
+    let pr1_oid = git(&upstream, &["rev-parse", "HEAD"]);
+    git(&upstream, &["update-ref", "refs/pull/1/head", &pr1_oid]);
+
+    git(&upstream, &["checkout", "-q", "main"]);
+    git(&upstream, &["checkout", "-q", "-b", "pr2"]);
+    std::fs::write(upstream.join("pr2.txt"), "2\n").unwrap();
+    git(&upstream, &["add", "pr2.txt"]);
+    git(&upstream, &["commit", "-q", "-m", "pr2"]);
+    let pr2_oid = git(&upstream, &["rev-parse", "HEAD"]);
+    git(&upstream, &["update-ref", "refs/pull/2/head", &pr2_oid]);
+
+    git(&upstream, &["checkout", "-q", "main"]);
+    std::fs::write(upstream.join("README.md"), "v2\n").unwrap();
+    git(&upstream, &["add", "README.md"]);
+    git(&upstream, &["commit", "-q", "-m", "v2"]);
+    let main_oid = git(&upstream, &["rev-parse", "HEAD"]);
+
+    let dp = DataPlane::new(
+        &dp_root,
+        "http://127.0.0.1:1".into(),
+        "tok".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    let resp = dp
+        .shadow_fetch(graft_core::wire::ShadowFetchRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            upstream_url: format!("file://{}", upstream.display()),
+            default_branch: "main".into(),
+            hide_ref_prefixes: Vec::new(),
+            shallow_depth: 0,
+            fetch_all_kept: false,
+            pr_numbers: vec![1, 2],
+            fencing_epoch: 0,
+        })
+        .unwrap();
+    assert_eq!(resp.base_oid, main_oid);
+    assert_eq!(
+        resp.pr_heads.get(&1).map(String::as_str),
+        Some(pr1_oid.as_str())
+    );
+    assert_eq!(
+        resp.pr_heads.get(&2).map(String::as_str),
+        Some(pr2_oid.as_str())
+    );
+    assert!(
+        resp.pr_fetch_warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        resp.pr_fetch_warnings
+    );
+
+    // Advance main and ask for a non-existent PR alongside valid PR #1 to ensure
+    // fallback fetches main cleanly and reports only the missing PR warning.
+    std::fs::write(upstream.join("README.md"), "v3\n").unwrap();
+    git(&upstream, &["add", "README.md"]);
+    git(&upstream, &["commit", "-q", "-m", "v3"]);
+    let main_v3 = git(&upstream, &["rev-parse", "HEAD"]);
+    let resp2 = dp
+        .shadow_fetch(graft_core::wire::ShadowFetchRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            upstream_url: format!("file://{}", upstream.display()),
+            default_branch: "main".into(),
+            hide_ref_prefixes: Vec::new(),
+            shallow_depth: 0,
+            fetch_all_kept: false,
+            pr_numbers: vec![1, 99],
+            fencing_epoch: 0,
+        })
+        .unwrap();
+    assert_eq!(resp2.base_oid, main_v3);
+    assert_eq!(
+        resp2.pr_heads.get(&1).map(String::as_str),
+        Some(pr1_oid.as_str())
+    );
+    assert!(!resp2.pr_heads.contains_key(&99));
+    assert!(
+        resp2.pr_fetch_warnings.iter().any(|w| w.contains("#99")),
+        "missing PR #99 warning absent: {:?}",
+        resp2.pr_fetch_warnings
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

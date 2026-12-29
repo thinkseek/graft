@@ -1314,32 +1314,6 @@ impl DataPlaneClient for DataPlane {
             }
         }
 
-        let mut did_fetch = false;
-        if !branch_refspecs.is_empty() {
-            let mut fetch_args = network_prefix;
-            fetch_args.extend([
-                "fetch".to_string(),
-                "--no-tags".to_string(),
-                "--prune".to_string(),
-            ]);
-            if req.shallow_depth > 0 {
-                fetch_args.push(format!("--depth={}", req.shallow_depth));
-            }
-            fetch_args.push("--".to_string());
-            fetch_args.push(req.upstream_url.clone());
-            fetch_args.extend(branch_refspecs);
-            gitexec::must_run(&git_dir, &[], &fetch_args).map_err(internal_err)?;
-            did_fetch = true;
-        }
-
-        let base_oid = if !did_fetch && let Some(local_oid) = local_refs.get(&branch_ref) {
-            local_oid.clone()
-        } else {
-            gitexec::resolve_ref(&git_dir, &[], &branch_ref)
-                .map(|(o, _)| o)
-                .unwrap_or_default()
-        };
-
         let mut pr_heads: BTreeMap<i64, String> = BTreeMap::new();
         let active_prs: BTreeSet<i64> = req.pr_numbers.iter().copied().collect();
         let mut pr_warnings = Vec::new();
@@ -1359,14 +1333,68 @@ impl DataPlaneClient for DataPlane {
                 }
             }
         }
-        if !changed_prs.is_empty() {
-            pr_warnings.extend(gitexec::fetch_pr_refs_bisect(
-                &git_dir,
-                &req.upstream_url,
-                req.shallow_depth,
-                &changed_prs,
-            ));
+
+        let mut branch_fetched = false;
+        let mut did_fetch = false;
+        let mut pr_fetched_combined = false;
+        if !branch_refspecs.is_empty() && !changed_prs.is_empty() {
+            let mut combined_args = network_prefix.clone();
+            combined_args.extend([
+                "fetch".to_string(),
+                "--no-tags".to_string(),
+                "--prune".to_string(),
+            ]);
+            if req.shallow_depth > 0 {
+                combined_args.push(format!("--depth={}", req.shallow_depth));
+            }
+            combined_args.push("--".to_string());
+            combined_args.push(req.upstream_url.clone());
+            combined_args.extend(branch_refspecs.iter().cloned());
+            for n in &changed_prs {
+                combined_args.push(format!("+refs/pull/{n}/head:refs/graft/upstream-pr/{n}"));
+            }
+            if gitexec::run(&git_dir, &[], &combined_args).is_ok_and(|o| o.code == 0) {
+                branch_fetched = true;
+                did_fetch = true;
+                pr_fetched_combined = true;
+            }
+        }
+        if !branch_fetched && !branch_refspecs.is_empty() {
+            let mut fetch_args = network_prefix;
+            fetch_args.extend([
+                "fetch".to_string(),
+                "--no-tags".to_string(),
+                "--prune".to_string(),
+            ]);
+            if req.shallow_depth > 0 {
+                fetch_args.push(format!("--depth={}", req.shallow_depth));
+            }
+            fetch_args.push("--".to_string());
+            fetch_args.push(req.upstream_url.clone());
+            fetch_args.extend(branch_refspecs);
+            gitexec::must_run(&git_dir, &[], &fetch_args).map_err(internal_err)?;
+            branch_fetched = true;
             did_fetch = true;
+        }
+
+        let base_oid = if !branch_fetched && let Some(local_oid) = local_refs.get(&branch_ref) {
+            local_oid.clone()
+        } else {
+            gitexec::resolve_ref(&git_dir, &[], &branch_ref)
+                .map(|(o, _)| o)
+                .unwrap_or_default()
+        };
+
+        if !changed_prs.is_empty() {
+            if !pr_fetched_combined {
+                pr_warnings.extend(gitexec::fetch_pr_refs_bisect(
+                    &git_dir,
+                    &req.upstream_url,
+                    req.shallow_depth,
+                    &changed_prs,
+                ));
+                did_fetch = true;
+            }
             if let Ok(fetched_refs) =
                 gitexec::list_refs_by_prefix(&git_dir, "refs/graft/upstream-pr/")
             {
@@ -1404,7 +1432,7 @@ impl DataPlaneClient for DataPlane {
         };
 
         if did_fetch {
-            gitexec::write_commit_graph(&git_dir);
+            gitexec::write_commit_graph_incremental(&git_dir);
         }
         let repo_disk_bytes = gitexec::dir_disk_bytes(&git_dir);
 

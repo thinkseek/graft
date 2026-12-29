@@ -3087,6 +3087,27 @@ pub fn write_commit_graph(git_dir: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Incrementally update the commit-graph after a fetch (best effort).
+/// Skips spawning git on shallow repositories where git writes no graph.
+pub fn write_commit_graph_incremental(git_dir: &str) -> bool {
+    if fs::metadata(Path::new(git_dir).join("shallow")).is_ok_and(|m| m.len() > 0) {
+        return false;
+    }
+    run(
+        git_dir,
+        &[],
+        &[
+            "commit-graph".into(),
+            "write".into(),
+            "--reachable".into(),
+            "--changed-paths".into(),
+            "--split".into(),
+        ],
+    )
+    .map(|o| o.code == 0)
+    .unwrap_or(false)
+}
+
 /// Outcome of one non-destructive ODB + ref-table maintenance pass (#18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OdbMaintenanceStats {
@@ -6782,6 +6803,74 @@ mod tests {
         assert!(
             base.join("graft-bundle-quarantine-link").exists(),
             "symlink must never be followed/removed"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_commit_graph_incremental_skips_shallow_and_splits_full() {
+        let base = std::env::temp_dir().join(format!(
+            "graft-cg-inc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src = base.join("src");
+        let shallow = base.join("shallow.git");
+        let full = base.join("full.git");
+        fs::create_dir_all(&src).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&src, &["init", "-q", "-b", "main"]);
+        run_git(&src, &["config", "user.email", "t@example.com"]);
+        run_git(&src, &["config", "user.name", "Test"]);
+        for i in 0..3 {
+            fs::write(src.join("f.txt"), format!("{i}\n")).unwrap();
+            run_git(&src, &["add", "f.txt"]);
+            run_git(&src, &["commit", "-q", "-m", &format!("c{i}")]);
+        }
+        let src_url = format!("file://{}", src.display());
+        run_git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--depth=1",
+                &src_url,
+                shallow.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &base,
+            &["clone", "-q", "--bare", &src_url, full.to_str().unwrap()],
+        );
+
+        assert!(
+            !write_commit_graph_incremental(shallow.to_str().unwrap()),
+            "shallow repo must skip incremental commit-graph write"
+        );
+        assert!(
+            write_commit_graph_incremental(full.to_str().unwrap()),
+            "full repo must succeed incremental split commit-graph write"
+        );
+        assert!(
+            full.join("objects/info/commit-graphs/commit-graph-chain")
+                .is_file(),
+            "split commit-graph chain must exist on full repo"
         );
         let _ = fs::remove_dir_all(&base);
     }
