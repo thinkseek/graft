@@ -3782,6 +3782,9 @@ fn apply_shadow_snapshot_locked(
 /// Copy every `Some` field of `patch` onto `candidate`. Identity fields are
 /// intentionally not applied here (the caller validates them against the URL).
 fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<()> {
+    if let Some(desc) = &patch.description {
+        candidate.description = desc.trim().chars().take(240).collect();
+    }
     if let Some(branch) = &patch.default_branch {
         candidate.default_branch = branch.trim().to_owned();
     }
