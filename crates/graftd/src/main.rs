@@ -599,12 +599,10 @@ fn parse_args_with(
         return Err("--cp-url is required in data-plane role".to_string());
     }
     if matches!(cfg.role, NodeRole::ControlPlane | NodeRole::DataPlane)
-        && (cfg.auth_mode.is_strict() || cfg.admin_token.is_some() || cfg.tokens_file.is_some())
         && cfg.internal_token.trim().is_empty()
     {
         return Err(
-            "--internal-token is required for split control-plane/data-plane roles when strict auth or tokens are configured"
-                .to_string(),
+            "--internal-token is required for split control-plane/data-plane roles".to_string(),
         );
     }
     Ok(cfg)
@@ -791,17 +789,14 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
             let store =
                 Arc::new(Store::open(&cfg.data_dir).map_err(|e| format!("open store: {e}"))?);
             let tokens = build_token_registry(&cfg)?;
-            let tokens_active = tokens.has_active();
-            // Never leave `/internal/dp/*` or `/internal/cp/*` fail-open once
-            // strict auth or any token source is configured: synthesize an
-            // unguessable per-process internal secret when none was explicitly
-            // supplied, and wire it to CP, DP, and the multi-DP factory.
-            let require_internal_auth = cfg.auth_mode.is_strict()
-                || cfg.admin_token.is_some()
-                || cfg.tokens_file.is_some()
-                || tokens_active;
-            let effective_internal_token = if cfg.internal_token.is_empty() && require_internal_auth
-            {
+            // Never leave `/internal/dp/*` fail-open or self-lock
+            // `/internal/cp/*`: CP, DP, the hook bridge, and the multi-DP
+            // factory all share one in-process internal secret. Always
+            // synthesize an unguessable per-process secret when none was
+            // supplied and always require it, even in dev-open with no tokens
+            // yet configured (a token may be minted later at runtime, and
+            // external clients never need to know this in-process secret).
+            let effective_internal_token = if cfg.internal_token.trim().is_empty() {
                 graft_cp::generate_raw_token()
             } else {
                 cfg.internal_token.clone()
@@ -813,7 +808,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 None,
                 self_bin,
             )?);
-            dp.set_require_internal_auth(require_internal_auth);
+            dp.set_require_internal_auth(true);
             // Multi-DP registry (#17): empty-pin repos route to the local DP;
             // pinned repos route through a freshly built remote client.
             let nodes = Arc::new(NodeRegistry::load(&cfg.data_dir));
@@ -1005,8 +1000,6 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 "http"
             };
             let self_url = format!("{scheme}://{addr}");
-            let require_internal_auth =
-                cfg.auth_mode.is_strict() || cfg.admin_token.is_some() || cfg.tokens_file.is_some();
             let cp_client = Arc::new(RemoteControlPlaneClient::new(
                 cfg.cp_url,
                 cfg.internal_token.clone(),
@@ -1018,7 +1011,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 Some(cp_client),
                 self_bin,
             )?);
-            dp.set_require_internal_auth(require_internal_auth);
+            dp.set_require_internal_auth(true);
             dp.set_trust_proxy(matches!(
                 cfg.proxy_trust,
                 ProxyTrust::TrustedReverseProxy {}
@@ -1157,5 +1150,38 @@ mod tests {
         std::fs::write(dir.join("config/graftd.json"), r#"{"bogus":1}"#).unwrap();
         assert!(parse_args_with(&[], |k| (k == "GRAFT_HOME").then(|| home_str.clone())).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_roles_unconditionally_require_internal_token() {
+        for (role, extra_flag, extra_val) in [
+            ("control-plane", "--dp-url", "http://127.0.0.1:9999"),
+            ("data-plane", "--cp-url", "http://127.0.0.1:9999"),
+        ] {
+            let args: Vec<String> = [
+                "--role",
+                role,
+                "--data-dir",
+                "/tmp/graft-split-role-test",
+                "--auth-mode",
+                "dev-open",
+                extra_flag,
+                extra_val,
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let err = parse_args_with(&args, |_| None)
+                .err()
+                .expect("split role must refuse empty --internal-token even in dev-open");
+            assert!(err.contains("--internal-token"), "role={role}: {err}");
+
+            let mut with_token = args.clone();
+            with_token.push("--internal-token".to_string());
+            with_token.push("test-internal-token".to_string());
+            let cfg = parse_args_with(&with_token, |_| None)
+                .unwrap_or_else(|e| panic!("role={role} with token should parse: {e}"));
+            assert_eq!(cfg.internal_token, "test-internal-token");
+        }
     }
 }

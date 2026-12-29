@@ -274,6 +274,83 @@ fn spawn_bundle_ingest_rejects_overlong_task_slug() {
 }
 
 #[test]
+fn cob_projection_rejects_updates_to_terminal_changes() {
+    use graft_core::model::ChangeStateKind;
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([44u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate"]);
+
+    let mut local = graft_cp::controlplane::zero_change();
+    local.change_id = "terminal-1".into();
+    local.title = "original title".into();
+    local.source_ref = "refs/heads/local".into();
+    local.target_branch = "main".into();
+    local.head_oid = "1".repeat(40);
+    local.state = ChangeStateKind::Merged;
+    local.merged_commit_oid = "c".repeat(40);
+    let saved = store.upsert_change("o", "r", local).unwrap();
+
+    let mut incoming = graft_cp::controlplane::zero_change();
+    incoming.change_id = "terminal-1".into();
+    incoming.title = "rewritten".into();
+    incoming.head_oid = "2".repeat(40);
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "terminal-1".to_string(),
+        seq: 2,
+        author_pub_key: String::new(),
+        author_id: "delegate".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::to_value(incoming).unwrap(),
+        signature: String::new(),
+    };
+    cob.sign(&kp).unwrap();
+    let err = cp
+        .record_signed_cob("o", "r", cob)
+        .expect_err("COB update to a Merged change must be rejected");
+    assert!(matches!(err, CpError::Federation(_)), "unexpected: {err:?}");
+    let after = store.get_change("o", "r", saved.number).unwrap();
+    assert_eq!(after.state, ChangeStateKind::Merged);
+    assert_eq!(after.title, "original title");
+    assert_eq!(after.merged_commit_oid, "c".repeat(40));
+
+    // Closed changes are equally immutable.
+    let mut closed = graft_cp::controlplane::zero_change();
+    closed.change_id = "terminal-2".into();
+    closed.title = "closed original".into();
+    closed.source_ref = "refs/heads/closed".into();
+    closed.target_branch = "main".into();
+    closed.head_oid = "3".repeat(40);
+    closed.state = ChangeStateKind::Closed;
+    let closed_saved = store.upsert_change("o", "r", closed).unwrap();
+    let mut cob2 = SignedCOB {
+        version: 1,
+        kind: COBKind::Change,
+        repo: "o/r".to_string(),
+        id: "terminal-2".to_string(),
+        seq: 3,
+        author_pub_key: String::new(),
+        author_id: "delegate".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::to_value(graft_cp::controlplane::zero_change()).unwrap(),
+        signature: String::new(),
+    };
+    cob2.payload["change_id"] = serde_json::json!("terminal-2");
+    cob2.payload["title"] = serde_json::json!("closed rewritten");
+    cob2.sign(&kp).unwrap();
+    let err = cp
+        .record_signed_cob("o", "r", cob2)
+        .expect_err("COB update to a Closed change must be rejected");
+    assert!(matches!(err, CpError::Federation(_)), "unexpected: {err:?}");
+    let after_closed = store.get_change("o", "r", closed_saved.number).unwrap();
+    assert_eq!(after_closed.state, ChangeStateKind::Closed);
+    assert_eq!(after_closed.title, "closed original");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn change_cob_requires_trust_root_and_delegate_authorization() {
     let (_store, cp, dp, dir) = harness();
     let payload = serde_json::to_value(graft_cp::controlplane::zero_change()).unwrap();
