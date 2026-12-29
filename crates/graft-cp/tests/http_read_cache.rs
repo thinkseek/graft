@@ -381,6 +381,43 @@ fn http_read_cache_parity_hits_and_invalidation() {
     assert!(String::from_utf8_lossy(&b1.body).contains("\"rev\":\"main\""));
     assert_eq!(h.dp_count("read_blob_preview"), blob_before + 1);
     assert_eq!(*h.dp.browse_revs.lock().unwrap(), vec![oid2.clone()]);
+
+    // 6. Wave 2: /commits, /commits/{sha}/diff, /changes/{n}/files, /changes/{n}/commits.
+    h.dp.browse_revs.lock().unwrap().clear();
+    let commits_before = h.dp_count("list_commits");
+    let c1 = h.get("/api/v1/repos/org/demo/commits?ref=main&limit=10", &[]);
+    let c2 = h.get("/api/v1/repos/org/demo/commits?ref=main&limit=10", &[]);
+    assert_eq!(c1.status, 200);
+    assert_eq!(c1.body, c2.body);
+    assert!(String::from_utf8_lossy(&c1.body).contains("\"rev\":\"main\""));
+    assert_eq!(h.dp_count("list_commits"), commits_before + 1);
+    assert_eq!(*h.dp.browse_revs.lock().unwrap(), vec![oid2.clone()]);
+
+    let cdiff_before = h.dp_count("patch_diff");
+    let cd_path = format!("/api/v1/repos/org/demo/commits/{oid2}/diff");
+    let cd1 = h.get(&cd_path, &[]);
+    let cd2 = h.get(&cd_path, &[]);
+    assert_eq!(cd1.status, 200);
+    assert_eq!(cd1.body, cd2.body);
+    assert_eq!(
+        cd2.header("cache-control"),
+        Some("private, max-age=31536000, immutable")
+    );
+    assert_eq!(h.dp_count("patch_diff"), cdiff_before + 1);
+
+    let files_before = h.dp_count("diff");
+    let f1 = h.get("/api/v1/repos/org/demo/changes/1/files", &[]);
+    let f2 = h.get("/api/v1/repos/org/demo/changes/1/files", &[]);
+    assert_eq!(f1.status, 200);
+    assert_eq!(f1.body, f2.body);
+    assert_eq!(h.dp_count("diff"), files_before + 1);
+
+    let cc_before = h.dp_count("list_commits");
+    let cc1 = h.get("/api/v1/repos/org/demo/changes/1/commits", &[]);
+    let cc2 = h.get("/api/v1/repos/org/demo/changes/1/commits", &[]);
+    assert_eq!(cc1.status, 200);
+    assert_eq!(cc1.body, cc2.body);
+    assert_eq!(h.dp_count("list_commits"), cc_before + 1);
 }
 
 #[test]

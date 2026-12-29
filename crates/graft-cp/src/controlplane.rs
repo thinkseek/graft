@@ -1657,32 +1657,85 @@ impl ControlPlane {
             let mut tree_by_idx: HashMap<usize, String> = HashMap::new();
             let mut stage1_indices: Vec<usize> = Vec::new();
             let mut stage1_jobs: Vec<MergeTreeJob> = Vec::new();
-            for idx in involved {
-                let c = &changes[idx];
-                if c.head_oid.is_empty() {
-                    continue;
-                }
-                let diff = self.dp.diff(DiffRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    base: base_oid.clone(),
-                    head: c.head_oid.clone(),
-                    git_env: Vec::new(),
-                    mode: DiffMode::MergeBaseOnly {},
+            let mut involved_vec: Vec<usize> = involved.into_iter().collect();
+            involved_vec.sort_unstable();
+            let mb_results: Vec<(usize, Option<String>)> = if involved_vec.len() <= 1 {
+                involved_vec
+                    .iter()
+                    .map(|&idx| {
+                        let c = &changes[idx];
+                        if c.head_oid.is_empty() {
+                            return (idx, None);
+                        }
+                        let mb = self
+                            .dp
+                            .diff(DiffRequest {
+                                owner: owner.to_string(),
+                                name: name.to_string(),
+                                base: base_oid.clone(),
+                                head: c.head_oid.clone(),
+                                git_env: Vec::new(),
+                                mode: DiffMode::MergeBaseOnly {},
+                            })
+                            .ok()
+                            .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
+                            .map(|d| d.merge_base);
+                        (idx, mb)
+                    })
+                    .collect()
+            } else {
+                let workers = involved_vec.len().min(8);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let out: Vec<Mutex<Option<String>>> =
+                    (0..involved_vec.len()).map(|_| Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            loop {
+                                let slot = next.fetch_add(1, Ordering::Relaxed);
+                                if slot >= involved_vec.len() {
+                                    break;
+                                }
+                                let idx = involved_vec[slot];
+                                let c = &changes[idx];
+                                if c.head_oid.is_empty() {
+                                    continue;
+                                }
+                                let mb = self
+                                    .dp
+                                    .diff(DiffRequest {
+                                        owner: owner.to_string(),
+                                        name: name.to_string(),
+                                        base: base_oid.clone(),
+                                        head: c.head_oid.clone(),
+                                        git_env: Vec::new(),
+                                        mode: DiffMode::MergeBaseOnly {},
+                                    })
+                                    .ok()
+                                    .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
+                                    .map(|d| d.merge_base);
+                                *out[slot].lock().expect("radar mb lock poisoned") = mb;
+                            }
+                        });
+                    }
                 });
-                if let Ok(diff) = diff
-                    && diff.has_merge_base
-                    && !diff.merge_base.is_empty()
-                {
-                    mb_by_idx.insert(idx, diff.merge_base.clone());
-                    stage1_indices.push(idx);
-                    stage1_jobs.push(MergeTreeJob {
-                        merge_base: diff.merge_base.clone(),
-                        tree_a: format!("{base_oid}^{{tree}}"),
-                        tree_b: c.head_oid.clone(),
-                        resolutions: Vec::new(),
-                    });
-                }
+                involved_vec
+                    .into_iter()
+                    .zip(out)
+                    .map(|(idx, m)| (idx, m.into_inner().expect("radar mb lock poisoned")))
+                    .collect()
+            };
+            for (idx, mb) in mb_results {
+                let Some(merge_base) = mb else { continue };
+                let c = &changes[idx];
+                mb_by_idx.insert(idx, merge_base.clone());
+                stage1_indices.push(idx);
+                stage1_jobs.push(MergeTreeJob {
+                    merge_base,
+                    tree_a: format!("{base_oid}^{{tree}}"),
+                    tree_b: c.head_oid.clone(),
+                    resolutions: Vec::new(),
+                });
             }
             if !stage1_jobs.is_empty()
                 && let Ok(r1) = self.dp.batch_merge_tree(BatchMergeTreeRequest {
@@ -1815,37 +1868,38 @@ impl ControlPlane {
         let mut alerts: Vec<DanglingDeletionAlert> = Vec::new();
         let mut direct_flagged: HashSet<(&str, i64, i64)> = HashSet::new();
 
+        // 1) Direct overlap: sibling touches/modifies a path being deleted.
+        let mut candidate_lists: Vec<Vec<&str>> = Vec::with_capacity(changes.len());
+        let mut unique_reads: Vec<(&str, &str)> = Vec::new();
+        let mut seen_reads: HashSet<(&str, &str)> = HashSet::new();
+
         for other in changes {
-            if alerts.len() >= MAX_DANGLING_ALERTS {
-                break;
-            }
             let other_deleted = &deleted_by_change[&other.number];
             let other_touched: HashSet<&str> =
                 other.touched_paths.iter().map(String::as_str).collect();
-
-            // 1) Direct overlap: sibling touches/modifies a path being deleted.
-            for (del_path, del_by) in &deletions {
-                if *del_by == other.number || other_deleted.contains(*del_path) {
-                    continue;
-                }
-                if other_touched.contains(*del_path) {
-                    direct_flagged.insert((*del_path, *del_by, other.number));
-                    alerts.push(DanglingDeletionAlert {
-                        deleted_path: (*del_path).to_string(),
-                        deleted_by: *del_by,
-                        referenced_by: other.number,
-                        reason: DanglingReferenceReason::TouchedDeletedPath {},
-                    });
-                    if alerts.len() >= MAX_DANGLING_ALERTS {
-                        break;
+            if alerts.len() < MAX_DANGLING_ALERTS {
+                for (del_path, del_by) in &deletions {
+                    if *del_by == other.number || other_deleted.contains(*del_path) {
+                        continue;
+                    }
+                    if other_touched.contains(*del_path) {
+                        direct_flagged.insert((*del_path, *del_by, other.number));
+                        alerts.push(DanglingDeletionAlert {
+                            deleted_path: (*del_path).to_string(),
+                            deleted_by: *del_by,
+                            referenced_by: other.number,
+                            reason: DanglingReferenceReason::TouchedDeletedPath {},
+                        });
+                        if alerts.len() >= MAX_DANGLING_ALERTS {
+                            break;
+                        }
                     }
                 }
             }
             if alerts.len() >= MAX_DANGLING_ALERTS || other.head_oid.is_empty() {
+                candidate_lists.push(Vec::new());
                 continue;
             }
-
-            // 2) Bounded content scan: read sibling's non-deleted touched blobs once.
             let mut candidate_paths: Vec<&str> = other
                 .touched_paths
                 .iter()
@@ -1855,27 +1909,72 @@ impl ControlPlane {
             candidate_paths.sort_unstable();
             candidate_paths.dedup();
             candidate_paths.truncate(MAX_DANGLING_BLOBS_PER_CHANGE);
-
-            let mut blobs: Vec<(&str, String)> = Vec::new();
-            for path in candidate_paths {
-                let Ok(resp) = self.dp.read_blob(ReadBlobRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    rev: other.head_oid.clone(),
-                    path: path.to_string(),
-                    git_env: Vec::new(),
-                }) else {
-                    continue;
-                };
-                if !resp.found
-                    || resp.content.is_empty()
-                    || resp.content.len() > MAX_DANGLING_BLOB_BYTES
-                    || resp.content.as_bytes().contains(&0)
-                {
-                    continue;
+            for &p in &candidate_paths {
+                if seen_reads.insert((other.head_oid.as_str(), p)) {
+                    unique_reads.push((other.head_oid.as_str(), p));
                 }
-                blobs.push((path, resp.content));
             }
+            candidate_lists.push(candidate_paths);
+        }
+
+        // 2) Parallel bounded content fetch across all unique sibling blobs.
+        let mut fetched_blobs: HashMap<(&str, &str), String> = HashMap::new();
+        if alerts.len() < MAX_DANGLING_ALERTS && !unique_reads.is_empty() {
+            let workers = unique_reads.len().min(8);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<Mutex<Option<String>>> =
+                (0..unique_reads.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= unique_reads.len() {
+                                break;
+                            }
+                            let (rev, path) = unique_reads[idx];
+                            let Ok(resp) = self.dp.read_blob(ReadBlobRequest {
+                                owner: owner.to_string(),
+                                name: name.to_string(),
+                                rev: rev.to_string(),
+                                path: path.to_string(),
+                                git_env: Vec::new(),
+                            }) else {
+                                continue;
+                            };
+                            if resp.found
+                                && !resp.content.is_empty()
+                                && resp.content.len() <= MAX_DANGLING_BLOB_BYTES
+                                && !resp.content.as_bytes().contains(&0)
+                            {
+                                *slots[idx].lock().expect("dangling blob lock poisoned") =
+                                    Some(resp.content);
+                            }
+                        }
+                    });
+                }
+            });
+            for ((rev, path), slot) in unique_reads.into_iter().zip(slots) {
+                if let Some(content) = slot.into_inner().expect("dangling blob lock poisoned") {
+                    fetched_blobs.insert((rev, path), content);
+                }
+            }
+        }
+
+        // 3) Deterministic needle matching against fetched sibling blobs.
+        for (other, candidate_paths) in changes.iter().zip(candidate_lists.iter()) {
+            if alerts.len() >= MAX_DANGLING_ALERTS || candidate_paths.is_empty() {
+                continue;
+            }
+            let other_deleted = &deleted_by_change[&other.number];
+            let blobs: Vec<(&str, &str)> = candidate_paths
+                .iter()
+                .filter_map(|&p| {
+                    fetched_blobs
+                        .get(&(other.head_oid.as_str(), p))
+                        .map(|c| (p, c.as_str()))
+                })
+                .collect();
 
             for (del_path, del_by, needles) in &needle_sets {
                 if alerts.len() >= MAX_DANGLING_ALERTS {
@@ -1887,8 +1986,8 @@ impl ControlPlane {
                 {
                     continue;
                 }
-                for (ref_path, content) in &blobs {
-                    if *ref_path == *del_path {
+                for &(ref_path, content) in &blobs {
+                    if ref_path == *del_path {
                         continue;
                     }
                     let path_hit = needles
@@ -1908,7 +2007,7 @@ impl ControlPlane {
                             deleted_by: *del_by,
                             referenced_by: other.number,
                             reason: DanglingReferenceReason::ContentReference {
-                                referencing_path: (*ref_path).to_string(),
+                                referencing_path: ref_path.to_string(),
                             },
                         });
                         break;

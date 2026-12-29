@@ -3076,11 +3076,11 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 1 && tail[0] == "commits" {
-        handle_browse_commits(cp, stream, owner, repo, q);
+        handle_browse_commits(cp, cache, stream, owner, repo, q);
         return DispatchOutcome::Handled {};
     }
     if m == "GET" && tail.len() == 3 && tail[0] == "commits" && tail[2] == "diff" {
-        handle_commit_diff(cp, stream, owner, repo, &tail[1], q);
+        handle_commit_diff(cp, cache, stream, owner, repo, &tail[1], q);
         return DispatchOutcome::Handled {};
     }
     if m == "GET"
@@ -3114,11 +3114,11 @@ fn dispatch_repo(
             return DispatchOutcome::Handled {};
         }
         if tail.len() == 3 && tail[2] == "files" && m == "GET" {
-            handle_change_files(cp, stream, owner, repo, number);
+            handle_change_files(cp, cache, stream, owner, repo, number);
             return DispatchOutcome::Handled {};
         }
         if tail.len() == 3 && tail[2] == "commits" && m == "GET" {
-            handle_change_commits(cp, stream, owner, repo, number, q);
+            handle_change_commits(cp, cache, stream, owner, repo, number, q);
             return DispatchOutcome::Handled {};
         }
         if tail.len() == 3 && tail[2] == "reviews" {
@@ -4767,6 +4767,7 @@ fn handle_browse_blob(
 
 fn handle_browse_commits(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -4806,17 +4807,48 @@ fn handle_browse_commits(
         },
         None => 0,
     };
+    let cache_key = cp.store.repo_revision(owner, repo).and_then(|repo_rev| {
+        let resolved_oid = resolve_cache_oid(cp, owner, repo, &rev)?;
+        Some((
+            repo_rev,
+            resolved_oid.clone(),
+            HttpCacheKey::BrowseCommits {
+                repo: cfg.full_name(),
+                rev: repo_rev,
+                req_rev: rev.clone(),
+                resolved_oid,
+                path: path.clone(),
+                skip,
+                limit: limit.clamp(1, 100),
+            },
+        ))
+    });
+    if let Some((_, _, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
+    let fetch_rev = cache_key
+        .as_ref()
+        .map(|(_, oid, _)| oid.clone())
+        .unwrap_or_else(|| rev.clone());
     let req = graft_core::wire::ListCommitsRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev,
+        rev: fetch_rev,
         exclude: String::new(),
         path,
         limit,
         skip,
     };
     match cp.dp.list_commits(req) {
-        Ok(resp) => send_json(stream, 200, &resp),
+        Ok(mut resp) => {
+            resp.rev = rev;
+            let commit_key = cache_key.and_then(|(repo_rev, _, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(repo_rev)).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &[], &resp);
+        }
         Err(e) => send_rpc_error(stream, e),
     }
 }
@@ -4824,6 +4856,7 @@ fn handle_browse_commits(
 /// Diff for one commit: first parent as base, empty base for a root commit.
 fn handle_commit_diff(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -4846,10 +4879,33 @@ fn handle_commit_diff(
         send_error(stream, 400, &msg);
         return;
     }
+    let immutable = is_full_hex_oid(sha);
+    let extra_headers = immutable_cache_headers(immutable);
+    let cache_key = cp.store.repo_revision(owner, repo).and_then(|repo_rev| {
+        let resolved_oid = resolve_cache_oid(cp, owner, repo, sha)?;
+        Some((
+            repo_rev,
+            resolved_oid.clone(),
+            HttpCacheKey::CommitDiff {
+                repo: cfg.full_name(),
+                rev: repo_rev,
+                resolved_oid,
+            },
+        ))
+    });
+    if let Some((_, _, key)) = &cache_key
+        && try_send_cached(cache, stream, key, &extra_headers)
+    {
+        return;
+    }
+    let fetch_rev = cache_key
+        .as_ref()
+        .map(|(_, oid, _)| oid.clone())
+        .unwrap_or_else(|| sha.to_string());
     let meta = match cp.dp.commit_info(graft_core::wire::CommitInfoRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev: sha.to_string(),
+        rev: fetch_rev,
         git_env: Vec::new(),
     }) {
         Ok(meta) => meta,
@@ -4863,18 +4919,13 @@ fn handle_commit_diff(
         head: meta.oid,
         max_bytes: 524_288,
     };
-    let immutable = is_full_hex_oid(sha);
     match cp.dp.patch_diff(req) {
-        Ok(resp) if immutable => send_json_with_headers(
-            stream,
-            200,
-            &[(
-                "Cache-Control".to_string(),
-                "private, max-age=31536000, immutable".to_string(),
-            )],
-            &resp,
-        ),
-        Ok(resp) => send_json(stream, 200, &resp),
+        Ok(resp) => {
+            let commit_key = cache_key.and_then(|(repo_rev, _, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(repo_rev)).then_some(key)
+            });
+            send_and_cache_json(cache, stream, commit_key, &extra_headers, &resp);
+        }
         Err(e) => send_rpc_error(stream, e),
     }
 }
@@ -5942,6 +5993,7 @@ fn handle_delete_comment(
 
 fn handle_change_files(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -5951,18 +6003,32 @@ fn handle_change_files(
         send_error(stream, 400, "invalid change number");
         return;
     };
-    let c = match cp.store.get_change(owner, repo, num) {
-        Ok(c) => c,
+    let (repo_rev, base_oid, head_oid) = match cp.store.get_change_diff_coords(owner, repo, num) {
+        Ok(coords) => coords,
         Err(e) => {
             send_store_error(stream, &e);
             return;
         }
     };
+    let cache_key = (is_full_hex_oid(&head_oid)
+        && (base_oid.is_empty() || is_full_hex_oid(&base_oid)))
+    .then(|| HttpCacheKey::ChangeFiles {
+        repo: format!("{owner}/{repo}"),
+        rev: repo_rev,
+        num,
+        base_oid: base_oid.clone(),
+        head_oid: head_oid.clone(),
+    });
+    if let Some(key) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
     let diff = match cp.dp.diff(graft_core::wire::DiffRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        base: c.base_oid.clone(),
-        head: c.head_oid.clone(),
+        base: base_oid.clone(),
+        head: head_oid.clone(),
         git_env: Vec::new(),
         mode: graft_core::wire::DiffMode::RequireMergeBase {},
     }) {
@@ -5982,21 +6048,20 @@ fn handle_change_files(
     for f in diff.deleted {
         files.push(serde_json::json!({"filename": f, "status": "removed"}));
     }
-    send_json(
-        stream,
-        200,
-        &serde_json::json!({
-            "number": c.number,
-            "base_oid": c.base_oid,
-            "head_oid": c.head_oid,
-            "merge_base": diff.merge_base,
-            "files": files,
-        }),
-    );
+    let body = serde_json::json!({
+        "number": num,
+        "base_oid": base_oid,
+        "head_oid": head_oid,
+        "merge_base": diff.merge_base,
+        "files": files,
+    });
+    let commit_key = cache_key.filter(|_| cp.store.repo_revision(owner, repo) == Some(repo_rev));
+    send_and_cache_json(cache, stream, commit_key, &[], &body);
 }
 
 fn handle_change_commits(
     cp: &ControlPlane,
+    cache: &HttpReadCache,
     stream: &mut TransportStream,
     owner: &str,
     repo: &str,
@@ -6007,8 +6072,8 @@ fn handle_change_commits(
         send_error(stream, 400, "invalid change number");
         return;
     };
-    let c = match cp.store.get_change(owner, repo, num) {
-        Ok(c) => c,
+    let (repo_rev, base_oid, head_oid) = match cp.store.get_change_diff_coords(owner, repo, num) {
+        Ok(coords) => coords,
         Err(e) => {
             send_store_error(stream, &e);
             return;
@@ -6024,42 +6089,59 @@ fn handle_change_commits(
         .get("skip")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let exclude = if c.base_oid.is_empty() {
+    let cache_key = (is_full_hex_oid(&head_oid)
+        && (base_oid.is_empty() || is_full_hex_oid(&base_oid)))
+    .then(|| HttpCacheKey::ChangeCommits {
+        repo: format!("{owner}/{repo}"),
+        rev: repo_rev,
+        num,
+        base_oid: base_oid.clone(),
+        head_oid: head_oid.clone(),
+        skip,
+        limit,
+    });
+    if let Some(key) = &cache_key
+        && try_send_cached(cache, stream, key, &[])
+    {
+        return;
+    }
+    let exclude = if base_oid.is_empty() {
         String::new()
     } else {
         cp.dp
             .diff(graft_core::wire::DiffRequest {
                 owner: owner.to_string(),
                 name: repo.to_string(),
-                base: c.base_oid.clone(),
-                head: c.head_oid.clone(),
+                base: base_oid.clone(),
+                head: head_oid.clone(),
                 git_env: Vec::new(),
                 mode: graft_core::wire::DiffMode::MergeBaseOnly {},
             })
             .ok()
             .filter(|d| d.has_merge_base && !d.merge_base.is_empty())
-            .map_or_else(|| c.base_oid.clone(), |d| d.merge_base)
+            .map_or_else(|| base_oid.clone(), |d| d.merge_base)
     };
     match cp.dp.list_commits(graft_core::wire::ListCommitsRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev: c.head_oid.clone(),
+        rev: head_oid.clone(),
         exclude,
         path: String::new(),
         limit,
         skip,
     }) {
-        Ok(resp) => send_json(
-            stream,
-            200,
-            &serde_json::json!({
-                "number": c.number,
-                "base_oid": c.base_oid,
-                "head_oid": c.head_oid,
+        Ok(resp) => {
+            let body = serde_json::json!({
+                "number": num,
+                "base_oid": base_oid,
+                "head_oid": head_oid,
                 "commits": resp.commits,
                 "next_skip": resp.next_skip,
-            }),
-        ),
+            });
+            let commit_key =
+                cache_key.filter(|_| cp.store.repo_revision(owner, repo) == Some(repo_rev));
+            send_and_cache_json(cache, stream, commit_key, &[], &body);
+        }
         Err(e) => send_rpc_error(stream, e),
     }
 }
