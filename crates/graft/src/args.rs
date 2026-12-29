@@ -1,9 +1,8 @@
 //! Hand-rolled command-line parsing for the `graft` CLI.
 //!
-//! The crate may only depend on `graft-core`, `serde` and `serde_json`, so the
-//! flag surface of the Go reference CLI (`cmd/graft/main.go`) and the
-//! Rust-cutover command set are parsed with a small tokenizer instead of a
-//! third-party argument library.
+//! Avoids heavy third-party argument frameworks: the flag surface of the Go
+//! reference CLI (`cmd/graft/main.go`) and the Rust-cutover command set are
+//! parsed with a small tokenizer.
 //!
 //! The parser accepts both Go-flag spellings (`--repo`, `-repo`,
 //! `--repo=owner/name`), lets flags appear before or after positional
@@ -530,197 +529,59 @@ enum ValueKind {
     Boolean,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FlagSpec {
-    name: &'static str,
-    kind: ValueKind,
-}
-
-/// Every flag accepted anywhere in the command surface. Lexing against this
-/// table lets flag values be distinguished from positional arguments even
-/// when flags are interspersed.
-const FLAG_SPECS: &[FlagSpec] = &[
-    FlagSpec {
-        name: "server",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "actor",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "token",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "json",
-        kind: ValueKind::Boolean,
-    },
-    FlagSpec {
-        name: "help",
-        kind: ValueKind::Boolean,
-    },
-    FlagSpec {
-        name: "repo",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "mode",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "upstream",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "branch",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "reject-ai-trailer",
-        kind: ValueKind::Boolean,
-    },
-    FlagSpec {
-        name: "state",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "number",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "kind",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "value",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "login",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "agent",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "machine",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "ttl",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "depth",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "max-prs",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "fetch-all-kept",
-        kind: ValueKind::Boolean,
-    },
-    FlagSpec {
-        name: "artifact-max-age",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "refresh-bundle",
-        kind: ValueKind::Boolean,
-    },
-    FlagSpec {
-        name: "format",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "bundle-uri",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "lease-enforcement",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "head",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "base",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "check",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "status",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "policy-hash",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "summary",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "file",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "data",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "name",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "content-type",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "out",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "change",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "prefix",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "git-dir",
-        kind: ValueKind::String,
-    },
-    FlagSpec {
-        name: "dry-run",
-        kind: ValueKind::Boolean,
-    },
-    FlagSpec {
-        name: "since",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "limit",
-        kind: ValueKind::Integer,
-    },
-    FlagSpec {
-        name: "timeout",
-        kind: ValueKind::Integer,
-    },
+const FLAG_SPECS: &[(&str, ValueKind)] = &[
+    ("server", ValueKind::String),
+    ("actor", ValueKind::String),
+    ("token", ValueKind::String),
+    ("json", ValueKind::Boolean),
+    ("help", ValueKind::Boolean),
+    ("repo", ValueKind::String),
+    ("mode", ValueKind::String),
+    ("upstream", ValueKind::String),
+    ("branch", ValueKind::String),
+    ("reject-ai-trailer", ValueKind::Boolean),
+    ("state", ValueKind::String),
+    ("number", ValueKind::Integer),
+    ("kind", ValueKind::String),
+    ("value", ValueKind::String),
+    ("login", ValueKind::String),
+    ("agent", ValueKind::String),
+    ("machine", ValueKind::String),
+    ("ttl", ValueKind::Integer),
+    ("depth", ValueKind::Integer),
+    ("max-prs", ValueKind::Integer),
+    ("fetch-all-kept", ValueKind::Boolean),
+    ("artifact-max-age", ValueKind::Integer),
+    ("refresh-bundle", ValueKind::Boolean),
+    ("format", ValueKind::String),
+    ("bundle-uri", ValueKind::String),
+    ("lease-enforcement", ValueKind::String),
+    ("head", ValueKind::String),
+    ("base", ValueKind::String),
+    ("check", ValueKind::String),
+    ("status", ValueKind::String),
+    ("policy-hash", ValueKind::String),
+    ("summary", ValueKind::String),
+    ("file", ValueKind::String),
+    ("data", ValueKind::String),
+    ("name", ValueKind::String),
+    ("content-type", ValueKind::String),
+    ("out", ValueKind::String),
+    ("change", ValueKind::Integer),
+    ("prefix", ValueKind::String),
+    ("git-dir", ValueKind::String),
+    ("dry-run", ValueKind::Boolean),
+    ("since", ValueKind::Integer),
+    ("limit", ValueKind::Integer),
+    ("timeout", ValueKind::Integer),
 ];
 
-fn spec_for(raw_name: &str) -> Option<&'static FlagSpec> {
+fn spec_for(raw_name: &str) -> Option<(&'static str, ValueKind)> {
     let normalized = raw_name.trim_start_matches('-').replace('_', "-");
-    FLAG_SPECS.iter().find(|spec| spec.name == normalized)
+    FLAG_SPECS
+        .iter()
+        .copied()
+        .find(|&(name, _)| name == normalized)
 }
 
 #[derive(Debug, Clone)]
@@ -815,21 +676,21 @@ fn lex(tokens: &[String]) -> Result<Lexed, ParseError> {
             Some(eq) => (token[..eq].to_owned(), Some(token[eq + 1..].to_owned())),
             None => (token.clone(), None),
         };
-        let spec = spec_for(&raw_name)
+        let (spec_name, spec_kind) = spec_for(&raw_name)
             .ok_or_else(|| ParseError::new(format!("unknown flag {raw_name:?}")))?;
 
         let value = match attached {
             Some(text) => FlagValue::Text(text),
-            None if spec.kind == ValueKind::Boolean => FlagValue::Bare,
+            None if spec_kind == ValueKind::Boolean => FlagValue::Bare,
             None => {
                 index += 1;
-                let next = tokens.get(index).ok_or_else(|| {
-                    ParseError::new(format!("flag --{} needs a value", spec.name))
-                })?;
+                let next = tokens
+                    .get(index)
+                    .ok_or_else(|| ParseError::new(format!("flag --{spec_name} needs a value")))?;
                 FlagValue::Text(next.clone())
             }
         };
-        lexed.flags.push((spec.name.to_owned(), value));
+        lexed.flags.push((spec_name.to_owned(), value));
         index += 1;
     }
     Ok(lexed)

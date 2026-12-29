@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use crate::args::{
     ArtifactGetArgs, ArtifactListArgs, ArtifactMigrateRefsArgs, ArtifactPutArgs, CheckListArgs,
     CheckRecordArgs, Command, DoctorArgs, EventsWatchArgs, GlobalOpts, LeaseClaimArgs,
-    LeaseReleaseArgs, LeaseRenewArgs, MaintainArgs, MetricsArgs, PeerAction, PeerArgs,
-    RepoCreateArgs, RepoDeleteArgs, RepoUpdateArgs, ShadowSyncArgs,
+    LeaseRenewArgs, MaintainArgs, PeerAction, PeerArgs, RepoCreateArgs, RepoUpdateArgs,
+    ShadowSyncArgs,
 };
-use crate::httpclient::{HttpClient, HttpError};
+use crate::httpclient::{HttpClient, HttpError, Response};
 use crate::render;
 
 /// Shared `graft` version banner (single source of truth in `graft-core`).
@@ -101,106 +101,131 @@ impl Api {
 
     /// Execute a parsed command and produce its stdout outcome.
     pub fn execute(&self, command: &Command) -> Result<Outcome, CliError> {
-        let global = match command.global() {
-            Some(g) => g,
-            // Version/Help are normally handled by main before construction.
-            None => match command {
-                Command::Version => return Ok(Outcome::text(banner())),
-                Command::Help => return Ok(Outcome::text(crate::args::usage().to_owned())),
+        let Some(global) = command.global() else {
+            return Ok(match command {
+                Command::Version => Outcome::text(banner()),
+                Command::Help => Outcome::text(crate::args::usage().to_owned()),
                 _ => unreachable!("non-help commands carry global options"),
-            },
+            });
         };
         match command {
-            Command::Version => Ok(Outcome::text(banner())),
-            Command::Help => Ok(Outcome::text(crate::args::usage().to_owned())),
-            Command::RepoCreate(args) => self.repo_create(args, global),
-            Command::RepoList(_) => self.simple_get(global, "/api/v1/repos", command),
+            Command::Version | Command::Help => unreachable!("handled above"),
+            Command::RepoCreate(args) => self.repo_create(args, global, command),
+            Command::RepoList(_) => {
+                self.send_and_render("GET", "/api/v1/repos", None, command, global)
+            }
             Command::RepoUpdate(args) => self.repo_update(args, global, command),
-            Command::RepoDelete(args) => self.repo_delete(args, global, command),
-            Command::Metrics(args) => self.metrics(args, global, command),
+            Command::RepoDelete(args) => self.send_and_render(
+                "DELETE",
+                &repo_suffix(&args.repo, ""),
+                None,
+                command,
+                global,
+            ),
+            Command::Metrics(_) => {
+                self.send_and_render("GET", "/api/v1/metrics", None, command, global)
+            }
             Command::Changes(args) => self.changes(args, global, command),
             Command::Change(args) => {
-                let path = format!(
-                    "/api/v1/repos/{}/{}/pulls/{}",
-                    args.repo.owner, args.repo.name, args.number
-                );
-                self.simple_get(global, &path, command)
+                let path = repo_suffix(&args.repo, &format!("/pulls/{}", args.number));
+                self.send_and_render("GET", &path, None, command, global)
             }
-            Command::Radar(args) => {
-                let path = repo_suffix(&args.repo, "/radar");
-                self.simple_get(global, &path, command)
-            }
-            Command::Train(args) => {
-                let path = repo_suffix(&args.repo, "/train");
-                self.simple_get(global, &path, command)
-            }
+            Command::Radar(args) => self.send_and_render(
+                "GET",
+                &repo_suffix(&args.repo, "/radar"),
+                None,
+                command,
+                global,
+            ),
+            Command::Train(args) => self.send_and_render(
+                "GET",
+                &repo_suffix(&args.repo, "/train"),
+                None,
+                command,
+                global,
+            ),
             Command::Land(args) => {
-                let path = format!(
-                    "/api/v1/repos/{}/{}/pulls/{}/land",
-                    args.repo.owner, args.repo.name, args.number
-                );
-                let payload = if args.mode.is_default() {
-                    None
-                } else {
-                    Some(
-                        serde_json::to_vec(&serde_json::json!({ "mode": args.mode.as_str() }))
-                            .unwrap_or_default(),
-                    )
-                };
-                let body = self.send("POST", &path, payload.as_deref())?;
-                Ok(Outcome::text(render::render(command, &body, global.json)))
+                let path = repo_suffix(&args.repo, &format!("/pulls/{}/land", args.number));
+                let payload = (!args.mode.is_default()).then(|| {
+                    serde_json::to_vec(&json!({ "mode": args.mode.as_str() })).unwrap_or_default()
+                });
+                self.send_and_render("POST", &path, payload.as_deref(), command, global)
             }
             Command::LeaseClaim(args) => self.lease_claim(args, global, command),
-            Command::LeaseList(args) => {
-                let path = repo_suffix(&args.repo, "/leases");
-                self.simple_get(global, &path, command)
+            Command::LeaseList(args) => self.send_and_render(
+                "GET",
+                &repo_suffix(&args.repo, "/leases"),
+                None,
+                command,
+                global,
+            ),
+            Command::LeaseRelease(args) => {
+                let path = repo_suffix(&args.repo, &format!("/leases/{}", args.lease_id));
+                self.send_and_render("DELETE", &path, None, command, global)
             }
-            Command::LeaseRelease(args) => self.lease_release(args, global, command),
             Command::LeaseRenew(args) => self.lease_renew(args, global, command),
             Command::CheckRecord(args) => self.check_record(args, global, command),
             Command::CheckList(args) => self.check_list(args, global, command),
             Command::ArtifactPut(args) => self.artifact_put(args, global, command),
             Command::ArtifactList(args) => self.artifact_list(args, global, command),
-            Command::ArtifactGet(args) => self.artifact_get(args, global, command),
+            Command::ArtifactGet(args) => self.artifact_get(args, global),
             Command::ArtifactMigrateRefs(args) => self.artifact_migrate_refs(args, global),
             Command::EventsWatch(args) => self.events_watch(args, global),
             Command::ShadowSync(args) => self.shadow_sync(args, global, command),
-            Command::ShadowStatus(args) => {
-                let path = repo_suffix(&args.repo, "/shadow/status");
-                self.simple_get(global, &path, command)
-            }
-            Command::ShadowReport(args) => {
-                let path = repo_suffix(&args.repo, "/shadow/report");
-                self.simple_get(global, &path, command)
-            }
+            Command::ShadowStatus(args) => self.send_and_render(
+                "GET",
+                &repo_suffix(&args.repo, "/shadow/status"),
+                None,
+                command,
+                global,
+            ),
+            Command::ShadowReport(args) => self.send_and_render(
+                "GET",
+                &repo_suffix(&args.repo, "/shadow/report"),
+                None,
+                command,
+                global,
+            ),
             Command::Peer(args) => self.peer(args, global, command),
             Command::Maintain(args) => self.maintain(args, global, command),
             Command::Doctor(args) => self.doctor(args),
         }
     }
 
-    fn simple_get(
+    fn send_and_render(
         &self,
-        global: &GlobalOpts,
+        method: &str,
         path: &str,
+        body: Option<&[u8]>,
         command: &Command,
+        global: &GlobalOpts,
     ) -> Result<Outcome, CliError> {
-        let body = self.send("GET", path, None)?;
+        let body = self.send(method, path, body)?;
         Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 
-    fn send(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
-        let response = self.http.request(method, path, body)?;
-        if response.status >= 400 {
-            return Err(CliError::Status {
-                code: response.status,
-                body: String::from_utf8_lossy(&response.body).trim().to_owned(),
-            });
-        }
-        Ok(response.body)
+    fn send_json_and_render<T: Serialize>(
+        &self,
+        method: &str,
+        path: &str,
+        payload: &T,
+        command: &Command,
+        global: &GlobalOpts,
+    ) -> Result<Outcome, CliError> {
+        let bytes = serde_json::to_vec(payload).expect("request body serializes");
+        self.send_and_render(method, path, Some(&bytes), command, global)
     }
 
-    fn repo_create(&self, args: &RepoCreateArgs, global: &GlobalOpts) -> Result<Outcome, CliError> {
+    fn send(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
+        check_status(self.http.request(method, path, body)?)
+    }
+
+    fn repo_create(
+        &self,
+        args: &RepoCreateArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
         let payload = CreateRepoBody {
             owner: &args.repo.owner,
             name: &args.repo.name,
@@ -209,13 +234,7 @@ impl Api {
             upstream_url: &args.upstream,
             reject_ai_trailer: args.reject_ai_trailer,
         };
-        let bytes = serde_json::to_vec(&payload).expect("repo body serializes");
-        let body = self.send("POST", "/api/v1/repos", Some(&bytes))?;
-        Ok(Outcome::text(render::render(
-            &Command::RepoCreate(args.clone()),
-            &body,
-            global.json,
-        )))
+        self.send_json_and_render("POST", "/api/v1/repos", &payload, command, global)
     }
 
     fn changes(
@@ -226,10 +245,9 @@ impl Api {
     ) -> Result<Outcome, CliError> {
         let mut path = repo_suffix(&args.repo, "/pulls");
         if !args.state.is_empty() {
-            path.push_str("?state=");
-            path.push_str(&encode_query(&args.state));
+            let _ = write!(path, "?state={}", encode_query(&args.state));
         }
-        self.simple_get(global, &path, command)
+        self.send_and_render("GET", &path, None, command, global)
     }
 
     fn lease_claim(
@@ -238,26 +256,19 @@ impl Api {
         global: &GlobalOpts,
         command: &Command,
     ) -> Result<Outcome, CliError> {
-        let holder_kind = if args.agent.is_empty() {
-            "human"
-        } else {
-            "agent"
-        };
-        let payload = LeaseClaimBody {
-            scope_kind: &args.kind,
-            scope_value: &args.value,
-            ttl_seconds: args.ttl,
-            holder: HolderBody {
-                kind: holder_kind,
-                login: &args.login,
-                agent_id: &args.agent,
-                machine_id: &args.machine,
+        let payload = json!({
+            "scope_kind": args.kind,
+            "scope_value": args.value,
+            "ttl_seconds": args.ttl,
+            "holder": {
+                "kind": if args.agent.is_empty() { "human" } else { "agent" },
+                "login": args.login,
+                "agent_id": args.agent,
+                "machine_id": args.machine,
             },
-        };
-        let bytes = serde_json::to_vec(&payload).expect("lease body serializes");
+        });
         let path = repo_suffix(&args.repo, "/leases");
-        let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_json_and_render("POST", &path, &payload, command, global)
     }
 
     fn shadow_sync(
@@ -282,16 +293,13 @@ impl Api {
                 let _ = self.http.request("POST", "/api/v1/repos", Some(&bytes));
             }
         }
-
-        let payload = ShadowSyncBody {
-            shallow_depth: args.depth,
-            max_prs: args.max_prs,
-            fetch_all_kept: args.fetch_all_kept,
-        };
-        let bytes = serde_json::to_vec(&payload).expect("shadow body serializes");
+        let payload = json!({
+            "shallow_depth": args.depth,
+            "max_prs": args.max_prs,
+            "fetch_all_kept": args.fetch_all_kept,
+        });
         let path = repo_suffix(&args.repo, "/shadow/sync");
-        let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_json_and_render("POST", &path, &payload, command, global)
     }
 
     fn peer(
@@ -304,8 +312,7 @@ impl Api {
             PeerAction::Status => ("GET", repo_suffix(&args.repo, "/peer")),
             PeerAction::Sync => ("POST", repo_suffix(&args.repo, "/peer/sync")),
         };
-        let body = self.send(method, &path, None)?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_and_render(method, &path, None, command, global)
     }
 
     fn maintain(
@@ -314,14 +321,12 @@ impl Api {
         global: &GlobalOpts,
         command: &Command,
     ) -> Result<Outcome, CliError> {
-        let payload = MaintenanceBody {
-            artifact_max_age_seconds: args.artifact_max_age_seconds,
-            refresh_bundle: args.refresh_bundle,
-        };
-        let bytes = serde_json::to_vec(&payload).expect("maintenance body serializes");
+        let payload = json!({
+            "artifact_max_age_seconds": args.artifact_max_age_seconds,
+            "refresh_bundle": args.refresh_bundle,
+        });
         let path = repo_suffix(&args.repo, "/maintenance");
-        let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_json_and_render("POST", &path, &payload, command, global)
     }
 
     fn doctor(&self, args: &DoctorArgs) -> Result<Outcome, CliError> {
@@ -475,45 +480,8 @@ impl Api {
             lease_enforcement: args.lease_enforcement.clone(),
             reject_ai_trailer: args.reject_ai_trailer,
         };
-        let bytes = serde_json::to_vec(&patch).expect("patch serializes");
         let path = repo_suffix(&args.repo, "");
-        let body = self.send("PATCH", &path, Some(&bytes))?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
-    }
-
-    fn repo_delete(
-        &self,
-        args: &RepoDeleteArgs,
-        global: &GlobalOpts,
-        command: &Command,
-    ) -> Result<Outcome, CliError> {
-        let path = repo_suffix(&args.repo, "");
-        let body = self.send("DELETE", &path, None)?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
-    }
-
-    fn metrics(
-        &self,
-        _args: &MetricsArgs,
-        global: &GlobalOpts,
-        command: &Command,
-    ) -> Result<Outcome, CliError> {
-        let body = self.send("GET", "/api/v1/metrics", None)?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
-    }
-
-    fn lease_release(
-        &self,
-        args: &LeaseReleaseArgs,
-        global: &GlobalOpts,
-        command: &Command,
-    ) -> Result<Outcome, CliError> {
-        let path = format!(
-            "/api/v1/repos/{}/{}/leases/{}",
-            args.repo.owner, args.repo.name, args.lease_id
-        );
-        let body = self.send("DELETE", &path, None)?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_json_and_render("PATCH", &path, &patch, command, global)
     }
 
     fn lease_renew(
@@ -522,16 +490,14 @@ impl Api {
         global: &GlobalOpts,
         command: &Command,
     ) -> Result<Outcome, CliError> {
-        let payload = RenewBody {
-            ttl_seconds: args.ttl,
-        };
-        let bytes = serde_json::to_vec(&payload).expect("renew body serializes");
-        let path = format!(
-            "/api/v1/repos/{}/{}/leases/{}/renew",
-            args.repo.owner, args.repo.name, args.lease_id
-        );
-        let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        let path = repo_suffix(&args.repo, &format!("/leases/{}/renew", args.lease_id));
+        self.send_json_and_render(
+            "POST",
+            &path,
+            &json!({ "ttl_seconds": args.ttl }),
+            command,
+            global,
+        )
     }
 
     fn check_record(
@@ -548,10 +514,8 @@ impl Api {
             policy_hash: &args.policy_hash,
             summary: &args.summary,
         };
-        let bytes = serde_json::to_vec(&payload).expect("attestation serializes");
         let path = repo_suffix(&args.repo, "/attestations");
-        let body = self.send("POST", &path, Some(&bytes))?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_json_and_render("POST", &path, &payload, command, global)
     }
 
     fn check_list(
@@ -562,11 +526,9 @@ impl Api {
     ) -> Result<Outcome, CliError> {
         let mut path = repo_suffix(&args.repo, "/attestations");
         if !args.head.is_empty() {
-            path.push_str("?head_oid=");
-            path.push_str(&encode_query(&args.head));
+            let _ = write!(path, "?head_oid={}", encode_query(&args.head));
         }
-        let body = self.send("GET", &path, None)?;
-        Ok(Outcome::text(render::render(command, &body, global.json)))
+        self.send_and_render("GET", &path, None, command, global)
     }
 
     fn artifact_put(
@@ -604,20 +566,12 @@ impl Api {
         if args.change > 0 {
             let _ = write!(path, "&change={}", args.change);
         }
-        let response = self
-            .http
-            .request_bytes("POST", &path, &payload, &args.content_type)?;
-        if response.status >= 400 {
-            return Err(CliError::Status {
-                code: response.status,
-                body: String::from_utf8_lossy(&response.body).trim().to_owned(),
-            });
-        }
-        Ok(Outcome::text(render::render(
-            command,
-            &response.body,
-            global.json,
-        )))
+        let body =
+            check_status(
+                self.http
+                    .request_bytes("POST", &path, &payload, &args.content_type)?,
+            )?;
+        Ok(Outcome::text(render::render(command, &body, global.json)))
     }
 
     fn artifact_list(
@@ -630,7 +584,7 @@ impl Api {
         if let Some(change) = args.change {
             let _ = write!(path, "?change={change}");
         }
-        self.simple_get(global, &path, command)
+        self.send_and_render("GET", &path, None, command, global)
     }
 
     fn artifact_migrate_refs(
@@ -689,19 +643,13 @@ impl Api {
                             repo_suffix(repo, ""),
                             encode_query(fname)
                         );
-                        let resp = self.http.request_bytes(
+                        let resp_body = check_status(self.http.request_bytes(
                             "POST",
                             &up_path,
                             &bytes,
                             "application/octet-stream",
-                        )?;
-                        if resp.status >= 400 {
-                            return Err(CliError::Status {
-                                code: resp.status,
-                                body: String::from_utf8_lossy(&resp.body).trim().to_owned(),
-                            });
-                        }
-                        let meta: Value = serde_json::from_slice(&resp.body).map_err(|e| {
+                        )?)?;
+                        let meta: Value = serde_json::from_slice(&resp_body).map_err(|e| {
                             CliError::Transport(HttpError::BadResponse(format!(
                                 "invalid artifact response JSON: {e}"
                             )))
@@ -763,12 +711,8 @@ impl Api {
         &self,
         args: &ArtifactGetArgs,
         global: &GlobalOpts,
-        _command: &Command,
     ) -> Result<Outcome, CliError> {
-        let path = format!(
-            "/api/v1/repos/{}/{}/artifacts/{}",
-            args.repo.owner, args.repo.name, args.digest
-        );
+        let path = repo_suffix(&args.repo, &format!("/artifacts/{}", args.digest));
         let body = self.send("GET", &path, None)?;
         if !args.out.is_empty() {
             std::fs::write(&args.out, &body)
@@ -880,6 +824,16 @@ impl Api {
     }
 }
 
+fn check_status(response: Response) -> Result<Vec<u8>, CliError> {
+    if response.status >= 400 {
+        return Err(CliError::Status {
+            code: response.status,
+            body: String::from_utf8_lossy(&response.body).trim().to_owned(),
+        });
+    }
+    Ok(response.body)
+}
+
 fn repo_suffix(repo: &crate::args::RepoRef, suffix: &str) -> String {
     format!("/api/v1/repos/{}{}", repo.full_name(), suffix)
 }
@@ -910,35 +864,6 @@ struct CreateRepoBody<'a> {
     reject_ai_trailer: bool,
 }
 
-#[derive(Serialize)]
-struct HolderBody<'a> {
-    kind: &'a str,
-    login: &'a str,
-    agent_id: &'a str,
-    machine_id: &'a str,
-}
-
-#[derive(Serialize)]
-struct LeaseClaimBody<'a> {
-    scope_kind: &'a str,
-    scope_value: &'a str,
-    ttl_seconds: i64,
-    holder: HolderBody<'a>,
-}
-
-#[derive(Serialize)]
-struct ShadowSyncBody {
-    shallow_depth: i64,
-    max_prs: i64,
-    fetch_all_kept: bool,
-}
-
-#[derive(Serialize)]
-struct MaintenanceBody {
-    artifact_max_age_seconds: i64,
-    refresh_bundle: bool,
-}
-
 #[derive(Serialize, Default)]
 struct RepoPatchBody {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -953,11 +878,6 @@ struct RepoPatchBody {
     lease_enforcement: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reject_ai_trailer: Option<bool>,
-}
-
-#[derive(Serialize)]
-struct RenewBody {
-    ttl_seconds: i64,
 }
 
 #[derive(Serialize)]

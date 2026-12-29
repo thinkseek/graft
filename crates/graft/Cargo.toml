@@ -9,6 +9,7 @@ name = "graft"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 graft-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
