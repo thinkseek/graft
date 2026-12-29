@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
 
@@ -158,12 +158,37 @@ pub fn validate_repo_scopes(repos: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// A stored token record paired with its pre-decoded 32-byte SHA-256 digest
+/// so the hot authentication path performs zero hex decoding.
+#[derive(Debug, Clone)]
+struct StoredToken {
+    record: TokenRecord,
+    digest: Option<[u8; 32]>,
+}
+
+impl StoredToken {
+    fn new(record: TokenRecord) -> Self {
+        let digest = decode_hex32(&record.token_sha256);
+        Self { record, digest }
+    }
+
+    fn with_digest(record: TokenRecord, digest: [u8; 32]) -> Self {
+        Self {
+            record,
+            digest: Some(digest),
+        }
+    }
+}
+
 /// In-memory token registry with optional atomic persistence to `tokens.json`.
 /// Records are never mutated to plaintext.
 #[derive(Debug, Default)]
 pub struct TokenRegistry {
-    tokens: Mutex<Vec<TokenRecord>>,
+    tokens: RwLock<Vec<StoredToken>>,
     persist_path: Mutex<Option<PathBuf>>,
+    /// Serializes persist snapshots off the token write lock so fsync never
+    /// blocks concurrent authentication reads.
+    persist_lock: Mutex<()>,
 }
 
 fn normalize_parent_dir(path: &Path) -> Result<&Path, String> {
@@ -235,8 +260,9 @@ impl TokenRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tokens: Mutex::new(Vec::new()),
+            tokens: RwLock::new(Vec::new()),
             persist_path: Mutex::new(None),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -252,11 +278,20 @@ impl TokenRegistry {
     /// Insert a token record (already hashed) without triggering a disk write
     /// (used while loading initial records from `tokens.json` or env).
     pub fn add(&self, record: TokenRecord) {
-        let mut tokens = self.tokens.lock().expect("token lock poisoned");
-        tokens.push(record);
+        let mut tokens = self.tokens.write().expect("token lock poisoned");
+        tokens.push(StoredToken::new(record));
     }
 
-    fn persist_locked(&self, tokens: &[TokenRecord]) -> Result<(), String> {
+    fn snapshot_records(&self) -> Vec<TokenRecord> {
+        self.tokens
+            .read()
+            .expect("token lock poisoned")
+            .iter()
+            .map(|stored| stored.record.clone())
+            .collect()
+    }
+
+    fn persist_snapshot(&self, tokens: &[TokenRecord]) -> Result<(), String> {
         let Some(path) = self
             .persist_path
             .lock()
@@ -284,9 +319,12 @@ impl TokenRegistry {
         repos: Vec<String>,
     ) -> Result<TokenRecord, String> {
         validate_repo_scopes(&repos)?;
+        let digest = Sha256::digest(raw_token.as_bytes());
+        let mut digest_bytes = [0u8; 32];
+        digest_bytes.copy_from_slice(&digest);
         let record = TokenRecord {
             id: id.into(),
-            token_sha256: hash_token(raw_token),
+            token_sha256: hex_encode(&digest_bytes),
             principal: Principal {
                 kind,
                 login: login.into(),
@@ -300,10 +338,23 @@ impl TokenRegistry {
             status: TokenStatus::Active {},
             created_at: Timestamp::now_utc(),
         };
-        let mut tokens = self.tokens.lock().expect("token lock poisoned");
-        tokens.push(record.clone());
-        if let Err(e) = self.persist_locked(&tokens) {
-            tokens.pop();
+        let _persist = self
+            .persist_lock
+            .lock()
+            .expect("token persist lock poisoned");
+        {
+            let mut tokens = self.tokens.write().expect("token lock poisoned");
+            tokens.push(StoredToken::with_digest(record.clone(), digest_bytes));
+        }
+        let snapshot = self.snapshot_records();
+        if let Err(e) = self.persist_snapshot(&snapshot) {
+            let mut tokens = self.tokens.write().expect("token lock poisoned");
+            if let Some(pos) = tokens
+                .iter()
+                .rposition(|stored| stored.record.id == record.id)
+            {
+                tokens.remove(pos);
+            }
             return Err(e);
         }
         Ok(record)
@@ -318,14 +369,25 @@ impl TokenRegistry {
                     .to_string(),
             );
         }
-        let mut tokens = self.tokens.lock().expect("token lock poisoned");
-        let Some(pos) = tokens.iter().position(|t| t.id == id) else {
-            return Ok(false);
+        let _persist = self
+            .persist_lock
+            .lock()
+            .expect("token persist lock poisoned");
+        let prev = {
+            let mut tokens = self.tokens.write().expect("token lock poisoned");
+            let Some(stored) = tokens.iter_mut().find(|s| s.record.id == id) else {
+                return Ok(false);
+            };
+            let prev = stored.record.status;
+            stored.record.status = TokenStatus::Revoked {};
+            prev
         };
-        let prev = tokens[pos].status;
-        tokens[pos].status = TokenStatus::Revoked {};
-        if let Err(e) = self.persist_locked(&tokens) {
-            tokens[pos].status = prev;
+        let snapshot = self.snapshot_records();
+        if let Err(e) = self.persist_snapshot(&snapshot) {
+            let mut tokens = self.tokens.write().expect("token lock poisoned");
+            if let Some(stored) = tokens.iter_mut().find(|s| s.record.id == id) {
+                stored.record.status = prev;
+            }
             return Err(e);
         }
         Ok(true)
@@ -381,16 +443,16 @@ impl TokenRegistry {
         let presented = Sha256::digest(raw.as_bytes());
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&presented);
-        let tokens = self.tokens.lock().expect("token lock poisoned");
-        for rec in tokens.iter() {
-            if !matches!(rec.status, TokenStatus::Active {}) {
+        let tokens = self.tokens.read().expect("token lock poisoned");
+        for stored in tokens.iter() {
+            if !matches!(stored.record.status, TokenStatus::Active {}) {
                 continue;
             }
-            let Some(stored) = decode_hex32(&rec.token_sha256) else {
+            let Some(stored_digest) = &stored.digest else {
                 continue;
             };
-            if constant_time_eq_digest(&digest, &stored) {
-                return Some(rec.clone());
+            if constant_time_eq_digest(&digest, stored_digest) {
+                return Some(stored.record.clone());
             }
         }
         None
@@ -406,7 +468,7 @@ impl TokenRegistry {
     /// List token metadata (records contain only digests, never plaintext).
     #[must_use]
     pub fn list(&self) -> Vec<TokenRecord> {
-        self.tokens.lock().expect("token lock poisoned").clone()
+        self.snapshot_records()
     }
 
     /// True when at least one token record is still active. Revoked-only
@@ -414,10 +476,10 @@ impl TokenRegistry {
     #[must_use]
     pub fn has_active(&self) -> bool {
         self.tokens
-            .lock()
+            .read()
             .expect("token lock poisoned")
             .iter()
-            .any(|rec| matches!(rec.status, TokenStatus::Active {}))
+            .any(|stored| matches!(stored.record.status, TokenStatus::Active {}))
     }
 }
 

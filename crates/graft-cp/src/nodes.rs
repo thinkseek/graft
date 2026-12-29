@@ -45,6 +45,9 @@ pub struct NodeRegistry {
     clients: Mutex<ClientCache>,
     factory: Mutex<Option<DpClientFactory>>,
     counter: std::sync::atomic::AtomicU64,
+    /// Serializes registry mutations + persistence off the `nodes` lock so
+    /// heartbeat/register fsync never blocks `DataPlaneRouter::client_for`.
+    persist_lock: Mutex<()>,
 }
 
 impl NodeRegistry {
@@ -80,6 +83,7 @@ impl NodeRegistry {
             clients: Mutex::new(HashMap::new()),
             factory: Mutex::new(None),
             counter: std::sync::atomic::AtomicU64::new(0),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -88,7 +92,7 @@ impl NodeRegistry {
         *self.factory.lock().unwrap_or_else(|e| e.into_inner()) = Some(factory);
     }
 
-    fn persist_locked(&self, nodes: &BTreeMap<String, DataPlaneNode>) -> CpResult<()> {
+    fn persist_map(&self, nodes: &BTreeMap<String, DataPlaneNode>) -> CpResult<()> {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -133,9 +137,7 @@ impl NodeRegistry {
                 node.id, node.url
             )));
         }
-        let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
-        let previous = nodes.get(&node.id).cloned();
-        let previous_url = previous.as_ref().map(|n| n.url.clone());
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         if node.registered_at.is_zero() {
             node.registered_at = Timestamp::now_utc();
         }
@@ -143,21 +145,23 @@ impl NodeRegistry {
             node.last_heartbeat = Timestamp::now_utc();
         }
         let id = node.id.clone();
-        nodes.insert(id.clone(), node.clone());
-        if let Err(err) = self.persist_locked(&nodes) {
-            if let Some(prev) = previous {
-                nodes.insert(id, prev);
-            } else {
-                nodes.remove(&id);
-            }
-            return Err(err);
-        }
-        drop(nodes);
+        let (previous_url, candidate) = {
+            let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
+            let previous_url = nodes.get(&id).map(|n| n.url.clone());
+            let mut candidate = nodes.clone();
+            candidate.insert(id.clone(), node.clone());
+            (previous_url, candidate)
+        };
+        self.persist_map(&candidate)?;
+        self.nodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), node.clone());
         if previous_url.as_deref() != Some(node.url.as_str()) {
             self.clients
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&node.id);
+                .remove(&id);
         }
         Ok(node)
     }
@@ -165,38 +169,50 @@ impl NodeRegistry {
     /// Refresh the heartbeat; a draining node stays draining, otherwise it
     /// returns to `Active` (so an unhealthy node recovers on heartbeat).
     pub fn heartbeat(&self, id: &str) -> CpResult<DataPlaneNode> {
-        let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
-        let node = nodes
-            .get_mut(id)
-            .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
-        let previous = node.clone();
-        node.last_heartbeat = Timestamp::now_utc();
-        if !matches!(node.status, DataPlaneNodeStatus::Draining {}) {
-            node.status = DataPlaneNodeStatus::Active {};
-        }
-        let updated = node.clone();
-        if let Err(err) = self.persist_locked(&nodes) {
-            nodes.insert(id.to_string(), previous);
-            return Err(err);
-        }
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (candidate, updated) = {
+            let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
+            let node = nodes
+                .get(id)
+                .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
+            let mut updated = node.clone();
+            updated.last_heartbeat = Timestamp::now_utc();
+            if !matches!(updated.status, DataPlaneNodeStatus::Draining {}) {
+                updated.status = DataPlaneNodeStatus::Active {};
+            }
+            let mut candidate = nodes.clone();
+            candidate.insert(id.to_string(), updated.clone());
+            (candidate, updated)
+        };
+        self.persist_map(&candidate)?;
+        self.nodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), updated.clone());
         Ok(updated)
     }
 
     /// Mark a node `Draining`. Existing repos keep serving; only new pins are
     /// rejected.
     pub fn drain(&self, id: &str) -> CpResult<DataPlaneNode> {
-        let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
-        let node = nodes
-            .get_mut(id)
-            .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
-        let previous = node.clone();
-        node.status = DataPlaneNodeStatus::Draining {};
-        node.last_heartbeat = Timestamp::now_utc();
-        let updated = node.clone();
-        if let Err(err) = self.persist_locked(&nodes) {
-            nodes.insert(id.to_string(), previous);
-            return Err(err);
-        }
+        let _persist = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (candidate, updated) = {
+            let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
+            let node = nodes
+                .get(id)
+                .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
+            let mut updated = node.clone();
+            updated.status = DataPlaneNodeStatus::Draining {};
+            updated.last_heartbeat = Timestamp::now_utc();
+            let mut candidate = nodes.clone();
+            candidate.insert(id.to_string(), updated.clone());
+            (candidate, updated)
+        };
+        self.persist_map(&candidate)?;
+        self.nodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), updated.clone());
         Ok(updated)
     }
 
@@ -296,11 +312,7 @@ impl DataPlaneRouter {
     }
 
     fn client_for(&self, owner: &str, name: &str) -> Result<Arc<dyn DataPlaneClient>, RpcError> {
-        let node_id = match self.store.get_repo(owner, name) {
-            Ok(cfg) => cfg.data_plane_node_id,
-            Err(CpError::NotFound(_)) => String::new(),
-            Err(e) => return Err(e.to_rpc()),
-        };
+        let node_id = self.store.repo_dp_node_id(owner, name).unwrap_or_default();
         if node_id.is_empty() {
             return Ok(Arc::clone(&self.default_dp));
         }

@@ -190,7 +190,7 @@ impl ControlPlane {
         cob: &SignedCOB,
     ) -> CpResult<String> {
         // Serialize COB projection with other per-repo mutation paths in the
-        // declared lock hierarchy (`mutation -> shadow -> epoch -> persist`).
+        // declared lock hierarchy (`shadow -> mutation -> epoch -> persist`).
         // Ingest callers drop their isolated spawn-bundle lock before reaching
         // here so no lock-order inversion is possible.
         let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
