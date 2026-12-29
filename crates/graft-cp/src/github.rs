@@ -559,6 +559,12 @@ pub struct UpsertPrRequest<'a> {
 /// Works against plain `http://` API bases via the stdlib client (tests/LAN)
 /// and real GitHub through `gh api -X POST/PATCH`.
 pub fn upsert_pull_request(req: &UpsertPrRequest<'_>) -> CpResult<GithubPR> {
+    let slug = format!("{}/{}", req.owner, req.repo);
+    if !graft_core::model::is_valid_github_repo_slug(&slug) {
+        return Err(CpError::invalid(format!(
+            "invalid github owner/repo slug {slug:?}"
+        )));
+    }
     let base = req.api_base.trim_end_matches('/');
     let list_path = format!(
         "repos/{}/{}/pulls?head={}:{}&base={}&state=open",
@@ -931,6 +937,30 @@ mod tests {
             Some(("o".into(), "r".into()))
         );
         assert!(parse_github_repo("https://gitlab.com/o/r").is_none());
+    }
+
+    #[test]
+    fn upsert_pull_request_rejects_invalid_owner_repo_slugs() {
+        for (owner, repo) in [
+            ("", "r"),
+            ("o", ""),
+            ("o", "a/b"),
+            ("o", ".."),
+            ("o", "a b"),
+        ] {
+            let err = upsert_pull_request(&UpsertPrRequest {
+                api_base: "http://127.0.0.1:1",
+                auth_token: "",
+                owner,
+                repo,
+                head_branch: "head",
+                base_branch: "main",
+                title: "t",
+                body: "b",
+            })
+            .expect_err("invalid slug must be rejected before any network call");
+            assert!(matches!(err, CpError::Invalid(_)), "{err:?}");
+        }
     }
 
     #[test]

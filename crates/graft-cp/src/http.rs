@@ -27,7 +27,7 @@ use graft_core::http_body::{
 };
 use graft_core::model::{
     ChangeStateKind, DataPlaneNode, DataPlaneNodeStatus, MergeabilityKind, Principal, RepoModeKind,
-    Role, Timestamp,
+    Role, Timestamp, is_valid_github_repo_slug, is_valid_repo_slug,
 };
 use graft_core::text::percent_decode;
 use graft_core::tls::TransportStream;
@@ -1624,6 +1624,45 @@ fn dispatch(
                     return DispatchOutcome::Handled {};
                 }
             }
+        } else if cp.has_any_token() {
+            // DevOpen with tokens configured: enforce required_api_role across
+            // API dispatch. The documented PATCH /repos exception keeps
+            // non-privileged PATCH at Write (privileged fields are checked at
+            // Maintainer inside the handler).
+            let is_repo_patch = m == "PATCH"
+                && segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "repos";
+            let dev_required = if is_repo_patch {
+                Some(Role::Write)
+            } else {
+                required
+            };
+            match &auth {
+                HttpAuth::Invalid | HttpAuth::Anonymous { .. } => {
+                    cp.record_auth_denied(401, m, path);
+                    send_auth_error(stream, 401, "authentication required");
+                    return DispatchOutcome::Handled {};
+                }
+                HttpAuth::Token(rec) => {
+                    if let Some(need) = dev_required
+                        && rec.role < need
+                    {
+                        cp.record_auth_denied(403, m, path);
+                        send_error(
+                            stream,
+                            403,
+                            &format!(
+                                "role {} insufficient for this operation (requires {})",
+                                rec.role.as_str(),
+                                need.as_str()
+                            ),
+                        );
+                        return DispatchOutcome::Handled {};
+                    }
+                }
+            }
         }
     }
 
@@ -2482,28 +2521,22 @@ fn privileged_repo_patch_field(
     if patch.github_repo.is_some() || raw_body_field_supplied(raw, "github_repo") {
         return Some("github_repo");
     }
+    if patch.hide_ref_prefixes.is_some() || raw_body_field_supplied(raw, "hide_ref_prefixes") {
+        return Some("hide_ref_prefixes");
+    }
+    if patch.hotspot_paths.is_some() || raw_body_field_supplied(raw, "hotspot_paths") {
+        return Some("hotspot_paths");
+    }
+    if patch.reject_ai_trailer.is_some() || raw_body_field_supplied(raw, "reject_ai_trailer") {
+        return Some("reject_ai_trailer");
+    }
+    if patch.lease_enforcement.is_some() || raw_body_field_supplied(raw, "lease_enforcement") {
+        return Some("lease_enforcement");
+    }
     if patch.data_plane_node_id.is_some() || raw_body_field_supplied(raw, "data_plane_node_id") {
         return Some("data_plane_node_id");
     }
     None
-}
-
-fn is_valid_repo_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s != "."
-        && s != ".."
-        && !s.contains("..")
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Strict GitHub `owner/repo` slug validation for shadow-sync overrides.
-fn is_valid_github_repo_slug(s: &str) -> bool {
-    let Some((owner, repo)) = s.split_once('/') else {
-        return false;
-    };
-    !s.contains("..") && is_valid_repo_slug(owner) && is_valid_repo_slug(repo)
 }
 
 fn handle_org_bulk_repos(
@@ -2617,6 +2650,17 @@ fn handle_org_bulk_repos(
         configs.push(cfg);
     }
 
+    // Pre-validate every entry before creating anything so a bad later entry
+    // cannot leave earlier batch entries partially applied.
+    for cfg in &configs {
+        if !cfg.data_plane_node_id.is_empty()
+            && let Err(e) = cp.nodes.check_creatable(&cfg.data_plane_node_id)
+        {
+            send_cp_error(stream, &e);
+            return;
+        }
+    }
+
     let mut created = Vec::new();
     let mut existing = Vec::new();
     for cfg in configs {
@@ -2627,12 +2671,12 @@ fn handle_org_bulk_repos(
             Err(CpError::AlreadyExists(_)) => match cp.store.get_repo(&owner, &name) {
                 Ok(cur) => existing.push(cur),
                 Err(e) => {
-                    send_store_error(stream, &e);
+                    rollback_bulk_created(cp, stream, &created, &e);
                     return;
                 }
             },
             Err(e) => {
-                send_cp_error(stream, &e);
+                rollback_bulk_created(cp, stream, &created, &e);
                 return;
             }
         }
@@ -2648,6 +2692,33 @@ fn handle_org_bulk_repos(
             "total_count": total_count,
         }),
     );
+}
+
+/// Roll back repos created earlier in a failed bulk onboarding batch.
+fn rollback_bulk_created(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    created: &[graft_core::model::RepoConfig],
+    err: &CpError,
+) {
+    let mut failures: Vec<String> = Vec::new();
+    for cfg in created {
+        if let Err(rb) = cp.delete_repo(&cfg.owner, &cfg.name) {
+            failures.push(format!("{}: {rb}", cfg.full_name()));
+        }
+    }
+    if failures.is_empty() {
+        send_cp_error(stream, err);
+    } else {
+        send_error(
+            stream,
+            500,
+            &format!(
+                "bulk onboarding failed: {err}; rollback failed: {}",
+                failures.join("; ")
+            ),
+        );
+    }
 }
 
 /// Handle `/api/v1/admin/nodes[/{id}/{action}]` (#17). RBAC (Admin) is enforced
@@ -3480,6 +3551,8 @@ fn handle_persona_create_pull(
     repo: &str,
     token_principal: Option<&Principal>,
 ) {
+    let mutation_lock = cp.repo_mutation_lock(owner, repo);
+    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
     let body: PersonaCreatePullBody = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
         Err(e) => {
@@ -3862,7 +3935,7 @@ fn deny_low_privilege_token(
             send_auth_error(stream, 401, "authentication required");
             true
         }
-        HttpAuth::Anonymous { .. } if cp.auth_mode.is_strict() => {
+        HttpAuth::Anonymous { .. } if cp.auth_mode.is_strict() || cp.has_any_token() => {
             send_auth_error(stream, 401, "authentication required");
             true
         }
@@ -4882,6 +4955,8 @@ fn handle_create_change(
     repo: &str,
     auth: &HttpAuth,
 ) {
+    let mutation_lock = cp.repo_mutation_lock(owner, repo);
+    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
     let raw_body = body_value(req);
     if let Some(state) = raw_body.get("state").and_then(serde_json::Value::as_str) {
         let norm = state.trim().to_ascii_lowercase();
@@ -5069,6 +5144,8 @@ fn handle_patch_change(
     number: &str,
     auth: &HttpAuth,
 ) {
+    let mutation_lock = cp.repo_mutation_lock(owner, repo);
+    let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(num) = number.parse::<i64>() else {
         send_error(stream, 400, "invalid change number");
         return;

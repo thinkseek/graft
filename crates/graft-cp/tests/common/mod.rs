@@ -23,6 +23,8 @@ use graft_core::wire::{
 
 pub type UpdateRefHook = Arc<dyn Fn(&UpdateRefRequest) + Send + Sync>;
 pub type LandHook = Arc<dyn Fn(&LandRequest) + Send + Sync>;
+/// Returns true to fail the `ensure_repo` call.
+pub type EnsureRepoHook = Arc<dyn Fn(&EnsureRepoRequest) -> bool + Send + Sync>;
 
 #[derive(Default)]
 pub struct MockDp {
@@ -41,6 +43,7 @@ pub struct MockDp {
     pub fail_diff: Mutex<Option<String>>,
     pub fail_ingest_bundle: Mutex<Option<String>>,
     pub fail_ensure_repo: Mutex<bool>,
+    pub on_ensure_repo: Mutex<Option<EnsureRepoHook>>,
     pub extra_refs: Mutex<Vec<Ref>>,
     pub git_blobs: Mutex<HashMap<String, Vec<u8>>>,
     pub failover_stale: Mutex<Option<String>>,
@@ -61,8 +64,15 @@ fn rpc_not_found() -> RpcError {
 }
 
 impl DataPlaneClient for MockDp {
-    fn ensure_repo(&self, _req: EnsureRepoRequest) -> Result<(), RpcError> {
+    fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError> {
         self.record("ensure_repo");
+        if let Some(hook) = self.on_ensure_repo.lock().unwrap().clone()
+            && hook(&req)
+        {
+            return Err(RpcError::Internal(
+                "injected ensure_repo failure".to_string(),
+            ));
+        }
         if *self.fail_ensure_repo.lock().unwrap() {
             return Err(RpcError::Internal(
                 "injected ensure_repo failure".to_string(),

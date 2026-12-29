@@ -229,3 +229,84 @@ fn shadow_sync_matches_gh_pr_change_id_and_skips_terminal_prs() {
     let _ = std::fs::remove_dir_all(&dir);
     drop(handle);
 }
+
+#[test]
+fn shadow_sync_falls_back_to_cfg_github_repo_when_opts_empty() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let captured = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_for_thread = captured.clone();
+    let handle = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            *captured_for_thread.lock().unwrap() = line;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            let body = "[]";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "graft-cp-gh-fallback-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let dp = MockDp::new();
+    let cp = ControlPlane::new(store, dp, "", "control-plane").with_github_api_base(base);
+    let mut cfg = graft_core::model::RepoConfig::new(
+        "o",
+        "fallback",
+        Some("https://gitlab.com/o/fallback.git".to_string()),
+    );
+    cfg.github_repo = "acme/fallback".to_string();
+    cp.create_repo(cfg).unwrap();
+
+    let status = cp
+        .shadow_sync("o", "fallback", ShadowSyncOptions::default())
+        .unwrap();
+    assert_eq!(status.last_error, "");
+    let req_line = captured.lock().unwrap().clone();
+    assert!(
+        req_line.contains("/repos/acme/fallback/pulls"),
+        "shadow sync must fall back to cfg.github_repo before upstream_url parsing: {req_line:?}"
+    );
+
+    // Malformed opts override rejected before touching the Data Plane.
+    let err = cp
+        .shadow_sync(
+            "o",
+            "fallback",
+            ShadowSyncOptions {
+                github_repo: "../bad".to_string(),
+                ..ShadowSyncOptions::default()
+            },
+        )
+        .expect_err("invalid github_repo override must be rejected");
+    assert!(
+        matches!(err, graft_cp::CpError::Invalid(_)),
+        "unexpected error: {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(handle);
+}

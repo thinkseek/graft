@@ -144,9 +144,13 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
             let is_multicast = (segs[0] & 0xff00) == 0xff00;
             // Deprecated site-local fec0::/10.
             let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
-            // NAT64 well-known prefix 64:ff9b::/96.
+            // NAT64 well-known prefix 64:ff9b::/96 and RFC 8215 local-use
+            // prefix 64:ff9b:1::/48.
             let is_nat64 =
                 segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6].iter().all(|s| *s == 0);
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0/96).
+            let is_v4_translated = segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0;
             // 6to4 2002::/16 and Teredo 2001::/32 transition prefixes.
             let is_6to4 = segs[0] == 0x2002;
             let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
@@ -160,6 +164,8 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
                 || is_multicast
                 || is_site_local
                 || is_nat64
+                || is_nat64_local
+                || is_v4_translated
                 || is_6to4
                 || is_teredo
                 || (is_compat_v4
@@ -703,6 +709,25 @@ mod tests {
         assert!(is_forbidden_webhook_ip(
             "64:ff9b::a9fe:a9fe".parse().unwrap()
         ));
+        // RFC 8215 local-use NAT64 64:ff9b:1::/48 must be denied fail-closed.
+        assert!(is_forbidden_webhook_ip(
+            "64:ff9b:1::7f00:1".parse().unwrap()
+        ));
+        assert!(is_forbidden_webhook_ip(
+            "64:ff9b:1::a9fe:a9fe".parse().unwrap()
+        ));
+        assert!(is_forbidden_webhook_ip("64:ff9b:1::1".parse().unwrap()));
+        // IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0/96) must be denied.
+        assert!(is_forbidden_webhook_ip(
+            "::ffff:0:127.0.0.1".parse().unwrap()
+        ));
+        assert!(is_forbidden_webhook_ip(
+            "::ffff:0:169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_forbidden_webhook_ip(
+            "::ffff:0:10.0.0.1".parse().unwrap()
+        ));
+        assert!(is_forbidden_webhook_ip("::ffff:0:0.0.0.1".parse().unwrap()));
         assert!(is_forbidden_webhook_ip("2002:7f00:1::1".parse().unwrap()));
         assert!(is_forbidden_webhook_ip(
             "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()

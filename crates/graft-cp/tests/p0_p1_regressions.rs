@@ -25,6 +25,17 @@ struct TestServer {
 
 impl TestServer {
     fn start(mode: AuthMode) -> Self {
+        // DevOpen tests that exercise unauthenticated local bootstrap must
+        // have has_any_token() == false; Strict tests register tokens.
+        let register_tokens = matches!(mode, AuthMode::Strict {});
+        Self::start_inner(mode, register_tokens)
+    }
+
+    fn start_with_tokens(mode: AuthMode) -> Self {
+        Self::start_inner(mode, true)
+    }
+
+    fn start_inner(mode: AuthMode, register_tokens: bool) -> Self {
         let mut dir = std::env::temp_dir();
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -37,36 +48,38 @@ impl TestServer {
         let cp = Arc::new(
             ControlPlane::new(store.clone(), dp.clone(), "", "control-plane").with_auth_mode(mode),
         );
-        cp.tokens
-            .try_register_raw(
-                "tok-writer",
-                "writer-secret",
-                "writer",
-                PrincipalKind::Human,
-                Role::Write,
-                Vec::new(),
-            )
-            .unwrap();
-        cp.tokens
-            .try_register_raw(
-                "tok-maint",
-                "maint-secret",
-                "maint",
-                PrincipalKind::Human,
-                Role::Maintainer,
-                Vec::new(),
-            )
-            .unwrap();
-        cp.tokens
-            .try_register_raw(
-                "tok-admin",
-                "admin-secret",
-                "admin",
-                PrincipalKind::Human,
-                Role::Admin,
-                Vec::new(),
-            )
-            .unwrap();
+        if register_tokens {
+            cp.tokens
+                .try_register_raw(
+                    "tok-writer",
+                    "writer-secret",
+                    "writer",
+                    PrincipalKind::Human,
+                    Role::Write,
+                    Vec::new(),
+                )
+                .unwrap();
+            cp.tokens
+                .try_register_raw(
+                    "tok-maint",
+                    "maint-secret",
+                    "maint",
+                    PrincipalKind::Human,
+                    Role::Maintainer,
+                    Vec::new(),
+                )
+                .unwrap();
+            cp.tokens
+                .try_register_raw(
+                    "tok-admin",
+                    "admin-secret",
+                    "admin",
+                    PrincipalKind::Human,
+                    Role::Admin,
+                    Vec::new(),
+                )
+                .unwrap();
+        }
         let server = serve(cp.clone(), "127.0.0.1:0", None).unwrap();
         let addr = server.addr;
         Self {
@@ -1192,6 +1205,32 @@ fn create_repo_rolls_back_cp_state_when_dp_ensure_repo_fails() {
 }
 
 #[test]
+fn create_repo_rollback_persistence_error_is_surfaced() {
+    use graft_core::wire::EnsureRepoRequest;
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let dir = srv.dir.clone();
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |_req: &EnsureRepoRequest| {
+        let owner_dir = dir.join("cp-state").join("o");
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&owner_dir, std::fs::Permissions::from_mode(0o555));
+        true
+    }));
+    let err = srv
+        .cp
+        .create_repo(RepoConfig::new("o", "createrberr", None))
+        .expect_err("ensure_repo failure must fail create_repo");
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(
+        srv.dir.join("cp-state").join("o"),
+        std::fs::Permissions::from_mode(0o755),
+    );
+    assert!(
+        err.to_string().contains("rollback failed"),
+        "delete_repo rollback error must be surfaced: {err}"
+    );
+}
+
+#[test]
 fn attestation_and_check_run_writes_require_maintainer_and_record_creator() {
     let srv = TestServer::start(AuthMode::Strict {});
     let (code, repo) = srv.call(
@@ -1614,7 +1653,7 @@ fn federation_sync_enforces_http_only_peer_transport_policy_before_dp() {
 
 #[test]
 fn dev_open_with_tokens_enforces_rbac_on_admin_nodes_and_org_bulk() {
-    let srv = TestServer::start(AuthMode::DevOpen {});
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
     let (code, _) = srv.call("GET", "/api/v1/admin/nodes", None, None);
     assert_eq!(
         code, 401,
@@ -1776,7 +1815,7 @@ fn shadow_sync_github_repo_override_requires_maintainer_and_valid_slug() {
 
 #[test]
 fn dev_open_with_tokens_enforces_rbac_on_privileged_repo_patch_and_bulk_node() {
-    let srv = TestServer::start(AuthMode::DevOpen {});
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
     srv.create_repo("o", "patchrbac");
     let (code, body) = srv.call(
         "POST",
@@ -1935,4 +1974,621 @@ fn update_repo_rolls_back_cp_state_when_dp_ensure_repo_fails() {
             .default_branch,
         "release"
     );
+}
+
+#[test]
+fn dev_open_with_tokens_enforces_rbac_across_privileged_routes_and_patch_fields() {
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    srv.cp
+        .tokens
+        .try_register_raw(
+            "tok-read",
+            "read-secret",
+            "reader",
+            PrincipalKind::Human,
+            Role::Read,
+            Vec::new(),
+        )
+        .unwrap();
+    srv.create_repo("o", "rbac");
+    let mut c = graft_cp::controlplane::zero_change();
+    c.title = "rbac change".into();
+    c.source_ref = "refs/heads/a".into();
+    c.target_branch = "main".into();
+    c.head_oid = "1".repeat(40);
+    let saved = srv.store.upsert_change("o", "rbac", c).unwrap();
+    let change_route = [
+        ("DELETE", "/api/v1/repos/o/rbac".to_string(), None),
+        (
+            "POST",
+            "/api/v1/repos/o/rbac/maintenance".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        (
+            "POST",
+            format!("/api/v1/repos/o/rbac/changes/{}/land", saved.number),
+            Some(serde_json::json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/repos/o/rbac/train/execute".to_string(),
+            Some(serde_json::json!({})),
+        ),
+        (
+            "POST",
+            "/api/v1/repos/o/rbac/webhooks".to_string(),
+            Some(serde_json::json!({
+                "url": "https://example.com/hook",
+                "events": ["change.opened"]
+            })),
+        ),
+        (
+            "POST",
+            "/api/v1/repos/o/rbac/federation/sync".to_string(),
+            Some(serde_json::json!({"peer_git_url": "https://example.com/o/r.git"})),
+        ),
+        (
+            "POST",
+            "/api/v1/federation/repos/o/rbac/sync".to_string(),
+            Some(serde_json::json!({"peer_git_url": "https://example.com/o/r.git"})),
+        ),
+    ];
+    for (method, path, body) in &change_route {
+        let (code, resp) = srv.call(method, path, None, body.as_ref());
+        assert_eq!(
+            code, 401,
+            "anonymous {method} {path} must be 401 when tokens exist: {resp}"
+        );
+        for (tok, label) in [("read-secret", "Read"), ("writer-secret", "Write")] {
+            let (code, resp) = srv.call(method, path, Some(tok), body.as_ref());
+            assert_eq!(
+                code, 403,
+                "{label} token {method} {path} must be 403: {resp}"
+            );
+        }
+    }
+
+    let before = srv.store.get_repo("o", "rbac").unwrap();
+    for (field, val) in [
+        ("hide_ref_prefixes", serde_json::json!(["refs/heads/x/"])),
+        ("hotspot_paths", serde_json::json!(["src/x"])),
+        ("reject_ai_trailer", serde_json::json!(true)),
+        ("lease_enforcement", serde_json::json!("enforce_on_push")),
+    ] {
+        let patch = serde_json::json!({ field: val });
+        let (code, resp) = srv.call("PATCH", "/api/v1/repos/o/rbac", None, Some(&patch));
+        assert_eq!(
+            code, 401,
+            "anonymous privileged PATCH {field} must be 401: {resp}"
+        );
+        for (tok, label) in [("read-secret", "Read"), ("writer-secret", "Write")] {
+            let (code, resp) = srv.call("PATCH", "/api/v1/repos/o/rbac", Some(tok), Some(&patch));
+            assert_eq!(
+                code, 403,
+                "{label} token privileged PATCH {field} must be 403: {resp}"
+            );
+        }
+    }
+    // Read token cannot even perform a non-privileged PATCH (Write required).
+    let (code, resp) = srv.call(
+        "PATCH",
+        "/api/v1/repos/o/rbac",
+        Some("read-secret"),
+        Some(&serde_json::json!({"default_branch": "develop"})),
+    );
+    assert_eq!(code, 403, "Read token PATCH must be 403: {resp}");
+    let after = srv.store.get_repo("o", "rbac").unwrap();
+    assert_eq!(after, before, "denied PATCHes must not mutate config");
+}
+
+#[test]
+fn update_repo_serializes_against_concurrent_patch_and_shadow_sync() {
+    use graft_core::model::RepoPatch;
+    use graft_core::wire::EnsureRepoRequest;
+    use graft_cp::{GitHubApiMode, ShadowSyncOptions};
+
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    srv.cp
+        .create_repo(RepoConfig::new("o", "race", None))
+        .unwrap();
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let hook_state = state.clone();
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |req: &EnsureRepoRequest| {
+        if req.default_branch == "first" {
+            let (lock, cvar) = &*hook_state;
+            let mut entered = lock.lock().unwrap();
+            *entered = true;
+            cvar.notify_all();
+            while *entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+            return true;
+        }
+        false
+    }));
+    let cp = srv.cp.clone();
+    let patch_first = RepoPatch {
+        default_branch: Some("first".to_string()),
+        ..RepoPatch::default()
+    };
+    let patch_second = RepoPatch {
+        default_branch: Some("second".to_string()),
+        ..RepoPatch::default()
+    };
+    std::thread::scope(|scope| {
+        let t_a = scope.spawn(move || cp.update_repo("o", "race", &patch_first));
+        {
+            let (lock, cvar) = &*state;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+        }
+        let cp_b = srv.cp.clone();
+        let t_b = scope.spawn(move || cp_b.update_repo("o", "race", &patch_second));
+        std::thread::sleep(Duration::from_millis(80));
+        {
+            let (lock, cvar) = &*state;
+            let mut entered = lock.lock().unwrap();
+            *entered = false;
+            cvar.notify_all();
+        }
+        let ra = t_a.join().unwrap();
+        assert!(ra.is_err(), "first update must fail: {ra:?}");
+        let rb = t_b.join().unwrap().expect("second update must succeed");
+        assert_eq!(rb.default_branch, "second");
+    });
+    let cfg = srv.store.get_repo("o", "race").unwrap();
+    assert_eq!(
+        cfg.default_branch, "second",
+        "failed update rollback must not clobber concurrent successful PATCH"
+    );
+
+    // Serialize update_repo against shadow_sync on the same repo.
+    *srv.dp.on_ensure_repo.lock().unwrap() = None;
+    let mut cfg = RepoConfig::new(
+        "o",
+        "syncrace",
+        Some("https://github.com/o/r.git".to_string()),
+    );
+    cfg.mode = graft_core::model::RepoModeKind::ShadowReadOnly;
+    srv.cp.create_repo(cfg).unwrap();
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let hook_state = state.clone();
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |req: &EnsureRepoRequest| {
+        if req.default_branch == "blocked" {
+            let (lock, cvar) = &*hook_state;
+            let mut entered = lock.lock().unwrap();
+            *entered = true;
+            cvar.notify_all();
+            while *entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+        }
+        false
+    }));
+    let cp = srv.cp.clone();
+    let patch_blocked = RepoPatch {
+        default_branch: Some("blocked".to_string()),
+        ..RepoPatch::default()
+    };
+    std::thread::scope(|scope| {
+        let t_update = scope.spawn(move || cp.update_repo("o", "syncrace", &patch_blocked));
+        {
+            let (lock, cvar) = &*state;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+        }
+        let cp_sync = srv.cp.clone();
+        let opts = ShadowSyncOptions {
+            github_api: GitHubApiMode::Disabled,
+            ..ShadowSyncOptions::default()
+        };
+        let t_sync = scope.spawn(move || cp_sync.shadow_sync("o", "syncrace", opts));
+        std::thread::sleep(Duration::from_millis(80));
+        let calls = srv.dp.calls.lock().unwrap().clone();
+        assert!(
+            !calls.iter().any(|c| c == "shadow_fetch"),
+            "shadow_sync must wait for the in-flight update_repo lock"
+        );
+        {
+            let (lock, cvar) = &*state;
+            let mut entered = lock.lock().unwrap();
+            *entered = false;
+            cvar.notify_all();
+        }
+        t_update.join().unwrap().expect("update must succeed");
+        let status = t_sync.join().unwrap().expect("shadow sync must succeed");
+        assert_eq!(status.base_oid, "b".repeat(40));
+    });
+    assert!(
+        srv.dp
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == "shadow_fetch")
+    );
+}
+
+#[test]
+fn update_repo_rollback_persistence_error_is_surfaced_and_shadow_restored() {
+    use graft_core::model::RepoModeKind;
+    use graft_core::model::RepoPatch;
+    use graft_core::wire::EnsureRepoRequest;
+    use graft_cp::{GitHubApiMode, ShadowSyncOptions};
+
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new(
+        "o",
+        "shadowrb",
+        Some("https://github.com/o/r.git".to_string()),
+    );
+    cfg.mode = RepoModeKind::ShadowReadOnly;
+    srv.cp.create_repo(cfg).unwrap();
+    let opts = ShadowSyncOptions {
+        github_api: GitHubApiMode::Disabled,
+        ..ShadowSyncOptions::default()
+    };
+    srv.cp.shadow_sync("o", "shadowrb", opts).unwrap();
+    let before_shadow = srv.store.stored_shadow("o", "shadowrb").unwrap();
+    assert!(before_shadow.is_some());
+    *srv.dp.fail_ensure_repo.lock().unwrap() = true;
+    let patch = RepoPatch {
+        mode: Some(RepoModeKind::Primary),
+        ..RepoPatch::default()
+    };
+    srv.cp
+        .update_repo("o", "shadowrb", &patch)
+        .expect_err("ensure_repo failure must fail update");
+    assert_eq!(
+        srv.store.get_repo("o", "shadowrb").unwrap().mode,
+        RepoModeKind::ShadowReadOnly
+    );
+    assert_eq!(
+        srv.store.stored_shadow("o", "shadowrb").unwrap(),
+        before_shadow,
+        "rollback must restore the previous shadow snapshot"
+    );
+
+    // Rollback persistence error must surface instead of being discarded.
+    *srv.dp.fail_ensure_repo.lock().unwrap() = false;
+    srv.cp
+        .create_repo(RepoConfig::new("o", "rberr", None))
+        .unwrap();
+    let dir = srv.dir.clone();
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |_req: &EnsureRepoRequest| {
+        let owner_dir = dir.join("cp-state").join("o");
+        let _ = std::fs::remove_dir_all(&owner_dir);
+        let _ = std::fs::write(&owner_dir, b"blocker");
+        true
+    }));
+    let err = srv
+        .cp
+        .update_repo(
+            "o",
+            "rberr",
+            &RepoPatch {
+                default_branch: Some("persist-fail".to_string()),
+                ..RepoPatch::default()
+            },
+        )
+        .expect_err("ensure_repo failure must fail update");
+    assert!(
+        err.to_string().contains("rollback failed"),
+        "rollback persistence error must be surfaced: {err}"
+    );
+}
+
+#[test]
+fn bulk_repo_onboarding_prevalidates_nodes_and_rolls_back_created_repos() {
+    use graft_core::wire::EnsureRepoRequest;
+
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/admin/nodes",
+        Some("admin-secret"),
+        Some(&serde_json::json!({
+            "id": "drain-node",
+            "url": "http://127.0.0.1:9991",
+            "status": "draining"
+        })),
+    );
+    assert_eq!(code, 201, "register draining node: {body}");
+
+    // Pre-validation: a bad pinned node later in the batch must abort the
+    // whole batch before any earlier repo is created.
+    let batch = serde_json::json!({
+        "repos": [
+            {"name": "pre-one"},
+            {"name": "pre-two", "data_plane_node_id": "drain-node"}
+        ]
+    });
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("maint-secret"),
+        Some(&batch),
+    );
+    assert_ne!(
+        code, 200,
+        "draining node pin must fail bulk pre-validation: {body}"
+    );
+    assert!(
+        srv.store.get_repo("acme", "pre-one").is_err(),
+        "pre-validation failure must not create earlier batch repos"
+    );
+
+    // Mid-batch DP failure must roll back repos created earlier in the batch.
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |req: &EnsureRepoRequest| {
+        req.name == "bulk-two"
+    }));
+    let batch = serde_json::json!({
+        "repos": [
+            {"name": "bulk-one"},
+            {"name": "bulk-two"},
+            {"name": "bulk-three"}
+        ]
+    });
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("maint-secret"),
+        Some(&batch),
+    );
+    assert_ne!(code, 200, "mid-batch failure must fail: {body}");
+    assert!(
+        srv.store.get_repo("acme", "bulk-one").is_err(),
+        "earlier created repo must be rolled back"
+    );
+    assert!(srv.store.get_repo("acme", "bulk-two").is_err());
+    assert!(srv.store.get_repo("acme", "bulk-three").is_err());
+}
+
+#[test]
+fn enforce_on_push_lease_issue_scope_hash_prefix_contends() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "enforce", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    cfg.lease_enforcement = graft_core::model::LeaseEnforcement::EnforceOnPush {};
+    srv.cp.create_repo(cfg).unwrap();
+    let alice = Principal {
+        kind: PrincipalKind::Human,
+        login: "alice".into(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: Some(Role::Write),
+    };
+    let bob = Principal {
+        login: "bob".into(),
+        ..alice.clone()
+    };
+    let lease = srv
+        .cp
+        .store
+        .claim_lease(
+            "o",
+            "enforce",
+            graft_core::model::Lease {
+                id: String::new(),
+                scope_kind: graft_core::model::LeaseScopeKind::Issue,
+                scope_value: "#42".into(),
+                holder: alice.clone(),
+                acquired_at: graft_core::model::Timestamp::default(),
+                expires_at: graft_core::model::Timestamp::default(),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+    assert_eq!(lease.scope_value, "42");
+    for claim in ["42", "#42"] {
+        let pre = HookRequest {
+            kind: "pre-receive".into(),
+            repo: "o/enforce".into(),
+            actor: "bob".into(),
+            updates: vec![HookRefUpdate {
+                old_oid: "0".repeat(40),
+                new_oid: "1".repeat(40),
+                ref_name: "refs/heads/feature".into(),
+            }],
+            push_options: vec![format!("claim={claim}")],
+            git_env: Vec::new(),
+            principal: Some(bob.clone()),
+        };
+        let resp = srv.cp.handle_hook(pre).unwrap();
+        assert!(
+            !resp.allowed,
+            "enforce_on_push must reject claim {claim:?} against #42 lease: {:?}",
+            resp.messages
+        );
+        assert!(
+            resp.messages
+                .iter()
+                .any(|m| m.contains("REJECT lease conflict") && m.contains("42")),
+            "unexpected rejection message: {:?}",
+            resp.messages
+        );
+    }
+}
+
+fn add_train_pass_attestations(cp: &ControlPlane, store: &Store, owner: &str, name: &str) {
+    use graft_core::model::{Attestation, AttestationVerdictKind, Timestamp};
+    let report = cp.materialize_train(owner, name).unwrap();
+    let (base_oid, tp) = cp.live_policy(owner, name).unwrap();
+    for entry in report.entries {
+        if entry.status != graft_core::model::TrainEntryStatus::Clean || entry.position <= 0 {
+            continue;
+        }
+        store
+            .add_attestation(
+                owner,
+                name,
+                Attestation {
+                    id: String::new(),
+                    check_id: "ci".to_string(),
+                    base_oid: base_oid.clone(),
+                    head_oid: entry.speculative_commit_oid.clone(),
+                    policy_hash: tp.policy_hash.clone(),
+                    verdict: AttestationVerdictKind::Pass,
+                    base_also_failed: false,
+                    duration_ms: 0,
+                    summary: String::new(),
+                    artifact_digest: String::new(),
+                    created_by: "tester".to_string(),
+                    recorded_at: Timestamp::default(),
+                },
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn train_guard_miss_after_update_ref_stops_merging_and_reverts_branch() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "trainrevert", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    let mut c1 = graft_cp::controlplane::zero_change();
+    c1.title = "one".into();
+    c1.source_ref = "refs/heads/a".into();
+    c1.target_branch = "main".into();
+    c1.head_oid = "1".repeat(40);
+    let s1 = srv.store.upsert_change("o", "trainrevert", c1).unwrap();
+    let mut c2 = graft_cp::controlplane::zero_change();
+    c2.title = "two".into();
+    c2.source_ref = "refs/heads/b".into();
+    c2.target_branch = "main".into();
+    c2.head_oid = "2".repeat(40);
+    let s2 = srv.store.upsert_change("o", "trainrevert", c2).unwrap();
+
+    let base_oid = "b".repeat(40);
+    add_train_pass_attestations(&srv.cp, &srv.store, "o", "trainrevert");
+    let store_cb = srv.store.clone();
+    let num1 = s1.number;
+    let base_for_hook = base_oid.clone();
+    *srv.dp.on_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        if req.r#ref == "refs/heads/main"
+            && req.expected_old_oid == base_for_hook
+            && !req.new_oid.chars().all(|ch| ch == '0')
+            && let Ok(mut cur) = store_cb.get_change("o", "trainrevert", num1)
+        {
+            cur.head_oid = "f".repeat(40);
+            let _ = store_cb.upsert_change("o", "trainrevert", cur);
+        }
+    }));
+    let report = srv.cp.execute_train("o", "trainrevert", "tester").unwrap();
+    assert!(
+        report.landed_numbers.is_empty(),
+        "guard miss must not report landed changes: {report:?}"
+    );
+    let after1 = srv.store.get_change("o", "trainrevert", s1.number).unwrap();
+    assert_eq!(after1.state, graft_core::model::ChangeStateKind::Open);
+    assert_eq!(after1.head_oid, "f".repeat(40));
+    let after2 = srv.store.get_change("o", "trainrevert", s2.number).unwrap();
+    assert_eq!(
+        after2.state,
+        graft_core::model::ChangeStateKind::Open,
+        "subsequent slots must not be marked Merged after a guard miss"
+    );
+    let reqs = srv.dp.update_ref_requests.lock().unwrap().clone();
+    let main_updates: Vec<&UpdateRefRequest> = reqs
+        .iter()
+        .filter(|r| r.r#ref == "refs/heads/main")
+        .collect();
+    assert_eq!(
+        main_updates.len(),
+        2,
+        "expected advance + compensating revert"
+    );
+    let tip = main_updates[0].new_oid.clone();
+    assert_eq!(main_updates[0].expected_old_oid, base_oid);
+    assert_eq!(main_updates[1].expected_old_oid, tip);
+    assert_eq!(main_updates[1].new_oid, base_oid);
+}
+
+#[test]
+fn train_execution_serializes_with_concurrent_close_patch() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "trainlock", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    let mut c = graft_cp::controlplane::zero_change();
+    c.title = "lock".into();
+    c.source_ref = "refs/heads/a".into();
+    c.target_branch = "main".into();
+    c.head_oid = "1".repeat(40);
+    let saved = srv.store.upsert_change("o", "trainlock", c).unwrap();
+    add_train_pass_attestations(&srv.cp, &srv.store, "o", "trainlock");
+
+    let state = Arc::new((Mutex::new(false), Condvar::new()));
+    let hook_state = state.clone();
+    let halted = Arc::new(Mutex::new(false));
+    let halted_hook = halted.clone();
+    *srv.dp.on_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        if req.r#ref.starts_with("refs/graft/train/") && !req.new_oid.chars().all(|ch| ch == '0') {
+            let mut done = halted_hook.lock().unwrap();
+            if !*done {
+                *done = true;
+                let (lock, cvar) = &*hook_state;
+                let mut entered = lock.lock().unwrap();
+                *entered = true;
+                cvar.notify_all();
+                while *entered {
+                    entered = cvar.wait(entered).unwrap();
+                }
+            }
+        }
+    }));
+    let cp = srv.cp.clone();
+    std::thread::scope(|scope| {
+        let t_exec = scope.spawn(move || cp.execute_train("o", "trainlock", "tester"));
+        {
+            let (lock, cvar) = &*state;
+            let mut entered = lock.lock().unwrap();
+            while !*entered {
+                entered = cvar.wait(entered).unwrap();
+            }
+        }
+        let t_close = scope.spawn(|| {
+            let close_body = serde_json::json!({"state": "closed"});
+            srv.call(
+                "PATCH",
+                &format!("/api/v1/repos/o/trainlock/changes/{}", saved.number),
+                None,
+                Some(&close_body),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let during = srv
+            .store
+            .get_change("o", "trainlock", saved.number)
+            .unwrap();
+        assert_eq!(
+            during.state,
+            graft_core::model::ChangeStateKind::Open,
+            "concurrent close PATCH must block until train execution completes"
+        );
+        {
+            let (lock, cvar) = &*state;
+            let mut entered = lock.lock().unwrap();
+            *entered = false;
+            cvar.notify_all();
+        }
+        let report = t_exec.join().unwrap().unwrap();
+        assert_eq!(report.landed_numbers, vec![saved.number]);
+        let (code, body) = t_close.join().unwrap();
+        assert_eq!(
+            code, 409,
+            "close PATCH runs after the change was merged, not during train landing: {body}"
+        );
+    });
+    let after = srv
+        .store
+        .get_change("o", "trainlock", saved.number)
+        .unwrap();
+    assert_eq!(after.state, graft_core::model::ChangeStateKind::Merged);
 }

@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use crate::httpdcompat::dispatch::{encode_location, html_escape};
 use crate::httpmod::{Request, http_date};
 use crate::reply::{Reply, h};
 
@@ -83,16 +84,14 @@ pub fn serve_file(req: &Request, file_path: &Path, url_path: &str) -> Reply {
             let loc = format!("{url_path}/");
             let body = format!(
                 "<a href=\"{}\">Moved Permanently</a>.\n\n",
-                loc.replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;")
+                html_escape(&loc)
             );
             return Reply::buf_reason(
                 301,
                 "Moved Permanently",
                 vec![
                     h("Content-Type", "text/html; charset=utf-8"),
-                    h("Location", loc),
+                    h("Location", encode_location(&loc)),
                 ],
                 body.into_bytes(),
             );
@@ -181,4 +180,61 @@ pub fn serve_file(req: &Request, file_path: &Path, url_path: &str) -> Reply {
         data
     };
     Reply::buf(200, headers, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reply::Kind;
+
+    #[test]
+    fn directory_redirect_escapes_quotes_and_single_quotes() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "graft-staticfile-xss-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target = dir.join("dir'\"x");
+        std::fs::create_dir_all(&target).unwrap();
+        let req = Request {
+            method: "GET".to_string(),
+            target: "/dir'\"x".to_string(),
+            raw_path: "/dir'\"x".to_string(),
+            path: "/dir'\"x".to_string(),
+            raw_query: String::new(),
+            proto: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            remote: "127.0.0.1:1".to_string(),
+            body_budget: None,
+        };
+        let reply = serve_file(&req, &target, "/dir'\"x");
+        assert_eq!(reply.log_status, 301);
+        match reply.kind {
+            Kind::Buf(buf) => {
+                let loc = buf
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Location"))
+                    .map(|(_, v)| v.clone())
+                    .expect("Location header");
+                assert_eq!(loc, "/dir'%22x/");
+                let body = String::from_utf8(buf.body).unwrap();
+                assert!(
+                    body.contains("&quot;") && body.contains("&#39;"),
+                    "redirect body must HTML-escape quotes: {body}"
+                );
+                assert!(
+                    !body.contains("\"x/"),
+                    "raw quote must not break href attribute: {body}"
+                );
+            }
+            Kind::Raw(_) => panic!("expected structured 301 reply"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

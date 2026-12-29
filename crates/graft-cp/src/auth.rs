@@ -80,14 +80,24 @@ pub fn generate_raw_token() -> String {
     format!("ga_{}", hex_encode(&seed))
 }
 
+/// Maximum accepted `Authorization` header length. Rejects oversized
+/// credentials early so they can never be amplified into responses or hashed.
+const MAX_AUTHORIZATION_HEADER_BYTES: usize = 8192;
+/// Maximum decoded Basic-auth username length.
+const MAX_BASIC_USERNAME_BYTES: usize = 256;
+
 /// Parse a raw `Authorization` header value into the presented token string.
 ///
 /// Supports `Bearer <tok>` and `Basic base64(user:pass)` where the password is
 /// the token; when the password is empty the username is accepted as the
 /// token (common for git clients that put the token in the username).
+/// Overlong headers and overlong Basic usernames are rejected.
 #[must_use]
 pub fn parse_authorization(header: Option<&str>) -> Option<String> {
     let raw = header?.trim();
+    if raw.len() > MAX_AUTHORIZATION_HEADER_BYTES {
+        return None;
+    }
     if let Some(tok) = raw
         .strip_prefix("Bearer ")
         .or_else(|| raw.strip_prefix("bearer "))
@@ -102,6 +112,9 @@ pub fn parse_authorization(header: Option<&str>) -> Option<String> {
     let decoded = base64_decode(b64)?;
     let text = String::from_utf8(decoded).ok()?;
     let (user, pass) = text.split_once(':').unwrap_or((text.as_str(), ""));
+    if user.len() > MAX_BASIC_USERNAME_BYTES {
+        return None;
+    }
     if !pass.is_empty() {
         Some(pass.to_string())
     } else if !user.is_empty() {
@@ -487,5 +500,35 @@ mod tests {
         assert!(validate_repo_scopes(&["*".to_string()]).is_ok());
         assert!(validate_repo_scopes(&["owner/*".to_string()]).is_ok());
         assert!(validate_repo_scopes(&["owner/name".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn parse_authorization_bounds_header_and_basic_username_lengths() {
+        use base64::Engine as _;
+        fn basic(user: &str, pass: &str) -> String {
+            let raw = format!("{user}:{pass}");
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(raw.as_bytes())
+            )
+        }
+        let ok = basic("alice", "ga_secret");
+        assert_eq!(parse_authorization(Some(&ok)).as_deref(), Some("ga_secret"));
+        let long_user = "u".repeat(MAX_BASIC_USERNAME_BYTES + 1);
+        assert_eq!(
+            parse_authorization(Some(&basic(&long_user, "ga_secret"))),
+            None,
+            "overlong Basic username must be rejected"
+        );
+        let overlong_header = format!("Bearer {}", "a".repeat(MAX_AUTHORIZATION_HEADER_BYTES));
+        assert_eq!(
+            parse_authorization(Some(&overlong_header)),
+            None,
+            "overlong Authorization header must be rejected"
+        );
+        assert_eq!(
+            parse_authorization(Some("Bearer ok")),
+            Some("ok".to_string())
+        );
     }
 }

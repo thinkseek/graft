@@ -373,8 +373,8 @@ impl Store {
         }
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
-        f.write_all(&line)?;
-        f.sync_all()?;
+        let mut sink = FileWalSink { file: &mut f };
+        append_wal_line(&mut sink, &line)?;
         if !existed {
             sync_parent_dir(dir);
         }
@@ -585,9 +585,7 @@ impl Store {
         let key = repo_key(&cfg.owner, &cfg.name);
         self.commit_repo_mutation(&key, |st| {
             st.config = cfg.clone();
-            if let Some(shadow) = shadow {
-                st.shadow = Some(shadow.clone());
-            }
+            st.shadow = shadow.cloned();
             let payload = serde_json::to_value(cfg)?;
             Ok(((), true, vec![("repo.updated", payload)]))
         })
@@ -881,43 +879,6 @@ impl Store {
                 .cloned()
                 .unwrap_or_default(),
         ))
-    }
-
-    /// Record `epoch` as the highest accepted lease epoch for `task_slug`.
-    /// Lower replays are ignored; the map only ever moves forward. The slug
-    /// length is bounded and the map is evicted past its high-water cap so a
-    /// stream of fresh task ids cannot grow state without bound.
-    pub fn record_spawn_task_epoch(
-        &self,
-        owner: &str,
-        name: &str,
-        task_slug: &str,
-        epoch: u64,
-    ) -> CpResult<u64> {
-        validate_spawn_task_slug(task_slug)?;
-        let key = repo_key(owner, name);
-        self.commit_repo_mutation(&key, |st| {
-            let prev = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
-            let mut dirty = epoch > prev;
-            if dirty {
-                st.spawn_task_epochs.insert(task_slug.to_string(), epoch);
-            }
-            if st.spawn_task_epochs.len() > MAX_SPAWN_TASK_EPOCHS_PER_REPO {
-                let mut protected = protected_spawn_task_slugs(&st.changes);
-                // Never immediately evict the slug just being recorded.
-                protected.insert(task_slug.to_string());
-                if bound_spawn_task_epochs(
-                    &mut st.spawn_task_epochs,
-                    &protected,
-                    MAX_SPAWN_TASK_EPOCHS_PER_REPO,
-                ) {
-                    dirty = true;
-                }
-                st.spawn_task_bundle_hashes
-                    .retain(|slug, _| st.spawn_task_epochs.contains_key(slug));
-            }
-            Ok((prev.max(epoch), dirty, Vec::new()))
-        })
     }
 
     /// Durably record the accepted `(epoch, bundle_sha256)` watermark for one
@@ -1402,7 +1363,13 @@ impl Store {
         mut req: Lease,
         ttl: Duration,
     ) -> CpResult<Lease> {
-        if !req.scope_kind.is_valid() || req.scope_value.trim().is_empty() {
+        if !req.scope_kind.is_valid() {
+            return Err(CpError::invalid("invalid lease scope"));
+        }
+        if req.scope_kind == LeaseScopeKind::Issue {
+            req.scope_value = normalize_issue_scope(&req.scope_value)
+                .ok_or_else(|| CpError::invalid("invalid lease scope"))?;
+        } else if req.scope_value.trim().is_empty() {
             return Err(CpError::invalid("invalid lease scope"));
         }
         let ttl = if ttl.is_zero() {
@@ -1601,14 +1568,16 @@ impl Store {
         holder: &Principal,
     ) -> CpResult<Vec<Lease>> {
         let leases = self.list_leases(owner, name)?;
+        let claim = normalize_issue_scope(claim_issue);
         let mut conflicts = Vec::new();
         for l in leases {
             if same_holder(&l.holder, holder) {
                 continue;
             }
             if l.scope_kind == LeaseScopeKind::Issue
-                && !claim_issue.is_empty()
-                && l.scope_value == claim_issue
+                && let (Some(claim), Some(scope)) =
+                    (claim.as_deref(), normalize_issue_scope(&l.scope_value))
+                && scope == claim
             {
                 conflicts.push(l);
                 continue;
@@ -2965,7 +2934,14 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
         candidate.bundle_uri = bundle.trim().to_owned();
     }
     if let Some(github_repo) = &patch.github_repo {
-        candidate.github_repo = github_repo.trim().to_owned();
+        let trimmed = github_repo.trim();
+        if !trimmed.is_empty() && !graft_core::model::is_valid_github_repo_slug(trimmed) {
+            return Err(CpError::Invalid(
+                "github_repo must be a valid owner/repo slug ([A-Za-z0-9._-] segments, no '..')"
+                    .to_string(),
+            ));
+        }
+        candidate.github_repo = trimmed.to_owned();
     }
     if let Some(prefixes) = &patch.hide_ref_prefixes {
         candidate.hide_ref_prefixes = prefixes.clone();
@@ -3060,12 +3036,22 @@ fn latest_attestation_locked(
     best
 }
 
+/// Canonicalize an issue scope by trimming whitespace and any leading `#`
+/// prefix. Returns `None` for empty scopes so they can never collide.
+fn normalize_issue_scope(raw: &str) -> Option<String> {
+    let normalized = raw.trim().trim_start_matches('#');
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
 fn scopes_overlap(k1: LeaseScopeKind, v1: &str, k2: LeaseScopeKind, v2: &str) -> bool {
     if k1 != k2 {
         return false;
     }
     if k1 == LeaseScopeKind::Issue {
-        return v1 == v2;
+        return match (normalize_issue_scope(v1), normalize_issue_scope(v2)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
     }
     // Segment-boundary overlap (#31): `api` must not collide with `apiclient`.
     path_prefix_overlaps(v1, v2)
@@ -3087,19 +3073,62 @@ fn lease_matches_change(
     }
     match lease.scope_kind {
         LeaseScopeKind::Issue => {
-            let scope = lease.scope_value.trim().trim_start_matches('#');
-            let num = change.number.to_string();
-            if scope == num {
+            let Some(scope) = normalize_issue_scope(&lease.scope_value) else {
+                return false;
+            };
+            if scope == change.number.to_string() {
                 return true;
             }
-            let claim = change.claim_issue.trim().trim_start_matches('#');
-            !claim.is_empty() && scope == claim
+            normalize_issue_scope(&change.claim_issue).is_some_and(|claim| scope == claim)
         }
         LeaseScopeKind::PathPrefix => change
             .touched_paths
             .iter()
             .any(|p| path_prefix_overlaps(&lease.scope_value, p)),
     }
+}
+
+trait WalSink {
+    fn current_len(&mut self) -> std::io::Result<u64>;
+    fn write_line(&mut self, line: &[u8]) -> std::io::Result<()>;
+    fn truncate_to(&mut self, len: u64) -> std::io::Result<()>;
+    fn sync(&mut self) -> std::io::Result<()>;
+}
+
+struct FileWalSink<'a> {
+    file: &'a mut fs::File,
+}
+
+impl WalSink for FileWalSink<'_> {
+    fn current_len(&mut self) -> std::io::Result<u64> {
+        self.file.metadata().map(|m| m.len())
+    }
+
+    fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(line)
+    }
+
+    fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+/// Append one WAL line and fsync it; on any write/sync failure, best-effort
+/// truncate the file back to its pre-write length so a partial record can
+/// never remain at the tail.
+fn append_wal_line<S: WalSink>(sink: &mut S, line: &[u8]) -> std::io::Result<()> {
+    let pre_len = sink.current_len()?;
+    let res = sink.write_line(line).and_then(|()| sink.sync());
+    if let Err(e) = res {
+        let _ = sink.truncate_to(pre_len);
+        let _ = sink.sync();
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub(crate) fn same_holder(a: &Principal, b: &Principal) -> bool {
@@ -4168,7 +4197,7 @@ mod tests {
     }
 
     #[test]
-    fn record_spawn_task_epoch_rejects_overlong_slug() {
+    fn record_spawn_task_bundle_epoch_rejects_overlong_slug() {
         let dir = temp_dir();
         let store = Store::open(&dir).unwrap();
         store
@@ -4178,13 +4207,13 @@ mod tests {
         let at_limit = "a".repeat(MAX_SPAWN_TASK_SLUG_LEN);
         assert_eq!(
             store
-                .record_spawn_task_epoch("o", "spawn-len", &at_limit, 3)
+                .record_spawn_task_bundle_epoch("o", "spawn-len", &at_limit, 3, "sha-at")
                 .unwrap(),
             3
         );
         let over_limit = "a".repeat(MAX_SPAWN_TASK_SLUG_LEN + 1);
         let err = store
-            .record_spawn_task_epoch("o", "spawn-len", &over_limit, 4)
+            .record_spawn_task_bundle_epoch("o", "spawn-len", &over_limit, 4, "sha-over")
             .expect_err("slug over 256 bytes must be rejected");
         assert!(
             matches!(err, CpError::Invalid(_)),
@@ -4225,7 +4254,7 @@ mod tests {
     }
 
     #[test]
-    fn record_spawn_task_epoch_bounds_growth_past_high_water_mark() {
+    fn record_spawn_task_bundle_epoch_bounds_growth_past_high_water_mark() {
         let dir = temp_dir();
         let store = Store::open(&dir).unwrap();
         store
@@ -4248,7 +4277,7 @@ mod tests {
         // Recording one more slug evicts the lowest-epoch inactive entry and
         // keeps both the active spawn-* slug and the just-recorded slug.
         store
-            .record_spawn_task_epoch("o", "spawn-cap", "fresh", 1)
+            .record_spawn_task_bundle_epoch("o", "spawn-cap", "fresh", 1, "sha-fresh")
             .unwrap();
         let epochs = {
             let inner = store.inner.read().unwrap();
@@ -4602,5 +4631,210 @@ mod tests {
         assert!(matches!(err, Err(CpError::NotFound(_))));
         assert!(!called, "missing repo closure must not run");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_scope_hash_prefix_canonicalized_for_claim_and_contention() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "issue-scope", None))
+            .unwrap();
+        let alice = Principal {
+            kind: graft_core::model::PrincipalKind::Human,
+            login: "alice".into(),
+            agent_id: String::new(),
+            machine_id: String::new(),
+            session_id: String::new(),
+            role: None,
+        };
+        let bob = Principal {
+            login: "bob".into(),
+            ..alice.clone()
+        };
+        let lease = store
+            .claim_lease(
+                "o",
+                "issue-scope",
+                Lease {
+                    id: String::new(),
+                    scope_kind: LeaseScopeKind::Issue,
+                    scope_value: " #42 ".into(),
+                    holder: alice.clone(),
+                    acquired_at: graft_core::model::Timestamp::default(),
+                    expires_at: graft_core::model::Timestamp::default(),
+                },
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert_eq!(
+            lease.scope_value, "42",
+            "claim_lease must store the canonical bare issue scope"
+        );
+        // Empty / hash-only scopes are rejected.
+        for raw in ["", "   ", "#", " ## "] {
+            let err = store
+                .claim_lease(
+                    "o",
+                    "issue-scope",
+                    Lease {
+                        id: String::new(),
+                        scope_kind: LeaseScopeKind::Issue,
+                        scope_value: raw.into(),
+                        holder: bob.clone(),
+                        acquired_at: graft_core::model::Timestamp::default(),
+                        expires_at: graft_core::model::Timestamp::default(),
+                    },
+                    Duration::from_secs(60),
+                )
+                .expect_err("empty issue scope must be rejected");
+            assert!(matches!(err, CpError::Invalid(_)), "{err:?}");
+        }
+        // `#42` vs `42` contention is symmetric for both claim directions.
+        assert!(
+            store
+                .claim_lease(
+                    "o",
+                    "issue-scope",
+                    Lease {
+                        id: String::new(),
+                        scope_kind: LeaseScopeKind::Issue,
+                        scope_value: "#42".into(),
+                        holder: bob.clone(),
+                        acquired_at: graft_core::model::Timestamp::default(),
+                        expires_at: graft_core::model::Timestamp::default(),
+                    },
+                    Duration::from_secs(60),
+                )
+                .is_err(),
+            "conflicting #42 claim must contend with canonical 42 lease"
+        );
+        assert!(scopes_overlap(
+            LeaseScopeKind::Issue,
+            "#42",
+            LeaseScopeKind::Issue,
+            "42"
+        ));
+        assert!(!scopes_overlap(
+            LeaseScopeKind::Issue,
+            "#42",
+            LeaseScopeKind::Issue,
+            "43"
+        ));
+        let conflicts = store
+            .check_lease_contention("o", "issue-scope", "#42", &[], &bob)
+            .unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].scope_value, "42");
+        assert!(
+            store
+                .check_lease_contention("o", "issue-scope", "42", &[], &bob)
+                .unwrap()
+                .len()
+                == 1
+        );
+        // Issue lease #42 must match a change claiming 42 (and vice versa).
+        let mut change = crate::controlplane::zero_change();
+        change.number = 9;
+        change.claim_issue = "#42".into();
+        change.author = alice.clone();
+        let now = timex::now();
+        assert!(lease_matches_change(&lease, &change, &now));
+        change.claim_issue = "42".into();
+        assert!(lease_matches_change(&lease, &change, &now));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_create_and_patch_validate_github_repo_slug() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let mut invalid = RepoConfig::new("o", "gh-invalid", None);
+        invalid.github_repo = "not-a-slug".to_string();
+        let err = store
+            .create_repo(invalid)
+            .expect_err("invalid github_repo must fail normalize on create");
+        assert!(matches!(err, CpError::Invalid(_)), "{err:?}");
+        store.create_repo(RepoConfig::new("o", "gh", None)).unwrap();
+        let patch = graft_core::model::RepoPatch {
+            github_repo: Some("../evil/x".to_string()),
+            ..graft_core::model::RepoPatch::default()
+        };
+        let err = store
+            .update_repo("o", "gh", &patch)
+            .expect_err("invalid github_repo patch must be rejected");
+        assert!(matches!(err, CpError::Invalid(_)), "{err:?}");
+        assert_eq!(store.get_repo("o", "gh").unwrap().github_repo, "");
+        let patch = graft_core::model::RepoPatch {
+            github_repo: Some(" acme/repo ".to_string()),
+            ..graft_core::model::RepoPatch::default()
+        };
+        let updated = store.update_repo("o", "gh", &patch).unwrap();
+        assert_eq!(updated.github_repo, "acme/repo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_repo_config_restores_none_shadow_snapshot() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        let cfg = RepoConfig::new("o", "shadow-none", None);
+        store.create_repo(cfg.clone()).unwrap();
+        let status = ShadowStatus {
+            repo: "o/shadow-none".to_string(),
+            ..crate::controlplane::fallback_shadow_status(&cfg)
+        };
+        store.update_shadow("o", "shadow-none", status).unwrap();
+        assert!(store.stored_shadow("o", "shadow-none").unwrap().is_some());
+        store
+            .restore_repo_config(&cfg, None)
+            .expect("restore with None snapshot");
+        assert!(
+            store.stored_shadow("o", "shadow-none").unwrap().is_none(),
+            "rollback must restore a previously absent shadow snapshot as None"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_partial_append_error_truncates_to_pre_write_length() {
+        struct FailingSink {
+            len: u64,
+            truncated_to: Vec<u64>,
+            syncs: usize,
+        }
+        impl WalSink for FailingSink {
+            fn current_len(&mut self) -> std::io::Result<u64> {
+                Ok(self.len)
+            }
+            fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+                self.len += (line.len() / 2) as u64;
+                Err(std::io::Error::other("injected partial write"))
+            }
+            fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
+                self.truncated_to.push(len);
+                self.len = len;
+                Ok(())
+            }
+            fn sync(&mut self) -> std::io::Result<()> {
+                self.syncs += 1;
+                Ok(())
+            }
+        }
+        let mut sink = FailingSink {
+            len: 128,
+            truncated_to: Vec::new(),
+            syncs: 0,
+        };
+        let err = append_wal_line(&mut sink, b"{\"partial\":")
+            .expect_err("injected write error must surface");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            sink.truncated_to,
+            vec![128],
+            "partial WAL append must be truncated back to pre-write length"
+        );
+        assert_eq!(sink.len, 128);
+        assert!(sink.syncs >= 1, "truncation must be followed by sync");
     }
 }

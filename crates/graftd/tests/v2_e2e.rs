@@ -138,6 +138,25 @@ fn post_json(addr: SocketAddr, path: &str, val: &Value) -> (u16, Value) {
     (code, parsed)
 }
 
+fn post_json_bearer(addr: SocketAddr, path: &str, token: &str, val: &Value) -> (u16, Value) {
+    let body = serde_json::to_vec(val).expect("serialize");
+    let auth = format!("Bearer {token}");
+    let (code, raw) = http_call(
+        addr,
+        "POST",
+        path,
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", auth.as_str()),
+        ],
+        &body,
+    )
+    .expect("http post");
+    let parsed = serde_json::from_slice(&raw)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw)}));
+    (code, parsed)
+}
+
 fn get_json(addr: SocketAddr, path: &str) -> (u16, Value) {
     let (code, raw) = http_call(addr, "GET", path, &[], &[]).expect("http get");
     let parsed = serde_json::from_slice(&raw)
@@ -432,9 +451,10 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
     };
     sign_cob(&mut cob, &kp1).unwrap();
 
-    let (code, ingested) = post_json(
+    let (code, ingested) = post_json_bearer(
         addr,
         "/api/v1/spawn/repos/nwverse/fed-demo/ingest-bundle",
+        admin_token,
         &json!({
             "owner": "nwverse",
             "name": "fed-demo",
@@ -473,9 +493,10 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
         signature: String::new(),
     };
     sign_cob(&mut forged, &rogue).unwrap();
-    let (code, _) = post_json(
+    let (code, _) = post_json_bearer(
         addr,
         "/api/v1/spawn/repos/nwverse/fed-demo/attest",
+        admin_token,
         &serde_json::to_value(&forged).unwrap(),
     );
     assert_eq!(code, 403);
@@ -492,9 +513,10 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
     };
     cert.sign(&kp1);
     cert.sign(&kp2);
-    let (code, fail_res) = post_json(
+    let (code, fail_res) = post_json_bearer(
         addr,
         "/api/v1/federation/repos/nwverse/fed-demo/failover",
+        admin_token,
         &serde_json::to_value(&cert).unwrap(),
     );
     assert_eq!(code, 200, "failover failed: {fail_res}");
@@ -515,9 +537,10 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
         };
         foreign.sign(&kp1);
         foreign.sign(&kp2);
-        let (code, replay_res) = post_json(
+        let (code, replay_res) = post_json_bearer(
             addr,
             "/api/v1/federation/repos/nwverse/fed-demo/failover",
+            admin_token,
             &serde_json::to_value(&foreign).unwrap(),
         );
         assert_eq!(
