@@ -1148,7 +1148,8 @@ impl DataPlaneClient for DataPlane {
                 "peer probe requires branch and peer_url".into(),
             ));
         }
-        graft_core::model::validate_git_remote_url(&req.peer_url).map_err(RpcError::BadRequest)?;
+        graft_core::model::validate_repo_upstream_url(&req.peer_url)
+            .map_err(RpcError::BadRequest)?;
         // Ensure the local bare repo exists (idempotent).
         self.ensure_repo(EnsureRepoRequest {
             owner: req.owner.clone(),
@@ -1234,7 +1235,7 @@ impl DataPlaneClient for DataPlane {
     }
 
     fn shadow_fetch(&self, req: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
-        graft_core::model::validate_git_remote_url(&req.upstream_url)
+        graft_core::model::validate_repo_upstream_url(&req.upstream_url)
             .map_err(RpcError::BadRequest)?;
         self.check_epoch(&req.owner, &req.name, req.fencing_epoch)?;
         self.ensure_repo(EnsureRepoRequest {
@@ -1633,13 +1634,20 @@ impl DataPlaneClient for DataPlane {
             )));
         }
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
-        // Unbundle objects WITHOUT moving any ref; quarantine checks run first.
-        let head_oid = gitexec::unbundle_objects(&git_dir, &req.bundle_bytes)
-            .map_err(|e| RpcError::BadRequest(format!("bundle verification failed: {e}")))?;
+        // Isolate `git bundle unbundle` inside a temporary quarantine object
+        // directory. Nothing enters the live ODB until every quarantine,
+        // size, content and protected-path check has passed; the quarantine
+        // directory (including rejected secret blobs) is removed on ANY error
+        // or success via Drop.
+        let quarantine = gitexec::BundleQuarantine::create().map_err(internal_err)?;
+        let q_env = quarantine.extra_env(&git_dir);
+        let head_oid =
+            gitexec::unbundle_objects_quarantined(&git_dir, &req.bundle_bytes, &quarantine, &q_env)
+                .map_err(|e| RpcError::BadRequest(format!("bundle verification failed: {e}")))?;
         let (head_ref_oid, head_found) =
-            gitexec::resolve_ref(&git_dir, &[], "HEAD").map_err(internal_err)?;
+            gitexec::resolve_ref(&git_dir, &q_env, "HEAD").map_err(internal_err)?;
         let base = if head_found && !head_ref_oid.is_empty() {
-            match gitexec::merge_base(&git_dir, &[], &head_ref_oid, &head_oid) {
+            match gitexec::merge_base(&git_dir, &q_env, &head_ref_oid, &head_oid) {
                 Ok((mb, true)) if !mb.is_empty() => mb,
                 _ => String::new(),
             }
@@ -1659,7 +1667,7 @@ impl DataPlaneClient for DataPlane {
         };
         let params = gitexec::QuarantineScanParams {
             git_dir: &git_dir,
-            extra_env: &[],
+            extra_env: &q_env,
             base: &base,
             head: &head_oid,
             privacy_literals: &q.privacy_literals,
@@ -1678,7 +1686,7 @@ impl DataPlaneClient for DataPlane {
             )));
         }
         if !q.protected_paths.is_empty() {
-            let ds = gitexec::diff_stat(&git_dir, &[], &base, &head_oid)
+            let ds = gitexec::diff_stat(&git_dir, &q_env, &base, &head_oid)
                 .map_err(|e| RpcError::BadRequest(format!("bundle diff failed: {e}")))?;
             let touched: Vec<String> = ds
                 .all
@@ -1692,8 +1700,25 @@ impl DataPlaneClient for DataPlane {
                 )));
             }
         }
+        // All checks passed: migrate ONLY objects reachable from the approved
+        // head from quarantine into the live ODB, then CAS-update the ref.
+        let expected_old = req.expected_old_oid.trim();
+        if !expected_old.is_empty() && !graft_core::model::is_hex_oid(expected_old) {
+            return Err(RpcError::BadRequest(
+                "invalid expected_old_oid: must be a hex object id".to_string(),
+            ));
+        }
+        let expected_old = if expected_old.is_empty() {
+            ZERO_OID
+        } else {
+            expected_old
+        };
+        gitexec::migrate_quarantined_objects(&git_dir, &q_env, &base, &head_oid)
+            .map_err(internal_err)?;
+        drop(quarantine);
         if !req.target_ref.is_empty() {
-            gitexec::update_ref(&git_dir, &req.target_ref, &head_oid, "").map_err(internal_err)?;
+            gitexec::update_ref(&git_dir, &req.target_ref, &head_oid, expected_old)
+                .map_err(|e| RpcError::Conflict(format!("bundle target ref update failed: {e}")))?;
         }
         Ok(SpawnBundleIngestDPResponse {
             ref_name: req.target_ref,

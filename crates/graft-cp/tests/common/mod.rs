@@ -50,6 +50,7 @@ pub struct MockDp {
     pub read_blobs: Mutex<HashMap<String, String>>,
     pub fail_failover: Mutex<Option<String>>,
     pub fail_diff: Mutex<Option<String>>,
+    pub ingest_bundle_requests: Mutex<Vec<SpawnBundleIngestDPRequest>>,
     pub fail_ingest_bundle: Mutex<Option<String>>,
     pub fail_ensure_repo: Mutex<bool>,
     pub on_ensure_repo: Mutex<Option<EnsureRepoHook>>,
@@ -450,9 +451,10 @@ impl DataPlaneClient for MockDp {
 
     fn ingest_bundle(
         &self,
-        _req: SpawnBundleIngestDPRequest,
+        req: SpawnBundleIngestDPRequest,
     ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
         self.record("ingest_bundle");
+        self.ingest_bundle_requests.lock().unwrap().push(req);
         if let Some(msg) = self.fail_ingest_bundle.lock().unwrap().clone() {
             return Err(RpcError::Internal(msg));
         }

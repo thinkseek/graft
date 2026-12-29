@@ -45,10 +45,14 @@ fn authorize_projected_cob(
             }
             verify_cob_authorized(dcfg, cob, "delegator")?;
         }
-        COBKind::Attestation if has_delegates => {
+        COBKind::Attestation => {
+            if !has_delegates {
+                return Err(CpError::Federation(FedError::InvalidDelegates(
+                    "missing .graft/delegates.json trust root for attestation COB".to_string(),
+                )));
+            }
             verify_cob_authorized(dcfg, cob, "attester")?;
         }
-        COBKind::Attestation => {}
         COBKind::Review | COBKind::QuorumCert => {
             return Err(CpError::Federation(FedError::InvalidSignature(format!(
                 "unsupported COB kind {} for projection",
@@ -160,7 +164,7 @@ impl ControlPlane {
             name: name.to_string(),
             cob: cob.clone(),
         })?;
-        self.project_cob(&cfg, &cob)?;
+        self.project_cob(&cfg, &dcfg, has_delegates, &cob)?;
         Ok(written)
     }
 
@@ -178,7 +182,13 @@ impl ControlPlane {
         })?)
     }
 
-    fn project_cob(&self, cfg: &RepoConfig, cob: &SignedCOB) -> CpResult<String> {
+    fn project_cob(
+        &self,
+        cfg: &RepoConfig,
+        dcfg: &DelegatesConfig,
+        has_delegates: bool,
+        cob: &SignedCOB,
+    ) -> CpResult<String> {
         match cob.kind {
             COBKind::Change => {
                 let mut incoming: Change = crate::compat::change_from_value(cob.payload.clone())?;
@@ -237,11 +247,23 @@ impl ControlPlane {
                 Ok("change".to_string())
             }
             COBKind::Attestation => {
+                // Defense in depth: every projected attestation (including
+                // required-check passes) must be signed by a trusted attester
+                // delegate; a self-signed COB with no trust root is rejected.
+                if !has_delegates {
+                    return Err(CpError::Federation(FedError::InvalidDelegates(
+                        "missing .graft/delegates.json trust root for attestation COB".to_string(),
+                    )));
+                }
+                verify_cob_authorized(dcfg, cob, "attester")?;
                 let mut att: Attestation = serde_json::from_value(cob.payload.clone())
                     .map_err(|e| CpError::Invalid(e.to_string()))?;
                 if att.id.is_empty() {
                     att.id = cob.id.clone();
                 }
+                // Never trust payload-controlled attribution: bind the
+                // attestation creator to the verified COB signing key.
+                att.created_by = fingerprint_hex(&cob.author_pub_key);
                 self.store.add_attestation(&cfg.owner, &cfg.name, att)?;
                 Ok("attestation".to_string())
             }
@@ -402,7 +424,7 @@ impl ControlPlane {
                     continue;
                 }
             }
-            match self.project_cob(cfg, c) {
+            match self.project_cob(cfg, &dcfg, has_delegates, c) {
                 Ok(kind) => {
                     valid.push(c.clone());
                     out.valid_cobs += 1;
@@ -575,23 +597,25 @@ impl ControlPlane {
             max_scan_bytes: tp.max_scan_bytes,
         };
         let target_ref = format!("refs/changes/spawn-{task_slug}/head");
-        // The DP boundary still needs a monotonic fencing watermark for the
-        // ref mutation, but it must be the CP ref-mutation sequence (same
-        // source as every other DP update_ref), not Spawn's per-job epoch.
-        let dp_res = self.run_fenced_epoch(owner, name, |epoch| {
-            self.dp.ingest_bundle(SpawnBundleIngestDPRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                target_ref: target_ref.clone(),
-                bundle_sha256: bundle_hash.clone(),
-                bundle_bytes: raw_bundle.clone(),
-                fencing_epoch: epoch,
-                quarantine: Some(quarantine.clone()),
-            })
-        })?;
-        // Persist the accepted task epoch ONLY AFTER the DP verified the
-        // bundle, ran quarantine checks, and updated the task ref. A failed
-        // ingest must never poison the fencing floor.
+        // Resolve the target ref tip for a DP compare-and-swap update. A brand
+        // new task ref expects the all-zero OID.
+        let expected_old_oid = match self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: target_ref.clone(),
+            git_env: Vec::new(),
+        }) {
+            Ok(r) if r.found && !r.oid.is_empty() => r.oid,
+            Ok(_) => "0000000000000000000000000000000000000000".to_string(),
+            Err(e) => return Err(CpError::Rpc(e)),
+        };
+        // Crash-safe fencing persistence: durably record the accepted
+        // (epoch, bundle hash) watermark BEFORE mutating the DP ref, so a
+        // crash or CP store failure after the DP update can never lose the
+        // fence or allow a conflicting same-epoch retry to silently overwrite
+        // the accepted head. In-process DP failures roll the watermark back
+        // so a rejected bundle never poisons the fencing floor.
+        let prev_fencing = (recorded_epoch, recorded_hash.clone());
         self.store.record_spawn_task_bundle_epoch(
             owner,
             name,
@@ -599,6 +623,37 @@ impl ControlPlane {
             req.authority.lease_epoch,
             &bundle_hash,
         )?;
+        // The DP boundary still needs a monotonic fencing watermark for the
+        // ref mutation, but it must be the CP ref-mutation sequence (same
+        // source as every other DP update_ref), not Spawn's per-job epoch.
+        let dp_res = match self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.ingest_bundle(SpawnBundleIngestDPRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                target_ref: target_ref.clone(),
+                bundle_sha256: bundle_hash.clone(),
+                bundle_bytes: raw_bundle.clone(),
+                fencing_epoch: epoch,
+                expected_old_oid: expected_old_oid.clone(),
+                quarantine: Some(quarantine.clone()),
+            })
+        }) {
+            Ok(res) => res,
+            Err(e) => {
+                if let Err(rb) = self.store.rollback_spawn_task_bundle_epoch(
+                    owner,
+                    name,
+                    task_slug,
+                    (req.authority.lease_epoch, &bundle_hash),
+                    (prev_fencing.0, &prev_fencing.1),
+                ) {
+                    crate::timex::log_line(format!(
+                        "WARN: rollback of spawn bundle fencing for {owner}/{name} task {task_slug} failed: {rb}"
+                    ));
+                }
+                return Err(CpError::Rpc(e));
+            }
+        };
 
         let title = if req.title.is_empty() {
             format!("spawn task {task_slug}")

@@ -156,6 +156,32 @@ pub enum LeaseReleaseAuth<'a> {
     },
 }
 
+/// Closed authorization context for change ownership checks performed inside
+/// the persist-locked store mutation (closes read/check/write TOCTOU windows).
+pub enum ChangeMutationAuth {
+    /// Maintainer/Admin (or trusted internal) path.
+    Maintainer {},
+    /// Authenticated principal; may mutate only its own changes (or legacy
+    /// unowned rows whose `author.login` is empty).
+    Principal { principal: Principal },
+    /// Unauthenticated caller: only legacy unowned rows are mutable.
+    Unbound {},
+}
+
+impl ChangeMutationAuth {
+    /// True when this caller may mutate `existing`.
+    #[must_use]
+    pub fn can_mutate(&self, existing: &graft_core::model::Change) -> bool {
+        match self {
+            Self::Maintainer {} => true,
+            Self::Principal { principal } => {
+                existing.author.login.is_empty() || same_holder(&existing.author, principal)
+            }
+            Self::Unbound {} => existing.author.login.is_empty(),
+        }
+    }
+}
+
 /// Compact runtime sidecar persisted to `cp-runtime/<owner>/<name>.json`
 /// (~300–600 B) so frequent metric ticks, ref-epoch bumps, and no-op
 /// PeerReconcile heartbeats never rewrite the full repository state document
@@ -945,6 +971,61 @@ impl Store {
         })
     }
 
+    /// Roll back a pre-persisted Spawn fencing record after a failed DP
+    /// bundle ingest. Only restores when the current record still matches the
+    /// attempted `(epoch, hash)`; a concurrently accepted newer record wins.
+    pub fn rollback_spawn_task_bundle_epoch(
+        &self,
+        owner: &str,
+        name: &str,
+        task_slug: &str,
+        attempted: (u64, &str),
+        prev: (u64, &str),
+    ) -> CpResult<()> {
+        validate_spawn_task_slug(task_slug)?;
+        let key = repo_key(owner, name);
+        let (attempted_epoch, attempted_hash) = attempted;
+        let (prev_epoch, prev_hash) = prev;
+        let attempted_hash = attempted_hash.trim().to_ascii_lowercase();
+        let prev_hash = prev_hash.trim().to_ascii_lowercase();
+        self.commit_repo_mutation(&key, |st| {
+            let cur_epoch = st.spawn_task_epochs.get(task_slug).copied().unwrap_or(0);
+            let cur_hash = st
+                .spawn_task_bundle_hashes
+                .get(task_slug)
+                .cloned()
+                .unwrap_or_default();
+            if cur_epoch != attempted_epoch || cur_hash != attempted_hash {
+                return Ok(((), false, Vec::new()));
+            }
+            let mut dirty = false;
+            if prev_epoch == 0 {
+                if st.spawn_task_epochs.remove(task_slug).is_some() {
+                    dirty = true;
+                }
+            } else if st.spawn_task_epochs.get(task_slug).copied() != Some(prev_epoch) {
+                st.spawn_task_epochs
+                    .insert(task_slug.to_string(), prev_epoch);
+                dirty = true;
+            }
+            if prev_hash.is_empty() {
+                if st.spawn_task_bundle_hashes.remove(task_slug).is_some() {
+                    dirty = true;
+                }
+            } else if st
+                .spawn_task_bundle_hashes
+                .get(task_slug)
+                .map(String::as_str)
+                != Some(prev_hash.as_str())
+            {
+                st.spawn_task_bundle_hashes
+                    .insert(task_slug.to_string(), prev_hash.clone());
+                dirty = true;
+            }
+            Ok(((), dirty, Vec::new()))
+        })
+    }
+
     // -- changes -----------------------------------------------------------
 
     /// Insert or update a change, assigning a number / change id as needed.
@@ -959,6 +1040,48 @@ impl Store {
         let io_lock = self.persist_lock(&key);
         let _io = io_lock.lock().expect("persist lock poisoned");
         self.upsert_change_locked(&key, c)
+    }
+
+    /// Persist-lock guarded change upsert for user/hook-initiated mutations.
+    ///
+    /// Re-locates the matching existing change on the latest persisted state,
+    /// enforces ownership (`auth`), and preserves the existing author/number
+    /// before applying. Returns `(saved, prior)` where `prior` is the matched
+    /// pre-mutation snapshot (used for rollback and CAS decisions).
+    pub fn upsert_change_authorized(
+        &self,
+        owner: &str,
+        name: &str,
+        mut c: Change,
+        auth: &ChangeMutationAuth,
+    ) -> CpResult<(Change, Option<Change>)> {
+        let key = repo_key(owner, name);
+        let io_lock = self.persist_lock(&key);
+        let _io = io_lock.lock().expect("persist lock poisoned");
+        let prior = {
+            let inner = self.inner.read().expect("store lock poisoned");
+            let st = inner
+                .repos
+                .get(&key)
+                .ok_or_else(|| CpError::NotFound(key.clone()))?;
+            match find_matching_change_idx(&st.changes, &c) {
+                Some(i) => {
+                    let existing = &st.changes[i];
+                    if !auth.can_mutate(existing) {
+                        return Err(CpError::Forbidden(format!(
+                            "change {} is owned by another principal; only its author or a maintainer may update it",
+                            existing.change_id
+                        )));
+                    }
+                    c.author = existing.author.clone();
+                    c.number = existing.number;
+                    Some(existing.clone())
+                }
+                None => None,
+            }
+        };
+        let saved = self.upsert_change_locked(&key, c)?;
+        Ok((saved, prior))
     }
 
     /// Atomically update an existing change only when `guard` still holds for
@@ -1673,6 +1796,23 @@ impl Store {
         expected_head_oid: Option<&str>,
         patch: AttestationPatch,
     ) -> CpResult<Attestation> {
+        self.update_attestation_checked(owner, name, id, expected_head_oid, patch, |_| Ok(()))
+    }
+
+    /// Persist-lock guarded attestation update with an authorization check run
+    /// against the exact attestation snapshot being mutated (closes TOCTOU).
+    pub fn update_attestation_checked<F>(
+        &self,
+        owner: &str,
+        name: &str,
+        id: &str,
+        expected_head_oid: Option<&str>,
+        patch: AttestationPatch,
+        authorize: F,
+    ) -> CpResult<Attestation>
+    where
+        F: FnOnce(&Attestation) -> CpResult<()>,
+    {
         let trimmed_id = id.trim();
         if trimmed_id.is_empty() {
             return Err(CpError::invalid("attestation id is required"));
@@ -1686,6 +1826,7 @@ impl Store {
                     a.id == trimmed_id && expected_head_oid.is_none_or(|head| a.head_oid == head)
                 })
                 .ok_or_else(|| CpError::NotFound(format!("check-run {trimmed_id}")))?;
+            authorize(&st.attestations[idx])?;
             let (base_oid, head_oid, check_id) = {
                 let cur = &st.attestations[idx];
                 (

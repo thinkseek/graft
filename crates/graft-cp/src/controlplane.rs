@@ -4319,50 +4319,31 @@ impl ControlPlane {
                     continue;
                 }
             };
-            let prior = if evaluated.change_id.is_empty() {
-                None
-            } else {
-                self.store
-                    .get_change_by_change_id(owner, name, &evaluated.change_id)
-                    .ok()
-                    .flatten()
-            };
-            if let Some(existing) = &prior {
-                let principal_role = principal.role.unwrap_or(Role::Write);
-                let owned = principal_role >= Role::Maintainer
-                    || existing.author.login.is_empty()
-                    || crate::store::same_holder(&existing.author, &principal);
-                if !owned {
-                    results.push(HookRefResult {
-                        ref_name: u.ref_name.clone(),
-                        ok: false,
-                        actual_ref: String::new(),
-                        new_oid: String::new(),
-                        reason: format!(
-                            "change {} is owned by another principal; only its author or a maintainer may update it",
-                            existing.change_id
-                        ),
-                    });
-                    continue;
-                }
-            }
-            let saved = match self.store.upsert_change(owner, name, evaluated) {
-                Ok(c) => c,
-                Err(e) => {
-                    results.push(HookRefResult {
-                        ref_name: u.ref_name.clone(),
-                        ok: false,
-                        actual_ref: String::new(),
-                        new_oid: String::new(),
-                        reason: e.to_string(),
-                    });
-                    continue;
-                }
-            };
+            let mutation_auth = hook_change_mutation_auth(&principal);
+            let (saved, prior) =
+                match self
+                    .store
+                    .upsert_change_authorized(owner, name, evaluated, &mutation_auth)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        results.push(HookRefResult {
+                            ref_name: u.ref_name.clone(),
+                            ok: false,
+                            actual_ref: String::new(),
+                            new_oid: String::new(),
+                            reason: e.to_string(),
+                        });
+                        continue;
+                    }
+                };
             let actual_ref = format!("refs/changes/{}/head", saved.number);
             let mut saved = saved;
             saved.source_ref = actual_ref.clone();
-            if let Ok(s) = self.store.upsert_change(owner, name, saved.clone()) {
+            if let Ok((s, _)) =
+                self.store
+                    .upsert_change_authorized(owner, name, saved.clone(), &mutation_auth)
+            {
                 saved = s;
             }
             // Serialize epoch assignment + DP apply per repo so concurrent
@@ -4475,6 +4456,7 @@ impl ControlPlane {
         let principal = principal_for_hook(req, &opts);
         let mutation_lock = self.repo_mutation_lock(owner, name);
         let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mutation_auth = hook_change_mutation_auth(&principal);
         let mut msgs: Vec<String> = Vec::new();
         for u in &req.updates {
             if u.new_oid == ZERO_OID {
@@ -4518,10 +4500,17 @@ impl ControlPlane {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let mut saved = match self.store.upsert_change(owner, name, evaluated) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
+            let (mut saved, _) =
+                match self
+                    .store
+                    .upsert_change_authorized(owner, name, evaluated, &mutation_auth)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        msgs.push(format!("[graft] change update rejected: {e}"));
+                        continue;
+                    }
+                };
             msgs.push(format!(
                 "[graft] change #{} ({}) synced | merge={} | files={} | modules={:?}",
                 saved.number,
@@ -5065,14 +5054,10 @@ impl ControlPlane {
                     })
                     .ok();
                 let mut title = r.name.trim_start_matches("refs/heads/").to_string();
-                let mut author = "upstream".to_string();
-                if let Some(m) = &meta {
-                    if !m.subject.is_empty() {
-                        title = m.subject.clone();
-                    }
-                    if !m.author_name.is_empty() {
-                        author = m.author_name.clone();
-                    }
+                if let Some(m) = &meta
+                    && !m.subject.is_empty()
+                {
+                    title = m.subject.clone();
                 }
                 let c = Change {
                     source_ref: r.name.clone(),
@@ -5081,11 +5066,12 @@ impl ControlPlane {
                     head_oid: r.oid.clone(),
                     title,
                     state: ChangeStateKind::Open,
-                    author: Principal {
-                        kind: PrincipalKind::Human,
-                        login: author,
-                        ..zero_principal()
-                    },
+                    // Imported upstream refs have no authenticated Graft
+                    // principal owner; leave the author unowned (legacy-empty
+                    // ownership) so a pushing principal can adopt/update the
+                    // branch change without inheriting an untrusted Git
+                    // commit-author string.
+                    author: zero_principal(),
                     ..zero_change()
                 };
                 let evaluated = match self.evaluate_change(owner, name, &[], c.clone()) {
@@ -6096,6 +6082,19 @@ pub fn principal_for_hook(req: &HookRequest, opts: &HashMap<String, String>) -> 
         return p.clone();
     }
     principal_from_hook(&req.actor, opts)
+}
+
+/// Map a Git hook principal (server-authenticated or legacy actor-derived) to
+/// the store-layer change ownership context.
+fn hook_change_mutation_auth(principal: &Principal) -> crate::store::ChangeMutationAuth {
+    let role = principal.role.unwrap_or(Role::Write);
+    if role >= Role::Maintainer {
+        crate::store::ChangeMutationAuth::Maintainer {}
+    } else {
+        crate::store::ChangeMutationAuth::Principal {
+            principal: principal.clone(),
+        }
+    }
 }
 
 #[must_use]

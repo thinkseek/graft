@@ -115,12 +115,6 @@ pub fn try_acquire_buffered_body(bytes: u64) -> Option<BufferedBodyReservation<'
     GLOBAL_BUFFERED_BODY_BUDGET.try_acquire(bytes)
 }
 
-/// Bytes currently reserved from the process-wide buffered body budget.
-#[must_use]
-pub fn buffered_body_bytes_in_use() -> u64 {
-    GLOBAL_BUFFERED_BODY_BUDGET.in_use()
-}
-
 /// Error message used by servers when the global buffered body budget is full.
 pub const BODY_BUDGET_EXHAUSTED_MSG: &str = "buffered request body budget exhausted";
 
@@ -792,14 +786,14 @@ mod tests {
 
         // Process-wide global budget rejects over-cap reservations and returns
         // bytes on RAII drop.
-        let before = buffered_body_bytes_in_use();
+        let before = GLOBAL_BUFFERED_BODY_BUDGET.in_use();
         assert!(
             try_acquire_buffered_body(GLOBAL_BUFFERED_BODY_BUDGET_BYTES.saturating_add(1))
                 .is_none()
         );
         let guard = try_acquire_buffered_body(64).expect("small global reservation");
-        assert!(buffered_body_bytes_in_use() >= before.saturating_add(64));
+        assert!(GLOBAL_BUFFERED_BODY_BUDGET.in_use() >= before.saturating_add(64));
         drop(guard);
-        assert_eq!(buffered_body_bytes_in_use(), before);
+        assert_eq!(GLOBAL_BUFFERED_BODY_BUDGET.in_use(), before);
     }
 }

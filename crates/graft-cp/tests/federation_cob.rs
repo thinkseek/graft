@@ -818,3 +818,156 @@ fn record_signed_cob_fails_closed_on_dp_error_loading_delegates() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn self_signed_attestation_cob_fails_closed_and_created_by_is_signature_bound() {
+    use graft_core::model::{Attestation, AttestationVerdictKind};
+
+    let (store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([81u8; 32]).unwrap();
+    let head = "h".repeat(40);
+    let forged = Attestation {
+        id: "att-spoof-1".into(),
+        check_id: "unit".into(),
+        base_oid: "b".repeat(40),
+        head_oid: head.clone(),
+        policy_hash: String::new(),
+        verdict: AttestationVerdictKind::Pass,
+        base_also_failed: false,
+        duration_ms: 0,
+        summary: String::new(),
+        artifact_digest: String::new(),
+        created_by: "spoofed-admin".into(),
+        recorded_at: graft_core::model::Timestamp::now_utc(),
+    };
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Attestation,
+        repo: "o/r".to_string(),
+        id: "att-cob-1".to_string(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "attacker".into(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::to_value(&forged).unwrap(),
+        signature: String::new(),
+    };
+    cob.sign(&kp).unwrap();
+
+    // No .graft/delegates.json trust root: self-signed attestation fails closed.
+    let err = cp
+        .record_signed_cob("o", "r", cob.clone())
+        .expect_err("self-signed attestation COB without delegates must be rejected");
+    assert!(matches!(err, CpError::Federation(_)), "unexpected: {err:?}");
+    assert!(
+        store
+            .list_attestations("o", "r", &head, "")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Delegates configured but the signer lacks the attester role: rejected.
+    configure_delegates(&dp, &kp, &["sequencer"]);
+    let err = cp
+        .record_signed_cob("o", "r", cob.clone())
+        .expect_err("non-attester delegate must not project an attestation COB");
+    assert!(matches!(err, CpError::Federation(_)), "unexpected: {err:?}");
+    assert!(
+        store
+            .list_attestations("o", "r", &head, "")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Authorized attester delegate: accepted; payload created_by is ignored.
+    configure_delegates(&dp, &kp, &["attester"]);
+    cp.record_signed_cob("o", "r", cob.clone()).unwrap();
+    let atts = store.list_attestations("o", "r", &head, "").unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].created_by, fingerprint_hex(&cob.author_pub_key));
+    assert_eq!(atts[0].created_by, fingerprint_hex(&kp.pub_key_hex()));
+    assert_ne!(atts[0].created_by, "spoofed-admin");
+
+    // DP delegate-read errors must propagate instead of degrading to
+    // `has_delegates = false` (which previously allowed the COB gate bypass).
+    *dp.fail_read_blob.lock().unwrap() = Some("dp read_blob unavailable".into());
+    let mut cob2 = cob.clone();
+    cob2.id = "att-cob-2".to_string();
+    cob2.sign(&kp).unwrap();
+    let err = cp
+        .record_signed_cob("o", "r", cob2)
+        .expect_err("DP delegate read error must fail closed");
+    assert!(matches!(err, CpError::Rpc(_)), "unexpected error: {err:?}");
+
+    *dp.fail_read_blob.lock().unwrap() = None;
+    *dp.fail_resolve_ref.lock().unwrap() = Some("dp resolve_ref unavailable".into());
+    let mut cob3 = cob;
+    cob3.id = "att-cob-3".to_string();
+    cob3.sign(&kp).unwrap();
+    let err = cp
+        .record_signed_cob("o", "r", cob3)
+        .expect_err("DP base resolve error must propagate");
+    assert!(matches!(err, CpError::Rpc(_)), "unexpected error: {err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spawn_bundle_ingest_carries_cas_expectation_and_rolls_back_failed_fencing() {
+    let (store, cp, dp, dir) = harness();
+    cp.ingest_spawn_bundle("o", "r", spawn_req_bytes("task-cas", 3, b"bundle-a"))
+        .unwrap();
+    {
+        let reqs = dp.ingest_bundle_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(
+            !reqs[0].expected_old_oid.is_empty(),
+            "DP ingest must carry an expected_old_oid CAS guard"
+        );
+    }
+    // Equal-epoch conflicting replay is rejected before reaching the DP.
+    let calls_before = dp
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| *c == "ingest_bundle")
+        .count();
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req_bytes("task-cas", 3, b"bundle-b"))
+        .expect_err("conflicting same-epoch replay must be rejected");
+    assert!(err.fencing_verdict().is_some());
+    let calls_after = dp
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| *c == "ingest_bundle")
+        .count();
+    assert_eq!(calls_before, calls_after);
+
+    // A failed DP ingest rolls back the pre-persisted fencing watermark.
+    *dp.fail_ingest_bundle.lock().unwrap() = Some("dp scan failed".into());
+    let err = cp
+        .ingest_spawn_bundle("o", "r", spawn_req_bytes("task-rollback", 4, b"bundle-c"))
+        .expect_err("DP failure must surface");
+    assert!(matches!(err, CpError::Rpc(_)), "unexpected: {err:?}");
+    assert_eq!(
+        store
+            .spawn_fencing_floor("o", "r", "task-rollback")
+            .unwrap(),
+        0,
+        "failed DP ingest must not poison the fencing floor"
+    );
+    *dp.fail_ingest_bundle.lock().unwrap() = None;
+    cp.ingest_spawn_bundle("o", "r", spawn_req_bytes("task-rollback", 4, b"bundle-c"))
+        .unwrap();
+    assert_eq!(
+        store
+            .spawn_fencing_floor("o", "r", "task-rollback")
+            .unwrap(),
+        4
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
