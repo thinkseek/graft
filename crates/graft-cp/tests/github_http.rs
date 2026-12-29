@@ -602,3 +602,97 @@ fn shadow_sync_reopens_unsynced_local_closed_gh_pr_change() {
     let _ = std::fs::remove_dir_all(&dir);
     drop(handle);
 }
+
+#[test]
+fn shadow_sync_missing_non_default_target_skips_empty_tree_diff() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let handle = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                    break;
+                }
+            }
+            let pr = format!(
+                "{{\"number\":42,\"title\":\"Stacked PR\",\"draft\":false,\
+\"html_url\":\"https://github.com/o/r/pull/42\",\
+\"updated_at\":\"2026-01-01T00:00:00Z\",\"user\":{{\"login\":\"dev42\"}},\
+\"head\":{{\"ref\":\"feat/child\",\"sha\":\"{}\"}},\
+\"base\":{{\"ref\":\"feat/missing-parent\",\"sha\":\"{}\"}}}}",
+                "c".repeat(40),
+                "d".repeat(40)
+            );
+            let body = format!("[{pr}]");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "graft-cp-gh-missing-target-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(&dir).unwrap());
+    let dp = MockDp::new();
+    *dp.resolve_ref_not_found.lock().unwrap() = true;
+    let cp = ControlPlane::new(store.clone(), dp.clone(), "", "control-plane")
+        .with_github_api_base(base);
+    cp.create_repo(graft_core::model::RepoConfig::new(
+        "o",
+        "r",
+        Some("https://github.com/o/r.git".to_string()),
+    ))
+    .unwrap();
+
+    let status = cp
+        .shadow_sync("o", "r", ShadowSyncOptions::default())
+        .unwrap();
+    assert_eq!(status.last_error, "");
+    let mirrored = store
+        .list_changes("o", "r", None)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.change_id == "gh-pr-42")
+        .expect("stacked PR #42 must be mirrored");
+    assert_eq!(
+        mirrored.mergeability.kind,
+        graft_core::model::MergeabilityKind::Unchecked
+    );
+    assert!(
+        mirrored
+            .mergeability
+            .reason
+            .contains("target branch feat/missing-parent does not exist"),
+        "unexpected reason: {}",
+        mirrored.mergeability.reason
+    );
+    assert!(
+        mirrored.touched_paths.is_empty(),
+        "missing target branch must not populate touched_paths via empty-tree diff: {:?}",
+        mirrored.touched_paths
+    );
+    assert!(
+        !dp.calls.lock().unwrap().iter().any(|c| c == "diff"),
+        "dp.diff must not be invoked when target branch does not exist"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(handle);
+}

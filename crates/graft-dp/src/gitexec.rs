@@ -1053,7 +1053,22 @@ pub fn merge_base(
     Ok((out.stdout_lossy().trim().to_string(), true))
 }
 
-/// Name-status diff summary (`diff-stat`).
+/// Endpoint-only name-status diff summary (`base..head` two-tree comparison).
+///
+/// Unlike [`diff_stat`], this skips `rev-list` and per-commit `-m`/`--root`
+/// expansion so PR blast/file summaries never explode on merge parents or
+/// shallow history boundaries.
+pub fn diff_stat_endpoints(
+    git_dir: &str,
+    extra_env: &[String],
+    base: &str,
+    head: &str,
+) -> Result<DiffStat, String> {
+    diff_stat_endpoints_inner(git_dir, extra_env, base, head).map(|(ds, _)| ds)
+}
+
+/// Name-status diff summary (`diff-stat`) including paths touched in
+/// intermediate commits.
 ///
 /// Always diffs against Git's canonical empty tree for root/initial pushes
 /// (never `diff-tree --root`, which is empty for merge commits) and parses
@@ -1065,6 +1080,26 @@ pub fn diff_stat(
     base: &str,
     head: &str,
 ) -> Result<DiffStat, String> {
+    let (mut ds, mut seen) = diff_stat_endpoints_inner(git_dir, extra_env, base, head)?;
+    // Protected-path enforcement and blast analysis must see every path
+    // touched by ANY intermediate commit in the pushed range, not only the
+    // two-dot endpoints: an edit reverted by `head` still entered history.
+    let spec = range_spec(base, head);
+    let commits = rev_list_commits(git_dir, extra_env, &spec)?;
+    for change in collect_diff_tree_changes(git_dir, extra_env, &commits)? {
+        if !change.path.is_empty() && seen.insert(change.path.clone()) {
+            ds.all.push(change.path);
+        }
+    }
+    Ok(ds)
+}
+
+fn diff_stat_endpoints_inner(
+    git_dir: &str,
+    extra_env: &[String],
+    base: &str,
+    head: &str,
+) -> Result<(DiffStat, std::collections::HashSet<String>), String> {
     validate_git_rev_arg(head)?;
     let has_base = !base.is_empty() && base != ZERO_OID;
     let base_rev = if has_base {
@@ -1138,15 +1173,7 @@ pub fn diff_stat(
             ds.modified.push(path.to_string());
         }
     }
-    // Protected-path enforcement and blast analysis must see every path
-    // touched by ANY intermediate commit in the pushed range, not only the
-    // two-dot endpoints: an edit reverted by `head` still entered history.
-    let spec = range_spec(base, head);
-    let commits = rev_list_commits(git_dir, extra_env, &spec)?;
-    for change in collect_diff_tree_changes(git_dir, extra_env, &commits)? {
-        push_all(&change.path);
-    }
-    Ok(ds)
+    Ok((ds, seen))
 }
 
 fn range_spec(base: &str, head: &str) -> String {
@@ -1185,11 +1212,26 @@ struct RawDiffChange {
     path: String,
 }
 
+fn load_shallow_oids(git_dir: &str) -> std::collections::HashSet<String> {
+    if git_dir.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let Ok(raw) = fs::read_to_string(Path::new(git_dir).join("shallow")) else {
+        return std::collections::HashSet::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|oid| is_hex_oid(oid))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Collect every `(old_oid, new_oid, path)` raw-diff record across each
 /// commit by piping the commit list through one NUL-delimited
 /// `git diff-tree --stdin --root -m -r -z --no-renames --raw --no-commit-id`
-/// invocation. Paths are emitted raw (never C-quoted) so quotes, `\r`, `\n`,
-/// and leading spaces survive exactly.
+/// invocation. Shallow boundary commits are skipped so `--root` never diffs a
+/// truncated history snapshot against the empty tree. Paths are emitted raw
+/// (never C-quoted) so quotes, `\r`, `\n`, and leading spaces survive exactly.
 fn collect_diff_tree_changes(
     git_dir: &str,
     extra_env: &[String],
@@ -1198,10 +1240,16 @@ fn collect_diff_tree_changes(
     if commits.is_empty() {
         return Ok(Vec::new());
     }
+    let shallow = load_shallow_oids(git_dir);
     let mut stdin = String::with_capacity(commits.len() * 42);
     for c in commits {
-        stdin.push_str(c);
-        stdin.push('\n');
+        if !shallow.contains(c.as_str()) {
+            stdin.push_str(c);
+            stdin.push('\n');
+        }
+    }
+    if stdin.is_empty() {
+        return Ok(Vec::new());
     }
     let out = run_with_stdin(
         git_dir,
@@ -5948,6 +5996,93 @@ mod tests {
                 .contains(&".github/workflows/ci.yml".to_string()),
             "root diff_stat must include intermediate touched path: {:?}",
             root_ds.all
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_stat_endpoints_excludes_merge_parent_and_reverted_history() {
+        let (root, work) = work_repo("diff-endpoints-only");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        git_in(&work, &["checkout", "-b", "feat"]);
+        fs::write(work.join("temp.txt"), "tmp\n").unwrap();
+        git_in(&work, &["add", "temp.txt"]);
+        git_in(&work, &["commit", "-m", "add temp"]);
+        git_in(&work, &["rm", "-q", "temp.txt"]);
+        git_in(&work, &["commit", "-m", "revert temp"]);
+
+        git_in(&work, &["checkout", "-"]);
+        fs::write(work.join("trunk_only.txt"), "trunk\n").unwrap();
+        git_in(&work, &["add", "trunk_only.txt"]);
+        git_in(&work, &["commit", "-m", "trunk change"]);
+
+        git_in(&work, &["checkout", "feat"]);
+        git_in(&work, &["merge", "--no-ff", "-m", "merge trunk", "-"]);
+        fs::write(work.join("pr_only.txt"), "pr\n").unwrap();
+        git_in(&work, &["add", "pr_only.txt"]);
+        git_in(&work, &["commit", "-m", "pr edit"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let (base_s, head_s) = scan_work_branch(&work, &base, &bare_s);
+        let (mb, ok) = merge_base(&bare_s, &[], &base_s, &head_s).unwrap();
+        assert!(ok);
+        let ep = diff_stat_endpoints(&bare_s, &[], &mb, &head_s).unwrap();
+        assert!(ep.all.contains(&"pr_only.txt".to_string()), "{:?}", ep.all);
+        assert!(
+            !ep.all.contains(&"temp.txt".to_string()),
+            "endpoint diff must omit reverted intermediate path: {:?}",
+            ep.all
+        );
+        // Comparing against the trunk tip merge-base only shows pr_only.txt.
+        // Calling diff_stat directly against `base` still preserves reverted history.
+        let full = diff_stat(&bare_s, &[], &base_s, &head_s).unwrap();
+        assert!(
+            full.all.contains(&"temp.txt".to_string()),
+            "full diff_stat must still retain reverted intermediate path: {:?}",
+            full.all
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_stat_skips_shallow_boundary_root_expansion() {
+        let (root, work) = work_repo("diff-shallow-root");
+        fs::write(work.join("historical.txt"), "old\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "shallow root"]);
+        let shallow_oid = git_in(&work, &["rev-parse", "HEAD"]);
+
+        fs::write(work.join("pr.txt"), "new\n").unwrap();
+        git_in(&work, &["add", "pr.txt"]);
+        git_in(&work, &["commit", "-m", "child"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let (shallow_s, head_s) = scan_work_branch(&work, &shallow_oid, &bare_s);
+        fs::write(bare.join("shallow"), format!("{shallow_s}\n")).unwrap();
+
+        let ds = diff_stat(&bare_s, &[], &shallow_s, &head_s).unwrap();
+        assert!(ds.all.contains(&"pr.txt".to_string()), "{:?}", ds.all);
+        assert!(
+            !ds.all.contains(&"historical.txt".to_string()),
+            "shallow boundary must not expand historical tree via --root: {:?}",
+            ds.all
+        );
+        let collected = collect_diff_tree_changes(&bare_s, &[], &[shallow_s, head_s]).unwrap();
+        assert!(
+            collected.iter().any(|c| c.path == "pr.txt"),
+            "non-shallow child commit must still be scanned"
+        );
+        assert!(
+            !collected.iter().any(|c| c.path == "historical.txt"),
+            "shallow boundary commit must be skipped in collect_diff_tree_changes"
         );
         let _ = fs::remove_dir_all(&root);
     }
