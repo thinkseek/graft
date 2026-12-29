@@ -36,11 +36,13 @@ use crate::store::Store;
 /// Factory that builds a concrete DP client for a registered node URL.
 pub type DpClientFactory = Arc<dyn Fn(&str) -> Arc<dyn DataPlaneClient> + Send + Sync>;
 
+type ClientCache = HashMap<String, (String, Arc<dyn DataPlaneClient>)>;
+
 /// Persistent registry of DP nodes plus a live client cache keyed by node id.
 pub struct NodeRegistry {
     path: PathBuf,
     nodes: RwLock<BTreeMap<String, DataPlaneNode>>,
-    clients: Mutex<HashMap<String, Arc<dyn DataPlaneClient>>>,
+    clients: Mutex<ClientCache>,
     factory: Mutex<Option<DpClientFactory>>,
     counter: std::sync::atomic::AtomicU64,
 }
@@ -132,15 +134,24 @@ impl NodeRegistry {
             )));
         }
         let mut nodes = self.nodes.write().unwrap_or_else(|e| e.into_inner());
-        let previous_url = nodes.get(&node.id).map(|n| n.url.clone());
+        let previous = nodes.get(&node.id).cloned();
+        let previous_url = previous.as_ref().map(|n| n.url.clone());
         if node.registered_at.is_zero() {
             node.registered_at = Timestamp::now_utc();
         }
         if node.last_heartbeat.is_zero() {
             node.last_heartbeat = Timestamp::now_utc();
         }
-        nodes.insert(node.id.clone(), node.clone());
-        self.persist_locked(&nodes)?;
+        let id = node.id.clone();
+        nodes.insert(id.clone(), node.clone());
+        if let Err(err) = self.persist_locked(&nodes) {
+            if let Some(prev) = previous {
+                nodes.insert(id, prev);
+            } else {
+                nodes.remove(&id);
+            }
+            return Err(err);
+        }
         drop(nodes);
         if previous_url.as_deref() != Some(node.url.as_str()) {
             self.clients
@@ -158,12 +169,16 @@ impl NodeRegistry {
         let node = nodes
             .get_mut(id)
             .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
+        let previous = node.clone();
         node.last_heartbeat = Timestamp::now_utc();
         if !matches!(node.status, DataPlaneNodeStatus::Draining {}) {
             node.status = DataPlaneNodeStatus::Active {};
         }
         let updated = node.clone();
-        self.persist_locked(&nodes)?;
+        if let Err(err) = self.persist_locked(&nodes) {
+            nodes.insert(id.to_string(), previous);
+            return Err(err);
+        }
         Ok(updated)
     }
 
@@ -174,10 +189,14 @@ impl NodeRegistry {
         let node = nodes
             .get_mut(id)
             .ok_or_else(|| CpError::NotFound(format!("data plane node {id}")))?;
+        let previous = node.clone();
         node.status = DataPlaneNodeStatus::Draining {};
         node.last_heartbeat = Timestamp::now_utc();
         let updated = node.clone();
-        self.persist_locked(&nodes)?;
+        if let Err(err) = self.persist_locked(&nodes) {
+            nodes.insert(id.to_string(), previous);
+            return Err(err);
+        }
         Ok(updated)
     }
 
@@ -215,11 +234,19 @@ impl NodeRegistry {
         )))
     }
 
-    /// Return a live client for a node, building and caching it on first use.
+    /// Return a live client for a node, always routing to the current registered URL.
     pub fn client_for(&self, node: &DataPlaneNode) -> CpResult<Arc<dyn DataPlaneClient>> {
+        let target_url = {
+            let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
+            nodes
+                .get(&node.id)
+                .map_or_else(|| node.url.clone(), |current| current.url.clone())
+        };
         {
             let cache = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(client) = cache.get(&node.id) {
+            if let Some((cached_url, client)) = cache.get(&node.id)
+                && cached_url == &target_url
+            {
                 return Ok(Arc::clone(client));
             }
         }
@@ -229,9 +256,20 @@ impl NodeRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or_else(|| CpError::Storage("DP client factory is not configured".to_string()))?;
-        let client = factory(&node.url);
-        let mut cache = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(Arc::clone(cache.entry(node.id.clone()).or_insert(client)))
+        let client = factory(&target_url);
+        let nodes = self.nodes.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = nodes.get(&node.id)
+            && current.url == target_url
+        {
+            let mut cache = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_url, existing)) = cache.get(&node.id)
+                && cached_url == &target_url
+            {
+                return Ok(Arc::clone(existing));
+            }
+            cache.insert(node.id.clone(), (target_url, Arc::clone(&client)));
+        }
+        Ok(client)
     }
 }
 
@@ -437,5 +475,194 @@ impl DataPlaneClient for DataPlaneRouter {
     ) -> Result<graft_core::traits::ArtifactOpenOutcome, RpcError> {
         let client = self.client_for(owner, name)?;
         client.open_artifact_stream(owner, name, digest, range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyDp(String);
+    impl DataPlaneClient for DummyDp {
+        fn ensure_repo(&self, _: EnsureRepoRequest) -> Result<(), RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn list_refs(&self, _: RepoKey) -> Result<Vec<Ref>, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn resolve_ref(&self, _: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn update_ref(&self, _: UpdateRefRequest) -> Result<(), RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn read_blob(&self, _: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn read_blob_preview(
+            &self,
+            _: ReadBlobPreviewRequest,
+        ) -> Result<ReadBlobPreviewResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn read_git_blob(
+            &self,
+            _: graft_core::wire::ReadGitBlobRequest,
+        ) -> Result<graft_core::wire::ReadGitBlobResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn list_tree(&self, _: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn list_commits(&self, _: ListCommitsRequest) -> Result<ListCommitsResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn commit_info(&self, _: CommitInfoRequest) -> Result<CommitMeta, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn commit_tree(&self, _: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn diff(&self, _: DiffRequest) -> Result<DiffResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn patch_diff(&self, _: PatchDiffRequest) -> Result<PatchDiffResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn batch_merge_tree(
+            &self,
+            _: BatchMergeTreeRequest,
+        ) -> Result<BatchMergeTreeResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn land(&self, _: LandRequest) -> Result<LandResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn scan_quarantine(&self, _: ScanRequest) -> Result<ScanResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn write_cob(&self, _: COBWriteRequest) -> Result<COBWriteResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn list_cobs(&self, _: COBListRequest) -> Result<COBListResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn apply_failover(&self, _: FailoverRequest) -> Result<FailoverResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn sync_peer(&self, _: PeerSyncRequest) -> Result<PeerSyncResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn probe_peer_ref(&self, _: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn shadow_fetch(&self, _: ShadowFetchRequest) -> Result<ShadowFetchResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn push_upstream(&self, _: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn maintain(&self, _: MaintainRequest) -> Result<MaintainResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn ingest_bundle(
+            &self,
+            _: SpawnBundleIngestDPRequest,
+        ) -> Result<SpawnBundleIngestDPResponse, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn put_artifact(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: i64,
+            _: &[u8],
+        ) -> Result<graft_core::model::ArtifactMeta, RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+        fn get_artifact(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(Vec<u8>, graft_core::model::ArtifactMeta), RpcError> {
+            Err(RpcError::Internal(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn failed_persist_rolls_back_and_stale_client_cannot_poison_cache() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("graft-nodes-test-{}-{nanos}", std::process::id()));
+        let reg = NodeRegistry::load(&dir);
+        reg.set_factory(Arc::new(|url| Arc::new(DummyDp(url.to_string()))));
+        let v1 = DataPlaneNode {
+            id: "n1".to_string(),
+            url: "http://127.0.0.1:1001".to_string(),
+            status: DataPlaneNodeStatus::Active {},
+            registered_at: Timestamp::default(),
+            last_heartbeat: Timestamp::default(),
+        };
+        let saved_v1 = reg.register(v1).expect("register v1");
+        let v2 = DataPlaneNode {
+            url: "http://127.0.0.1:1002".to_string(),
+            ..saved_v1.clone()
+        };
+        let saved_v2 = reg.register(v2).expect("register v2");
+        let stale_client = reg
+            .client_for(&saved_v1)
+            .expect("stale snapshot routes live");
+        assert!(
+            stale_client
+                .ensure_repo(EnsureRepoRequest {
+                    owner: "o".into(),
+                    name: "r".into(),
+                    default_branch: "main".into(),
+                    bundle_uri: String::new(),
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("1002")
+        );
+        let live_client = reg.client_for(&saved_v2).expect("live client");
+        assert!(
+            live_client
+                .ensure_repo(EnsureRepoRequest {
+                    owner: "o".into(),
+                    name: "r".into(),
+                    default_branch: "main".into(),
+                    bundle_uri: String::new(),
+                })
+                .unwrap_err()
+                .to_string()
+                .contains("1002")
+        );
+
+        // Make persist fail by replacing cp-state/nodes.json with a directory.
+        let nodes_path = dir.join("cp-state").join("nodes.json");
+        fs::remove_file(&nodes_path).unwrap();
+        fs::create_dir(&nodes_path).unwrap();
+        let err_reg = reg.register(DataPlaneNode {
+            id: "n2".into(),
+            url: "http://127.0.0.1:1003".into(),
+            status: DataPlaneNodeStatus::Active {},
+            registered_at: Timestamp::default(),
+            last_heartbeat: Timestamp::default(),
+        });
+        assert!(err_reg.is_err());
+        assert!(reg.get("n2").is_err(), "failed register must roll back");
+        assert!(reg.drain("n1").is_err());
+        assert_eq!(
+            reg.get("n1").unwrap().status,
+            DataPlaneNodeStatus::Active {},
+            "failed drain must roll back"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

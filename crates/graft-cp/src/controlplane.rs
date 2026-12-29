@@ -36,7 +36,7 @@ use graft_core::wire::{
 };
 
 use crate::auth::{
-    DEV_OPEN_ROLE, HttpAuth, TokenRegistry, generate_raw_token, hash_token, repo_scope_allows,
+    DEV_OPEN_ROLE, HttpAuth, TokenRegistry, hash_token, repo_scope_allows, try_generate_raw_token,
 };
 use crate::error::{CpError, CpResult};
 use crate::github::{self, GithubPR, RawHttpResponse};
@@ -1130,7 +1130,7 @@ impl ControlPlane {
         if self.store.get_repo(owner, name).is_err() {
             return Err(CpError::NotFound(format!("{owner}/{name}")));
         }
-        let raw = generate_raw_token();
+        let raw = try_generate_raw_token().map_err(CpError::storage)?;
         let now = Timestamp::now_utc();
         let expires = timestamp_from_unix(now.unix_seconds() + spec.ttl_secs.max(1));
         let id = format!("appr-{}-{}", std::process::id(), timex::unix_nanos());
@@ -1161,7 +1161,7 @@ impl ControlPlane {
         kind: PrincipalKind,
     ) -> CpResult<(String, TokenRecord)> {
         crate::auth::validate_repo_scopes(&repos).map_err(CpError::invalid)?;
-        let raw = generate_raw_token();
+        let raw = try_generate_raw_token().map_err(CpError::storage)?;
         let id = format!("tok-{}", timex::unix_nanos());
         let record = self
             .tokens

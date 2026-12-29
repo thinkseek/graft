@@ -48,36 +48,23 @@ fn decode_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Generate an unpredictable raw token (`ga_` + 64 hex chars) using
-/// `/dev/urandom` when available, with a SHA-256 time/pid/counter fallback.
+/// Generate an unpredictable raw token (`ga_` + 64 hex chars) strictly from
+/// `/dev/urandom`, returning an error if the OS CSPRNG is unavailable.
+pub fn try_generate_raw_token() -> Result<String, String> {
+    use std::io::Read;
+    let mut seed = [0u8; 32];
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom for token generation: {e}"))?;
+    f.read_exact(&mut seed)
+        .map_err(|e| format!("read /dev/urandom for token generation: {e}"))?;
+    Ok(format!("ga_{}", hex_encode(&seed)))
+}
+
+/// Generate an unpredictable raw token (`ga_` + 64 hex chars) from the OS CSPRNG.
+/// Panics if `/dev/urandom` cannot be read.
 #[must_use]
 pub fn generate_raw_token() -> String {
-    let mut seed = [0u8; 32];
-    let mut filled = false;
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if f.read_exact(&mut seed).is_ok() {
-            filled = true;
-        }
-    }
-    if !filled {
-        let mut h = Sha256::new();
-        h.update(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos().to_le_bytes())
-                .unwrap_or_default(),
-        );
-        h.update(std::process::id().to_le_bytes());
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        h.update(
-            COUNTER
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                .to_le_bytes(),
-        );
-        seed.copy_from_slice(&h.finalize());
-    }
-    format!("ga_{}", hex_encode(&seed))
+    try_generate_raw_token().expect("OS CSPRNG /dev/urandom unavailable")
 }
 
 /// Maximum accepted `Authorization` header length. Rejects oversized
@@ -179,6 +166,17 @@ pub struct TokenRegistry {
     persist_path: Mutex<Option<PathBuf>>,
 }
 
+fn normalize_parent_dir(path: &Path) -> Result<&Path, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "tokens file has no parent directory".to_string())?;
+    Ok(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
+}
+
 impl TokenRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -213,9 +211,7 @@ impl TokenRegistry {
         else {
             return Ok(());
         };
-        let dir = path
-            .parent()
-            .ok_or_else(|| "tokens file has no parent directory".to_string())?;
+        let dir = normalize_parent_dir(&path)?;
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir tokens dir: {e}"))?;
         let persisted: Vec<&TokenRecord> = tokens.iter().filter(|r| r.id != "env-admin").collect();
         let raw = serde_json::to_vec_pretty(&persisted)
@@ -247,13 +243,13 @@ impl TokenRegistry {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        let df = std::fs::File::open(dir).map_err(|e| format!("open tokens dir for fsync: {e}"))?;
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("rename tokens file: {e}"));
         }
-        if let Ok(df) = std::fs::File::open(dir) {
-            let _ = df.sync_all();
-        }
+        df.sync_all()
+            .map_err(|e| format!("fsync tokens dir: {e}"))?;
         Ok(())
     }
 
@@ -540,6 +536,23 @@ mod tests {
         assert_eq!(
             parse_authorization(Some("Bearer ok")),
             Some("ok".to_string())
+        );
+    }
+
+    #[test]
+    fn try_generate_raw_token_and_normalize_parent_dir() {
+        let t1 = try_generate_raw_token().expect("urandom available");
+        let t2 = try_generate_raw_token().expect("urandom available");
+        assert!(t1.starts_with("ga_") && t1.len() == 67);
+        assert!(t1[3..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+        assert_eq!(
+            normalize_parent_dir(Path::new("tokens.json")).unwrap(),
+            Path::new(".")
+        );
+        assert_eq!(
+            normalize_parent_dir(Path::new("/tmp/x/tokens.json")).unwrap(),
+            Path::new("/tmp/x")
         );
     }
 }

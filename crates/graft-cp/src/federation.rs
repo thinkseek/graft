@@ -90,7 +90,15 @@ impl ControlPlane {
         };
         let base_res = match base {
             Ok(r) if r.found && !r.oid.is_empty() => r,
-            _ => return Ok((empty_delegates(), String::new(), false)),
+            Ok(r) if r.found => {
+                return Err(CpError::Rpc(RpcError::BadGateway(
+                    "resolve_ref returned found=true with empty oid".to_string(),
+                )));
+            }
+            Ok(_) | Err(RpcError::NotFound(_)) => {
+                return Ok((empty_delegates(), String::new(), false));
+            }
+            Err(e) => return Err(CpError::Rpc(e)),
         };
         let blob = self.dp.read_blob(graft_core::wire::ReadBlobRequest {
             owner: cfg.owner.clone(),
@@ -101,7 +109,10 @@ impl ControlPlane {
         });
         let blob = match blob {
             Ok(b) if b.found => b,
-            _ => return Ok((empty_delegates(), base_res.oid, false)),
+            Ok(_) | Err(RpcError::NotFound(_)) => {
+                return Ok((empty_delegates(), base_res.oid, false));
+            }
+            Err(e) => return Err(CpError::Rpc(e)),
         };
         let dcfg = parse_delegates_config(&blob.content)?;
         Ok((dcfg, base_res.oid, true))

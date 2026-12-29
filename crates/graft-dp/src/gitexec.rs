@@ -273,15 +273,74 @@ pub fn run_with_stdin(
     })
 }
 
+fn redact_git_text(input: &str) -> String {
+    let mut url_redacted = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after = &rest[scheme_pos + 3..];
+        let auth_end = after
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#' | '"'))
+            .unwrap_or(after.len());
+        let auth = &after[..auth_end];
+        if let Some(at_pos) = auth.rfind('@') {
+            url_redacted.push_str(&rest[..scheme_pos + 3]);
+            url_redacted.push_str("[redacted]@");
+            rest = &after[at_pos + 1..];
+        } else {
+            url_redacted.push_str(&rest[..scheme_pos + 3 + auth_end]);
+            rest = &after[auth_end..];
+        }
+        // Strip URL query strings so tokens in `?token=...` never leak into errors.
+        let url_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '#' | '"'))
+            .unwrap_or(rest.len());
+        if let Some(q_pos) = rest[..url_end].find('?') {
+            url_redacted.push_str(&rest[..q_pos]);
+            url_redacted.push_str("?[redacted]");
+            rest = &rest[url_end..];
+        }
+    }
+    url_redacted.push_str(rest);
+
+    let lower = url_redacted.to_ascii_lowercase();
+    if let Some(cut) = [".extraheader=", "authorization:", "proxy-authorization:"]
+        .into_iter()
+        .filter_map(|needle| lower.find(needle).map(|pos| pos + needle.len()))
+        .min()
+    {
+        return format!("{}[redacted]", &url_redacted[..cut]);
+    }
+    url_redacted
+}
+
+fn redact_git_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut hide_next = false;
+    for arg in args {
+        if hide_next {
+            out.push("[redacted]".to_string());
+            hide_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if lower.ends_with(".extraheader") {
+            hide_next = true;
+        }
+        out.push(redact_git_text(arg));
+    }
+    out
+}
+
 /// Run git and require exit 0, returning trimmed stdout.
 pub fn must_run(git_dir: &str, extra_env: &[String], args: &[String]) -> Result<String, String> {
     let out = run(git_dir, extra_env, args)?;
     if out.code != 0 {
+        let safe_args = redact_git_args(args);
         return Err(format!(
             "git {} failed (exit {}): {}",
-            args.join(" "),
+            safe_args.join(" "),
             out.code,
-            out.stderr_lossy()
+            redact_git_text(&out.stderr_lossy())
         ));
     }
     Ok(out.stdout_lossy())
@@ -4517,5 +4576,24 @@ mod tests {
         fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         assert!(upload_archive_hidden_ref_in(&dir, &head_req, &hides).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_git_text_strips_url_userinfo_and_auth_headers() {
+        let u = redact_git_text(
+            "fatal: https://ali'ce:ghp_secret123@example.com/org/repo.git?access_token=qtok",
+        );
+        assert!(!u.contains("ghp_secret123") && !u.contains("ali'ce:") && !u.contains("qtok"));
+        assert!(u.contains("https://[redacted]@example.com/org/repo.git?[redacted]"));
+        let h = redact_git_text(
+            "-c http.extraHeader=Authorization: Bearer tok_supersecret\ncontinuation_secret",
+        );
+        assert!(!h.contains("tok_supersecret") && !h.contains("continuation_secret"));
+        let safe_cfg = redact_git_args(&[
+            "config".into(),
+            "http.https://example.com.extraHeader".into(),
+            "Authorization: Bearer sep_secret".into(),
+        ]);
+        assert!(!safe_cfg.join(" ").contains("sep_secret"));
     }
 }

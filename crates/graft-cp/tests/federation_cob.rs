@@ -761,3 +761,60 @@ fn failover_stale_epoch_parses_split_http_wrapped_409_json() {
     assert!(store.current_ref_epoch("o", "r").unwrap() >= 11);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn record_signed_cob_fails_closed_on_dp_error_loading_delegates() {
+    let (_store, cp, dp, dir) = harness();
+    let kp = KeyPair::from_seed([81u8; 32]).unwrap();
+    configure_delegates(&dp, &kp, &["delegate", "attester"]);
+
+    let mut cob = SignedCOB {
+        version: 1,
+        kind: COBKind::Attestation,
+        repo: "o/r".to_string(),
+        id: "cob-att-dp-err".to_string(),
+        seq: 1,
+        author_pub_key: String::new(),
+        author_id: "attester".to_string(),
+        timestamp: graft_core::model::Timestamp::now_utc(),
+        payload: serde_json::json!({
+            "check_id": "ci",
+            "head_oid": "a".repeat(40),
+            "base_oid": "b".repeat(40),
+            "verdict": "pass",
+            "policy_hash": ""
+        }),
+        signature: String::new(),
+    };
+    cob.sign(&kp).unwrap();
+
+    *dp.fail_resolve_ref.lock().unwrap() = Some("dp gateway down".to_string());
+    let err = cp.record_signed_cob("o", "r", cob.clone()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CpError::Rpc(graft_core::traits::RpcError::BadGateway(_))
+        ),
+        "resolve_ref failure must fail closed with CpError::Rpc, got {err:?}"
+    );
+    *dp.fail_resolve_ref.lock().unwrap() = None;
+
+    *dp.resolve_ref_oid_override.lock().unwrap() = Some(String::new());
+    let err = cp.record_signed_cob("o", "r", cob.clone()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CpError::Rpc(graft_core::traits::RpcError::BadGateway(_))
+        ),
+        "found=true with empty oid must fail closed, got {err:?}"
+    );
+    *dp.resolve_ref_oid_override.lock().unwrap() = None;
+
+    *dp.fail_read_blob.lock().unwrap() = Some("dp read_blob failed".to_string());
+    let err = cp.record_signed_cob("o", "r", cob).unwrap_err();
+    assert!(
+        matches!(err, CpError::Rpc(graft_core::traits::RpcError::Internal(_))),
+        "read_blob failure must fail closed with CpError::Rpc, got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

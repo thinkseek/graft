@@ -43,6 +43,8 @@ pub struct MockDp {
     pub fail_update_ref: Mutex<Option<UpdateRefFailHook>>,
     pub resolve_ref_not_found: Mutex<bool>,
     pub resolve_ref_oid_override: Mutex<Option<String>>,
+    pub fail_resolve_ref: Mutex<Option<String>>,
+    pub fail_read_blob: Mutex<Option<String>>,
     pub on_probe_peer: Mutex<Option<PeerProbeHook>>,
     pub on_land: Mutex<Option<LandHook>>,
     pub read_blobs: Mutex<HashMap<String, String>>,
@@ -101,6 +103,9 @@ impl DataPlaneClient for MockDp {
 
     fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
         self.record("resolve_ref");
+        if let Some(msg) = self.fail_resolve_ref.lock().unwrap().clone() {
+            return Err(RpcError::BadGateway(msg));
+        }
         if req.rev.ends_with("^{tree}") {
             return Ok(ResolveRefResponse {
                 oid: "t".repeat(40),
@@ -162,6 +167,9 @@ impl DataPlaneClient for MockDp {
 
     fn read_blob(&self, req: ReadBlobRequest) -> Result<ReadBlobResponse, RpcError> {
         self.record("read_blob");
+        if let Some(msg) = self.fail_read_blob.lock().unwrap().clone() {
+            return Err(RpcError::Internal(msg));
+        }
         if let Some(content) = self.read_blobs.lock().unwrap().get(&req.path).cloned() {
             return Ok(ReadBlobResponse {
                 content,
