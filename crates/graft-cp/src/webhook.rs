@@ -463,6 +463,7 @@ fn deliver_https(
     let safe_kind = sanitize_event_kind(&event.kind);
     let mut cmd = Command::new("curl");
     cmd.args([
+        "-q",
         "-sS",
         "--proto",
         "=https",

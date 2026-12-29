@@ -1329,37 +1329,48 @@ fn serve_web_ui(stream: &mut TransportStream, req: &RawHttpRequest, head_only: b
 /// Control Plane is configured to trust a reverse proxy do we honor the first
 /// `X-Forwarded-Proto` / `X-Forwarded-Host` value (comma lists take the first
 /// hop).
+const DEFAULT_ORIGIN_HOST: &str = "localhost";
+
+fn valid_origin_host(raw: &str, default_port: &str) -> Option<String> {
+    let host = raw.trim();
+    if !is_safe_host_authority(host) {
+        return None;
+    }
+    normalize_authority(host, default_port)
+}
+
 fn effective_origin(
     trust_proxy: bool,
     forwarded_proto: Option<&str>,
     forwarded_host: Option<&str>,
     host: &str,
 ) -> (String, String) {
-    if !trust_proxy {
-        return ("https".to_string(), host.to_string());
-    }
-    let scheme = forwarded_proto
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.eq_ignore_ascii_case("http") {
-                "http"
-            } else {
-                "https"
-            }
+    let scheme = if trust_proxy
+        && forwarded_proto
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http"))
+    {
+        "http"
+    } else {
+        "https"
+    };
+    let default_port = if scheme == "http" { "80" } else { "443" };
+    let forwarded = trust_proxy
+        .then(|| {
+            forwarded_host
+                .and_then(|v| v.split(',').next())
+                .and_then(|h| valid_origin_host(h, default_port))
         })
-        .unwrap_or("https");
-    let eff_host = forwarded_host
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(host);
-    (scheme.to_string(), eff_host.to_string())
+        .flatten();
+    let eff_host = forwarded
+        .or_else(|| valid_origin_host(host, default_port))
+        .unwrap_or_else(|| DEFAULT_ORIGIN_HOST.to_string());
+    (scheme.to_string(), eff_host)
 }
 
 fn request_origin(cp: &ControlPlane, req: &RawHttpRequest) -> (String, String) {
-    let host = header(req, "Host").unwrap_or("localhost");
+    let host = header(req, "Host").unwrap_or(DEFAULT_ORIGIN_HOST);
     effective_origin(
         cp.trust_proxy,
         header(req, "X-Forwarded-Proto"),
@@ -7524,6 +7535,23 @@ mod link1_route_tests {
         let (scheme, host) = effective_origin(true, None, None, "loop:1");
         assert_eq!(scheme, "https");
         assert_eq!(host, "loop:1");
+
+        // Invalid Host / X-Forwarded-Host must never flow into absolute URLs.
+        let (scheme, host) = effective_origin(
+            false,
+            Some("http"),
+            Some("evil.example"),
+            "bad host\r\nX: y",
+        );
+        assert_eq!(scheme, "https");
+        assert_eq!(host, "localhost");
+        let (scheme, host) =
+            effective_origin(true, Some("http"), Some("bad host"), "edge.example:8443");
+        assert_eq!(scheme, "http");
+        assert_eq!(host, "edge.example:8443");
+        let (scheme, host) = effective_origin(true, Some("http"), Some("bad@host"), "bad@host");
+        assert_eq!(scheme, "http");
+        assert_eq!(host, "localhost");
     }
 
     #[test]

@@ -8,13 +8,15 @@
 //! dependency beyond the allowed set.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use graft_core::model::{Timestamp, normalize_authority};
+use graft_core::model::{
+    Timestamp, host_is_loopback_literal, is_forbidden_ip, normalize_authority,
+};
 use graft_core::process::{MAX_TIMEOUT_SECS, parse_timeout_secs, run_command_with_timeout};
 use graft_core::text::find_subslice;
 
@@ -194,11 +196,54 @@ pub fn fetch_via_gh(endpoint: &str, if_none_match: &str) -> CpResult<RawHttpResp
     }
 }
 
+fn http_base_allows_local_opt_in() -> bool {
+    std::env::var("GRAFT_ALLOW_LOCAL_UPSTREAM")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Reject SSRF destinations for plaintext `http://` GitHub API bases. Loopback
+/// stays reachable for in-process mock servers on canonical `127.0.0.1`/`::1`
+/// literals (and any loopback with explicit `GRAFT_ALLOW_LOCAL_UPSTREAM=1`).
+fn check_http_ssrf(parsed: &ParsedUrl, addrs: &[SocketAddr]) -> CpResult<()> {
+    let allow_local = http_base_allows_local_opt_in();
+    let mock_loopback = matches!(parsed.host.as_str(), "127.0.0.1" | "::1");
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_forbidden_ip(ip) && !(ip.is_loopback() && (allow_local || mock_loopback)) {
+            return Err(CpError::Upstream(format!(
+                "github api base destination {ip} is blocked by SSRF policy"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Only loopback plaintext HTTP bases may receive a GitHub bearer token;
+/// non-loopback `http://` URLs never carry `GITHUB_TOKEN`/`GH_TOKEN`.
+fn may_send_http_token(parsed: &ParsedUrl, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    parsed
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+        || host_is_loopback_literal(&parsed.host)
+}
+
 /// Open an HTTP/1.1 TCP connection with a shared connect budget and I/O timeouts.
 fn connect_http(url: &str, parsed: &ParsedUrl) -> CpResult<TcpStream> {
-    let addrs = (parsed.host.as_str(), parsed.port)
+    let addrs: Vec<SocketAddr> = (parsed.host.as_str(), parsed.port)
         .to_socket_addrs()
-        .map_err(|e| CpError::Upstream(format!("resolve {url}: {e}")))?;
+        .map_err(|e| CpError::Upstream(format!("resolve {url}: {e}")))?
+        .collect();
+    check_http_ssrf(parsed, &addrs)?;
     let connect_deadline = Instant::now() + Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS);
     let mut last_err: Option<std::io::Error> = None;
     for addr in addrs {
@@ -295,7 +340,7 @@ pub fn fetch_via_http(
     if !if_none_match.is_empty() {
         req.push_str(&format!("If-None-Match: {if_none_match}\r\n"));
     }
-    if !auth_token.is_empty() {
+    if may_send_http_token(&parsed, auth_token) {
         req.push_str(&format!("Authorization: Bearer {auth_token}\r\n"));
     }
     req.push_str("\r\n");
@@ -386,30 +431,80 @@ struct ParsedUrl {
     request_target: String,
 }
 
+fn parse_http_authority(authority: &str) -> CpResult<(String, u16)> {
+    let invalid = || CpError::Upstream(format!("invalid github api authority {authority:?}"));
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid());
+    }
+    let (host, port_raw) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or_else(invalid)?;
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':').ok_or_else(invalid)?),
+        };
+        (host, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(invalid());
+        }
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') => (h, Some(p)),
+            Some(_) => return Err(invalid()),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    let port = match port_raw {
+        None => 80,
+        Some(raw) => raw.parse::<u16>().map_err(|_| invalid())?,
+    };
+    Ok((host.to_string(), port))
+}
+
 fn parse_http_url(url: &str) -> CpResult<ParsedUrl> {
     let Some(rest) = url.strip_prefix("http://") else {
         return Err(CpError::Upstream(format!(
             "only http:// bases are supported in-process; use gh for https: {url}"
         )));
     };
-    let (authority, path) = match rest.find('/') {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+    {
+        return Err(CpError::Upstream(format!(
+            "invalid http:// base url: {url}"
+        )));
+    }
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
         Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+        None => (rest, ""),
     };
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().unwrap_or(80)),
-        None => (authority.to_string(), 80),
+    let (host, port) = parse_http_authority(authority)?;
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
     };
     let host_header = if port == 80 {
-        host.clone()
+        host_part
     } else {
-        format!("{host}:{port}")
+        format!("{host_part}:{port}")
+    };
+    let path = match tail.split('#').next().unwrap_or("") {
+        "" => "/".to_string(),
+        p if p.starts_with('/') => p.to_string(),
+        p => format!("/{p}"),
     };
     Ok(ParsedUrl {
         host,
         port,
         host_header,
-        request_target: path.to_string(),
+        request_target: path,
     })
 }
 
@@ -584,7 +679,7 @@ pub fn http_request_json(
         parsed.host_header,
         body.len()
     );
-    if !auth_token.is_empty() {
+    if may_send_http_token(&parsed, auth_token) {
         req.push_str(&format!("Authorization: Bearer {auth_token}\r\n"));
     }
     req.push_str("\r\n");
@@ -1003,6 +1098,33 @@ mod tests {
             "expected >128 KiB stdout, got {} bytes",
             out.stdout.len()
         );
+    }
+
+    #[test]
+    fn parses_ipv6_and_rejects_ssrf_plaintext_http_bases() {
+        let p = parse_http_url("http://[::1]:8080/x?q=1").unwrap();
+        assert_eq!(p.host, "::1");
+        assert_eq!(p.port, 8080);
+        assert_eq!(p.host_header, "[::1]:8080");
+        let p = parse_http_url("http://[::1]/x").unwrap();
+        assert_eq!(p.port, 80);
+        assert_eq!(p.host_header, "[::1]");
+        assert!(parse_http_url("http://user:pass@127.0.0.1:1/x").is_err());
+        assert!(parse_http_url("http://[::1:8080/x").is_err());
+        for blocked in [
+            "http://169.254.169.254/latest",
+            "http://10.0.0.1/x",
+            "http://[fe80::1]/x",
+        ] {
+            let err = fetch_via_http(blocked, "", "secret").unwrap_err();
+            assert!(err.to_string().contains("SSRF policy"), "{blocked}: {err}");
+        }
+        let remote = parse_http_url("http://93.184.216.34/x").unwrap();
+        assert!(!may_send_http_token(&remote, "secret"));
+        let loopback = parse_http_url("http://127.0.0.1:8080/x").unwrap();
+        assert!(may_send_http_token(&loopback, "secret"));
+        let v6 = parse_http_url("http://[::1]:8080/x").unwrap();
+        assert!(may_send_http_token(&v6, "secret"));
     }
 
     #[test]
