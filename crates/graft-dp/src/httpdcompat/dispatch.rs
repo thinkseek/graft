@@ -31,7 +31,7 @@ fn reason_for(code: u16) -> &'static str {
 
 /// Percent-encode bytes that are unsafe in an HTTP `Location` header value
 /// (controls, whitespace, non-ASCII, and header/HTML delimiters).
-fn encode_location(raw: &str) -> String {
+pub(crate) fn encode_location(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for &b in raw.as_bytes() {
         let keep = (0x21..=0x7e).contains(&b)
@@ -48,7 +48,7 @@ fn encode_location(raw: &str) -> String {
     out
 }
 
-fn html_escape(raw: &str) -> String {
+pub(crate) fn html_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
         match c {

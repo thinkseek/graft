@@ -26,6 +26,8 @@ pub enum ModelError {
     InvalidDefaultBranch(String),
     #[error("invalid custom scan rule: {0}")]
     InvalidCustomRule(String),
+    #[error("invalid github_repo {0:?}")]
+    InvalidGithubRepo(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,6 +1362,27 @@ pub fn valid_segment(s: &str) -> bool {
     !s.starts_with('.') && !s.ends_with(".git")
 }
 
+/// Validate a repository slug segment shared by API paths and GitHub slugs.
+#[must_use]
+pub fn is_valid_repo_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Strict GitHub `owner/repo` slug validation for repo config and shadow sync.
+#[must_use]
+pub fn is_valid_github_repo_slug(s: &str) -> bool {
+    let Some((owner, repo)) = s.split_once('/') else {
+        return false;
+    };
+    !s.contains("..") && is_valid_repo_slug(owner) && is_valid_repo_slug(repo)
+}
+
 /// Validate a Git branch name (`refs/heads/<branch>` path component sequence).
 ///
 /// Rejects traversal/expression syntax, control or whitespace bytes, and
@@ -1657,6 +1680,9 @@ impl RepoConfig {
         if !self.upstream_url.is_empty() {
             validate_repo_upstream_url(&self.upstream_url)
                 .map_err(|_| ModelError::InvalidUpstreamUrl(self.upstream_url.clone()))?;
+        }
+        if !self.github_repo.is_empty() && !is_valid_github_repo_slug(&self.github_repo) {
+            return Err(ModelError::InvalidGithubRepo(self.github_repo.clone()));
         }
         if self.hide_ref_prefixes.is_empty() {
             self.hide_ref_prefixes = default_string_list(DEFAULT_HIDDEN_REF_PREFIXES);
@@ -2854,5 +2880,41 @@ mod tests {
                 "must reject {blocked} unless GRAFT_ALLOW_LOCAL_UPSTREAM=1"
             );
         }
+    }
+
+    #[test]
+    fn github_repo_slug_validation_shared_and_enforced_by_normalize() {
+        assert!(is_valid_github_repo_slug("acme/widgets"));
+        assert!(is_valid_github_repo_slug("a_b/c.d-e"));
+        for bad in [
+            "",
+            "acme",
+            "acme/",
+            "/widgets",
+            "acme//widgets",
+            "acme/../widgets",
+            "acme/widgets/extra",
+            "acme/wid gets",
+            "acme/widget\u{0}",
+        ] {
+            assert!(!is_valid_github_repo_slug(bad), "must reject {bad:?}");
+        }
+        let too_long = format!("{}/{}", "a".repeat(128), "b".repeat(129));
+        assert!(!is_valid_github_repo_slug(&too_long));
+        let mut cfg = RepoConfig::new("o", "r", None);
+        cfg.github_repo = "acme/widgets".to_string();
+        assert!(cfg.normalize().is_ok());
+        for bad in ["acme", "acme/", "/widgets", "acme/../x", "acme/a b"] {
+            let mut cfg = RepoConfig::new("o", "r", None);
+            cfg.github_repo = bad.to_string();
+            assert!(
+                matches!(cfg.normalize(), Err(ModelError::InvalidGithubRepo(_))),
+                "normalize must reject github_repo {bad:?}"
+            );
+        }
+        // Empty github_repo remains unset/allowed.
+        let mut unset = RepoConfig::new("o", "r", None);
+        unset.github_repo.clear();
+        assert!(unset.normalize().is_ok());
     }
 }

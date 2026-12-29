@@ -340,6 +340,121 @@ pub fn service_config_args(
     args
 }
 
+/// True when a full ref name matches a prefix hidden in the default view
+/// (implicitly including Graft's own `refs/graft/` namespace).
+#[must_use]
+pub fn is_hidden_ref_name(full_ref: &str, hide_ref_prefixes: &[String]) -> bool {
+    full_ref.starts_with("refs/graft/")
+        || hide_ref_prefixes
+            .iter()
+            .any(|p| !p.is_empty() && full_ref.starts_with(p))
+}
+
+/// True when a revision expression (full ref, short branch, or `~`/`^`/`:`
+/// revision syntax over a hidden ref) names a hidden ref.
+#[must_use]
+pub fn is_hidden_archive_revision(rev: &str, hide_ref_prefixes: &[String]) -> bool {
+    let trimmed = rev.trim().trim_start_matches('/');
+    let base = trimmed
+        .split(['^', '~', ':', '@'])
+        .next()
+        .unwrap_or(trimmed);
+    if base.is_empty() {
+        return false;
+    }
+    if base.starts_with("refs/") {
+        return is_hidden_ref_name(base, hide_ref_prefixes);
+    }
+    is_hidden_ref_name(&format!("refs/{base}"), hide_ref_prefixes)
+        || is_hidden_ref_name(&format!("refs/heads/{base}"), hide_ref_prefixes)
+        || is_hidden_ref_name(&format!("refs/tags/{base}"), hide_ref_prefixes)
+}
+
+/// Parse the pkt-line framed `git-upload-archive` request arguments.
+/// Returns `None` for malformed/truncated input.
+#[must_use]
+pub fn parse_upload_archive_arguments(body: &[u8]) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        if pos + 4 > body.len() {
+            return None;
+        }
+        let len_str = std::str::from_utf8(&body[pos..pos + 4]).ok()?;
+        let len = usize::from_str_radix(len_str, 16).ok()?;
+        pos += 4;
+        if len == 0 {
+            return Some(args);
+        }
+        if len < 4 {
+            return None;
+        }
+        let data_len = len - 4;
+        if pos + data_len > body.len() {
+            return None;
+        }
+        let text = std::str::from_utf8(&body[pos..pos + data_len]).ok()?;
+        pos += data_len;
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let arg = text.strip_prefix("argument ")?;
+        args.push(arg.to_string());
+    }
+    None
+}
+
+/// Extract the tree-ish positional argument from `git archive` arguments.
+#[must_use]
+pub fn upload_archive_treeish(args: &[String]) -> Option<&str> {
+    const VALUE_OPTIONS: &[&str] = &[
+        "--format",
+        "--prefix",
+        "-o",
+        "--output",
+        "--mtime",
+        "--add-file",
+        "--add-virtual-file",
+    ];
+    let mut i = 0usize;
+    let mut end_of_options = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !end_of_options {
+            if arg == "--" {
+                end_of_options = true;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') {
+                if VALUE_OPTIONS.contains(&arg) {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        return Some(arg);
+    }
+    None
+}
+
+/// Return a rejection reason when the default-view `git-upload-archive`
+/// request names a hidden ref as its tree-ish.
+#[must_use]
+pub fn upload_archive_hidden_ref(body: &[u8], hide_ref_prefixes: &[String]) -> Option<String> {
+    if hide_ref_prefixes.is_empty() {
+        return None;
+    }
+    let args = parse_upload_archive_arguments(body)?;
+    let treeish = upload_archive_treeish(&args)?;
+    if is_hidden_archive_revision(treeish, hide_ref_prefixes) {
+        Some(format!(
+            "hidden ref {treeish:?} is not accessible in the default view"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Closed gating policy for `uploadpack.allowRefInWant`.
 ///
 /// Upstream Git 2.52.0 ships a shallow `wanted-refs` ordering bug that corrupts
@@ -4204,5 +4319,41 @@ mod tests {
         let entry = format!("100644 blob {blob}\tREADME.md\n");
         let t = run_with_stdin(git_dir, &[], &["mktree".into()], Some(entry.as_bytes())).unwrap();
         t.stdout_lossy().trim().to_string()
+    }
+
+    #[test]
+    fn upload_archive_request_parser_detects_hidden_treeish() {
+        fn pkt(args: &[&str]) -> Vec<u8> {
+            let mut out = Vec::new();
+            for a in args {
+                let line = format!("argument {a}\n");
+                out.extend_from_slice(format!("{:04x}{line}", line.len() + 4).as_bytes());
+            }
+            out.extend_from_slice(b"0000");
+            out
+        }
+        let hides = vec!["refs/heads/artifacts/".to_string()];
+        let body = pkt(&["--format=tar", "artifacts/secret"]);
+        assert_eq!(
+            parse_upload_archive_arguments(&body).unwrap(),
+            vec!["--format=tar".to_string(), "artifacts/secret".to_string()]
+        );
+        assert!(upload_archive_hidden_ref(&body, &hides).is_some());
+        let full = pkt(&["refs/heads/artifacts/secret~1"]);
+        assert!(upload_archive_hidden_ref(&full, &hides).is_some());
+        let graft = pkt(&["refs/graft/train/main/1"]);
+        assert!(upload_archive_hidden_ref(&graft, &hides).is_some());
+        // Options taking separate values must not be mistaken for the treeish.
+        let main_body = pkt(&["--format=tar", "--prefix", "x/", "main"]);
+        let parsed = parse_upload_archive_arguments(&main_body).unwrap();
+        assert_eq!(upload_archive_treeish(&parsed), Some("main"));
+        assert!(upload_archive_hidden_ref(&main_body, &hides).is_none());
+        // Pathspecs after the treeish are not treated as revision names.
+        let pathspec = pkt(&["main", "artifacts/secret"]);
+        assert!(upload_archive_hidden_ref(&pathspec, &hides).is_none());
+        // With no configured hidden prefixes nothing is rejected.
+        assert!(upload_archive_hidden_ref(&body, &[]).is_none());
+        // Truncated pkt-line input is treated as malformed, not a ref match.
+        assert!(parse_upload_archive_arguments(b"0010argument x").is_none());
     }
 }

@@ -438,11 +438,7 @@ fn handle_batch(dp: &DataPlane, req: &HttpRequest, owner: &str, repo: &str, body
     let origin = derive_origin(dp, req);
     let max_bytes = max_lfs_bytes();
     let mut auth_hdr = BTreeMap::new();
-    if let Some(a) = req.header("Authorization")
-        && !a.is_empty()
-    {
-        auth_hdr.insert("Authorization".to_string(), a.to_string());
-    }
+    lfs_echo_auth_header(req.header("Authorization"), &mut auth_hdr);
 
     let ctx = BatchCtx {
         dp,
@@ -474,6 +470,20 @@ struct BatchCtx<'a> {
     origin: &'a str,
     auth_hdr: &'a BTreeMap<String, String>,
     max_bytes: u64,
+}
+
+/// Maximum `Authorization` header value echoed into LFS batch action headers.
+/// Bound prevents response amplification across up to `MAX_LFS_BATCH_OBJECTS`
+/// objects.
+const MAX_LFS_AUTH_ECHO_BYTES: usize = 1024;
+
+fn lfs_echo_auth_header(auth: Option<&str>, dst: &mut BTreeMap<String, String>) {
+    if let Some(a) = auth
+        && !a.is_empty()
+        && a.len() <= MAX_LFS_AUTH_ECHO_BYTES
+    {
+        dst.insert("Authorization".to_string(), a.to_string());
+    }
 }
 
 fn build_batch_object(ctx: &BatchCtx<'_>, obj: LfsObjectSpec) -> BatchObjectResponse {
@@ -845,5 +855,26 @@ mod tests {
         assert!(is_valid_lfs_oid(&oid));
         assert!(!is_valid_lfs_oid(&"A".repeat(64)));
         assert!(!is_valid_lfs_oid("../etc/passwd"));
+    }
+
+    #[test]
+    fn lfs_batch_auth_echo_bounds_header_length() {
+        let mut echoed = BTreeMap::new();
+        lfs_echo_auth_header(Some("Basic dXNlcjp0b2tlbg=="), &mut echoed);
+        assert_eq!(
+            echoed.get("Authorization").map(String::as_str),
+            Some("Basic dXNlcjp0b2tlbg==")
+        );
+        let mut omitted = BTreeMap::new();
+        let overlong = format!("Bearer {}", "a".repeat(MAX_LFS_AUTH_ECHO_BYTES));
+        lfs_echo_auth_header(Some(&overlong), &mut omitted);
+        assert!(
+            omitted.is_empty(),
+            "overlong Authorization header must not be echoed per object"
+        );
+        lfs_echo_auth_header(Some(""), &mut omitted);
+        assert!(omitted.is_empty());
+        lfs_echo_auth_header(None, &mut omitted);
+        assert!(omitted.is_empty());
     }
 }

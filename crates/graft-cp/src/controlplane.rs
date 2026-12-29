@@ -383,6 +383,9 @@ pub struct ControlPlane {
     /// so monotonic fencing epochs reach the DP in order even under concurrent
     /// pushes (#44).
     epoch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Exact per-repository landing/mutation lock serializing train execution
+    /// against concurrent change close/head-update mutations.
+    mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Separate striped table for attacker-controlled spawn-bundle task ids;
     /// isolated from repo shadow/peer-push locks so task slugs cannot cause
     /// cross-repo lock contention.
@@ -448,6 +451,7 @@ impl ControlPlane {
             analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
+            mutation_locks: Mutex::new(HashMap::new()),
             spawn_bundle_locks: new_striped_locks(),
             peer_wake: Arc::new((Mutex::new(0), Condvar::new())),
             started_at: Instant::now(),
@@ -539,6 +543,12 @@ impl ControlPlane {
         Self::per_repo_lock(&self.shadow_locks, key)
     }
 
+    /// Per-repo landing/mutation lock shared by train execution and
+    /// API-level change close/head-update mutations.
+    pub(crate) fn repo_mutation_lock(&self, owner: &str, name: &str) -> Arc<Mutex<()>> {
+        Self::per_repo_lock(&self.mutation_locks, &format!("{owner}/{name}"))
+    }
+
     /// Per-task lock stripes for spawn-bundle ingest, isolated from repo
     /// shadow/peer-push locks.
     pub(crate) fn spawn_bundle_lock(&self, key: &str) -> Arc<Mutex<()>> {
@@ -614,8 +624,12 @@ impl ControlPlane {
         }) {
             // Roll back CP state so a failed Data Plane ensure_repo never
             // leaves a half-created repository that 409s every retry.
-            let _ = self.store.delete_repo(&created.owner, &created.name);
-            return Err(err.into());
+            return match self.store.delete_repo(&created.owner, &created.name) {
+                Ok(_) => Err(err.into()),
+                Err(rollback_err) => Err(CpError::Storage(format!(
+                    "data plane ensure_repo failed: {err}; rollback failed: {rollback_err}"
+                ))),
+            };
         }
         Ok(created)
     }
@@ -635,6 +649,8 @@ impl ControlPlane {
                 self.nodes.check_creatable(node_id)?;
             }
         }
+        let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
+        let _guard = lock.lock().expect("shadow lock poisoned");
         let old = self.store.get_repo(owner, name)?;
         let old_shadow = self.store.stored_shadow(owner, name).unwrap_or(None);
         let updated = self.store.update_repo(owner, name, patch)?;
@@ -646,8 +662,12 @@ impl ControlPlane {
         }) {
             // Roll back CP state so a failed Data Plane ensure_repo never
             // leaves the patched config persisted without the DP applying it.
-            let _ = self.store.restore_repo_config(&old, old_shadow.as_ref());
-            return Err(err.into());
+            return match self.store.restore_repo_config(&old, old_shadow.as_ref()) {
+                Ok(()) => Err(err.into()),
+                Err(rollback_err) => Err(CpError::Storage(format!(
+                    "data plane ensure_repo failed: {err}; rollback failed: {rollback_err}"
+                ))),
+            };
         }
         Ok(updated)
     }
@@ -2219,6 +2239,8 @@ impl ControlPlane {
         name: &str,
         actor: &str,
     ) -> CpResult<TrainExecutionReport> {
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.store.get_repo(owner, name)?;
         if cfg.mode == graft_core::model::RepoModeKind::ShadowWriteThrough {
             return Err(CpError::invalid(format!(
@@ -2374,10 +2396,23 @@ impl ControlPlane {
                         fencing_epoch: epoch,
                     })
                 })?;
+                // Mark the passing prefix Merged only after every per-slot CAS
+                // guard succeeds. If any guard misses after the branch ref was
+                // advanced, roll back already-marked slots, stop marking the
+                // rest, and revert the branch ref with a compensating CAS.
+                let mut merged_saved: Vec<(i64, Change, Change)> = Vec::new();
+                let mut guard_missed = false;
                 for e in &passing {
                     let merged_oid = e.speculative_commit_oid.clone();
                     let snapshot_head = e.head_oid.clone();
                     let snapshot_spec = e.speculative_commit_oid.clone();
+                    let prev = match self.store.get_change(owner, name, e.change_number) {
+                        Ok(prev) => prev,
+                        Err(_) => {
+                            guard_missed = true;
+                            break;
+                        }
+                    };
                     let saved = self.store.update_change_if(
                         owner,
                         name,
@@ -2400,32 +2435,65 @@ impl ControlPlane {
                         },
                     )?;
                     let Some(saved) = saved else {
-                        landing_guard_missed = true;
-                        continue;
+                        guard_missed = true;
+                        break;
                     };
-                    // #31: train land is also a Merged transition; release the
-                    // author's matching leases and broadcast lease.released.
-                    let _ = self.store.auto_release_for_change(owner, name, &saved)?;
-                    landed_numbers.push(e.change_number);
-                    // Train lands count toward the same durable lands_ok counter.
-                    self.count_metric(owner, name, |m| m.lands_ok += 1);
-                    self.store.emit(
-                        &key,
-                        "train.landed",
-                        serde_json::json!({
-                            "number": e.change_number,
-                            "commit": e.speculative_commit_oid,
-                            "base_oid": base_oid,
-                            "actor": actor,
-                        }),
-                    );
+                    merged_saved.push((e.change_number, prev, saved));
                 }
-                if !landed_numbers.is_empty() {
-                    // #27: recompute mergeability for all remaining open changes on
-                    // the advanced default branch so in-flight PRs reflect the new tip.
-                    self.recompute_open_mergeability(&cfg, &cfg.default_branch, &tip);
-                    // Durable async peer push trigger after the branch advanced.
-                    self.queue_peer_push(&cfg, &tip);
+                if guard_missed {
+                    landing_guard_missed = true;
+                    // Undo any slots we already flipped to Merged in this pass.
+                    for (number, prev, saved) in merged_saved.into_iter().rev() {
+                        let _ = self.store.update_change_if(
+                            owner,
+                            name,
+                            number,
+                            |latest| {
+                                latest.state == ChangeStateKind::Merged
+                                    && latest.merged_commit_oid == saved.merged_commit_oid
+                            },
+                            |c| {
+                                *c = prev.clone();
+                            },
+                        );
+                    }
+                    // Compensating CAS branch revert: tip -> base_oid.
+                    self.run_fenced_epoch(owner, name, |epoch| {
+                        self.dp.update_ref(UpdateRefRequest {
+                            owner: owner.to_string(),
+                            name: name.to_string(),
+                            r#ref: format!("refs/heads/{}", cfg.default_branch),
+                            new_oid: base_oid.clone(),
+                            expected_old_oid: tip.clone(),
+                            fencing_epoch: epoch,
+                        })
+                    })?;
+                } else {
+                    for (number, _, saved) in &merged_saved {
+                        // #31: train land is also a Merged transition; release
+                        // the author's matching leases and broadcast lease.released.
+                        let _ = self.store.auto_release_for_change(owner, name, saved)?;
+                        landed_numbers.push(*number);
+                        // Train lands count toward the same durable lands_ok counter.
+                        self.count_metric(owner, name, |m| m.lands_ok += 1);
+                        self.store.emit(
+                            &key,
+                            "train.landed",
+                            serde_json::json!({
+                                "number": number,
+                                "commit": saved.merged_commit_oid,
+                                "base_oid": base_oid,
+                                "actor": actor,
+                            }),
+                        );
+                    }
+                    if !landed_numbers.is_empty() {
+                        // #27: recompute mergeability for all remaining open changes on
+                        // the advanced default branch so in-flight PRs reflect the new tip.
+                        self.recompute_open_mergeability(&cfg, &cfg.default_branch, &tip);
+                        // Durable async peer push trigger after the branch advanced.
+                        self.queue_peer_push(&cfg, &tip);
+                    }
                 }
             }
         }
@@ -2517,6 +2585,8 @@ impl ControlPlane {
         actor: &str,
         mode: graft_core::wire::LandMode,
     ) -> CpResult<Change> {
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.store.get_repo(owner, name)?;
         if cfg.mode == graft_core::model::RepoModeKind::ShadowReadOnly {
             return Err(CpError::invalid(format!(
@@ -3987,6 +4057,8 @@ impl ControlPlane {
                 };
             }
         };
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut msgs: Vec<String> = Vec::new();
         let mut results: Vec<HookRefResult> = Vec::new();
 
@@ -4247,6 +4319,8 @@ impl ControlPlane {
         };
         let opts = parse_push_options(&req.push_options);
         let principal = principal_for_hook(req, &opts);
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut msgs: Vec<String> = Vec::new();
         for u in &req.updates {
             if u.new_oid == ZERO_OID {
@@ -4467,22 +4541,40 @@ impl ControlPlane {
             opts.max_prs = 25;
         }
 
+        if !cfg.github_repo.is_empty()
+            && !graft_core::model::is_valid_github_repo_slug(&cfg.github_repo)
+        {
+            return Err(CpError::invalid(
+                "github_repo must be a valid owner/repo slug ([A-Za-z0-9._-] segments, no '..')",
+            ));
+        }
+        if !opts.github_repo.is_empty()
+            && !graft_core::model::is_valid_github_repo_slug(&opts.github_repo)
+        {
+            return Err(CpError::invalid(
+                "github_repo must be a valid owner/repo slug ([A-Za-z0-9._-] segments, no '..')",
+            ));
+        }
         let mut gh_owner = String::new();
         let mut gh_repo = String::new();
         let mut is_github = false;
-        if let Some((o, r)) = github::parse_github_repo(&cfg.upstream_url) {
+        let configured_slug = if !opts.github_repo.is_empty() {
+            opts.github_repo.as_str()
+        } else {
+            cfg.github_repo.as_str()
+        };
+        if !configured_slug.is_empty() {
+            if let Some((o, r)) = configured_slug.split_once('/')
+                && !o.is_empty()
+                && !r.is_empty()
+            {
+                gh_owner = o.to_string();
+                gh_repo = r.to_string();
+                is_github = true;
+            }
+        } else if let Some((o, r)) = github::parse_github_repo(&cfg.upstream_url) {
             gh_owner = o;
             gh_repo = r;
-            is_github = true;
-        }
-        if !is_github
-            && !opts.github_repo.is_empty()
-            && let Some((o, r)) = opts.github_repo.split_once('/')
-            && !o.is_empty()
-            && !r.is_empty()
-        {
-            gh_owner = o.to_string();
-            gh_repo = r.to_string();
             is_github = true;
         }
 

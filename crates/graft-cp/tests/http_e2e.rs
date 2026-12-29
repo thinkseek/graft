@@ -432,25 +432,26 @@ fn shadow_sync_status_report_and_maintenance() {
         br#"{"owner":"o","name":"r","upstream_url":"https://github.com/o/r.git","mode":"shadow_read_only"}"#,
     );
     assert_eq!(r.status, 201, "{}", String::from_utf8_lossy(&r.body));
+    let auth = [("Authorization", "Bearer admin-e2e")];
     let r = h.request(
         "POST",
         "/api/v1/repos/o/r/shadow/sync",
-        &[("Content-Type", "application/json")],
+        &[("Content-Type", "application/json"), auth[0]],
         br#"{"skip_github_api":true,"max_prs":5}"#,
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(json_body(&r)["base_oid"], "b".repeat(40));
 
-    let r = h.request("GET", "/api/v1/repos/o/r/shadow/status", &[], &[]);
+    let r = h.request("GET", "/api/v1/repos/o/r/shadow/status", &[auth[0]], &[]);
     assert_eq!(r.status, 200);
-    let r = h.request("GET", "/api/v1/repos/o/r/shadow/report", &[], &[]);
+    let r = h.request("GET", "/api/v1/repos/o/r/shadow/report", &[auth[0]], &[]);
     assert_eq!(r.status, 200);
     assert!(json_body(&r)["samples_count"].as_i64().unwrap() >= 1);
 
     let r = h.request(
         "POST",
         "/api/v1/repos/o/r/maintenance",
-        &[("Content-Type", "application/json")],
+        &[("Content-Type", "application/json"), auth[0]],
         br#"{"artifact_max_age_seconds":3600,"refresh_bundle":true}"#,
     );
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));

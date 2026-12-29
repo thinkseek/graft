@@ -213,6 +213,23 @@ pub fn run_service_inherited(
         return Err(format!("bare repository not found: {}", git_dir.display()));
     }
     let subcmd = command.service.subcommand();
+    let mut buffered_stdin: Option<Vec<u8>> = None;
+    if matches!(command.service, SshGitService::UploadArchive {})
+        && !command.view.is_all()
+        && !hide_ref_prefixes.is_empty()
+    {
+        let request = read_archive_request_from_stdin()?;
+        if let Some(reason) = gitexec::upload_archive_hidden_ref(&request, hide_ref_prefixes) {
+            use std::io::Write;
+            let line = format!("ERR {reason}\n");
+            let pkt = format!("{:04x}{line}", line.len() + 4);
+            let mut out = std::io::stdout();
+            let _ = out.write_all(pkt.as_bytes());
+            let _ = out.flush();
+            return Ok(1);
+        }
+        buffered_stdin = Some(request);
+    }
     let mut args =
         gitexec::service_config_args(subcmd, hide_ref_prefixes, command.view.is_all(), bundle_uri);
     args.push(subcmd.to_string());
@@ -220,18 +237,61 @@ pub fn run_service_inherited(
 
     let mut cmd = Command::new("git");
     cmd.args(&args);
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("LC_ALL", "C");
     for (k, v) in hook_env {
         cmd.env(k, v);
     }
+    if let Some(request) = buffered_stdin {
+        use std::io::Write;
+        cmd.stdin(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn git {subcmd}: {e}"))?;
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(&request);
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed to wait for git {subcmd}: {e}"))?;
+        return Ok(status.code().unwrap_or(1));
+    }
+    cmd.stdin(Stdio::inherit());
     let status = cmd
         .status()
         .map_err(|e| format!("failed to spawn git {subcmd}: {e}"))?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// Read the pkt-line framed `git-upload-archive` request from stdin, bounded
+/// to 1 MiB so a malicious peer cannot force unbounded buffering.
+fn read_archive_request_from_stdin() -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX_ARCHIVE_REQUEST_BYTES: usize = 1024 * 1024;
+    let mut out = Vec::new();
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    loop {
+        let mut hdr = [0u8; 4];
+        lock.read_exact(&mut hdr)
+            .map_err(|e| format!("read archive request header: {e}"))?;
+        let len_str =
+            std::str::from_utf8(&hdr).map_err(|e| format!("invalid archive pkt-line: {e}"))?;
+        let len = usize::from_str_radix(len_str, 16)
+            .map_err(|e| format!("invalid archive pkt-line length: {e}"))?;
+        out.extend_from_slice(&hdr);
+        if len == 0 {
+            return Ok(out);
+        }
+        if len < 4 || out.len().saturating_add(len - 4) > MAX_ARCHIVE_REQUEST_BYTES {
+            return Err("archive request too large or malformed".to_string());
+        }
+        let mut payload = vec![0u8; len - 4];
+        lock.read_exact(&mut payload)
+            .map_err(|e| format!("read archive request payload: {e}"))?;
+        out.extend_from_slice(&payload);
+    }
 }
 
 #[cfg(test)]
