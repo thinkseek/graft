@@ -1173,7 +1173,7 @@ fn is_direct_ref_name(rev: &str) -> bool {
         })
 }
 
-fn is_hex_oid(s: &str) -> bool {
+pub(crate) fn is_hex_oid(s: &str) -> bool {
     graft_core::model::is_hex_oid(s)
 }
 
@@ -1183,25 +1183,39 @@ fn validate_git_rev_arg(rev: &str) -> Result<(), String> {
 
 /// Resolve a revision to an OID. `Ok((oid, false))` for an unknown revision.
 ///
-/// Fast-paths plain loose refs (`refs/...`) via a direct file read when no
-/// custom `extra_env` is present and the repo does not use reftable, avoiding a
-/// `git rev-parse` subprocess on hot read/cache-check paths. Falls back to
-/// `git rev-parse` for packed refs, reftable, symbolic refs, and expressions.
+/// Resolve a revision to its 40-char OID. Returns `(oid, found)`.
+///
+/// Fast-paths plain loose refs (`refs/...`) via a direct file read for `files`
+/// repos and uses the atomic `reftable/tables.list` version stamp for reftable
+/// repos when `extra_env` is empty, avoiding `git rev-parse` subprocesses on
+/// hot read/cache-check paths with zero staleness.
 pub fn resolve_ref(
     git_dir: &str,
     extra_env: &[String],
     rev: &str,
 ) -> Result<(String, bool), String> {
     validate_git_rev_arg(rev)?;
-    if extra_env.is_empty() && is_direct_ref_name(rev) {
-        let dir = Path::new(git_dir);
-        if !dir.join("reftable").is_dir()
-            && let Ok(raw) = fs::read_to_string(dir.join(rev))
-        {
-            let trimmed = raw.trim();
-            if is_hex_oid(trimmed) {
-                return Ok((trimmed.to_string(), true));
-            }
+    let dir = Path::new(git_dir);
+    let rt_stamp = if extra_env.is_empty() {
+        crate::read_cache::reftable_stamp(dir)
+    } else {
+        None
+    };
+    if let Some(ref stamp) = rt_stamp
+        && let Some(oid) =
+            crate::read_cache::get_cached_ref(dir, rev, crate::read_cache::RefKind::Ref {}, stamp)
+    {
+        return Ok((oid, true));
+    }
+    if extra_env.is_empty()
+        && rt_stamp.is_none()
+        && is_direct_ref_name(rev)
+        && !dir.join("reftable").is_dir()
+        && let Ok(raw) = fs::read_to_string(dir.join(rev))
+    {
+        let trimmed = raw.trim();
+        if is_hex_oid(trimmed) {
+            return Ok((trimmed.to_string(), true));
         }
     }
     let out = run(
@@ -1221,7 +1235,19 @@ pub fn resolve_ref(
     if out.code != 0 {
         return Err(out.stderr_lossy());
     }
-    Ok((out.stdout_lossy().trim().to_string(), true))
+    let oid = out.stdout_lossy().trim().to_string();
+    if let Some(stamp) = rt_stamp
+        && !oid.is_empty()
+    {
+        crate::read_cache::put_cached_ref(
+            dir,
+            rev,
+            crate::read_cache::RefKind::Ref {},
+            stamp,
+            oid.clone(),
+        );
+    }
+    Ok((oid, true))
 }
 
 /// Atomic-ish ref update (or delete when `new_oid` is the 40-zero OID) with
@@ -4219,15 +4245,28 @@ pub fn validate_rel_path(path: &str, allow_empty: bool) -> Result<String, Browse
     Ok(trimmed.to_string())
 }
 
-/// Resolve a revision to its peeled commit OID. Any failure is `NotFound` so
-/// the HTTP layer can answer 404 for unknown refs/revisions.
-fn resolve_commit_oid(
+/// Resolve a revision to its peeled commit or tree OID, using the atomic
+/// reftable `tables.list` cache when `extra_env` is empty.
+fn resolve_peeled_oid(
     git_dir: &str,
     extra_env: &[String],
     rev: &str,
+    kind: crate::read_cache::RefKind,
+    peel: &str,
+    err_label: &str,
 ) -> Result<String, BrowseError> {
     validate_rev(rev)?;
-    let spec = format!("{rev}^{{commit}}");
+    let dir = Path::new(git_dir);
+    let rt_stamp = if extra_env.is_empty() {
+        crate::read_cache::reftable_stamp(dir)
+    } else {
+        None
+    };
+    if let Some(ref stamp) = rt_stamp
+        && let Some(oid) = crate::read_cache::get_cached_ref(dir, rev, kind, stamp)
+    {
+        return Ok(oid);
+    }
     let out = run(
         git_dir,
         extra_env,
@@ -4236,45 +4275,59 @@ fn resolve_commit_oid(
             "--verify".into(),
             "--quiet".into(),
             "--end-of-options".into(),
-            spec,
+            format!("{rev}^{{{peel}}}"),
         ],
     )
     .map_err(BrowseError::internal)?;
     if out.code != 0 {
-        return Err(BrowseError::not_found(format!("unknown revision {rev:?}")));
+        return Err(BrowseError::not_found(format!(
+            "unknown {err_label} {rev:?}"
+        )));
     }
     let oid = out.stdout_lossy().trim().to_string();
     if oid.is_empty() {
-        return Err(BrowseError::not_found(format!("unknown revision {rev:?}")));
+        return Err(BrowseError::not_found(format!(
+            "unknown {err_label} {rev:?}"
+        )));
+    }
+    if let Some(stamp) = rt_stamp {
+        crate::read_cache::put_cached_ref(dir, rev, kind, stamp, oid.clone());
     }
     Ok(oid)
 }
 
-/// Resolve a revision to its peeled tree OID (accepts tree SHAs, commits, or
-/// tags pointing to a commit/tree, #19).
-fn resolve_tree_oid(git_dir: &str, extra_env: &[String], rev: &str) -> Result<String, BrowseError> {
-    validate_rev(rev)?;
-    let spec = format!("{rev}^{{tree}}");
-    let out = run(
+/// Resolve a revision to its peeled commit OID. Any failure is `NotFound` so
+/// the HTTP layer can answer 404 for unknown refs/revisions.
+pub(crate) fn resolve_commit_oid(
+    git_dir: &str,
+    extra_env: &[String],
+    rev: &str,
+) -> Result<String, BrowseError> {
+    resolve_peeled_oid(
         git_dir,
         extra_env,
-        &[
-            "rev-parse".into(),
-            "--verify".into(),
-            "--quiet".into(),
-            "--end-of-options".into(),
-            spec,
-        ],
+        rev,
+        crate::read_cache::RefKind::Commit {},
+        "commit",
+        "revision",
     )
-    .map_err(BrowseError::internal)?;
-    if out.code != 0 {
-        return Err(BrowseError::not_found(format!("unknown tree {rev:?}")));
-    }
-    let oid = out.stdout_lossy().trim().to_string();
-    if oid.is_empty() {
-        return Err(BrowseError::not_found(format!("unknown tree {rev:?}")));
-    }
-    Ok(oid)
+}
+
+/// Resolve a revision to its peeled tree OID (accepts tree SHAs, commits, or
+/// tags pointing to a commit/tree, #19).
+pub(crate) fn resolve_tree_oid(
+    git_dir: &str,
+    extra_env: &[String],
+    rev: &str,
+) -> Result<String, BrowseError> {
+    resolve_peeled_oid(
+        git_dir,
+        extra_env,
+        rev,
+        crate::read_cache::RefKind::Tree {},
+        "tree",
+        "tree",
+    )
 }
 
 /// Read at most `cap` bytes from a spawned git child, killing it as soon as
