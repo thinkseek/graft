@@ -108,8 +108,18 @@ input::placeholder,textarea::placeholder{color:var(--muted); opacity:1}
 .topbar .brand{font-size:18px; cursor:pointer}
 .topbar .brand .mark{width:28px;height:28px;font-size:15px;border-radius:8px}
 .topbar-spacer{flex:1}
-.who{display:flex; align-items:center; gap:10px; font-size:13px; min-width:0}
+.who{position:relative; display:flex; align-items:center; gap:10px; font-size:13px; min-width:0}
+.who-identity,.who-meta{display:contents}
 .who .login{font-weight:650; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.acct-toggle{display:none}
+.acct-avatar{width:24px; height:24px; border-radius:999px; background:var(--accent-soft); color:var(--accent);
+  font:700 12px/1 var(--mono); display:grid; place-items:center; flex:none}
+@media (min-width:561px){
+  .who .login{order:1}
+  .who .badge{order:2}
+  #themeBtn{order:3}
+  #signOutBtn{order:4}
+}
 .badge{display:inline-flex; align-items:center; gap:6px; font-size:11.5px; font-weight:700;
   letter-spacing:.02em; text-transform:uppercase; padding:3px 9px; border-radius:999px; border:1px solid var(--border);
   background:var(--surface-2); color:var(--muted); white-space:nowrap;}
@@ -172,8 +182,27 @@ main{flex:1 0 auto; padding:26px 0 70px}
 @media (min-width:768px) and (not (pointer:coarse)){
   #repoSearch:placeholder-shown:not(:focus) + .kbd-hint{display:block}
 }
+.overview-head{display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px}
+.overview-head-title{display:flex; align-items:baseline; gap:10px; min-width:0}
+.repo-count{font-size:12px; color:var(--faint); font-variant-numeric:tabular-nums; white-space:nowrap}
 #newRepoBtn{flex:0 0 auto; white-space:nowrap}
-@media (max-width:560px){ .search-wrap,#newRepoBtn{flex:1 1 100%} }
+#newRepoBtn .btn-short{display:none}
+@media (max-width:560px){
+  .search-wrap{flex:1 1 100%}
+  #newRepoBtn{padding:0 14px}
+  #newRepoBtn .btn-full{display:none}
+  #newRepoBtn .btn-short{display:inline}
+  .acct-toggle{display:grid; place-items:center}
+  .who-identity{display:none; position:absolute; top:calc(100% + 8px); right:0; z-index:60; min-width:216px;
+    padding:12px; border-radius:12px; background:var(--surface); border:1px solid var(--border); box-shadow:var(--shadow);
+    flex-direction:column; align-items:stretch; gap:10px}
+  .who.open .who-identity{display:flex}
+  .who-meta{display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0}
+  .who-identity .login{max-width:none}
+  .who-identity #signOutBtn{width:100%; justify-content:center; border-color:var(--border)}
+  .topbar .brand .parent{display:none}
+  .topbar .brand .sub{color:var(--ink); font-weight:660; font-size:16px}
+}
 
 /* repo table / cards */
 .repo-list{display:flex; flex-direction:column; gap:12px}
@@ -553,11 +582,16 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
     <div class="wrap topbar-inner">
       <a class="brand" href="#/" aria-label="ThinkSeek Graft home"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="txt"><span class="parent">ThinkSeek<span class="sep">/</span></span><span class="sub">Graft</span></span></a>
       <div class="topbar-spacer"></div>
-      <div class="who">
-        <span class="login mono" id="whoLogin"></span>
-        <span class="badge" id="whoRole"></span>
+      <div class="who" id="whoWrap">
+        <div class="who-identity" id="acctPanel">
+          <div class="who-meta">
+            <span class="login mono" id="whoLogin"></span>
+            <span class="badge" id="whoRole"></span>
+          </div>
+          <button class="btn btn-sm btn-ghost" id="signOutBtn">Sign out</button>
+        </div>
         <button class="icon-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle light/dark theme">◐</button>
-        <button class="btn btn-sm btn-ghost" id="signOutBtn">Sign out</button>
+        <button class="icon-btn acct-toggle" id="acctToggle" type="button" aria-expanded="false" aria-controls="acctPanel" aria-label="Account menu"><span class="acct-avatar" id="acctAvatar" aria-hidden="true">?</span></button>
       </div>
     </div>
   </header>
@@ -1019,6 +1053,8 @@ function enterApp(me){
   var login=$("#whoLogin");
   login.textContent=me.login||"principal";
   login.title=login.textContent;
+  var av=$("#acctAvatar");
+  if(av) av.textContent=(login.textContent.trim().charAt(0)||"U").toUpperCase();
   var role=$("#whoRole");
   role.textContent=me.role||"read";
   role.className="badge role-"+(me.role||"read");
@@ -1049,7 +1085,28 @@ $("#loginForm").addEventListener("submit", async function(e){
   }
 });
 
+function closeAcctMenu(){
+  var w=$("#whoWrap"), b=$("#acctToggle");
+  if(w) w.classList.remove("open");
+  if(b) b.setAttribute("aria-expanded","false");
+}
+var acctBtn=$("#acctToggle");
+if(acctBtn){
+  acctBtn.addEventListener("click", function(e){
+    e.stopPropagation();
+    var w=$("#whoWrap");
+    var open=w && w.classList.toggle("open");
+    acctBtn.setAttribute("aria-expanded", open?"true":"false");
+  });
+}
+document.addEventListener("click", function(e){
+  var w=$("#whoWrap");
+  if(w && w.classList.contains("open") && !w.contains(e.target)) closeAcctMenu();
+});
+document.addEventListener("keydown", function(e){ if(e.key==="Escape") closeAcctMenu(); });
+
 $("#signOutBtn").addEventListener("click", function(){
+  closeAcctMenu();
   state.token=null; state.me=null;
   try{ localStorage.removeItem("graft_token"); }catch(e){}
   if(state.sse){ try{ state.sse.abort(); }catch(e){} state.sse=null; }
@@ -1194,12 +1251,12 @@ function renderError(view,err,retry){
 async function renderOverview(view, gen){
   var canCreate = atLeast(state.me && state.me.role, "write");
   view.innerHTML =
-    '<h1 class="page-title">Repositories</h1>'+
+    '<div class="overview-head"><div class="overview-head-title"><h1 class="page-title">Repositories</h1><span class="repo-count mono" id="repoCount"></span></div>'+
+    (canCreate ? '<button class="btn btn-primary" id="newRepoBtn" data-act="new-repo" type="button" title="Create a new repository"><span class="btn-full">+ New repository</span><span class="btn-short" aria-hidden="true">+ New</span></button>' : "")+'</div>'+
     '<div class="health" id="statusbar">Checking system health…</div>'+
     '<div class="search-row"><div class="search-wrap"><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg></span>'+
     '<input class="search-input" id="repoSearch" type="search" placeholder="Search repositories, owner, mode…" aria-label="Search repositories" aria-keyshortcuts="/">'+
-    '<kbd class="kbd-hint" aria-hidden="true">/</kbd></div>'+
-    (canCreate ? '<button class="btn btn-primary" id="newRepoBtn" data-act="new-repo" type="button" title="Create a new repository">+ New repository</button>' : "")+'</div>'+
+    '<kbd class="kbd-hint" aria-hidden="true">/</kbd></div></div>'+
     '<div class="repo-list" id="repoList"><div class="loading"><div class="spinner"></div></div></div>';
 
   var search=$("#repoSearch");
@@ -1303,6 +1360,10 @@ function paintRepos(){
     var hay=((c.owner||"")+"/"+(c.name||"")+" "+(c.mode||"")+" "+(c.description||"")).toLowerCase();
     return hay.indexOf(q)>=0;
   });
+  var rc=$("#repoCount");
+  if(rc){
+    rc.textContent=state.repos.length ? (q ? repos.length+" of "+state.repos.length : state.repos.length+" "+(state.repos.length===1?"repo":"repos")) : "";
+  }
   if(!state.repos.length){
     host.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">◇</div>'+
       '<div>No repositories yet.</div><div class="faint" style="margin-top:6px">Create one with the graft CLI or API to begin.</div></div></div>';
@@ -3187,6 +3248,28 @@ initTheme();
       showLogin("Unable to reach graft server: "+(e && e.message ? e.message : e));
     }
   }
+})();
+
+(function(){
+  if(!navigator.sendBeacon||!/^https:\/\/([a-z0-9-]+\.)?chenllm\.com$/i.test(location.origin))return;
+  var lcp=null,cls=0,inp=null,fontMs=null,errs=0,sent=false,t0=performance.now();
+  try{new PerformanceObserver(function(l){var e=l.getEntries();if(e.length)lcp=Math.round(e[e.length-1].startTime);}).observe({type:"largest-contentful-paint",buffered:true});}catch(_){}
+  try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){if(!e.hadRecentInput)cls+=e.value||0;});}).observe({type:"layout-shift",buffered:true});}catch(_){}
+  try{new PerformanceObserver(function(l){l.getEntries().forEach(function(e){if(e.duration&&(inp===null||e.duration>inp))inp=Math.round(e.duration);});}).observe({type:"event",durationThreshold:40,buffered:true});}catch(_){}
+  try{if(document.fonts&&document.fonts.ready)document.fonts.ready.then(function(){fontMs=Math.round(performance.now());}).catch(function(){});}catch(_){}
+  window.addEventListener("error",function(){errs=Math.min(errs+1,100);});
+  window.addEventListener("unhandledrejection",function(){errs=Math.min(errs+1,100);});
+  function flush(){
+    if(sent)return;sent=true;
+    var rawH=location.hash.split("?")[0];
+    var safeH=/^#\/[a-zA-Z0-9/_-]{0,48}$/.test(rawH)?rawH:"";
+    var route=((location.pathname||"/")+safeH).slice(0,64);
+    var p={project:"graft",route:route,viewport:innerWidth<=720?"mobile":"desktop",lcp_ms:lcp!==null?Math.min(60000,Math.max(0,lcp)):Math.min(60000,Math.round(performance.now()-t0)),cls_x1000:Math.min(10000,Math.round(cls*1000)),inp_ms:inp!==null?Math.min(60000,Math.max(0,inp)):null,font_ms:fontMs!==null?Math.min(30000,Math.max(0,fontMs)):null,js_errors:errs};
+    try{navigator.sendBeacon("https://spawn.chenllm.com/api/ui-telemetry",new Blob([JSON.stringify(p)],{type:"text/plain"}));}catch(_){}
+  }
+  document.addEventListener("visibilitychange",function(){if(document.visibilityState==="hidden")flush();});
+  window.addEventListener("pagehide",flush);
+  setTimeout(flush,6000);
 })();
 
 })();
