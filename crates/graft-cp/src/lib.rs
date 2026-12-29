@@ -22,7 +22,7 @@ pub mod webhook;
 
 pub use auth::{
     DEV_OPEN_ROLE, HttpAuth, TokenRegistry, constant_time_eq_digest, generate_raw_token,
-    hash_token, parse_authorization, repo_scope_allows,
+    hash_token, parse_authorization, repo_scope_allows, try_generate_raw_token,
 };
 pub use controlplane::{
     ControlPlane, FetchAllKept, GitHubApiMode, LoopHandle, ShadowSyncOptions,

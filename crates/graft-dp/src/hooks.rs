@@ -226,18 +226,54 @@ fn post_hook(bridge_url: &str, token: &str, payload: &HookRequest) -> Result<Hoo
     serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
 }
 
+fn parse_hook_ref_update(line: &str) -> Result<Option<HookRefUpdate>, String> {
+    let trimmed = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = trimmed.splitn(3, ' ');
+    let (Some(old_oid), Some(new_oid), Some(ref_name)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!("malformed hook ref update line: {trimmed:?}"));
+    };
+    let valid_oid =
+        |s: &str| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let bad_ref = ref_name.is_empty()
+        || ref_name.contains(' ')
+        || ref_name.contains("..")
+        || ref_name.ends_with(".lock")
+        || ref_name.bytes().any(|b| b < 0x20 || b == 0x7f);
+    if !valid_oid(old_oid) || !valid_oid(new_oid) || old_oid.len() != new_oid.len() || bad_ref {
+        return Err(format!("invalid hook ref update fields: {trimmed:?}"));
+    }
+    Ok(Some(HookRefUpdate {
+        old_oid: old_oid.to_string(),
+        new_oid: new_oid.to_string(),
+        ref_name: ref_name.to_string(),
+    }))
+}
+
 fn run_line_hook(kind: &str, bridge_url: &str, token: &str, repo: &str, actor: &str) -> i32 {
     let stdin = std::io::stdin();
     let mut updates = Vec::new();
     for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() == 3 {
-            updates.push(HookRefUpdate {
-                old_oid: fields[0].to_string(),
-                new_oid: fields[1].to_string(),
-                ref_name: fields[2].to_string(),
-            });
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[graft] hook stdin read failed: {e}");
+                return 1;
+            }
+        };
+        match parse_hook_ref_update(&line) {
+            Ok(Some(u)) => updates.push(u),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[graft] {e}");
+                return 1;
+            }
         }
     }
     let principal = principal_from_env(actor);
@@ -334,13 +370,13 @@ fn run_proc_receive_hook(bridge_url: &str, token: &str, repo: &str, actor: &str)
     };
     let mut updates = Vec::new();
     for line in &cmd_lines {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() == 3 {
-            updates.push(HookRefUpdate {
-                old_oid: fields[0].to_string(),
-                new_oid: fields[1].to_string(),
-                ref_name: fields[2].to_string(),
-            });
+        match parse_hook_ref_update(line) {
+            Ok(Some(u)) => updates.push(u),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[graft] {e}");
+                return 1;
+            }
         }
     }
     let mut push_opts = Vec::new();
@@ -499,5 +535,26 @@ mod tests {
             resolve_bridge_url(full),
             "http://h:1/internal/dp/hook-bridge"
         );
+    }
+
+    #[test]
+    fn parse_hook_ref_update_preserves_nbsp_and_rejects_malformed_lines() {
+        let oid = "0".repeat(40);
+        let nbsp_ref = "refs/heads/feat\u{00a0}v1";
+        let u = parse_hook_ref_update(&format!("{oid} {oid} {nbsp_ref}\n"))
+            .expect("valid NBSP ref")
+            .expect("non-empty update");
+        assert_eq!(u.ref_name, nbsp_ref);
+        assert!(parse_hook_ref_update("").unwrap().is_none());
+        assert!(parse_hook_ref_update(&format!("{oid} {oid}")).is_err());
+        assert!(parse_hook_ref_update("nothex 1234 refs/heads/main").is_err());
+        assert!(parse_hook_ref_update(&format!("{oid} {oid} refs/heads/a b")).is_err());
+        assert!(parse_hook_ref_update("deadbeef deadbeef refs/heads/main").is_err());
+        assert!(
+            parse_hook_ref_update(&format!("{oid} {} refs/heads/main", "1".repeat(64))).is_err()
+        );
+        assert!(parse_hook_ref_update(&format!("{oid} {oid} refs/heads/a..b")).is_err());
+        assert!(parse_hook_ref_update(&format!("{oid} {oid} refs/heads/main.lock")).is_err());
+        assert!(parse_hook_ref_update(&format!("{oid} {oid} refs/heads/bad\tref")).is_err());
     }
 }
