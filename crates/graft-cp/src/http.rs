@@ -1224,7 +1224,11 @@ fn send_and_cache_json<T: Serialize>(
             return;
         }
     };
-    let (body, wire) = if accept == (WireEncoding::Gzip {})
+    let already_encoded = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("Content-Encoding"));
+    let (body, wire) = if !already_encoded
+        && accept == (WireEncoding::Gzip {})
         && raw.len() >= GZIP_MIN_BYTES
         && let Some(gz) = gzip_bytes(&raw).filter(|g| g.len() < raw.len())
     {
@@ -4654,20 +4658,22 @@ fn handle_browse_tree(
     {
         return;
     }
+    let fetch_rev = cache_key
+        .as_ref()
+        .map(|(_, oid, _)| oid.clone())
+        .unwrap_or_else(|| rev.clone());
     let req = graft_core::wire::ListTreeRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev: rev.clone(),
+        rev: fetch_rev,
         path,
         recursive: false,
     };
     match cp.dp.list_tree(req) {
-        Ok(resp) => {
-            let commit_key = cache_key.and_then(|(repo_rev, oid, key)| {
-                let rev_ok = cp.store.repo_revision(owner, repo) == Some(repo_rev);
-                let oid_ok =
-                    immutable || resolve_cache_oid(cp, owner, repo, &rev).as_deref() == Some(&oid);
-                (rev_ok && oid_ok).then_some(key)
+        Ok(mut resp) => {
+            resp.rev = rev;
+            let commit_key = cache_key.and_then(|(repo_rev, _, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(repo_rev)).then_some(key)
             });
             send_and_cache_json(cache, stream, commit_key, &extra_headers, &resp);
         }
@@ -4727,7 +4733,7 @@ fn handle_browse_blob(
                 req_rev: rev.clone(),
                 resolved_oid,
                 path: path.clone(),
-                max_bytes,
+                max_bytes: max_bytes.clamp(1, 1_048_576),
             },
         ))
     });
@@ -4736,20 +4742,22 @@ fn handle_browse_blob(
     {
         return;
     }
+    let fetch_rev = cache_key
+        .as_ref()
+        .map(|(_, oid, _)| oid.clone())
+        .unwrap_or_else(|| rev.clone());
     let req = graft_core::wire::ReadBlobPreviewRequest {
         owner: owner.to_string(),
         name: repo.to_string(),
-        rev: rev.clone(),
+        rev: fetch_rev,
         path,
         max_bytes,
     };
     match cp.dp.read_blob_preview(req) {
-        Ok(resp) => {
-            let commit_key = cache_key.and_then(|(repo_rev, oid, key)| {
-                let rev_ok = cp.store.repo_revision(owner, repo) == Some(repo_rev);
-                let oid_ok =
-                    immutable || resolve_cache_oid(cp, owner, repo, &rev).as_deref() == Some(&oid);
-                (rev_ok && oid_ok).then_some(key)
+        Ok(mut resp) => {
+            resp.rev = rev;
+            let commit_key = cache_key.and_then(|(repo_rev, _, key)| {
+                (cp.store.repo_revision(owner, repo) == Some(repo_rev)).then_some(key)
             });
             send_and_cache_json(cache, stream, commit_key, &extra_headers, &resp);
         }

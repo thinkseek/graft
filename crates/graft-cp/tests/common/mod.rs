@@ -57,6 +57,7 @@ pub struct MockDp {
     pub extra_refs: Mutex<Vec<Ref>>,
     pub git_blobs: Mutex<HashMap<String, Vec<u8>>>,
     pub failover_stale: Mutex<Option<String>>,
+    pub browse_revs: Mutex<Vec<String>>,
 }
 
 impl MockDp {
@@ -185,6 +186,7 @@ impl DataPlaneClient for MockDp {
 
     fn list_tree(&self, req: ListTreeRequest) -> Result<ListTreeResponse, RpcError> {
         self.record("list_tree");
+        self.browse_revs.lock().unwrap().push(req.rev.clone());
         Ok(ListTreeResponse {
             rev: req.rev,
             resolved_oid: "t".repeat(40),
@@ -199,6 +201,7 @@ impl DataPlaneClient for MockDp {
         req: ReadBlobPreviewRequest,
     ) -> Result<ReadBlobPreviewResponse, RpcError> {
         self.record("read_blob_preview");
+        self.browse_revs.lock().unwrap().push(req.rev.clone());
         Ok(ReadBlobPreviewResponse {
             rev: req.rev,
             resolved_oid: "t".repeat(40),

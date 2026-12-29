@@ -346,14 +346,18 @@ fn http_read_cache_parity_hits_and_invalidation() {
     assert_eq!(t3.status, 200);
     assert!(String::from_utf8_lossy(&t3.body).contains(&oid2));
 
-    // 5. /tree & /blob: warm hits skip DP, immutable header preserved, hidden ref blocked.
+    // 5. /tree & /blob: warm hits skip DP, DP fetch is pinned to the resolved OID
+    // (eliminating ABA ref-toggle cache poisoning) while preserving caller `rev`.
+    h.dp.browse_revs.lock().unwrap().clear();
     let tree_before = h.dp_count("list_tree");
     let tr1 = h.get("/api/v1/repos/org/demo/tree?ref=main", &[]);
     let tr2 = h.get("/api/v1/repos/org/demo/tree?ref=main", &[]);
     assert_eq!(tr1.status, 200);
     assert_eq!(tr1.body, tr2.body);
     assert!(tr1.header("cache-control").is_none());
+    assert!(String::from_utf8_lossy(&tr1.body).contains("\"rev\":\"main\""));
     assert_eq!(h.dp_count("list_tree"), tree_before + 1);
+    assert_eq!(*h.dp.browse_revs.lock().unwrap(), vec![oid2.clone()]);
 
     let imm_path = format!("/api/v1/repos/org/demo/tree?ref={oid2}");
     let tr_imm1 = h.get(&imm_path, &[]);
@@ -368,12 +372,15 @@ fn http_read_cache_parity_hits_and_invalidation() {
     let hidden = h.get("/api/v1/repos/org/demo/tree?ref=refs/graft/secret", &[]);
     assert_eq!(hidden.status, 404);
 
+    h.dp.browse_revs.lock().unwrap().clear();
     let blob_before = h.dp_count("read_blob_preview");
     let b1 = h.get("/api/v1/repos/org/demo/blob?ref=main&path=Cargo.toml", &[]);
     let b2 = h.get("/api/v1/repos/org/demo/blob?ref=main&path=Cargo.toml", &[]);
     assert_eq!(b1.status, 200);
     assert_eq!(b1.body, b2.body);
+    assert!(String::from_utf8_lossy(&b1.body).contains("\"rev\":\"main\""));
     assert_eq!(h.dp_count("read_blob_preview"), blob_before + 1);
+    assert_eq!(*h.dp.browse_revs.lock().unwrap(), vec![oid2.clone()]);
 }
 
 #[test]
