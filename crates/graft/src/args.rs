@@ -148,6 +148,22 @@ pub struct ChangesArgs {
     pub state: String,
 }
 
+/// `graft train` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainAction {
+    Status,
+    Materialize,
+    Execute,
+}
+
+/// `train [materialize|execute]` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrainArgs {
+    pub global: GlobalOpts,
+    pub repo: RepoRef,
+    pub action: TrainAction,
+}
+
 /// `change <num>` arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeArgs {
@@ -157,6 +173,50 @@ pub struct ChangeArgs {
     pub repo: RepoRef,
     /// Change number.
     pub number: u64,
+}
+
+/// `change create` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeCreateArgs {
+    pub global: GlobalOpts,
+    pub repo: RepoRef,
+    pub title: String,
+    pub source: String,
+    pub target: String,
+    pub head: String,
+    pub base: String,
+    pub draft: bool,
+    pub claim_issue: String,
+}
+
+/// `review` subcommand payload discriminator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewAction {
+    Approve,
+    RequestChanges,
+    Comment { path: String, line: Option<u32> },
+}
+
+/// `review approve|request-changes|comment <num>` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewArgs {
+    pub global: GlobalOpts,
+    pub repo: RepoRef,
+    pub number: u64,
+    pub body: String,
+    pub commit: String,
+    pub action: ReviewAction,
+}
+
+/// `approval create` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCreateArgs {
+    pub global: GlobalOpts,
+    pub repo: RepoRef,
+    pub ref_name: String,
+    pub head_oid: String,
+    pub ttl_secs: Option<i64>,
+    pub reason: String,
 }
 
 /// `land <num>` arguments.
@@ -418,10 +478,20 @@ pub enum Command {
     Changes(ChangesArgs),
     /// `graft change <num> ...`
     Change(ChangeArgs),
+    /// `graft change create ...`
+    ChangeCreate(ChangeCreateArgs),
+    /// `graft change close <num> ...`
+    ChangeClose(ChangeArgs),
+    /// `graft change diff <num> ...`
+    ChangeDiff(ChangeArgs),
+    /// `graft review approve|request-changes|comment <num> ...`
+    Review(ReviewArgs),
+    /// `graft approval create ...`
+    ApprovalCreate(ApprovalCreateArgs),
     /// `graft radar ...`
     Radar(CommonArgs),
-    /// `graft train ...`
-    Train(CommonArgs),
+    /// `graft train [materialize|execute] ...`
+    Train(TrainArgs),
     /// `graft land <num> ...`
     Land(LandArgs),
     /// `graft lease claim ...` (alias `acquire`)
@@ -474,7 +544,12 @@ impl Command {
             Command::RepoDelete(a) => Some(&a.global),
             Command::Metrics(a) => Some(&a.global),
             Command::Changes(a) => Some(&a.global),
-            Command::Change(a) => Some(&a.global),
+            Command::Change(a) | Command::ChangeClose(a) | Command::ChangeDiff(a) => {
+                Some(&a.global)
+            }
+            Command::ChangeCreate(a) => Some(&a.global),
+            Command::Review(a) => Some(&a.global),
+            Command::ApprovalCreate(a) => Some(&a.global),
             Command::Radar(a) => Some(&a.global),
             Command::Train(a) => Some(&a.global),
             Command::Land(a) => Some(&a.global),
@@ -574,6 +649,17 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("since", ValueKind::Integer),
     ("limit", ValueKind::Integer),
     ("timeout", ValueKind::Integer),
+    ("title", ValueKind::String),
+    ("source", ValueKind::String),
+    ("target", ValueKind::String),
+    ("draft", ValueKind::Boolean),
+    ("claim-issue", ValueKind::String),
+    ("body", ValueKind::String),
+    ("commit", ValueKind::String),
+    ("path", ValueKind::String),
+    ("line", ValueKind::Integer),
+    ("ref", ValueKind::String),
+    ("reason", ValueKind::String),
 ];
 
 fn spec_for(raw_name: &str) -> Option<(&'static str, ValueKind)> {
@@ -1143,6 +1229,167 @@ fn parse_events(
     }))
 }
 
+fn req_flag(bag: &FlagBag, name: &str, cmd: &str) -> Result<String, ParseError> {
+    bag.string(name)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| ParseError::new(format!("{cmd} requires --{name}")))
+}
+
+fn opt_pos_i64(bag: &FlagBag, name: &str, cmd: &str) -> Result<Option<i64>, ParseError> {
+    if !bag.values.contains_key(name) {
+        return Ok(None);
+    }
+    let n = bag.integer(name, 0)?;
+    if n <= 0 {
+        return Err(ParseError::new(format!("{cmd} --{name} must be >= 1")));
+    }
+    Ok(Some(n))
+}
+
+fn parse_train(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let (action, rest) = match positionals.split_first() {
+        Some((s, rest)) if s == "materialize" => (TrainAction::Materialize, rest),
+        Some((s, rest)) if s == "execute" => (TrainAction::Execute, rest),
+        None => (TrainAction::Status, positionals),
+        Some((p, _)) if p.contains('/') => (TrainAction::Status, positionals),
+        Some((other, _)) => {
+            return Err(ParseError::new(format!(
+                "unknown train subcommand {other:?} (expected materialize|execute)"
+            )));
+        }
+    };
+    Ok(Command::Train(TrainArgs {
+        global: global.clone(),
+        repo: resolve_repo(bag, rest, env)?,
+        action,
+    }))
+}
+
+fn parse_change(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let s = |k| bag.string(k).unwrap_or_default();
+    let num_args = |p, cmd| {
+        Ok(ChangeArgs {
+            global: global.clone(),
+            repo: resolve_repo(bag, p, env)?,
+            number: resolve_number(bag, p, cmd)?,
+        })
+    };
+    if let Some((sub, rest)) = positionals.split_first() {
+        match sub.as_str() {
+            "create" => {
+                let (source, head) = (s("source"), s("head"));
+                if source.trim().is_empty() && head.trim().is_empty() {
+                    return Err(ParseError::new("change create requires --source or --head"));
+                }
+                return Ok(Command::ChangeCreate(ChangeCreateArgs {
+                    global: global.clone(),
+                    repo: resolve_repo(bag, rest, env)?,
+                    title: req_flag(bag, "title", "change create")?,
+                    source,
+                    target: s("target"),
+                    head,
+                    base: s("base"),
+                    draft: bag.boolean("draft", false)?,
+                    claim_issue: s("claim-issue"),
+                }));
+            }
+            "close" => return Ok(Command::ChangeClose(num_args(rest, "change close")?)),
+            "diff" => return Ok(Command::ChangeDiff(num_args(rest, "change diff")?)),
+            _ => {}
+        }
+    }
+    Ok(Command::Change(num_args(positionals, "change")?))
+}
+
+fn parse_review(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let Some((sub, rest)) = positionals.split_first() else {
+        return Err(ParseError::new(
+            "usage: graft review approve|request-changes|comment <num> [flags]",
+        ));
+    };
+    let (action, body) = match sub.as_str() {
+        "approve" | "request-changes" => {
+            if bag.values.contains_key("path") || bag.values.contains_key("line") {
+                return Err(ParseError::new("--path/--line require `review comment`"));
+            }
+            match sub.as_str() {
+                "approve" => (
+                    ReviewAction::Approve,
+                    bag.string("body").unwrap_or_default(),
+                ),
+                _ => (
+                    ReviewAction::RequestChanges,
+                    req_flag(bag, "body", "review request-changes")?,
+                ),
+            }
+        }
+        "comment" => {
+            let path = bag.string("path").unwrap_or_default();
+            let line = opt_pos_i64(bag, "line", "review comment")?
+                .map(|n| {
+                    if path.trim().is_empty() {
+                        return Err(ParseError::new("review comment --line requires --path"));
+                    }
+                    u32::try_from(n).map_err(|_| ParseError::new("--line out of range"))
+                })
+                .transpose()?;
+            (
+                ReviewAction::Comment { path, line },
+                req_flag(bag, "body", "review comment")?,
+            )
+        }
+        other => {
+            return Err(ParseError::new(format!(
+                "unknown review subcommand {other:?}"
+            )));
+        }
+    };
+    Ok(Command::Review(ReviewArgs {
+        global: global.clone(),
+        repo: resolve_repo(bag, rest, env)?,
+        number: resolve_number(bag, rest, &format!("review {sub}"))?,
+        body,
+        commit: bag.string("commit").unwrap_or_default(),
+        action,
+    }))
+}
+
+fn parse_approval(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let Some((_, rest)) = positionals.split_first().filter(|(s, _)| *s == "create") else {
+        return Err(ParseError::new(
+            "usage: graft approval create [owner/name] [flags]",
+        ));
+    };
+    Ok(Command::ApprovalCreate(ApprovalCreateArgs {
+        global: global.clone(),
+        repo: resolve_repo(bag, rest, env)?,
+        ref_name: req_flag(bag, "ref", "approval create")?,
+        head_oid: req_flag(bag, "head", "approval create")?,
+        ttl_secs: opt_pos_i64(bag, "ttl", "approval create")?,
+        reason: bag.string("reason").unwrap_or_default(),
+    }))
+}
+
 /// Parse raw argv tokens (excluding the program name) into a command.
 pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
     // `--version`/`-V` and `-h` are handled before lexing so short aliases do
@@ -1176,17 +1423,15 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
         "artifact" => parse_artifact(&global, &bag, rest, &env)?,
         "events" => parse_events(&global, &bag, rest, &env)?,
         "radar" => Command::Radar(common_args(&global, &bag, rest, &env)?),
-        "train" => Command::Train(common_args(&global, &bag, rest, &env)?),
+        "train" => parse_train(&global, &bag, rest, &env)?,
         "changes" | "pulls" => Command::Changes(ChangesArgs {
             global,
             repo: resolve_repo(&bag, rest, &env)?,
             state: bag.string("state").unwrap_or_default(),
         }),
-        "change" => Command::Change(ChangeArgs {
-            global,
-            repo: resolve_repo(&bag, rest, &env)?,
-            number: resolve_number(&bag, rest, "change")?,
-        }),
+        "change" => parse_change(&global, &bag, rest, &env)?,
+        "review" => parse_review(&global, &bag, rest, &env)?,
+        "approval" => parse_approval(&global, &bag, rest, &env)?,
         "land" => {
             let mode =
                 graft_core::wire::LandMode::parse_str(&bag.string("mode").unwrap_or_default())
@@ -1230,8 +1475,14 @@ Commands:
   graft metrics       [--server URL] [--format table|json]
   graft changes       --server URL --repo owner/name [--state open|queued|merged|closed]
   graft change <num>  --server URL --repo owner/name
+  graft change create [owner/name] --title T (--source REF | --head OID) [--target B] [--base OID] [--draft] [--claim-issue ID]
+  graft change close  <num> [owner/name]
+  graft change diff   <num> [owner/name]
+  graft review approve|request-changes <num> [owner/name] [--body T] [--commit SHA]
+  graft review comment <num> [owner/name] --body T [--path P] [--line N] [--commit SHA]
+  graft approval create [owner/name] --ref REF --head OID [--ttl SECS] [--reason T]
   graft radar         --server URL --repo owner/name
-  graft train         --server URL --repo owner/name
+  graft train [materialize|execute] [owner/name]
   graft land <num>    --server URL --repo owner/name
   graft lease claim   --server URL --repo owner/name --kind issue|path_prefix --value SCOPE --login USER [--agent ID] [--machine ID] [--ttl 7200]
   graft lease list    --server URL --repo owner/name
@@ -1760,6 +2011,49 @@ mod tests {
                 assert_eq!(a.timeout, 5);
             }
             other => panic!("expected EventsWatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_workflow_commands_and_rejects_invalid() {
+        let p = |s: &str| parse_str(&s.split_whitespace().collect::<Vec<_>>());
+        assert!(matches!(p("train o/r"), Ok(Command::Train(a)) if a.action == TrainAction::Status));
+        assert!(
+            matches!(p("train materialize o/r"), Ok(Command::Train(a)) if a.action == TrainAction::Materialize)
+        );
+        assert!(
+            matches!(p("train execute --repo o/r"), Ok(Command::Train(a)) if a.action == TrainAction::Execute)
+        );
+        assert!(
+            matches!(p("change create o/r --title A --source refs/heads/f --target main --draft --claim-issue 4"), Ok(Command::ChangeCreate(a)) if a.draft && a.claim_issue == "4")
+        );
+        assert!(matches!(p("change close 7 o/r"), Ok(Command::ChangeClose(a)) if a.number == 7));
+        assert!(matches!(p("change diff o/r 8"), Ok(Command::ChangeDiff(a)) if a.number == 8));
+        assert!(
+            matches!(p("review approve 5 o/r --commit abc"), Ok(Command::Review(a)) if a.number == 5 && a.action == ReviewAction::Approve)
+        );
+        assert!(
+            matches!(p("review request-changes 5 o/r --body fix"), Ok(Command::Review(a)) if a.action == ReviewAction::RequestChanges)
+        );
+        assert!(
+            matches!(p("review comment 5 o/r --body nit --path a.rs --line 3"), Ok(Command::Review(a)) if matches!(a.action, ReviewAction::Comment { line: Some(3), .. }))
+        );
+        assert!(
+            matches!(p("approval create o/r --ref refs/heads/main --head abc --ttl 600 --reason hotfix"), Ok(Command::ApprovalCreate(a)) if a.ttl_secs == Some(600))
+        );
+        for bad in [
+            "train bogus o/r",
+            "change create o/r --source f",
+            "change create o/r --title t",
+            "review request-changes 5 o/r",
+            "review approve 5 o/r --path a.rs",
+            "review comment 5 o/r --body n --line 3",
+            "review comment 5 o/r --body n --path a.rs --line 0",
+            "approval create o/r --ref r",
+            "approval create o/r --ref r --head h --ttl 0",
+            "approval bogus o/r",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
         }
     }
 }

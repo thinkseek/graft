@@ -104,9 +104,20 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
         Command::RepoDelete(_) => render_repo_delete(&value),
         Command::Metrics(_) => render_metrics(&value),
         Command::Changes(_) => render_changes(&value),
-        Command::Change(_) => render_change(&value),
+        Command::Change(_) => render_change(&value, "Change"),
+        Command::ChangeCreate(_) => render_change(&value, "Created change"),
+        Command::ChangeClose(_) => render_change(&value, "Closed change"),
+        Command::ChangeDiff(_) => render_change_diff(&value),
+        Command::Review(args) => render_note(
+            &value,
+            matches!(args.action, crate::args::ReviewAction::Comment { .. }),
+        ),
+        Command::ApprovalCreate(_) => render_approval_create(&value),
         Command::Radar(_) => render_radar(&value),
-        Command::Train(_) => render_train(&value),
+        Command::Train(args) => match args.action {
+            crate::args::TrainAction::Execute => render_train_execute(&value),
+            _ => render_train(&value),
+        },
         Command::Land(_) => render_land(&value),
         Command::LeaseList(_) => render_lease_list(&value),
         Command::LeaseClaim(_) => render_lease_mutation(&value, "claimed"),
@@ -246,13 +257,13 @@ fn render_changes(value: &Value) -> String {
     })
 }
 
-fn render_change(value: &Value) -> String {
+fn render_change(value: &Value, heading: &str) -> String {
     // GET /pulls/{n} returns {"change": {...}, "attestations": [...]}.
     let change = value.get("change").unwrap_or(value);
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "Change #{} — {}",
+        "{heading} #{} — {}",
         as_i64(change, "number"),
         as_str(change, "title")
     );
@@ -286,6 +297,76 @@ fn render_change(value: &Value) -> String {
     let atts = as_array(value, "attestations");
     if !atts.is_empty() {
         let _ = writeln!(out, "  attestations: {}", atts.len());
+    }
+    out
+}
+
+fn render_change_diff(value: &Value) -> String {
+    let trunc = value
+        .get("truncated_at")
+        .and_then(Value::as_u64)
+        .map_or_else(String::new, |n| format!(" [truncated at {n} bytes]"));
+    let mut out = format!(
+        "Diff {}..{} ({} files){trunc}\n",
+        short_oid(as_str(value, "base")),
+        short_oid(as_str(value, "head")),
+        as_i64(value, "files_changed")
+    );
+    let diff = as_str(value, "diff");
+    out.push_str(if diff.is_empty() { "No diff.\n" } else { diff });
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn render_note(value: &Value, is_comment: bool) -> String {
+    let (id, num) = (as_str(value, "id"), as_i64(value, "change_number"));
+    let mut out = if is_comment {
+        format!("Comment {id} on #{num}")
+    } else {
+        format!("Review {id} on #{num} [{}]", as_str(value, "state"))
+    };
+    let (path, line) = (as_str(value, "path"), as_i64(value, "line"));
+    if is_comment && !path.is_empty() {
+        let _ = write!(out, " {path}");
+        if line > 0 {
+            let _ = write!(out, ":{line}");
+        }
+    }
+    let author = nested_str(value, "author", "login");
+    if !author.is_empty() {
+        let _ = write!(out, " by {author}");
+    }
+    let commit = as_str(value, "commit_id");
+    if !commit.is_empty() {
+        let _ = write!(out, " ({})", short_oid(commit));
+    }
+    let body = as_str(value, "body");
+    if body.is_empty() {
+        out.push('\n');
+    } else {
+        let _ = write!(out, "\n  {body}\n");
+    }
+    out
+}
+
+fn render_approval_create(value: &Value) -> String {
+    let mut out = format!(
+        "Created approval {} for {} {}@{}\n  token: {}\n",
+        as_str(value, "id"),
+        as_str(value, "repo"),
+        as_str(value, "ref"),
+        short_oid(as_str(value, "head_oid")),
+        as_str(value, "token")
+    );
+    for (label, val) in [
+        ("expires", as_str(value, "expires_at")),
+        ("issued_by", nested_str(value, "issued_by", "login")),
+    ] {
+        if !val.is_empty() {
+            let _ = writeln!(out, "  {label}: {val}");
+        }
     }
     out
 }
@@ -369,24 +450,21 @@ fn render_radar(value: &Value) -> String {
     out
 }
 
-fn render_train(value: &Value) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "Train for {}", as_str(value, "repo"));
-    let _ = writeln!(
-        out,
-        "  clean: {}  blocked: {}",
-        as_i64(value, "clean_count"),
-        as_i64(value, "blocked_count")
-    );
-    for entry in as_array(value, "entries") {
+fn render_train_entries(entries: &[Value], out: &mut String) {
+    for entry in entries {
         let status = as_str(entry, "status");
-        let _ = writeln!(
+        let _ = write!(
             out,
             "  {}. #{} [{status}] {}",
             as_i64(entry, "position"),
             as_i64(entry, "change_number"),
             as_str(entry, "title")
         );
+        let spec = as_str(entry, "speculative_commit_oid");
+        if !spec.is_empty() {
+            let _ = write!(out, " spec={}", short_oid(spec));
+        }
+        out.push('\n');
         if status == "blocked" {
             let reason = as_str(entry, "reason");
             if !reason.is_empty() {
@@ -403,10 +481,59 @@ fn render_train(value: &Value) -> String {
             }
         }
     }
+}
+
+fn render_train(value: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Train for {}", as_str(value, "repo"));
+    let _ = writeln!(
+        out,
+        "  clean: {}  blocked: {}",
+        as_i64(value, "clean_count"),
+        as_i64(value, "blocked_count")
+    );
+    render_train_entries(as_array(value, "entries"), &mut out);
     let final_tree = as_str(value, "final_tree_oid");
     if !final_tree.is_empty() {
         let _ = writeln!(out, "  final tree: {}", short_oid(final_tree));
     }
+    out
+}
+
+fn render_train_execute(value: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Train execute for {} ({})",
+        as_str(value, "repo"),
+        as_str(value, "base_branch")
+    );
+    let _ = writeln!(
+        out,
+        "  base: {} -> {}",
+        short_oid(as_str(value, "old_base_oid")),
+        short_oid(as_str(value, "new_base_oid"))
+    );
+    let nums = |key| {
+        let s = as_array(value, key)
+            .iter()
+            .filter_map(Value::as_i64)
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if s.is_empty() { "none".to_owned() } else { s }
+    };
+    let _ = writeln!(
+        out,
+        "  landed: {}  evicted: {}",
+        nums("landed_numbers"),
+        nums("evicted_numbers")
+    );
+    let policy = as_str(value, "policy_hash");
+    if !policy.is_empty() {
+        let _ = writeln!(out, "  policy: {}", short_oid(policy));
+    }
+    render_train_entries(as_array(value, "entries"), &mut out);
     out
 }
 
@@ -1088,5 +1215,16 @@ mod tests {
     fn event_line_falls_back_to_kind_when_data_unparseable() {
         let line = event_line("", "ping", ": connected");
         assert_eq!(line, "ping");
+    }
+
+    #[test]
+    fn renders_diff_json_and_note() {
+        let diff = render_change_diff(
+            &serde_json::json!({"base":"1111111111111111","head":"2222222222222222","files_changed":1,"truncated_at":512,"diff":"+ok"}),
+        );
+        assert!(diff.contains("truncated at 512 bytes") && diff.contains("+ok\n"));
+        assert!(render_note(&serde_json::json!({"id":"c1","change_number":4,"path":"a.rs","line":7,"body":"nit","author":{"login":"bob"}}), true).contains("Comment c1 on #4 a.rs:7 by bob"));
+        assert!(render_train_execute(&serde_json::json!({"repo":"o/r","base_branch":"main","old_base_oid":"1111111111111111","new_base_oid":"2222222222222222","landed_numbers":[1,2],"evicted_numbers":[]})).contains("landed: #1, #2  evicted: none"));
+        assert!(pretty_json(br#"{"landed_numbers":[1]}"#).contains("\"landed_numbers\""));
     }
 }

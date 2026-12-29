@@ -84,7 +84,7 @@ fn is_repo_scoped_invocation(argv: &[String]) -> bool {
     // Locate the top-level command token (global flags may precede it).
     let heads = [
         "repo", "lease", "check", "artifact", "events", "shadow", "peer", "radar", "train",
-        "changes", "pulls", "change", "land", "maintain",
+        "changes", "pulls", "change", "review", "approval", "land", "maintain",
     ];
     let Some(idx) = argv.iter().position(|a| heads.contains(&a.as_str())) else {
         return false;
@@ -93,6 +93,8 @@ fn is_repo_scoped_invocation(argv: &[String]) -> bool {
     let sub = argv.get(idx + 1).map(String::as_str);
     match head {
         "radar" | "train" | "changes" | "pulls" | "change" | "land" | "maintain" => true,
+        "review" => matches!(sub, Some("approve" | "request-changes" | "comment")),
+        "approval" => matches!(sub, Some("create")),
         "repo" => matches!(sub, Some("create" | "update" | "delete")),
         "lease" => matches!(
             sub,
@@ -231,9 +233,16 @@ mod inference_tests {
 
     #[test]
     fn peer_subcommands_participate_in_origin_inference() {
-        let s: Vec<String> = ["peer", "status"].into_iter().map(String::from).collect();
-        let y: Vec<String> = ["peer", "sync"].into_iter().map(String::from).collect();
-        assert!(is_repo_scoped_invocation(&s));
-        assert!(is_repo_scoped_invocation(&y));
+        for cmd in [
+            &["peer", "status"][..],
+            &["peer", "sync"],
+            &["review", "approve", "1"],
+            &["review", "request-changes", "1"],
+            &["review", "comment", "1"],
+            &["approval", "create"],
+        ] {
+            let argv: Vec<String> = cmd.iter().map(|s| (*s).to_owned()).collect();
+            assert!(is_repo_scoped_invocation(&argv), "{cmd:?}");
+        }
     }
 }
