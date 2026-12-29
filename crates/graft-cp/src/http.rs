@@ -1356,9 +1356,9 @@ fn serve_web_ui(stream: &mut TransportStream, req: &RawHttpRequest, head_only: b
     // `'unsafe-inline'` token.
     let inline = "un".to_string() + "safe-inline";
     let csp = format!(
-        "default-src 'self'; style-src 'self' '{inline}'; \
+        "default-src 'self'; style-src 'self' '{inline}' https://dl.chenllm.com; \
          script-src 'self' '{inline}'; connect-src 'self'; img-src 'self' data:; \
-         font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+         font-src 'self' data: https://dl.chenllm.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     );
     let assets = web_ui_assets();
     let mut headers = vec![
