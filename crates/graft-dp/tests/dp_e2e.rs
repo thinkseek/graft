@@ -1167,3 +1167,85 @@ fn spawn_bundle_ingest_scans_quarantine_and_protected_paths_before_ref_update() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn spawn_bundle_ingest_rejects_reverted_intermediate_protected_path_edit() {
+    use graft_core::wire::{SpawnBundleIngestDPRequest, SpawnQuarantinePolicy};
+    use sha2::{Digest, Sha256};
+
+    let root = temp_root("spawn-reverted-protected");
+    let dp = DataPlane::new(&root, "http://127.0.0.1:1".into(), "tok".into(), None, None).unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "r".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+    let bare = dp.git_dir("o", "r");
+    let bare_s = bare.display().to_string();
+
+    let work = seed_work_repo(&root);
+    let base_oid = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["branch", "base", &base_oid]);
+    gitexec::must_run(
+        &bare_s,
+        &[],
+        &[
+            "fetch".into(),
+            work.display().to_string(),
+            "base:refs/heads/main".into(),
+        ],
+    )
+    .unwrap();
+
+    // c1 touches a protected path, c2 reverts it: net base..head diff is
+    // empty, yet the pushed history contains the protected-path edit.
+    git(&work, &["checkout", "-B", "reverted", &base_oid]);
+    std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+    std::fs::write(work.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "touch protected"]);
+    git(&work, &["rm", "-q", ".github/workflows/ci.yml"]);
+    git(&work, &["commit", "-m", "revert protected"]);
+    let path = root.join("reverted.bundle");
+    git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            path.to_str().unwrap(),
+            &format!("{base_oid}..HEAD"),
+        ],
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    let sha: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let target = "refs/changes/spawn-reverted/head";
+    let err = dp
+        .ingest_bundle(SpawnBundleIngestDPRequest {
+            owner: "o".into(),
+            name: "r".into(),
+            target_ref: target.into(),
+            bundle_sha256: sha,
+            bundle_bytes: bytes,
+            fencing_epoch: 5,
+            expected_old_oid: String::new(),
+            quarantine: Some(SpawnQuarantinePolicy {
+                protected_paths: vec![".github/".into()],
+                ..SpawnQuarantinePolicy::default()
+            }),
+        })
+        .expect_err("reverted protected-path edit must be rejected");
+    assert!(
+        matches!(err, RpcError::BadRequest(_)) && err.to_string().contains("protected paths"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !gitexec::resolve_ref(&bare_s, &[], target).unwrap().1,
+        "rejected bundle must not update the target ref"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
