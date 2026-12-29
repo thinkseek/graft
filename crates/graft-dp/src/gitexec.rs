@@ -277,28 +277,40 @@ fn redact_git_text(input: &str) -> String {
     let mut url_redacted = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(scheme_pos) = rest.find("://") {
-        let after = &rest[scheme_pos + 3..];
-        let auth_end = after
-            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#' | '"'))
-            .unwrap_or(after.len());
-        let auth = &after[..auth_end];
-        if let Some(at_pos) = auth.rfind('@') {
-            url_redacted.push_str(&rest[..scheme_pos + 3]);
+        url_redacted.push_str(&rest[..scheme_pos + 3]);
+        let after_scheme = &rest[scheme_pos + 3..];
+        // The authority/userinfo ends at whitespace or the start of the path,
+        // query, or fragment. Quotes are deliberately NOT authority delimiters:
+        // credentials may contain `"`/`'` (e.g. `https://ali"ce:tok@host/repo`)
+        // and must stay redacted through the terminating `@`.
+        let authority_end = after_scheme
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let after_authority = if let Some(at_pos) = authority.rfind('@') {
             url_redacted.push_str("[redacted]@");
-            rest = &after[at_pos + 1..];
+            &after_scheme[at_pos + 1..]
         } else {
-            url_redacted.push_str(&rest[..scheme_pos + 3 + auth_end]);
-            rest = &after[auth_end..];
+            url_redacted.push_str(authority);
+            &after_scheme[authority_end..]
+        };
+        // The URL token (host/path/query/fragment) ends at whitespace or a
+        // closing quote from the surrounding log line.
+        let token_end = after_authority
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\''))
+            .unwrap_or(after_authority.len());
+        let token = &after_authority[..token_end];
+        if let Some(pos) = token.find(['?', '#']) {
+            url_redacted.push_str(&token[..pos]);
+            if token.as_bytes()[pos] == b'?' {
+                url_redacted.push_str("?[redacted]");
+            } else {
+                url_redacted.push_str("#[redacted]");
+            }
+        } else {
+            url_redacted.push_str(token);
         }
-        // Strip URL query strings so tokens in `?token=...` never leak into errors.
-        let url_end = rest
-            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '#' | '"'))
-            .unwrap_or(rest.len());
-        if let Some(q_pos) = rest[..url_end].find('?') {
-            url_redacted.push_str(&rest[..q_pos]);
-            url_redacted.push_str("?[redacted]");
-            rest = &rest[url_end..];
-        }
+        rest = &after_authority[token_end..];
     }
     url_redacted.push_str(rest);
 
@@ -915,10 +927,6 @@ fn validate_git_rev_arg(rev: &str) -> Result<(), String> {
     graft_core::model::validate_git_revision(rev)
 }
 
-pub fn validate_git_remote_url(url: &str) -> Result<(), String> {
-    graft_core::model::validate_git_remote_url(url)
-}
-
 /// Resolve a revision to an OID. `Ok((oid, false))` for an unknown revision.
 ///
 /// Fast-paths plain loose refs (`refs/...`) via a direct file read when no
@@ -1263,6 +1271,14 @@ pub fn diff_stat(
             ds.modified.push(path.to_string());
         }
     }
+    // Protected-path enforcement and blast analysis must see every path
+    // touched by ANY intermediate commit in the pushed range, not only the
+    // two-dot endpoints: an edit reverted by `head` still entered history.
+    let spec = range_spec(base, head);
+    let commits = rev_list_commits(git_dir, extra_env, &spec)?;
+    for change in collect_diff_tree_changes(git_dir, extra_env, &commits)? {
+        push_all(&change.path);
+    }
     Ok(ds)
 }
 
@@ -1271,6 +1287,112 @@ fn range_spec(base: &str, head: &str) -> String {
         head.to_string()
     } else {
         format!("{base}..{head}")
+    }
+}
+
+fn is_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
+}
+
+/// List commit OIDs reachable from `spec` (`base..head` or `head` for root).
+fn rev_list_commits(
+    git_dir: &str,
+    extra_env: &[String],
+    spec: &str,
+) -> Result<Vec<String>, String> {
+    let out = run(git_dir, extra_env, &["rev-list".into(), spec.to_string()])?;
+    if out.code != 0 {
+        return Err(format!("git rev-list failed: {}", out.stderr_lossy()));
+    }
+    Ok(out
+        .stdout_lossy()
+        .split_whitespace()
+        .filter(|s| is_hex_oid(s))
+        .map(str::to_string)
+        .collect())
+}
+
+struct RawDiffChange {
+    old_oid: String,
+    new_oid: String,
+    path: String,
+}
+
+/// Collect every `(old_oid, new_oid, path)` raw-diff record across each
+/// commit by piping the commit list through one NUL-delimited
+/// `git diff-tree --stdin --root -m -r -z --no-renames --raw --no-commit-id`
+/// invocation. Paths are emitted raw (never C-quoted) so quotes, `\r`, `\n`,
+/// and leading spaces survive exactly.
+fn collect_diff_tree_changes(
+    git_dir: &str,
+    extra_env: &[String],
+    commits: &[String],
+) -> Result<Vec<RawDiffChange>, String> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stdin = String::with_capacity(commits.len() * 42);
+    for c in commits {
+        stdin.push_str(c);
+        stdin.push('\n');
+    }
+    let out = run_with_stdin(
+        git_dir,
+        extra_env,
+        &[
+            "diff-tree".into(),
+            "--stdin".into(),
+            "--root".into(),
+            "-m".into(),
+            "-r".into(),
+            "-z".into(),
+            "--no-renames".into(),
+            "--raw".into(),
+            "--no-commit-id".into(),
+        ],
+        Some(stdin.as_bytes()),
+    )?;
+    if out.code != 0 {
+        return Err(format!(
+            "git diff-tree --stdin failed: {}",
+            out.stderr_lossy()
+        ));
+    }
+    let tokens: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+    let mut changes = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let meta = tokens[i];
+        if meta.is_empty() || meta.first() != Some(&b':') {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= tokens.len() {
+            break;
+        }
+        let path = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+        i += 2;
+        let meta = String::from_utf8_lossy(meta);
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() < 5 || path.is_empty() {
+            continue;
+        }
+        changes.push(RawDiffChange {
+            old_oid: parts[2].to_string(),
+            new_oid: parts[3].to_string(),
+            path,
+        });
+    }
+    Ok(changes)
+}
+
+fn push_oid_path(map: &mut std::collections::HashMap<String, Vec<String>>, oid: &str, path: &str) {
+    if path.is_empty() || !is_hex_oid(oid) || is_zero_oid(oid) {
+        return;
+    }
+    let paths = map.entry(oid.to_string()).or_default();
+    if !paths.iter().any(|existing| existing == path) {
+        paths.push(path.to_string());
     }
 }
 
@@ -1362,6 +1484,10 @@ pub struct QuarantineScanParams<'a> {
 pub fn streaming_quarantine_scan(
     params: &QuarantineScanParams<'_>,
 ) -> Result<QuarantineFinding, String> {
+    validate_git_rev_arg(params.head)?;
+    if !params.base.is_empty() && params.base != ZERO_OID {
+        validate_git_rev_arg(params.base)?;
+    }
     let rules: Vec<CompiledCustomRule> = compile_custom_rules(params.custom_rules)?;
     let spec = range_spec(params.base, params.head);
 
@@ -1476,72 +1602,6 @@ fn scan_commit_messages_stream(
 
 type ScannedBlob = (String, String, u64);
 
-/// Decode a Git C-quoted path (the `"..."` form emitted by `rev-list`
-/// even with `core.quotePath=false` for paths containing tabs/newlines/
-/// quotes/backslashes or non-UTF8 bytes).
-fn decode_git_quoted_path(raw: &str) -> String {
-    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
-        return raw.to_string();
-    }
-    let bytes = raw.as_bytes();
-    let end = bytes.len() - 1;
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 1usize;
-    while i < end {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < end {
-            i += 1;
-            let c = bytes[i];
-            match c {
-                b'a' => out.push(7),
-                b'b' => out.push(8),
-                b't' => out.push(b'\t'),
-                b'n' => out.push(b'\n'),
-                b'v' => out.push(11),
-                b'f' => out.push(12),
-                b'r' => out.push(b'\r'),
-                b'"' => out.push(b'"'),
-                b'\\' => out.push(b'\\'),
-                b'0'..=b'7' => {
-                    let mut val: u32 = 0;
-                    let mut digits = 0usize;
-                    while digits < 3 && i < end && matches!(bytes[i], b'0'..=b'7') {
-                        val = val * 8 + u32::from(bytes[i] - b'0');
-                        i += 1;
-                        digits += 1;
-                    }
-                    out.push((val & 0xff) as u8);
-                    continue;
-                }
-                other => out.push(other),
-            }
-        } else {
-            out.push(b);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Parse `rev-list --objects` output preserving leading spaces in paths.
-fn parse_rev_list_objects(out: &str) -> Vec<(String, String)> {
-    let mut entries = Vec::new();
-    for line in out.split('\n') {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let Some((oid, rest)) = line.split_once(' ') else {
-            continue;
-        };
-        if !is_hex_oid(oid) {
-            continue;
-        }
-        entries.push((oid.to_string(), decode_git_quoted_path(rest)));
-    }
-    entries
-}
-
 /// Map every blob OID reachable at `rev` to all of its tree paths using
 /// NUL-delimited `ls-tree -r -z` output (no quoting, exact leading spaces).
 fn list_tree_blob_paths(
@@ -1597,6 +1657,9 @@ fn scan_blobs(
 ) -> Result<Option<QuarantineFinding>, String> {
     let git_dir = params.git_dir;
     let extra_env = params.extra_env;
+    // Enumerate every object reachable from the range (OIDs only; raw path
+    // parsing via rev-list is deliberately unused because rev-list emits only
+    // the first tree path and never C-quotes paths).
     let listed = run(
         git_dir,
         extra_env,
@@ -1605,6 +1668,7 @@ fn scan_blobs(
             "core.quotePath=false".into(),
             "rev-list".into(),
             "--objects".into(),
+            "--no-object-names".into(),
             spec.into(),
         ],
     )?;
@@ -1614,25 +1678,38 @@ fn scan_blobs(
             listed.stderr_lossy()
         ));
     }
-    let mut oid_to_paths: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
     let mut oids: Vec<String> = Vec::new();
     let mut seen_oids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (oid, path) in parse_rev_list_objects(&listed.stdout_lossy()) {
-        let paths = oid_to_paths.entry(oid.clone()).or_default();
-        if !paths.iter().any(|p| p == &path) {
-            paths.push(path);
+    let mut range_oids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in listed.stdout_lossy().lines() {
+        let oid = line.trim();
+        if !is_hex_oid(oid) {
+            continue;
         }
-        if seen_oids.insert(oid.clone()) {
-            oids.push(oid);
+        if seen_oids.insert(oid.to_string()) {
+            range_oids.insert(oid.to_string());
+            oids.push(oid.to_string());
         }
     }
 
-    // Base-reuse detection: `rev-list --objects base..head` omits blobs
-    // already reachable from `base`, even when an excluded binary blob is
-    // newly exposed at a non-excluded path in `head`. Enumerate full trees so
-    // every head path for every blob participates in exclude decisions and
-    // reused blobs newly landing outside excluded paths are scanned.
+    let mut oid_to_paths: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    // Paths observed in any commit of the range or at `head` (used to decide
+    // base-reused blob exposure).
+    let mut range_head_paths: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+
+    // Collect EVERY path every blob touches across EVERY commit in the range,
+    // including intermediate renames/moves and transient additions/deletions.
+    let commits = rev_list_commits(git_dir, extra_env, spec)?;
+    for change in collect_diff_tree_changes(git_dir, extra_env, &commits)? {
+        push_oid_path(&mut oid_to_paths, &change.old_oid, &change.path);
+        push_oid_path(&mut oid_to_paths, &change.new_oid, &change.path);
+        push_oid_path(&mut range_head_paths, &change.old_oid, &change.path);
+        push_oid_path(&mut range_head_paths, &change.new_oid, &change.path);
+    }
+
+    // Base/head trees: full tree paths for every blob in each endpoint.
     let head_tree = list_tree_blob_paths(git_dir, extra_env, params.head)?;
     let base_tree = if params.base.is_empty() || params.base == ZERO_OID {
         std::collections::HashMap::new()
@@ -1640,21 +1717,42 @@ fn scan_blobs(
         list_tree_blob_paths(git_dir, extra_env, params.base)?
     };
     for (oid, head_paths) in &head_tree {
-        let paths = oid_to_paths.entry(oid.clone()).or_default();
         for p in head_paths {
-            if !paths.iter().any(|existing| existing == p) {
-                paths.push(p.clone());
-            }
+            push_oid_path(&mut oid_to_paths, oid, p);
+            push_oid_path(&mut range_head_paths, oid, p);
         }
-        if seen_oids.contains(oid) {
+    }
+    for (oid, base_paths) in &base_tree {
+        for p in base_paths {
+            push_oid_path(&mut oid_to_paths, oid, p);
+        }
+    }
+
+    // Base-reuse detection: `rev-list --objects base..head` omits blobs
+    // already reachable from `base`, even when an excluded blob is newly
+    // exposed at a non-excluded path in an intermediate commit and moved back
+    // before `head`. Scan a reused blob when it was excluded at `base` AND any
+    // path across the range/head is non-excluded.
+    let mut reused: Vec<String> = base_tree
+        .keys()
+        .chain(head_tree.keys())
+        .filter(|oid| !range_oids.contains(*oid))
+        .cloned()
+        .collect();
+    reused.sort();
+    reused.dedup();
+    for oid in reused {
+        if seen_oids.contains(&oid) {
             continue;
         }
-        let head_exposed = !all_paths_excluded(head_paths, params.exclude_globs);
         let base_was_excluded = base_tree
-            .get(oid)
+            .get(&oid)
             .is_none_or(|base_paths| all_paths_excluded(base_paths, params.exclude_globs));
-        if head_exposed && base_was_excluded && seen_oids.insert(oid.clone()) {
-            oids.push(oid.clone());
+        let range_exposed = range_head_paths
+            .get(&oid)
+            .is_some_and(|paths| !all_paths_excluded(paths, params.exclude_globs));
+        if base_was_excluded && range_exposed && seen_oids.insert(oid.clone()) {
+            oids.push(oid);
         }
     }
 
@@ -2573,7 +2671,7 @@ pub fn push_upstream(
     default_branch: &str,
     policy: UpstreamPushPolicy,
 ) -> Result<String, String> {
-    validate_git_remote_url(upstream_url)?;
+    graft_core::model::validate_repo_upstream_url(upstream_url).map_err(|e| redact_git_text(&e))?;
     let refspec = if matches!(policy, UpstreamPushPolicy::StagingRefDelete {}) {
         if !source_ref.is_empty()
             || !valid_push_ref(dest_ref)
@@ -2635,18 +2733,24 @@ pub fn push_upstream(
         refspec.clone(),
     ];
 
-    let out = run(git_dir, &env, &args)?;
+    let out = run(git_dir, &env, &args).map_err(|e| redact_git_text(&e))?;
     if out.code != 0 {
         // Deliberately do not echo `args` (it may carry the Authorization
-        // header value); only relay git's own stdout/stderr.
-        let stdout = out.stdout_lossy();
-        let stderr = out.stderr_lossy();
+        // header value); redact URLs/credentials from the target URL and
+        // git's own stdout/stderr before relaying them to callers.
+        let stdout = redact_git_text(&out.stdout_lossy());
+        let stderr = redact_git_text(&out.stderr_lossy());
+        let safe_url = redact_git_text(upstream_url);
         return Err(format!(
-            "git push --porcelain {refspec} to {upstream_url} failed (exit {}): {stderr}{stdout}",
+            "git push --porcelain {refspec} to {safe_url} failed (exit {}): {stderr}{stdout}",
             out.code
         ));
     }
-    Ok(format!("{}{}", out.stdout_lossy(), out.stderr_lossy()))
+    Ok(format!(
+        "{}{}",
+        redact_git_text(&out.stdout_lossy()),
+        redact_git_text(&out.stderr_lossy())
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3144,14 +3248,18 @@ pub fn fetch_pr_refs_bisect(
     if nums.is_empty() {
         return Vec::new();
     }
-    if let Err(err) = validate_git_remote_url(upstream_url) {
+    let safe_url = redact_git_text(upstream_url);
+    if let Err(err) = graft_core::model::validate_repo_upstream_url(upstream_url) {
+        let err = redact_git_text(&err);
         if nums.len() == 1 {
-            return vec![format!("PR #{} fetch failed: {}", nums[0], err)];
+            return vec![format!(
+                "PR #{} fetch failed: {err} (remote {safe_url})",
+                nums[0]
+            )];
         }
         return vec![format!(
-            "PR batch fetch aborted (invalid remote url across {} PRs): {}",
-            nums.len(),
-            err
+            "PR batch fetch aborted (invalid remote url across {} PRs): {err} (remote {safe_url})",
+            nums.len()
         )];
     }
     let mut args = vec!["fetch".to_string(), "--no-tags".to_string()];
@@ -3166,12 +3274,12 @@ pub fn fetch_pr_refs_bisect(
     let detail = match run(git_dir, &[], &args) {
         Ok(o) if o.code == 0 => return Vec::new(),
         Ok(o) => {
-            let stderr = o.stderr_lossy();
+            let stderr = redact_git_text(&o.stderr_lossy());
             let err = stderr.trim();
             if !err.is_empty() {
                 err.to_string()
             } else {
-                let stdout = o.stdout_lossy();
+                let stdout = redact_git_text(&o.stdout_lossy());
                 let out = stdout.trim();
                 if !out.is_empty() {
                     out.to_string()
@@ -3180,16 +3288,18 @@ pub fn fetch_pr_refs_bisect(
                 }
             }
         }
-        Err(e) => e,
+        Err(e) => redact_git_text(&e),
     };
     if nums.len() == 1 {
-        return vec![format!("PR #{} fetch failed: {}", nums[0], detail)];
+        return vec![format!(
+            "PR #{} fetch failed: {detail} (remote {safe_url})",
+            nums[0]
+        )];
     }
     if is_systemic_git_error(&detail) {
         return vec![format!(
-            "PR batch fetch aborted (systemic error across {} PRs): {}",
-            nums.len(),
-            detail
+            "PR batch fetch aborted (systemic error across {} PRs): {detail} (remote {safe_url})",
+            nums.len()
         )];
     }
     let mid = nums.len() / 2;
@@ -3215,21 +3325,91 @@ pub struct BundleQuarantine {
     objects: PathBuf,
 }
 
+const QUARANTINE_DIR_PREFIX: &str = "graft-bundle-quarantine-";
+const QUARANTINE_STALE_AGE: Duration = Duration::from_secs(3600);
+
+/// Create a directory exclusively with `0700` permissions (no pre-existing
+/// path/symlink is ever followed: `mkdir` fails `AlreadyExists` instead).
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+/// Best-effort sweep of stale `graft-bundle-quarantine-*` directories left by
+/// crashed runs. Only plain directories (never symlinks) older than `max_age`
+/// are removed, so active quarantine dirs stay untouched.
+fn sweep_stale_quarantine_dirs_in(base: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(QUARANTINE_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if age < max_age {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_sweep_stale_quarantine_dirs() {
+    let _ = sweep_stale_quarantine_dirs_in(&std::env::temp_dir(), QUARANTINE_STALE_AGE);
+}
+
 impl BundleQuarantine {
     pub fn create() -> Result<Self, String> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "graft-bundle-quarantine-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let objects = root.join("objects");
-        fs::create_dir_all(objects.join("pack"))
-            .map_err(|e| format!("create quarantine object dir: {e}"))?;
-        Ok(Self { root, objects })
+        maybe_sweep_stale_quarantine_dirs();
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!(
+                "{QUARANTINE_DIR_PREFIX}{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            match create_private_dir(&root) {
+                Ok(()) => {
+                    let objects = root.join("objects");
+                    let pack = objects.join("pack");
+                    if let Err(e) =
+                        create_private_dir(&objects).and_then(|_| create_private_dir(&pack))
+                    {
+                        let _ = fs::remove_dir_all(&root);
+                        return Err(format!("create quarantine object dir: {e}"));
+                    }
+                    return Ok(Self { root, objects });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create quarantine dir: {e}")),
+            }
+        }
+        Err("create quarantine dir: exhausted collision retries".to_string())
     }
 
     /// Git environment overrides isolating object writes to the quarantine
@@ -3262,7 +3442,21 @@ pub fn unbundle_objects_quarantined(
     extra_env: &[String],
 ) -> Result<String, String> {
     let tmp_path = quarantine.root.join("input.bundle");
-    fs::write(&tmp_path, bundle_data).map_err(|e| format!("write temp bundle: {e}"))?;
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp bundle: {e}"))?;
+        f.write_all(bundle_data)
+            .map_err(|e| format!("write temp bundle: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync temp bundle: {e}"))?;
+    }
     let out = must_run(
         git_dir,
         extra_env,
@@ -4077,9 +4271,10 @@ mod tests {
         let dir = mk_tmp("systemic");
         let bare = dir.join("repo.git");
         init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
-        // Force a systemic error by pointing at a non-existent remote path.
-        let bad_remote = dir.join("does-not-exist.git").display().to_string();
-        let warnings = fetch_pr_refs_bisect(bare.to_str().unwrap(), &bad_remote, 0, &[1, 2, 3, 4]);
+        // Force a systemic connection error against an unreachable HTTP
+        // upstream (non-HTTP transports are rejected by the upstream policy).
+        let bad_remote = "http://127.0.0.1:1/does-not-exist.git";
+        let warnings = fetch_pr_refs_bisect(bare.to_str().unwrap(), bad_remote, 0, &[1, 2, 3, 4]);
         assert_eq!(
             warnings.len(),
             1,
@@ -4095,6 +4290,27 @@ mod tests {
 
     #[test]
     fn fetch_pr_refs_bisect_isolates_missing_pr_ref_with_nonempty_detail() {
+        // Local-path upstreams require the explicit opt-in env flag; re-exec
+        // this single test in a child with the flag set (edition 2024 forbids
+        // `env::set_var` in-process under `forbid(unsafe_code)`).
+        if std::env::var_os("GRAFT_ALLOW_LOCAL_UPSTREAM").is_none() {
+            let exe = std::env::current_exe().expect("current test exe");
+            let out = Command::new(exe)
+                .arg("--exact")
+                .arg(
+                    "gitexec::tests::fetch_pr_refs_bisect_isolates_missing_pr_ref_with_nonempty_detail",
+                )
+                .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+                .output()
+                .expect("spawn child test");
+            assert!(
+                out.status.success(),
+                "child test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         let dir = mk_tmp("bisect");
         let upstream = dir.join("upstream.git");
         let local = dir.join("local.git");
@@ -5008,6 +5224,114 @@ mod tests {
     }
 
     #[test]
+    fn redact_git_text_handles_quoted_userinfo_and_fragment_tokens() {
+        let quoted = redact_git_text("fatal: https://ali\"ce:ghp_secret@example.com/r");
+        assert!(
+            !quoted.contains("ghp_secret") && !quoted.contains("ali\"ce"),
+            "quoted userinfo must be fully redacted: {quoted}"
+        );
+        assert!(
+            quoted.contains("https://[redacted]@example.com/r"),
+            "unexpected redaction: {quoted}"
+        );
+        let fragment = redact_git_text("fatal: https://example.com/r.git#access_token=abc123");
+        assert!(
+            !fragment.contains("abc123"),
+            "fragment token must be stripped: {fragment}"
+        );
+        assert!(fragment.contains("https://example.com/r.git#[redacted]"));
+        let both = redact_git_text("https://example.com/r?token=q#frag=s");
+        assert!(both.contains("https://example.com/r?[redacted]"));
+        assert!(
+            !both.contains("q#frag") && !both.contains("frag=s"),
+            "{both}"
+        );
+        let example = redact_git_text("https://x-access-token:ghp_SECRET@example.com/o/r.git");
+        assert_eq!(example, "https://[redacted]@example.com/o/r.git");
+    }
+
+    #[test]
+    fn push_upstream_and_fetch_pr_refs_redact_credentials() {
+        let dir = mk_tmp("redact-remote");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let git_dir = bare.to_str().unwrap();
+        let secret_url = "http://x-access-token:ghp_SECRET@127.0.0.1:1/o/r.git";
+        let push_err = push_upstream(
+            git_dir,
+            secret_url,
+            "refs/heads/feat",
+            "refs/heads/feat",
+            "main",
+            UpstreamPushPolicy::FeatureBranchOnly {},
+        )
+        .expect_err("push to unreachable upstream must fail");
+        assert!(
+            !push_err.contains("ghp_SECRET"),
+            "push error leaked credentials: {push_err}"
+        );
+        assert!(
+            push_err.contains("http://[redacted]@127.0.0.1:1/o/r.git"),
+            "push error must carry redacted URL: {push_err}"
+        );
+        let warnings = fetch_pr_refs_bisect(git_dir, secret_url, 0, &[1]);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            !warnings[0].contains("ghp_SECRET"),
+            "PR fetch warning leaked credentials: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("http://[redacted]@127.0.0.1:1/o/r.git"),
+            "PR fetch warning must carry redacted URL: {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_and_pr_fetch_reject_non_http_upstreams_by_default() {
+        let dir = mk_tmp("upstream-policy");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let git_dir = bare.to_str().unwrap();
+        if std::env::var_os("GRAFT_ALLOW_LOCAL_UPSTREAM").is_none() {
+            for bad in [
+                "file:///tmp/upstream.git",
+                "/tmp/upstream.git",
+                "ssh://git@example.com/o/r.git",
+                "git://example.com/o/r.git",
+            ] {
+                let err = push_upstream(
+                    git_dir,
+                    bad,
+                    "refs/heads/feat",
+                    "refs/heads/feat",
+                    "main",
+                    UpstreamPushPolicy::FeatureBranchOnly {},
+                )
+                .expect_err("non-http upstream must be rejected");
+                assert!(
+                    err.contains("http:// or https://"),
+                    "push_upstream must enforce HTTP-only upstream policy for {bad}: {err}"
+                );
+                let warnings = fetch_pr_refs_bisect(git_dir, bad, 0, &[1, 2]);
+                assert_eq!(warnings.len(), 1, "{warnings:?}");
+                assert!(
+                    warnings[0].contains("http:// or https://"),
+                    "fetch_pr_refs_bisect must enforce HTTP-only upstream policy for {bad}: {warnings:?}"
+                );
+            }
+        }
+        // Plain HTTP passes validation (fails later at the unreachable remote).
+        let warnings = fetch_pr_refs_bisect(git_dir, "http://127.0.0.1:1/o/r.git", 0, &[1]);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            !warnings[0].contains("upstream_url must use"),
+            "HTTP upstream must pass validation: {warnings:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn quarantine_scan_leading_space_path_not_misclassified_as_excluded() {
         let (root, work) = work_repo("scan-leading-space");
         fs::write(work.join("base.txt"), "base\n").unwrap();
@@ -5154,5 +5478,270 @@ mod tests {
             "excluded blob unchanged under vendor/ must remain skipped: {benign_finding:?}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn binary_secret(tag: char) -> Vec<u8> {
+        let tok = format!("ghp_{}", tag.to_string().repeat(36));
+        let mut bin = vec![0u8, 1, 2, 0, 0xff];
+        bin.extend_from_slice(tok.as_bytes());
+        bin.extend_from_slice(&[0u8, 3, 4]);
+        bin
+    }
+
+    fn scan_work_branch(work: &Path, base: &str, bare_s: &str) -> (String, String) {
+        let head = git_in(work, &["rev-parse", "HEAD"]);
+        must_run(
+            bare_s,
+            &[],
+            &[
+                "fetch".into(),
+                work.to_str().unwrap().into(),
+                "main".into(),
+                "HEAD".into(),
+            ],
+        )
+        .unwrap();
+        let base_s = must_run(bare_s, &[], &["rev-parse".into(), base.to_string()])
+            .unwrap()
+            .trim()
+            .to_string();
+        let head_s = must_run(bare_s, &[], &["rev-parse".into(), head])
+            .unwrap()
+            .trim()
+            .to_string();
+        (base_s, head_s)
+    }
+
+    #[test]
+    fn quarantine_scan_rejects_intermediate_rename_out_of_excluded_dir() {
+        let (root, work) = work_repo("scan-rename-bypass");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        git_in(&work, &["checkout", "-b", "rename"]);
+        fs::create_dir_all(work.join("public")).unwrap();
+        fs::write(work.join("public/leak.txt"), binary_secret('H')).unwrap();
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-m", "add secret in public"]);
+        fs::create_dir_all(work.join("vendor")).unwrap();
+        git_in(&work, &["mv", "public/leak.txt", "vendor/leak.txt"]);
+        git_in(&work, &["commit", "-m", "hide secret under vendor"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let (base_s, head_s) = scan_work_branch(&work, &base, &bare_s);
+        let globs = vec!["vendor/**".to_string()];
+        let mut params = base_params(&bare_s, &base_s, &head_s);
+        params.exclude_globs = &globs;
+        let finding = streaming_quarantine_scan(&params).unwrap();
+        assert!(
+            !finding.allowed && finding.code == "privacy_violation",
+            "secret added at public/ then moved under excluded vendor/ must be caught: {finding:?}"
+        );
+        assert!(
+            finding.paths.iter().any(|p| p == "public/leak.txt"),
+            "finding must name the intermediate public path: {finding:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_scan_rejects_base_reused_blob_exposed_in_intermediate_commit() {
+        let (root, work) = work_repo("scan-reuse-roundtrip");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base0"]);
+
+        git_in(&work, &["checkout", "-b", "base"]);
+        fs::create_dir_all(work.join("vendor")).unwrap();
+        fs::write(work.join("vendor/secret.bin"), binary_secret('I')).unwrap();
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-m", "excluded binary secret"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        git_in(&work, &["checkout", "-b", "head"]);
+        fs::create_dir_all(work.join("public")).unwrap();
+        git_in(&work, &["mv", "vendor/secret.bin", "public/secret.bin"]);
+        git_in(&work, &["commit", "-m", "expose reused blob"]);
+        fs::create_dir_all(work.join("vendor")).unwrap();
+        git_in(&work, &["mv", "public/secret.bin", "vendor/secret.bin"]);
+        git_in(&work, &["commit", "-m", "hide reused blob again"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let (base_s, head_s) = scan_work_branch(&work, &base, &bare_s);
+        let globs = vec!["vendor/**".to_string()];
+        let mut params = base_params(&bare_s, &base_s, &head_s);
+        params.exclude_globs = &globs;
+        let finding = streaming_quarantine_scan(&params).unwrap();
+        assert!(
+            !finding.allowed && finding.code == "privacy_violation",
+            "base-reused blob exposed at public/ then hidden at vendor/ must be caught: {finding:?}"
+        );
+        assert!(
+            finding.paths.iter().any(|p| p == "public/secret.bin"),
+            "finding must name the intermediate exposed path: {finding:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_stat_includes_intermediate_reverted_protected_paths() {
+        let (root, work) = work_repo("diff-reverted-protected");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        fs::create_dir_all(work.join(".github/workflows")).unwrap();
+        fs::write(work.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-m", "touch protected"]);
+        git_in(&work, &["rm", "-q", ".github/workflows/ci.yml"]);
+        git_in(&work, &["commit", "-m", "revert protected"]);
+
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let (base_s, head_s) = scan_work_branch(&work, &base, &bare_s);
+        let ds = diff_stat(&bare_s, &[], &base_s, &head_s).unwrap();
+        assert!(
+            ds.all.contains(&".github/workflows/ci.yml".to_string()),
+            "reverted protected path must appear in touched paths: {:?}",
+            ds.all
+        );
+        assert!(
+            ds.added.is_empty() && ds.modified.is_empty() && ds.deleted.is_empty(),
+            "endpoint name-status diff stays empty for the revert: {ds:?}"
+        );
+        // Root push (empty base) also reports intermediate touched paths.
+        let root_ds = diff_stat(&bare_s, &[], "", &head_s).unwrap();
+        assert!(
+            root_ds
+                .all
+                .contains(&".github/workflows/ci.yml".to_string()),
+            "root diff_stat must include intermediate touched path: {:?}",
+            root_ds.all
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quarantine_scan_handles_quotes_carriage_return_and_newline_paths() {
+        let (root, work) = work_repo("scan-weird-names");
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(&work, &["commit", "-m", "base"]);
+        let base = git_in(&work, &["rev-parse", "HEAD"]);
+
+        let names = ["quote\"both\".txt", "trailing\r", "embedded\nnewline.txt"];
+        let bare = root.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let base_s = must_run(&bare_s, &[], &["rev-parse".into(), base.clone()])
+            .unwrap()
+            .trim()
+            .to_string();
+        for (idx, name) in names.iter().enumerate() {
+            let branch = format!("weird{idx}");
+            git_in(&work, &["checkout", "-b", &branch, &base]);
+            fs::write(work.join(name), binary_secret('J')).unwrap();
+            git_in(&work, &["add", "-A"]);
+            git_in(&work, &["commit", "-m", "weird filename"]);
+            let head = git_in(&work, &["rev-parse", "HEAD"]);
+            must_run(
+                &bare_s,
+                &[],
+                &[
+                    "fetch".into(),
+                    work.to_str().unwrap().into(),
+                    "main".into(),
+                    branch.clone(),
+                ],
+            )
+            .unwrap();
+            let head_s = must_run(&bare_s, &[], &["rev-parse".into(), head])
+                .unwrap()
+                .trim()
+                .to_string();
+            let finding =
+                streaming_quarantine_scan(&base_params(&bare_s, &base_s, &head_s)).unwrap();
+            assert!(
+                !finding.allowed && finding.code == "privacy_violation",
+                "secret in weird filename {name:?} must be caught: {finding:?}"
+            );
+            assert!(
+                finding.paths.iter().any(|p| p == name),
+                "finding must preserve exact path {name:?}: {finding:?}"
+            );
+            git_in(&work, &["checkout", "main"]);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_quarantine_dir_and_bundle_file_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = mk_tmp("quarantine-mode");
+        let bare = dir.join("repo.git");
+        init_bare(bare.to_str().unwrap(), "main", "", "").unwrap();
+        let bare_s = bare.to_str().unwrap().to_string();
+        let quarantine = BundleQuarantine::create().unwrap();
+        let root_mode = fs::metadata(&quarantine.root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(root_mode, 0o700, "quarantine root must be 0700");
+        let objects_mode = fs::metadata(&quarantine.objects)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(objects_mode, 0o700, "quarantine objects dir must be 0700");
+        let env = quarantine.extra_env(&bare_s);
+        assert!(unbundle_objects_quarantined(&bare_s, b"not-a-bundle", &quarantine, &env).is_err());
+        let bundle_mode = fs::metadata(quarantine.root.join("input.bundle"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(bundle_mode, 0o600, "quarantine bundle file must be 0600");
+        let root_path = quarantine.root.clone();
+        drop(quarantine);
+        assert!(!root_path.exists(), "drop must remove quarantine dir");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_quarantine_dirs_are_swept_but_fresh_dirs_and_symlinks_survive() {
+        let base = mk_tmp("quarantine-sweep");
+        let stale = base.join("graft-bundle-quarantine-stale");
+        let fresh = base.join("graft-bundle-quarantine-fresh");
+        let other = base.join("unrelated-dir");
+        fs::create_dir_all(stale.join("objects")).unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(2 * 3600))
+            .unwrap();
+        fs::File::open(&stale).unwrap().set_modified(old).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&fresh, base.join("graft-bundle-quarantine-link")).unwrap();
+        }
+        let removed = sweep_stale_quarantine_dirs_in(&base, Duration::from_secs(3600));
+        assert_eq!(removed, 1, "only the stale older quarantine dir is removed");
+        assert!(!stale.exists());
+        assert!(fresh.exists(), "active/fresh quarantine dir must survive");
+        assert!(other.exists(), "unrelated temp dirs must survive");
+        #[cfg(unix)]
+        assert!(
+            base.join("graft-bundle-quarantine-link").exists(),
+            "symlink must never be followed/removed"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

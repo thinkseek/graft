@@ -177,6 +177,60 @@ fn normalize_parent_dir(path: &Path) -> Result<&Path, String> {
     })
 }
 
+/// Atomically write `raw` to `path` (`0600` temp file + fsync + rename).
+///
+/// The parent directory FD is opened BEFORE the temp file is written so that
+/// any directory-open error cleans up `tmp` and leaves `path` untouched. The
+/// `rename` is the commit point: a post-rename directory fsync failure is
+/// logged but treated as success so the in-memory `TokenRegistry` never
+/// diverges from the already-committed `tokens.json` on disk.
+fn persist_tokens_atomic(
+    path: &Path,
+    raw: &[u8],
+    sync_dir: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let dir = normalize_parent_dir(path)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir tokens dir: {e}"))?;
+    let df = std::fs::File::open(dir).map_err(|e| format!("open tokens dir for fsync: {e}"))?;
+    let tmp = dir.join(format!(
+        "tokens-{}-{}.tmp",
+        std::process::id(),
+        crate::timex::unix_nanos()
+    ));
+    let write_res = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut opts = std::fs::File::options();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("create temp tokens file: {e}"))?;
+        f.write_all(raw)
+            .map_err(|e| format!("write temp tokens file: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync temp tokens file: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename tokens file: {e}"));
+    }
+    if let Err(e) = sync_dir(&df) {
+        crate::timex::log_line(format!(
+            "warning: tokens.json committed but directory fsync failed: {e}"
+        ));
+    }
+    Ok(())
+}
+
 impl TokenRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -211,46 +265,10 @@ impl TokenRegistry {
         else {
             return Ok(());
         };
-        let dir = normalize_parent_dir(&path)?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir tokens dir: {e}"))?;
         let persisted: Vec<&TokenRecord> = tokens.iter().filter(|r| r.id != "env-admin").collect();
         let raw = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("encode tokens.json: {e}"))?;
-        let tmp = dir.join(format!(
-            "tokens-{}-{}.tmp",
-            std::process::id(),
-            crate::timex::unix_nanos()
-        ));
-        let write_res = (|| -> Result<(), String> {
-            use std::io::Write;
-            let mut opts = std::fs::File::options();
-            opts.create_new(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts
-                .open(&tmp)
-                .map_err(|e| format!("create temp tokens file: {e}"))?;
-            f.write_all(&raw)
-                .map_err(|e| format!("write temp tokens file: {e}"))?;
-            f.sync_all()
-                .map_err(|e| format!("fsync temp tokens file: {e}"))?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-        let df = std::fs::File::open(dir).map_err(|e| format!("open tokens dir for fsync: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("rename tokens file: {e}"));
-        }
-        df.sync_all()
-            .map_err(|e| format!("fsync tokens dir: {e}"))?;
-        Ok(())
+        persist_tokens_atomic(&path, &raw, |df| df.sync_all())
     }
 
     /// Register a raw token, hashing it immediately and persisting atomically
@@ -554,5 +572,76 @@ mod tests {
             normalize_parent_dir(Path::new("/tmp/x/tokens.json")).unwrap(),
             Path::new("/tmp/x")
         );
+    }
+
+    #[test]
+    fn persist_tokens_atomic_commits_on_rename_and_cleans_tmp() {
+        let base = std::env::temp_dir().join(format!(
+            "graft-auth-persist-{}-{}",
+            std::process::id(),
+            crate::timex::unix_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("tokens.json");
+        // Post-rename directory fsync failure must NOT report an error: the
+        // rename already committed tokens.json, so callers must keep in-memory
+        // state instead of rolling back and diverging from disk.
+        let res = persist_tokens_atomic(&path, b"[]", |_| {
+            Err(std::io::Error::other("injected dir fsync failure"))
+        });
+        assert!(
+            res.is_ok(),
+            "post-rename fsync failure must be non-fatal: {res:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
+        let tmp_files = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".tmp"))
+                .collect()
+        };
+        assert!(
+            tmp_files(&base).is_empty(),
+            "temp tokens file must not leak: {:?}",
+            tmp_files(&base)
+        );
+        // Rename failure is pre-commit: must return Err and remove tmp.
+        let dir_target = base.join("tokens-is-a-dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let err = persist_tokens_atomic(&dir_target, b"new", |_| Ok(()));
+        assert!(err.is_err(), "rename onto a directory must fail");
+        assert!(
+            tmp_files(&base).is_empty(),
+            "pre-rename failure must remove tmp: {:?}",
+            tmp_files(&base)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "tokens.json must stay 0600");
+        }
+        // A bound registry persists through the same commit-point path.
+        let reg_path = base.join("registry-tokens.json");
+        let reg = TokenRegistry::new();
+        reg.set_persist_path(&reg_path);
+        let rec = reg
+            .try_register_raw(
+                "tok-test",
+                "ga_raw_secret",
+                "alice",
+                PrincipalKind::Human,
+                Role::Write,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(rec.id, "tok-test");
+        assert!(reg.authenticate_raw("ga_raw_secret").is_some());
+        let loaded = TokenRegistry::load_tokens_file(reg_path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "tok-test");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

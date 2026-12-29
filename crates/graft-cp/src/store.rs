@@ -1761,44 +1761,6 @@ impl Store {
         })
     }
 
-    /// Return `(check_id, created_by)` metadata for one attestation/check-run.
-    pub fn attestation_meta(
-        &self,
-        owner: &str,
-        name: &str,
-        id: &str,
-        expected_head_oid: Option<&str>,
-    ) -> CpResult<Option<(String, String)>> {
-        let trimmed_id = id.trim();
-        if trimmed_id.is_empty() {
-            return Ok(None);
-        }
-        let key = repo_key(owner, name);
-        let inner = self.inner.read().expect("store lock poisoned");
-        let st = inner
-            .repos
-            .get(&key)
-            .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        Ok(st
-            .attestations
-            .iter()
-            .rev()
-            .find(|a| a.id == trimmed_id && expected_head_oid.is_none_or(|head| a.head_oid == head))
-            .map(|a| (a.check_id.clone(), a.created_by.clone())))
-    }
-
-    /// Partially update an existing attestation / check-run by ID (#23).
-    pub fn update_attestation(
-        &self,
-        owner: &str,
-        name: &str,
-        id: &str,
-        expected_head_oid: Option<&str>,
-        patch: AttestationPatch,
-    ) -> CpResult<Attestation> {
-        self.update_attestation_checked(owner, name, id, expected_head_oid, patch, |_| Ok(()))
-    }
-
     /// Persist-lock guarded attestation update with an authorization check run
     /// against the exact attestation snapshot being mutated (closes TOCTOU).
     pub fn update_attestation_checked<F>(
