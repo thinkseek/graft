@@ -80,7 +80,14 @@ pub fn parse_github_repo(raw_url: &str) -> Option<(String, String)> {
     ] {
         if let Some(rest) = u.strip_prefix(prefix) {
             let parts: Vec<&str> = rest.trim_matches('/').split('/').collect();
-            if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            if parts.len() == 2
+                && !parts[0].is_empty()
+                && !parts[1].is_empty()
+                && graft_core::model::is_valid_github_repo_slug(&format!(
+                    "{}/{}",
+                    parts[0], parts[1]
+                ))
+            {
                 return Some((parts[0].to_string(), parts[1].to_string()));
             }
         }
@@ -872,6 +879,11 @@ pub fn fetch_combined_commit_status(
     repo: &str,
     sha: &str,
 ) -> CpResult<Option<CombinedCommitStatus>> {
+    if !graft_core::model::is_valid_github_repo_slug(&format!("{owner}/{repo}")) {
+        return Err(CpError::invalid(format!(
+            "invalid github owner/repo slug {owner}/{repo:?}"
+        )));
+    }
     let endpoint = format!("repos/{owner}/{repo}/commits/{sha}/status");
     let resp = if api_base.trim().is_empty() {
         fetch_via_gh(&endpoint, "")?
@@ -937,6 +949,35 @@ mod tests {
             Some(("o".into(), "r".into()))
         );
         assert!(parse_github_repo("https://gitlab.com/o/r").is_none());
+        // Path/query injection and traversal must not parse as a valid slug.
+        for bad in [
+            "https://github.com/o/r?x=1",
+            "https://github.com/o/r#frag",
+            "https://github.com/../r",
+            "https://github.com/o/..",
+            "https://github.com/o/r/extra",
+            "git@github.com:o/r?x=1",
+        ] {
+            assert!(
+                parse_github_repo(bad).is_none(),
+                "injection URL must be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_combined_commit_status_rejects_invalid_owner_or_repo() {
+        for (owner, repo) in [
+            ("o", "r?x=1"),
+            ("o?x=1", "r"),
+            ("..", "r"),
+            ("o", ".."),
+            ("o", "a/b"),
+        ] {
+            let err = fetch_combined_commit_status("http://127.0.0.1:1", owner, repo, "abc")
+                .expect_err("invalid slug must be rejected before any request");
+            assert!(err.to_string().contains("invalid github"), "{err}");
+        }
     }
 
     #[test]

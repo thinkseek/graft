@@ -214,12 +214,11 @@ pub fn run_service_inherited(
     }
     let subcmd = command.service.subcommand();
     let mut buffered_stdin: Option<Vec<u8>> = None;
-    if matches!(command.service, SshGitService::UploadArchive {})
-        && !command.view.is_all()
-        && !hide_ref_prefixes.is_empty()
-    {
+    if matches!(command.service, SshGitService::UploadArchive {}) && !command.view.is_all() {
         let request = read_archive_request_from_stdin()?;
-        if let Some(reason) = gitexec::upload_archive_hidden_ref(&request, hide_ref_prefixes) {
+        if let Some(reason) =
+            gitexec::upload_archive_hidden_ref_in(git_dir, &request, hide_ref_prefixes)
+        {
             use std::io::Write;
             let line = format!("ERR {reason}\n");
             let pkt = format!("{:04x}{line}", line.len() + 4);
@@ -268,7 +267,7 @@ pub fn run_service_inherited(
 /// to 1 MiB so a malicious peer cannot force unbounded buffering.
 fn read_archive_request_from_stdin() -> Result<Vec<u8>, String> {
     use std::io::Read;
-    const MAX_ARCHIVE_REQUEST_BYTES: usize = 1024 * 1024;
+    const MAX_ARCHIVE_REQUEST_BYTES: usize = gitexec::MAX_ARCHIVE_REQUEST_BYTES;
     let mut out = Vec::new();
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();

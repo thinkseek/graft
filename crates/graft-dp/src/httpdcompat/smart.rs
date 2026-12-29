@@ -430,6 +430,21 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
     }
 
     // Optional gzip request decompression (bounded to prevent gzip bombs).
+    let archive_request = service == "git-upload-archive";
+    let archive_limit = crate::gitexec::MAX_ARCHIVE_REQUEST_BYTES as u64;
+    if archive_request && req.body.len() as u64 > archive_limit {
+        let mut headers = vec![
+            h("Content-Type", "text/plain; charset=utf-8"),
+            h("X-Content-Type-Options", "nosniff"),
+        ];
+        headers.extend(no_cache_headers());
+        return Reply::buf(413, headers, "request body too large\n".as_bytes().to_vec());
+    }
+    let decode_limit = if archive_request {
+        archive_limit
+    } else {
+        MAX_BUFFERED_GZIP_BYTES
+    };
     let mut body: Vec<u8> = req.body.clone();
     if req
         .header("Content-Encoding")
@@ -438,7 +453,7 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
     {
         use flate2::read::GzDecoder;
         let dec = GzDecoder::new(&req.body[..]);
-        let mut limited = dec.take(MAX_BUFFERED_GZIP_BYTES + 1);
+        let mut limited = dec.take(decode_limit + 1);
         let mut decoded = Vec::new();
         if limited.read_to_end(&mut decoded).is_err() {
             let mut headers = vec![
@@ -448,7 +463,7 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
             headers.extend(no_cache_headers());
             return Reply::buf(400, headers, "invalid gzip body\n".as_bytes().to_vec());
         }
-        if decoded.len() as u64 > MAX_BUFFERED_GZIP_BYTES {
+        if decoded.len() as u64 > decode_limit {
             let mut headers = vec![
                 h("Content-Type", "text/plain; charset=utf-8"),
                 h("X-Content-Type-Options", "nosniff"),
@@ -458,10 +473,10 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
         }
         body = decoded;
     }
-    if service == "git-upload-archive"
+    if archive_request
         && !opts.flags.has(SmartFlags::SHOW_ALL)
         && let Some(reason) =
-            crate::gitexec::upload_archive_hidden_ref(&body, &opts.hide_ref_prefixes)
+            crate::gitexec::upload_archive_hidden_ref_in(git_dir, &body, &opts.hide_ref_prefixes)
     {
         let mut headers = vec![
             h("Content-Type", "text/plain; charset=utf-8"),
@@ -677,6 +692,15 @@ pub fn serve_rpc_stream<S: Read + Write>(
         write_stream_error(reader.get_mut(), 413, "request body too large\n");
         return;
     }
+    let archive_request = service == "git-upload-archive";
+    let archive_limit = crate::gitexec::MAX_ARCHIVE_REQUEST_BYTES as u64;
+    if archive_request
+        && let BodyFraming::ContentLength(n) = framing
+        && n > archive_limit
+    {
+        write_stream_error(reader.get_mut(), 413, "request body too large\n");
+        return;
+    }
 
     if expect == (ExpectContinue::Requested {}) {
         let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -685,25 +709,24 @@ pub fn serve_rpc_stream<S: Read + Write>(
 
     let subcmd = service.trim_start_matches("git-");
     let mut buffered_archive_body: Option<Vec<u8>> = None;
-    if service == "git-upload-archive"
-        && !opts.flags.has(SmartFlags::SHOW_ALL)
-        && !opts.hide_ref_prefixes.is_empty()
-    {
+    if archive_request {
         let mut raw = Vec::new();
         let is_gzip = req
             .header("Content-Encoding")
             .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
         let (read_res, exceeded) = {
-            let mut body_reader = FramedBodyReader::new(reader, framing, max_bytes);
+            let mut body_reader = FramedBodyReader::new(reader, framing, archive_limit);
             let res = if is_gzip {
                 let mut dec = flate2::read::GzDecoder::new(&mut body_reader);
-                dec.read_to_end(&mut raw)
+                let mut limited = dec.by_ref().take(archive_limit + 1);
+                limited.read_to_end(&mut raw)
             } else {
-                body_reader.read_to_end(&mut raw)
+                let mut limited = (&mut body_reader).take(archive_limit + 1);
+                limited.read_to_end(&mut raw)
             };
             (res, body_reader.exceeded_limit())
         };
-        if exceeded {
+        if exceeded || raw.len() as u64 > archive_limit {
             write_stream_error(reader.get_mut(), 413, "request body too large\n");
             return;
         }
@@ -719,8 +742,9 @@ pub fn serve_rpc_stream<S: Read + Write>(
             );
             return;
         }
-        if let Some(reason) =
-            crate::gitexec::upload_archive_hidden_ref(&raw, &opts.hide_ref_prefixes)
+        if !opts.flags.has(SmartFlags::SHOW_ALL)
+            && let Some(reason) =
+                crate::gitexec::upload_archive_hidden_ref_in(git_dir, &raw, &opts.hide_ref_prefixes)
         {
             write_stream_error(reader.get_mut(), 403, &format!("{reason}\n"));
             return;
@@ -1164,6 +1188,7 @@ pub fn resolve_git_dir(www_dir: &Path, repo_rel: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{parse_http_date, parse_range};
+    use std::io::Write as _;
 
     #[test]
     fn parse_range_empty_file_returns_none_without_underflow() {
@@ -1257,18 +1282,179 @@ mod tests {
             denied.log_status, 403,
             "default-view archive of hidden ref must be rejected"
         );
+        // Abbreviated/unknown options fail closed and cannot hide the treeish.
+        for args in [
+            vec!["--form", "tar", "artifacts/secret"],
+            vec!["--pref", "x/", "artifacts/secret"],
+            vec!["--mti", "now", "artifacts/secret"],
+        ] {
+            let req = archive_req(pkt_args(&args));
+            let resp = super::serve_rpc(&req, &git_dir, "git-upload-archive", &opts);
+            assert_eq!(resp.log_status, 403, "args={args:?}");
+        }
+        // Implicit refs/graft/ hiding applies even with no configured prefixes.
+        git(&["update-ref", "refs/graft/train/main/1", "HEAD"]);
+        let graft_req = archive_req(pkt_args(&["--format=tar", "refs/graft/train/main/1"]));
+        let no_hide_opts = SmartGitOptions {
+            hide_ref_prefixes: Vec::new(),
+            ..Default::default()
+        };
+        let graft_resp =
+            super::serve_rpc(&graft_req, &git_dir, "git-upload-archive", &no_hide_opts);
+        assert_eq!(
+            graft_resp.log_status, 403,
+            "refs/graft/ must always be hidden from archive"
+        );
+        // HEAD symref pointing at a hidden ref is rejected.
+        let head_file = git_dir.join("HEAD");
+        let original_head = std::fs::read_to_string(&head_file).unwrap();
+        std::fs::write(&head_file, "ref: refs/heads/artifacts/secret\n").unwrap();
+        let head_req = archive_req(pkt_args(&["--format=tar", "HEAD"]));
+        let head_resp = super::serve_rpc(&head_req, &git_dir, "git-upload-archive", &opts);
+        assert_eq!(
+            head_resp.log_status, 403,
+            "hidden HEAD symref must be rejected"
+        );
+        std::fs::write(&head_file, original_head).unwrap();
+
         let main_req = archive_req(pkt_args(&["--format=tar", "main"]));
         let main_ok = super::serve_rpc(&main_req, &git_dir, "git-upload-archive", &opts);
         assert_eq!(
             main_ok.log_status, 200,
             "default-view archive of a visible ref must succeed"
         );
+
+        // 1 MiB request-body cap applies to raw and decompressed gzip bodies.
+        let oversized = vec![b'A'; 1024 * 1024 + 1024];
+        let mut raw_req = archive_req(oversized.clone());
+        raw_req.headers = vec![("Content-Encoding".to_string(), "gzip".to_string())];
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&oversized).unwrap();
+        raw_req.body = enc.finish().unwrap();
+        let resp = super::serve_rpc(&raw_req, &git_dir, "git-upload-archive", &opts);
+        assert_eq!(resp.log_status, 413, "gzip bomb must be 413");
+        let plain_big = archive_req(oversized);
+        let resp = super::serve_rpc(&plain_big, &git_dir, "git-upload-archive", &opts);
+        assert_eq!(
+            resp.log_status, 413,
+            "oversized raw archive body must be 413"
+        );
+
         opts.flags = opts.flags.with(SmartFlags::SHOW_ALL);
         let allowed = super::serve_rpc(&hidden_req, &git_dir, "git-upload-archive", &opts);
         assert_eq!(
             allowed.log_status, 200,
             "/all/ view must allow archiving hidden refs"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_archive_streaming_caps_compressed_and_decompressed_body() {
+        use super::{SmartGitOptions, serve_rpc_stream};
+        use crate::httpmod::Request;
+        use graft_core::http_body::{BodyFraming, ExpectContinue};
+        use std::io::Write;
+
+        struct Duplex {
+            input: std::io::Cursor<Vec<u8>>,
+            output: Vec<u8>,
+        }
+        impl std::io::Read for Duplex {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.input.read(buf)
+            }
+        }
+        impl std::io::Write for Duplex {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "graft-archive-stream-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let opts = SmartGitOptions::default();
+        let service = "git-upload-archive";
+
+        // Oversized declared Content-Length is rejected before reading/spawn.
+        let req = Request {
+            method: "POST".to_string(),
+            target: "/repo/git-upload-archive".to_string(),
+            raw_path: "/repo/git-upload-archive".to_string(),
+            path: "/repo/git-upload-archive".to_string(),
+            raw_query: String::new(),
+            proto: "HTTP/1.1".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            remote: "127.0.0.1:1".to_string(),
+            body_budget: None,
+        };
+        let mut duplex = Duplex {
+            input: std::io::Cursor::new(Vec::new()),
+            output: Vec::new(),
+        };
+        {
+            let mut reader = std::io::BufReader::new(&mut duplex);
+            serve_rpc_stream(
+                &mut reader,
+                &req,
+                BodyFraming::ContentLength((1024 * 1024 + 1) as u64),
+                ExpectContinue::None {},
+                &dir,
+                service,
+                &opts,
+            );
+        }
+        let text = String::from_utf8_lossy(&duplex.output);
+        assert!(text.starts_with("HTTP/1.1 413"), "got: {text}");
+
+        // Small compressed gzip expanding past 1 MiB is rejected with 413.
+        let oversized = vec![b'B'; 1024 * 1024 + 4096];
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&oversized).unwrap();
+        let gz = enc.finish().unwrap();
+        let gz_req = Request {
+            method: "POST".to_string(),
+            target: "/repo/git-upload-archive".to_string(),
+            raw_path: "/repo/git-upload-archive".to_string(),
+            path: "/repo/git-upload-archive".to_string(),
+            raw_query: String::new(),
+            proto: "HTTP/1.1".to_string(),
+            headers: vec![("Content-Encoding".to_string(), "gzip".to_string())],
+            body: Vec::new(),
+            remote: "127.0.0.1:1".to_string(),
+            body_budget: None,
+        };
+        let framing = BodyFraming::ContentLength(gz.len() as u64);
+        let mut duplex = Duplex {
+            input: std::io::Cursor::new(gz),
+            output: Vec::new(),
+        };
+        {
+            let mut reader = std::io::BufReader::new(&mut duplex);
+            serve_rpc_stream(
+                &mut reader,
+                &gz_req,
+                framing,
+                ExpectContinue::None {},
+                &dir,
+                service,
+                &opts,
+            );
+        }
+        let text = String::from_utf8_lossy(&duplex.output);
+        assert!(text.starts_with("HTTP/1.1 413"), "gzip bomb got: {text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

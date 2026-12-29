@@ -340,6 +340,10 @@ pub fn service_config_args(
     args
 }
 
+/// Maximum pkt-line framed `git-upload-archive` request size (1 MiB),
+/// shared by HTTP buffered/streaming and SSH transports.
+pub const MAX_ARCHIVE_REQUEST_BYTES: usize = 1024 * 1024;
+
 /// True when a full ref name matches a prefix hidden in the default view
 /// (implicitly including Graft's own `refs/graft/` namespace).
 #[must_use]
@@ -351,16 +355,36 @@ pub fn is_hidden_ref_name(full_ref: &str, hide_ref_prefixes: &[String]) -> bool 
 }
 
 /// True when a revision expression (full ref, short branch, or `~`/`^`/`:`
-/// revision syntax over a hidden ref) names a hidden ref.
+/// revision syntax over a hidden ref) names a hidden ref. Empty bases
+/// (`@...`, `:...`) fail closed.
 #[must_use]
 pub fn is_hidden_archive_revision(rev: &str, hide_ref_prefixes: &[String]) -> bool {
+    is_hidden_archive_revision_with_head(rev, hide_ref_prefixes, None)
+}
+
+fn is_hidden_archive_revision_with_head(
+    rev: &str,
+    hide_ref_prefixes: &[String],
+    head_target: Option<&str>,
+) -> bool {
     let trimmed = rev.trim().trim_start_matches('/');
-    let base = trimmed
-        .split(['^', '~', ':', '@'])
-        .next()
-        .unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut base = trimmed;
+    if let Some(idx) = base.find("@{") {
+        base = &base[..idx];
+    }
+    base = base.split(['^', '~', ':']).next().unwrap_or(base);
     if base.is_empty() {
-        return false;
+        return true;
+    }
+    if base == "@" || base == "HEAD" {
+        return match head_target {
+            Some(target) if !target.is_empty() => is_hidden_ref_name(target, hide_ref_prefixes),
+            // Unknown/unresolvable HEAD target: fail closed.
+            _ => true,
+        };
     }
     if base.starts_with("refs/") {
         return is_hidden_ref_name(base, hide_ref_prefixes);
@@ -370,8 +394,16 @@ pub fn is_hidden_archive_revision(rev: &str, hide_ref_prefixes: &[String]) -> bo
         || is_hidden_ref_name(&format!("refs/tags/{base}"), hide_ref_prefixes)
 }
 
+fn head_symref_target(git_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let line = raw.lines().next()?.trim();
+    line.strip_prefix("ref:")
+        .map(|rest| rest.trim().to_string())
+        .filter(|target| !target.is_empty())
+}
+
 /// Parse the pkt-line framed `git-upload-archive` request arguments.
-/// Returns `None` for malformed/truncated input.
+/// Fails closed (`None`) on malformed/truncated/trailing pkt-line input.
 #[must_use]
 pub fn parse_upload_archive_arguments(body: &[u8]) -> Option<Vec<String>> {
     let mut args = Vec::new();
@@ -380,17 +412,22 @@ pub fn parse_upload_archive_arguments(body: &[u8]) -> Option<Vec<String>> {
         if pos + 4 > body.len() {
             return None;
         }
-        let len_str = std::str::from_utf8(&body[pos..pos + 4]).ok()?;
+        let hdr = &body[pos..pos + 4];
+        if !hdr.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let len_str = std::str::from_utf8(hdr).ok()?;
         let len = usize::from_str_radix(len_str, 16).ok()?;
         pos += 4;
         if len == 0 {
-            return Some(args);
+            // Trailing bytes after a flush packet are malformed.
+            return (pos == body.len()).then_some(args);
         }
         if len < 4 {
             return None;
         }
         let data_len = len - 4;
-        if pos + data_len > body.len() {
+        if pos.checked_add(data_len)? > body.len() {
             return None;
         }
         let text = std::str::from_utf8(&body[pos..pos + data_len]).ok()?;
@@ -399,21 +436,26 @@ pub fn parse_upload_archive_arguments(body: &[u8]) -> Option<Vec<String>> {
         let arg = text.strip_prefix("argument ")?;
         args.push(arg.to_string());
     }
+    // Missing flush packet = truncated request.
     None
 }
 
-/// Extract the tree-ish positional argument from `git archive` arguments.
-#[must_use]
-pub fn upload_archive_treeish(args: &[String]) -> Option<&str> {
-    const VALUE_OPTIONS: &[&str] = &[
+/// Strict canonical parser for `git archive` / `git-upload-archive` options.
+/// Returns `Ok(Some(treeish))` for a valid request, `Ok(None)` when no
+/// tree-ish is present, and `Err(reason)` for unknown, abbreviated, malformed,
+/// or truncated options (fail closed).
+fn parse_upload_archive_treeish_strict(args: &[String]) -> Result<Option<&str>, String> {
+    const VALUE_LONG_OPTIONS: &[&str] = &[
         "--format",
         "--prefix",
-        "-o",
         "--output",
         "--mtime",
         "--add-file",
         "--add-virtual-file",
+        "--exec",
+        "--remote",
     ];
+    const FLAG_LONG_OPTIONS: &[&str] = &["--worktree-attributes", "--list", "--verbose"];
     let mut i = 0usize;
     let mut end_of_options = false;
     while i < args.len() {
@@ -424,29 +466,112 @@ pub fn upload_archive_treeish(args: &[String]) -> Option<&str> {
                 i += 1;
                 continue;
             }
-            if arg.starts_with('-') {
-                if VALUE_OPTIONS.contains(&arg) {
+            if let Some(rest) = arg.strip_prefix("--") {
+                let (name, inline_value) = match rest.split_once('=') {
+                    Some((n, v)) => (format!("--{n}"), Some(v)),
+                    None => (arg.to_string(), None),
+                };
+                if VALUE_LONG_OPTIONS.contains(&name.as_str()) {
+                    if inline_value.is_none() {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err(format!("option {name} requires a value"));
+                        }
+                    }
                     i += 1;
+                    continue;
                 }
-                i += 1;
-                continue;
+                if inline_value.is_some() {
+                    return Err(format!("option {name} does not take a value"));
+                }
+                if FLAG_LONG_OPTIONS.contains(&name.as_str()) {
+                    i += 1;
+                    continue;
+                }
+                return Err(format!("unsupported upload-archive option {arg:?}"));
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                match arg {
+                    "-l" | "-v" | "-0" | "-1" | "-2" | "-3" | "-4" | "-5" | "-6" | "-7" | "-8"
+                    | "-9" => {
+                        i += 1;
+                        continue;
+                    }
+                    "-o" => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err("option -o requires a value".to_string());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    _ if arg.starts_with("-o") && arg.len() > 2 => {
+                        i += 1;
+                        continue;
+                    }
+                    _ => return Err(format!("unsupported upload-archive option {arg:?}")),
+                }
             }
         }
-        return Some(arg);
+        // First positional argument is the tree-ish; pathspecs after it are
+        // not revision names and are ignored.
+        return Ok(Some(arg));
     }
-    None
+    Ok(None)
+}
+
+/// Extract the valid tree-ish positional argument from `git archive`
+/// arguments (strict parser; returns `None` for malformed/unknown options).
+#[must_use]
+pub fn upload_archive_treeish(args: &[String]) -> Option<&str> {
+    parse_upload_archive_treeish_strict(args).ok().flatten()
 }
 
 /// Return a rejection reason when the default-view `git-upload-archive`
-/// request names a hidden ref as its tree-ish.
+/// request is malformed or names a hidden ref as its tree-ish. The implicit
+/// `refs/graft/` hiding is always enforced, even with no configured prefixes.
+/// HEAD is rejected conservatively when no repository is supplied.
 #[must_use]
 pub fn upload_archive_hidden_ref(body: &[u8], hide_ref_prefixes: &[String]) -> Option<String> {
-    if hide_ref_prefixes.is_empty() {
-        return None;
+    upload_archive_hidden_ref_with_dir(None, body, hide_ref_prefixes)
+}
+
+/// Repository-aware variant of [`upload_archive_hidden_ref`] that resolves a
+/// `HEAD` tree-ish against the repository's `HEAD` symref and rejects it when
+/// that symref points at a hidden ref.
+#[must_use]
+pub fn upload_archive_hidden_ref_in(
+    git_dir: &Path,
+    body: &[u8],
+    hide_ref_prefixes: &[String],
+) -> Option<String> {
+    upload_archive_hidden_ref_with_dir(Some(git_dir), body, hide_ref_prefixes)
+}
+
+fn upload_archive_hidden_ref_with_dir(
+    git_dir: Option<&Path>,
+    body: &[u8],
+    hide_ref_prefixes: &[String],
+) -> Option<String> {
+    let args = match parse_upload_archive_arguments(body) {
+        Some(args) => args,
+        None => return Some("malformed git-upload-archive request".to_string()),
+    };
+    let treeish = match parse_upload_archive_treeish_strict(&args) {
+        Ok(Some(treeish)) => treeish,
+        Ok(None) => {
+            if args.iter().any(|a| a == "--list" || a == "-l") {
+                return None;
+            }
+            return Some("git-upload-archive request is missing a tree-ish".to_string());
+        }
+        Err(e) => return Some(format!("invalid git-upload-archive request: {e}")),
+    };
+    if treeish.trim().is_empty() {
+        return Some("empty tree-ish is not accessible in the default view".to_string());
     }
-    let args = parse_upload_archive_arguments(body)?;
-    let treeish = upload_archive_treeish(&args)?;
-    if is_hidden_archive_revision(treeish, hide_ref_prefixes) {
+    let head_target = git_dir.and_then(head_symref_target);
+    if is_hidden_archive_revision_with_head(treeish, hide_ref_prefixes, head_target.as_deref()) {
         Some(format!(
             "hidden ref {treeish:?} is not accessible in the default view"
         ))
@@ -4343,17 +4468,54 @@ mod tests {
         assert!(upload_archive_hidden_ref(&full, &hides).is_some());
         let graft = pkt(&["refs/graft/train/main/1"]);
         assert!(upload_archive_hidden_ref(&graft, &hides).is_some());
+        assert!(upload_archive_hidden_ref(&graft, &[]).is_some());
         // Options taking separate values must not be mistaken for the treeish.
         let main_body = pkt(&["--format=tar", "--prefix", "x/", "main"]);
         let parsed = parse_upload_archive_arguments(&main_body).unwrap();
         assert_eq!(upload_archive_treeish(&parsed), Some("main"));
         assert!(upload_archive_hidden_ref(&main_body, &hides).is_none());
+        // Abbreviated/unknown options fail closed instead of hiding the treeish.
+        for bad in [
+            pkt(&["--form", "tar", "artifacts/secret"]),
+            pkt(&["--pref", "x/", "artifacts/secret"]),
+            pkt(&["--mti", "now", "artifacts/secret"]),
+            pkt(&["--unknown", "artifacts/secret"]),
+        ] {
+            assert!(
+                upload_archive_hidden_ref(&bad, &hides).is_some(),
+                "abbreviated/unknown option must be rejected"
+            );
+        }
+        // Malformed/truncated pkt-lines fail closed too.
+        assert!(upload_archive_hidden_ref(b"0010argument x", &[]).is_some());
         // Pathspecs after the treeish are not treated as revision names.
         let pathspec = pkt(&["main", "artifacts/secret"]);
         assert!(upload_archive_hidden_ref(&pathspec, &hides).is_none());
-        // With no configured hidden prefixes nothing is rejected.
+        // With no configured hidden prefixes, non-graft refs are allowed but
+        // the implicit refs/graft/ hiding is still enforced.
         assert!(upload_archive_hidden_ref(&body, &[]).is_none());
+        // Empty revision bases fail closed.
+        assert!(upload_archive_hidden_ref(&pkt(&["@~1"]), &[]).is_some());
+        assert!(upload_archive_hidden_ref(&pkt(&[":path"]), &[]).is_some());
         // Truncated pkt-line input is treated as malformed, not a ref match.
         assert!(parse_upload_archive_arguments(b"0010argument x").is_none());
+        // HEAD symref pointing at a hidden ref is rejected; visible HEAD is not.
+        let dir = std::env::temp_dir().join(format!(
+            "graft-archive-head-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("HEAD"), "ref: refs/heads/artifacts/secret\n").unwrap();
+        let head_req = pkt(&["HEAD"]);
+        assert!(upload_archive_hidden_ref_in(&dir, &head_req, &hides).is_some());
+        let at_req = pkt(&["@~1"]);
+        assert!(upload_archive_hidden_ref_in(&dir, &at_req, &hides).is_some());
+        fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(upload_archive_hidden_ref_in(&dir, &head_req, &hides).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -598,12 +598,12 @@ fn parse_args_with(
     if cfg.role == NodeRole::DataPlane && cfg.cp_url.is_empty() {
         return Err("--cp-url is required in data-plane role".to_string());
     }
-    if cfg.auth_mode.is_strict()
-        && matches!(cfg.role, NodeRole::ControlPlane | NodeRole::DataPlane)
+    if matches!(cfg.role, NodeRole::ControlPlane | NodeRole::DataPlane)
+        && (cfg.auth_mode.is_strict() || cfg.admin_token.is_some() || cfg.tokens_file.is_some())
         && cfg.internal_token.trim().is_empty()
     {
         return Err(
-            "--internal-token is required for split control-plane/data-plane roles in strict auth mode"
+            "--internal-token is required for split control-plane/data-plane roles when strict auth or tokens are configured"
                 .to_string(),
         );
     }
@@ -788,17 +788,24 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
     let self_bin = env::current_exe().ok();
     match cfg.role {
         NodeRole::AllInOne => {
-            // Never leave `/internal/dp/*` or `/internal/cp/*` fail-open in
-            // strict all-in-one mode: synthesize an unguessable per-process
-            // internal secret when none was explicitly configured.
-            let effective_internal_token =
-                if cfg.internal_token.is_empty() && cfg.auth_mode.is_strict() {
-                    graft_cp::generate_raw_token()
-                } else {
-                    cfg.internal_token.clone()
-                };
             let store =
                 Arc::new(Store::open(&cfg.data_dir).map_err(|e| format!("open store: {e}"))?);
+            let tokens = build_token_registry(&cfg)?;
+            let tokens_active = tokens.has_active();
+            // Never leave `/internal/dp/*` or `/internal/cp/*` fail-open once
+            // strict auth or any token source is configured: synthesize an
+            // unguessable per-process internal secret when none was explicitly
+            // supplied, and wire it to CP, DP, and the multi-DP factory.
+            let require_internal_auth = cfg.auth_mode.is_strict()
+                || cfg.admin_token.is_some()
+                || cfg.tokens_file.is_some()
+                || tokens_active;
+            let effective_internal_token = if cfg.internal_token.is_empty() && require_internal_auth
+            {
+                graft_cp::generate_raw_token()
+            } else {
+                cfg.internal_token.clone()
+            };
             let dp = Arc::new(DataPlane::new(
                 &cfg.data_dir,
                 String::new(),
@@ -806,10 +813,11 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 None,
                 self_bin,
             )?);
+            dp.set_require_internal_auth(require_internal_auth);
             // Multi-DP registry (#17): empty-pin repos route to the local DP;
             // pinned repos route through a freshly built remote client.
             let nodes = Arc::new(NodeRegistry::load(&cfg.data_dir));
-            let factory_token = cfg.internal_token.clone();
+            let factory_token = effective_internal_token.clone();
             nodes.set_factory(Arc::new(move |url: &str| {
                 Arc::new(RemoteDataPlaneClient::new(url, factory_token.clone()))
                     as Arc<dyn DataPlaneClient>
@@ -820,7 +828,6 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 Arc::clone(&nodes),
                 default_dp,
             ));
-            let tokens = build_token_registry(&cfg)?;
             let cp = Arc::new(
                 ControlPlane::new(
                     Arc::clone(&store),
@@ -998,6 +1005,8 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 "http"
             };
             let self_url = format!("{scheme}://{addr}");
+            let require_internal_auth =
+                cfg.auth_mode.is_strict() || cfg.admin_token.is_some() || cfg.tokens_file.is_some();
             let cp_client = Arc::new(RemoteControlPlaneClient::new(
                 cfg.cp_url,
                 cfg.internal_token.clone(),
@@ -1009,6 +1018,7 @@ fn run_daemon(cfg: DaemonConfig) -> Result<(), String> {
                 Some(cp_client),
                 self_bin,
             )?);
+            dp.set_require_internal_auth(require_internal_auth);
             dp.set_trust_proxy(matches!(
                 cfg.proxy_trust,
                 ProxyTrust::TrustedReverseProxy {}

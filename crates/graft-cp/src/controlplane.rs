@@ -378,13 +378,17 @@ pub struct ControlPlane {
     /// Exact per-repository lock map for shadow sync / peer push / maintenance.
     /// Keyed only by validated `owner/name` coordinates so distinct repos never
     /// collide on a shared stripe.
+    ///
+    /// LOCK HIERARCHY (strict; never acquire in reverse order):
+    /// `mutation_lock -> shadow_lock -> epoch_lock -> store persist lock`.
     shadow_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Exact per-repository lock map serializing (epoch assignment + DP apply)
     /// so monotonic fencing epochs reach the DP in order even under concurrent
     /// pushes (#44).
     epoch_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Exact per-repository landing/mutation lock serializing train execution
-    /// against concurrent change close/head-update mutations.
+    /// and materialization against concurrent create/update/close/head-update
+    /// mutations. Always acquired before `shadow_locks` (see hierarchy above).
     mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Separate striped table for attacker-controlled spawn-bundle task ids;
     /// isolated from repo shadow/peer-push locks so task slugs cannot cause
@@ -518,10 +522,11 @@ impl ControlPlane {
     }
 
     /// True when the registry has at least one active token (used by the
-    /// dev-open approval bootstrap rule).
+    /// dev-open approval bootstrap rule). Revoked-only token files do not
+    /// count, so DevOpen recovers after the last active token is revoked.
     #[must_use]
     pub fn has_any_token(&self) -> bool {
-        !self.tokens.list().is_empty()
+        self.tokens.has_active()
     }
 
     /// Override the GitHub API base URL (builder style).
@@ -608,6 +613,10 @@ impl ControlPlane {
     // -- repos -------------------------------------------------------------
 
     /// Create CP state and ensure the Data Plane repository exists.
+    ///
+    /// Serialized under the per-repo lock hierarchy
+    /// `mutation -> shadow -> epoch -> persist` so a concurrent `update_repo`
+    /// or rollback cannot race the create/ensure/rollback sequence.
     pub fn create_repo(&self, cfg: RepoConfig) -> CpResult<RepoConfig> {
         // Multi-DP placement gate (#17): a pinned node must exist and accept
         // new repositories. Repos already on a draining/unhealthy node keep
@@ -615,6 +624,10 @@ impl ControlPlane {
         if !cfg.data_plane_node_id.is_empty() {
             self.nodes.check_creatable(&cfg.data_plane_node_id)?;
         }
+        let mutation_lock = self.repo_mutation_lock(&cfg.owner, &cfg.name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shadow_lock = self.repo_shadow_lock(&cfg.full_name());
+        let _shadow_guard = shadow_lock.lock().unwrap_or_else(|e| e.into_inner());
         let created = self.store.create_repo(cfg)?;
         if let Err(err) = self.dp.ensure_repo(EnsureRepoRequest {
             owner: created.owner.clone(),
@@ -623,9 +636,21 @@ impl ControlPlane {
             bundle_uri: created.bundle_uri.clone(),
         }) {
             // Roll back CP state so a failed Data Plane ensure_repo never
-            // leaves a half-created repository that 409s every retry.
-            return match self.store.delete_repo(&created.owner, &created.name) {
-                Ok(_) => Err(err.into()),
+            // leaves a half-created repository that 409s every retry. Only
+            // delete when the stored config still matches the created snapshot
+            // so a concurrent partial patch is never removed.
+            return match self.store.get_repo(&created.owner, &created.name) {
+                Ok(current) if current == created => {
+                    match self.store.delete_repo(&created.owner, &created.name) {
+                        Ok(_) => Err(err.into()),
+                        Err(rollback_err) => Err(CpError::Storage(format!(
+                            "data plane ensure_repo failed: {err}; rollback failed: {rollback_err}"
+                        ))),
+                    }
+                }
+                Ok(_) => Err(CpError::Storage(format!(
+                    "data plane ensure_repo failed: {err}; rollback skipped: repository config changed concurrently"
+                ))),
                 Err(rollback_err) => Err(CpError::Storage(format!(
                     "data plane ensure_repo failed: {err}; rollback failed: {rollback_err}"
                 ))),
@@ -649,6 +674,8 @@ impl ControlPlane {
                 self.nodes.check_creatable(node_id)?;
             }
         }
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
         let _guard = lock.lock().expect("shadow lock poisoned");
         let old = self.store.get_repo(owner, name)?;
@@ -1024,22 +1051,64 @@ impl ControlPlane {
                 })
             }
             AuthMode::DevOpen {} => {
-                // A valid token always binds its real principal/role. With no
-                // (or an invalid-but-optional) credential, fall back to the
-                // bounded developer principal (Write, never Admin).
-                let principal = match presented {
-                    Some(rec) => rec.principal,
-                    None => Principal {
+                // Presented credentials are authoritative: valid tokens bind
+                // their real principal and must satisfy repo scope/role, while
+                // invalid headers never fall back to the DevOpen principal.
+                if let Some(rec) = presented {
+                    if !repo_scope_allows(&rec.repos, &req.owner, &req.name) {
+                        return Ok(AuthorizeGitResponse {
+                            allowed: false,
+                            reason: format!(
+                                "token {} has no scope for {}/{}",
+                                rec.id, req.owner, req.name
+                            ),
+                            auth_status: 403,
+                            principal: Some(rec.principal.clone()),
+                            ..base
+                        });
+                    }
+                    if rec.role < required_role {
+                        return Ok(AuthorizeGitResponse {
+                            allowed: false,
+                            reason: format!(
+                                "role {:?} insufficient for {} (needs {:?})",
+                                rec.role, req.service, required_role
+                            ),
+                            auth_status: 403,
+                            principal: Some(rec.principal.clone()),
+                            ..base
+                        });
+                    }
+                    return Ok(AuthorizeGitResponse {
+                        principal: Some(rec.principal),
+                        ..base
+                    });
+                }
+                if !req.authorization.trim().is_empty() {
+                    return Ok(AuthorizeGitResponse {
+                        allowed: false,
+                        reason: "invalid credentials".to_string(),
+                        auth_status: 401,
+                        ..base
+                    });
+                }
+                if self.has_any_token() {
+                    return Ok(AuthorizeGitResponse {
+                        allowed: false,
+                        reason: "authentication required".to_string(),
+                        auth_status: 401,
+                        ..base
+                    });
+                }
+                Ok(AuthorizeGitResponse {
+                    principal: Some(Principal {
                         kind: PrincipalKind::Human,
                         login: "dev".to_string(),
                         agent_id: String::new(),
                         machine_id: String::new(),
                         session_id: String::new(),
                         role: Some(DEV_OPEN_ROLE),
-                    },
-                };
-                Ok(AuthorizeGitResponse {
-                    principal: Some(principal),
+                    }),
                     ..base
                 })
             }
@@ -1980,6 +2049,8 @@ impl ControlPlane {
     /// preserved across calls whenever its `(parent, tree)` is unchanged so
     /// attestations bound to the speculative commit stay valid.
     pub fn materialize_train(&self, owner: &str, name: &str) -> CpResult<TrainReport> {
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.materialize_train_as(owner, name, "graft-train")
     }
 
@@ -2079,7 +2150,10 @@ impl ControlPlane {
             let slot_ref = format!("{train_prefix}{pos}");
             let spec_commit =
                 self.reuse_or_mint_commit(owner, name, c, &new_tree, &prev_commit, author)?;
-            let expected_old = existing_positions.get(&pos).cloned().unwrap_or_default();
+            let expected_old = existing_positions
+                .get(&pos)
+                .cloned()
+                .unwrap_or_else(|| ZERO_OID.to_string());
             self.run_fenced_epoch(owner, name, |epoch| {
                 self.dp.update_ref(UpdateRefRequest {
                     owner: owner.to_string(),
@@ -2175,7 +2249,7 @@ impl ControlPlane {
             let expected_old = existing_positions
                 .get(&stale_pos)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(|| ZERO_OID.to_string());
             self.run_fenced_epoch(owner, name, |epoch| {
                 self.dp.update_ref(UpdateRefRequest {
                     owner: owner.to_string(),
@@ -2259,19 +2333,22 @@ impl ControlPlane {
                 cfg.default_branch
             )));
         }
-        let base_oid = self
-            .dp
-            .resolve_ref(ResolveRefRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                rev: format!("refs/heads/{}", cfg.default_branch),
-                git_env: Vec::new(),
-            })
-            .map(|r| r.oid)
-            .unwrap_or_default();
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        if !base_res.found || base_res.oid.trim().is_empty() {
+            return Err(CpError::invalid(format!(
+                "default branch {} of {}/{} does not resolve",
+                cfg.default_branch, cfg.owner, cfg.name
+            )));
+        }
+        let base_oid = base_res.oid;
         let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
 
-        let materialized = self.materialize_train(owner, name)?;
+        let materialized = self.materialize_train_as(owner, name, "graft-train")?;
         let mut slots: Vec<&TrainEntry> = materialized
             .entries
             .iter()
@@ -2413,7 +2490,7 @@ impl ControlPlane {
                             break;
                         }
                     };
-                    let saved = self.store.update_change_if(
+                    let saved = match self.store.update_change_if(
                         owner,
                         name,
                         e.change_number,
@@ -2433,7 +2510,13 @@ impl ControlPlane {
                             c.speculative_commit_oid.clear();
                             c.updated_at = timex::now();
                         },
-                    )?;
+                    ) {
+                        Ok(saved) => saved,
+                        Err(_) => {
+                            guard_missed = true;
+                            break;
+                        }
+                    };
                     let Some(saved) = saved else {
                         guard_missed = true;
                         break;
@@ -2442,23 +2525,8 @@ impl ControlPlane {
                 }
                 if guard_missed {
                     landing_guard_missed = true;
-                    // Undo any slots we already flipped to Merged in this pass.
-                    for (number, prev, saved) in merged_saved.into_iter().rev() {
-                        let _ = self.store.update_change_if(
-                            owner,
-                            name,
-                            number,
-                            |latest| {
-                                latest.state == ChangeStateKind::Merged
-                                    && latest.merged_commit_oid == saved.merged_commit_oid
-                            },
-                            |c| {
-                                *c = prev.clone();
-                            },
-                        );
-                    }
-                    // Compensating CAS branch revert: tip -> base_oid.
-                    self.run_fenced_epoch(owner, name, |epoch| {
+                    // Compensating CAS branch revert FIRST: tip -> base_oid.
+                    let revert = self.run_fenced_epoch(owner, name, |epoch| {
                         self.dp.update_ref(UpdateRefRequest {
                             owner: owner.to_string(),
                             name: name.to_string(),
@@ -2467,12 +2535,80 @@ impl ControlPlane {
                             expected_old_oid: tip.clone(),
                             fencing_epoch: epoch,
                         })
-                    })?;
+                    });
+                    let branch_at_base = match revert {
+                        Ok(()) => true,
+                        Err(_) => self
+                            .dp
+                            .resolve_ref(ResolveRefRequest {
+                                owner: owner.to_string(),
+                                name: name.to_string(),
+                                rev: format!("refs/heads/{}", cfg.default_branch),
+                                git_env: Vec::new(),
+                            })
+                            .map(|r| r.found && r.oid == base_oid)
+                            .unwrap_or(false),
+                    };
+                    if branch_at_base {
+                        // Branch confirmed back at base_oid: undo any slots we
+                        // already flipped to Merged in this pass.
+                        for (number, prev, saved) in merged_saved.iter().rev() {
+                            if let Err(e) = self.store.update_change_if(
+                                owner,
+                                name,
+                                *number,
+                                |latest| {
+                                    latest.state == ChangeStateKind::Merged
+                                        && latest.merged_commit_oid == saved.merged_commit_oid
+                                },
+                                |c| {
+                                    *c = prev.clone();
+                                },
+                            ) {
+                                timex::log_line(format!(
+                                    "train compensation: restore #{number} on {owner}/{name} failed: {e}"
+                                ));
+                            }
+                        }
+                    } else {
+                        // Revert could not be confirmed: preserve the landed /
+                        // Merged consistency and surface an explicit error.
+                        for (number, _, saved) in &merged_saved {
+                            if let Err(e) = self.store.auto_release_for_change(owner, name, saved) {
+                                timex::log_line(format!(
+                                    "train land auto_release {owner}/{name} #{number} failed: {e}"
+                                ));
+                            }
+                            self.count_metric(owner, name, |m| m.lands_ok += 1);
+                            self.store.emit(
+                                &key,
+                                "train.landed",
+                                serde_json::json!({
+                                    "number": number,
+                                    "commit": saved.merged_commit_oid,
+                                    "base_oid": base_oid,
+                                    "actor": actor,
+                                }),
+                            );
+                        }
+                        let merged_list: Vec<i64> =
+                            merged_saved.iter().map(|(n, _, _)| *n).collect();
+                        return Err(CpError::Storage(format!(
+                            "train landing compensation failed for {owner}/{name}: branch {} could not be reverted to {base_oid}; changes {merged_list:?} remain merged",
+                            cfg.default_branch
+                        )));
+                    }
                 } else {
                     for (number, _, saved) in &merged_saved {
                         // #31: train land is also a Merged transition; release
                         // the author's matching leases and broadcast lease.released.
-                        let _ = self.store.auto_release_for_change(owner, name, saved)?;
+                        // A lease-release failure must never suppress the land
+                        // metrics/events after the branch + Merged commit landed.
+                        if let Err(e) = self.store.auto_release_for_change(owner, name, saved) {
+                            timex::log_line(format!(
+                                "train land auto_release {owner}/{name} #{number} failed: {e}"
+                            ));
+                        }
                         landed_numbers.push(*number);
                         // Train lands count toward the same durable lands_ok counter.
                         self.count_metric(owner, name, |m| m.lands_ok += 1);
@@ -2506,7 +2642,7 @@ impl ControlPlane {
             || aborted_prefix
             || landing_guard_missed
         {
-            let rematerialized = self.materialize_train(owner, name)?;
+            let rematerialized = self.materialize_train_as(owner, name, "graft-train")?;
             entries = rematerialized.entries;
             new_base_oid = self
                 .dp
@@ -2962,6 +3098,8 @@ impl ControlPlane {
         }
         let key = cfg.full_name();
         let branch = cfg.default_branch.clone();
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let lock = self.repo_shadow_lock(&key);
         let _guard = lock.lock().expect("shadow lock poisoned");
 
@@ -3097,9 +3235,10 @@ impl ControlPlane {
                 });
                 if let Err(e) = cas {
                     if allow_retry {
-                        // Release the shadow lock before re-probing so the
-                        // retry re-runs the full state machine (reconcile).
+                        // Release the shadow and mutation locks before
+                        // re-probing so the retry re-runs the full state machine.
                         drop(_guard);
+                        drop(_mutation_guard);
                         return self.reconcile_peer_attempt(owner, name, false);
                     }
                     st.state = PeerSyncState::Failed {};
@@ -3253,7 +3392,7 @@ impl ControlPlane {
                         name: name.to_string(),
                         r#ref: archive_ref.clone(),
                         new_oid: probe.peer_oid.clone(),
-                        expected_old_oid: String::new(),
+                        expected_old_oid: ZERO_OID.to_string(),
                         fencing_epoch: epoch,
                     })
                 })?;
@@ -4228,14 +4367,29 @@ impl ControlPlane {
             }
             // Serialize epoch assignment + DP apply per repo so concurrent
             // pushes cannot apply monotonic epochs out of order and trip the
-            // DP stale-epoch fence (#44 24-way storm).
+            // DP stale-epoch fence (#44 24-way storm). Use ZERO_OID only for a
+            // genuinely new virtual ref; updates CAS against the live ref.
+            let expected_old_oid = if prior.is_some() {
+                self.dp
+                    .resolve_ref(ResolveRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        rev: actual_ref.clone(),
+                        git_env: req.git_env.clone(),
+                    })
+                    .ok()
+                    .filter(|r| r.found && !r.oid.is_empty())
+                    .map_or_else(|| ZERO_OID.to_string(), |r| r.oid)
+            } else {
+                ZERO_OID.to_string()
+            };
             let apply_result: Result<(), RpcError> = self.run_fenced_epoch(owner, name, |epoch| {
                 self.dp.update_ref(UpdateRefRequest {
                     owner: owner.to_string(),
                     name: name.to_string(),
                     r#ref: actual_ref.clone(),
                     new_oid: u.new_oid.clone(),
-                    expected_old_oid: String::new(),
+                    expected_old_oid: expected_old_oid.clone(),
                     fencing_epoch: epoch,
                 })
             });
@@ -4526,6 +4680,8 @@ impl ControlPlane {
         opts: ShadowSyncOptions,
     ) -> CpResult<ShadowStatus> {
         let sync_start = std::time::Instant::now();
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let lock = self.repo_shadow_lock(&format!("{owner}/{name}"));
         let _guard = lock.lock().expect("shadow lock poisoned");
 

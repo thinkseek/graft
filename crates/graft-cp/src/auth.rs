@@ -394,6 +394,17 @@ impl TokenRegistry {
     pub fn list(&self) -> Vec<TokenRecord> {
         self.tokens.lock().expect("token lock poisoned").clone()
     }
+
+    /// True when at least one token record is still active. Revoked-only
+    /// registries must not keep DevOpen locked down after the last revocation.
+    #[must_use]
+    pub fn has_active(&self) -> bool {
+        self.tokens
+            .lock()
+            .expect("token lock poisoned")
+            .iter()
+            .any(|rec| matches!(rec.status, TokenStatus::Active {}))
+    }
 }
 
 /// Outcome of authenticating an HTTP request in the current auth mode.

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -77,6 +78,7 @@ pub struct DataPlane {
     artifacts_root: PathBuf,
     hook_binary: PathBuf,
     internal_token: String,
+    require_internal_auth: AtomicBool,
     hook_token: String,
     inner: RwLock<Inner>,
     shadow_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
@@ -108,6 +110,7 @@ impl DataPlane {
             artifacts_root,
             hook_binary,
             internal_token,
+            require_internal_auth: AtomicBool::new(false),
             hook_token,
             inner: RwLock::new(Inner {
                 base_url: base_url.trim_end_matches('/').to_string(),
@@ -183,6 +186,20 @@ impl DataPlane {
     #[must_use]
     pub fn internal_token(&self) -> &str {
         &self.internal_token
+    }
+
+    /// Require a non-empty internal token for `/internal/dp/*` even in
+    /// dev-open mode once strict auth or tokens are configured. The daemon
+    /// pairs this with a synthesized internal token so the empty-token bypass
+    /// can never stay active on a token-protected deployment.
+    pub fn set_require_internal_auth(&self, require: bool) {
+        self.require_internal_auth.store(require, Ordering::SeqCst);
+    }
+
+    /// Whether `/internal/dp/*` must reject empty internal tokens.
+    #[must_use]
+    pub fn require_internal_auth(&self) -> bool {
+        self.require_internal_auth.load(Ordering::SeqCst)
     }
 
     /// Per-install hook bridge shared secret.

@@ -3039,7 +3039,10 @@ fn latest_attestation_locked(
 /// Canonicalize an issue scope by trimming whitespace and any leading `#`
 /// prefix. Returns `None` for empty scopes so they can never collide.
 fn normalize_issue_scope(raw: &str) -> Option<String> {
-    let normalized = raw.trim().trim_start_matches('#');
+    let normalized = raw
+        .trim()
+        .trim_start_matches(|c: char| c == '#' || c.is_whitespace())
+        .trim();
     (!normalized.is_empty()).then(|| normalized.to_string())
 }
 

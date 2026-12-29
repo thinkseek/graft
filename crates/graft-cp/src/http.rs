@@ -1961,7 +1961,8 @@ fn dispatch(
 
 fn internal_authorized(cp: &ControlPlane, req: &RawHttpRequest) -> bool {
     if cp.internal_token.is_empty() {
-        return !cp.auth_mode.is_strict();
+        // Fail closed once strict auth or any active token is configured.
+        return !cp.auth_mode.is_strict() && !cp.has_any_token();
     }
     header(req, INTERNAL_TOKEN_HEADER)
         .is_some_and(|v| constant_time_eq_secret(v, &cp.internal_token))
@@ -2703,8 +2704,22 @@ fn rollback_bulk_created(
 ) {
     let mut failures: Vec<String> = Vec::new();
     for cfg in created {
-        if let Err(rb) = cp.delete_repo(&cfg.owner, &cfg.name) {
-            failures.push(format!("{}: {rb}", cfg.full_name()));
+        // Serialize with create_repo/update_repo under the per-repo lock
+        // hierarchy and only delete when the stored config is still the exact
+        // snapshot we created; a concurrently patched repo must survive.
+        let mutation_lock = cp.repo_mutation_lock(&cfg.owner, &cfg.name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let shadow_lock = cp.repo_shadow_lock(&cfg.full_name());
+        let _shadow_guard = shadow_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match cp.store.get_repo(&cfg.owner, &cfg.name) {
+            Ok(current) if current == *cfg => {
+                if let Err(rb) = cp.delete_repo(&cfg.owner, &cfg.name) {
+                    failures.push(format!("{}: {rb}", cfg.full_name()));
+                }
+            }
+            Ok(_) => {}
+            Err(CpError::NotFound(_)) => {}
+            Err(e) => failures.push(format!("{}: {e}", cfg.full_name())),
         }
     }
     if failures.is_empty() {
@@ -6732,17 +6747,21 @@ fn try_handle_streaming_artifact(
     }
     let auth = cp.authenticate_http(head_header(head, "Authorization"));
     let needed = if is_put { Role::Write } else { Role::Read };
-    if cp.auth_mode.is_strict() {
+    if cp.auth_mode.is_strict() || cp.has_any_token() {
         match &auth {
             HttpAuth::Invalid => {
                 cp.record_auth_denied(401, &head.method, path);
-                let ch = challenge_for_authorization(head_header(head, "Authorization"));
-                send_auth_challenge(
-                    reader.get_mut(),
-                    401,
-                    "authentication required: Bearer token or Basic user:token",
-                    ch,
-                );
+                if cp.auth_mode.is_strict() {
+                    let ch = challenge_for_authorization(head_header(head, "Authorization"));
+                    send_auth_challenge(
+                        reader.get_mut(),
+                        401,
+                        "authentication required: Bearer token or Basic user:token",
+                        ch,
+                    );
+                } else {
+                    send_auth_error(reader.get_mut(), 401, "authentication required");
+                }
                 return true;
             }
             HttpAuth::Anonymous { .. } => {
