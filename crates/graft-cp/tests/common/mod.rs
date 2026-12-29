@@ -22,7 +22,10 @@ use graft_core::wire::{
 };
 
 pub type UpdateRefHook = Arc<dyn Fn(&UpdateRefRequest) + Send + Sync>;
+/// Returns true to fail the `update_ref` call.
+pub type UpdateRefFailHook = Arc<dyn Fn(&UpdateRefRequest) -> bool + Send + Sync>;
 pub type LandHook = Arc<dyn Fn(&LandRequest) + Send + Sync>;
+pub type PeerProbeHook = Arc<dyn Fn(&PeerProbeRequest) + Send + Sync>;
 /// Returns true to fail the `ensure_repo` call.
 pub type EnsureRepoHook = Arc<dyn Fn(&EnsureRepoRequest) -> bool + Send + Sync>;
 
@@ -37,6 +40,10 @@ pub struct MockDp {
     pub fail_staging_delete: Mutex<bool>,
     pub stale_epoch_failures: Mutex<VecDeque<u64>>,
     pub on_update_ref: Mutex<Option<UpdateRefHook>>,
+    pub fail_update_ref: Mutex<Option<UpdateRefFailHook>>,
+    pub resolve_ref_not_found: Mutex<bool>,
+    pub resolve_ref_oid_override: Mutex<Option<String>>,
+    pub on_probe_peer: Mutex<Option<PeerProbeHook>>,
     pub on_land: Mutex<Option<LandHook>>,
     pub read_blobs: Mutex<HashMap<String, String>>,
     pub fail_failover: Mutex<Option<String>>,
@@ -66,7 +73,8 @@ fn rpc_not_found() -> RpcError {
 impl DataPlaneClient for MockDp {
     fn ensure_repo(&self, req: EnsureRepoRequest) -> Result<(), RpcError> {
         self.record("ensure_repo");
-        if let Some(hook) = self.on_ensure_repo.lock().unwrap().clone()
+        let hook = self.on_ensure_repo.lock().unwrap().clone();
+        if let Some(hook) = hook
             && hook(&req)
         {
             return Err(RpcError::Internal(
@@ -98,6 +106,15 @@ impl DataPlaneClient for MockDp {
                 oid: "t".repeat(40),
                 found: true,
             });
+        }
+        if *self.resolve_ref_not_found.lock().unwrap() {
+            return Ok(ResolveRefResponse {
+                oid: String::new(),
+                found: false,
+            });
+        }
+        if let Some(oid) = self.resolve_ref_oid_override.lock().unwrap().clone() {
+            return Ok(ResolveRefResponse { oid, found: true });
         }
         if req.rev.starts_with("refs/") || req.rev.len() == 40 {
             return Ok(ResolveRefResponse {
@@ -270,7 +287,15 @@ impl DataPlaneClient for MockDp {
         if let Some(cb) = hook {
             cb(&req);
         }
-        self.update_ref_requests.lock().unwrap().push(req);
+        self.update_ref_requests.lock().unwrap().push(req.clone());
+        let fail_hook = self.fail_update_ref.lock().unwrap().clone();
+        if let Some(cb) = fail_hook
+            && cb(&req)
+        {
+            return Err(RpcError::Conflict(
+                "injected update_ref failure".to_string(),
+            ));
+        }
         if let Some(current) = self.stale_epoch_failures.lock().unwrap().pop_front() {
             return Err(RpcError::StaleEpoch(format!(
                 "got {epoch} < current {current} for {owner}/{name}"
@@ -323,6 +348,10 @@ impl DataPlaneClient for MockDp {
 
     fn probe_peer_ref(&self, _req: PeerProbeRequest) -> Result<PeerProbeResponse, RpcError> {
         self.record("probe_peer_ref");
+        let hook = self.on_probe_peer.lock().unwrap().clone();
+        if let Some(cb) = hook {
+            cb(&_req);
+        }
         if let Some(resp) = self.probe_responses.lock().unwrap().pop_front() {
             return Ok(resp);
         }

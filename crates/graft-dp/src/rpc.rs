@@ -1287,7 +1287,9 @@ impl DataPlane {
 
     fn authorized_internal(&self, req: &HttpRequest) -> bool {
         if self.internal_token().is_empty() {
-            return true;
+            // Never accept an empty internal token once strict auth or tokens
+            // are active; standalone dev/test data planes stay open.
+            return !self.require_internal_auth();
         }
         req.header(INTERNAL_TOKEN_HEADER)
             .is_some_and(|v| constant_time_eq_secret(v, self.internal_token()))
@@ -1705,6 +1707,56 @@ pub(crate) fn actor_from_request(req: &HttpRequest) -> String {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    #[test]
+    fn authorized_internal_rejects_empty_token_when_auth_required() {
+        let dir = std::env::temp_dir().join(format!(
+            "graft-dp-internal-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let make_req = |headers: Vec<(String, String)>| HttpRequest {
+            method: "POST".to_string(),
+            target: "/internal/dp/repos/ensure".to_string(),
+            raw_path: "/internal/dp/repos/ensure".to_string(),
+            path: "/internal/dp/repos/ensure".to_string(),
+            raw_query: String::new(),
+            proto: "HTTP/1.1".to_string(),
+            headers,
+            body: Vec::new(),
+            remote: "127.0.0.1:1".to_string(),
+            body_budget: None,
+        };
+        let open = DataPlane::new(&dir, String::new(), String::new(), None, None).unwrap();
+        assert!(open.authorized_internal(&make_req(Vec::new())));
+        open.set_require_internal_auth(true);
+        assert!(
+            !open.authorized_internal(&make_req(Vec::new())),
+            "empty internal token must fail closed once auth is required"
+        );
+
+        let with_token = DataPlane::new(
+            &dir,
+            String::new(),
+            "internal-secret".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!with_token.authorized_internal(&make_req(Vec::new())));
+        assert!(!with_token.authorized_internal(&make_req(vec![(
+            INTERNAL_TOKEN_HEADER.to_string(),
+            "wrong".to_string()
+        )])));
+        assert!(with_token.authorized_internal(&make_req(vec![(
+            INTERNAL_TOKEN_HEADER.to_string(),
+            "internal-secret".to_string()
+        )])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn classifies_smart_paths_and_views() {

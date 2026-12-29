@@ -2280,6 +2280,64 @@ fn update_repo_rollback_persistence_error_is_surfaced_and_shadow_restored() {
         err.to_string().contains("rollback failed"),
         "rollback persistence error must be surfaced: {err}"
     );
+    // Normalizing mixed hash/whitespace issue-scope prefixes is idempotent:
+    // "# 42", "# # 42" and " ## 42 " all reduce to "42".
+    let srv2 = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg2 = RepoConfig::new("o", "normscope", None);
+    cfg2.mode = graft_core::model::RepoModeKind::Primary;
+    cfg2.lease_enforcement = graft_core::model::LeaseEnforcement::EnforceOnPush {};
+    srv2.cp.create_repo(cfg2).unwrap();
+    let alice = Principal {
+        kind: PrincipalKind::Human,
+        login: "alice".into(),
+        agent_id: String::new(),
+        machine_id: String::new(),
+        session_id: String::new(),
+        role: Some(Role::Write),
+    };
+    let bob = Principal {
+        login: "bob".into(),
+        ..alice.clone()
+    };
+    let lease2 = srv2
+        .cp
+        .store
+        .claim_lease(
+            "o",
+            "normscope",
+            graft_core::model::Lease {
+                id: String::new(),
+                scope_kind: graft_core::model::LeaseScopeKind::Issue,
+                scope_value: " ## 42 ".into(),
+                holder: alice,
+                acquired_at: graft_core::model::Timestamp::default(),
+                expires_at: graft_core::model::Timestamp::default(),
+            },
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+    assert_eq!(lease2.scope_value, "42");
+    for claim in ["# 42", "# # 42", "## 42"] {
+        let pre = HookRequest {
+            kind: "pre-receive".into(),
+            repo: "o/normscope".into(),
+            actor: "bob".into(),
+            updates: vec![HookRefUpdate {
+                old_oid: "0".repeat(40),
+                new_oid: "1".repeat(40),
+                ref_name: "refs/heads/feature".into(),
+            }],
+            push_options: vec![format!("claim={claim}")],
+            git_env: Vec::new(),
+            principal: Some(bob.clone()),
+        };
+        let resp = srv2.cp.handle_hook(pre).unwrap();
+        assert!(
+            !resp.allowed,
+            "claim {claim:?} must contend with normalized lease: {:?}",
+            resp.messages
+        );
+    }
 }
 
 #[test]
@@ -2385,7 +2443,7 @@ fn enforce_on_push_lease_issue_scope_hash_prefix_contends() {
         )
         .unwrap();
     assert_eq!(lease.scope_value, "42");
-    for claim in ["42", "#42"] {
+    for claim in ["42", "#42", "# 42", "# # 42", " ## 42 "] {
         let pre = HookRequest {
             kind: "pre-receive".into(),
             repo: "o/enforce".into(),
@@ -2591,4 +2649,571 @@ fn train_execution_serializes_with_concurrent_close_patch() {
         .get_change("o", "trainlock", saved.number)
         .unwrap();
     assert_eq!(after.state, graft_core::model::ChangeStateKind::Merged);
+}
+
+fn raw_json_call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let bytes = body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        bytes.len()
+    );
+    if let Some(tok) = token {
+        head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&bytes).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head_txt = String::from_utf8_lossy(&raw[..head_end]);
+    let status = head_txt
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body_start = if head_end < raw.len() {
+        head_end + 4
+    } else {
+        raw.len()
+    };
+    let value = serde_json::from_slice(&raw[body_start..]).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
+#[test]
+fn dev_open_git_authorize_enforces_tokens_scope_role_and_401s() {
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    srv.cp
+        .create_repo(RepoConfig::new("o", "gitok", None))
+        .unwrap();
+    srv.cp
+        .create_repo(RepoConfig::new("o", "gitother", None))
+        .unwrap();
+    srv.cp
+        .tokens
+        .try_register_raw(
+            "tok-read",
+            "read-secret",
+            "reader",
+            PrincipalKind::Human,
+            Role::Read,
+            vec!["o/gitok".to_string()],
+        )
+        .unwrap();
+    let req = |service: &str, auth: &str, repo: &str| graft_core::wire::AuthorizeGitRequest {
+        owner: "o".into(),
+        name: repo.into(),
+        service: service.into(),
+        actor: "client".into(),
+        view: "default".into(),
+        authorization: auth.into(),
+    };
+
+    // Missing credentials and invalid credentials both 401 in DevOpen+tokens.
+    let missing = srv
+        .cp
+        .authorize_git(req("git-upload-pack", "", "gitok"))
+        .unwrap();
+    assert!(!missing.allowed);
+    assert_eq!(missing.auth_status, 401);
+    let invalid = srv
+        .cp
+        .authorize_git(req("git-upload-pack", "Bearer not-a-token", "gitok"))
+        .unwrap();
+    assert!(!invalid.allowed);
+    assert_eq!(invalid.auth_status, 401);
+
+    // Valid token binds its real principal/role.
+    let ok = srv
+        .cp
+        .authorize_git(req("git-upload-pack", "Bearer writer-secret", "gitok"))
+        .unwrap();
+    assert!(ok.allowed, "{ok:?}");
+    assert_eq!(
+        ok.principal.as_ref().map(|p| p.login.as_str()),
+        Some("writer")
+    );
+    let scoped_ok = srv
+        .cp
+        .authorize_git(req("git-upload-pack", "Bearer read-secret", "gitok"))
+        .unwrap();
+    assert!(scoped_ok.allowed, "{scoped_ok:?}");
+
+    // Out-of-scope token -> 403.
+    let out_of_scope = srv
+        .cp
+        .authorize_git(req("git-upload-pack", "Bearer read-secret", "gitother"))
+        .unwrap();
+    assert!(!out_of_scope.allowed);
+    assert_eq!(out_of_scope.auth_status, 403);
+    // Insufficient role for receive-pack -> 403.
+    let low_role = srv
+        .cp
+        .authorize_git(req("git-receive-pack", "Bearer read-secret", "gitok"))
+        .unwrap();
+    assert!(!low_role.allowed);
+    assert_eq!(low_role.auth_status, 403);
+    let push_ok = srv
+        .cp
+        .authorize_git(req("git-receive-pack", "Bearer writer-secret", "gitok"))
+        .unwrap();
+    assert!(push_ok.allowed, "{push_ok:?}");
+
+    // DevOpen with zero active tokens keeps the bounded dev principal, while a
+    // presented invalid header still fails with 401.
+    let bare = TestServer::start(AuthMode::DevOpen {});
+    bare.cp
+        .create_repo(RepoConfig::new("o", "plain", None))
+        .unwrap();
+    let dev = bare
+        .cp
+        .authorize_git(req("git-receive-pack", "", "plain"))
+        .unwrap();
+    assert!(dev.allowed, "{dev:?}");
+    let dev_principal = dev.principal.expect("dev principal");
+    assert_eq!(dev_principal.login, "dev");
+    assert_eq!(dev_principal.role, Some(Role::Write));
+    let bad_header = bare
+        .cp
+        .authorize_git(req("git-upload-pack", "Bearer bogus", "plain"))
+        .unwrap();
+    assert!(!bad_header.allowed);
+    assert_eq!(bad_header.auth_status, 401);
+}
+
+#[test]
+fn dev_open_revoked_only_tokens_recover_and_internal_routes_fail_closed() {
+    let tokens_srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    let _ = tokens_srv
+        .cp
+        .create_repo(RepoConfig::new("o", "revoked", None));
+    let internal_body = serde_json::json!({
+        "owner": "o",
+        "name": "revoked",
+        "service": "git-upload-pack",
+        "actor": "a",
+        "view": "default"
+    });
+    // DevOpen with active tokens: empty internal token must fail closed.
+    let (code, _) = tokens_srv.call("POST", "/internal/cp/authorize", None, Some(&internal_body));
+    assert_eq!(code, 403, "internal route must fail closed with tokens");
+    // Strict mode also fails closed.
+    let strict_srv = TestServer::start(AuthMode::Strict {});
+    let (code, _) = strict_srv.call("POST", "/internal/cp/authorize", None, Some(&internal_body));
+    assert_eq!(code, 403, "internal route must fail closed in strict mode");
+    // DevOpen with zero tokens keeps the legacy internal bootstrap.
+    let bare = TestServer::start(AuthMode::DevOpen {});
+    let _ = bare.cp.create_repo(RepoConfig::new("o", "revoked", None));
+    let (code, body) = bare.call("POST", "/internal/cp/authorize", None, Some(&internal_body));
+    assert_eq!(code, 200, "bare dev-open internal route: {body}");
+    assert_eq!(body["allowed"], true);
+
+    // Revoke the last active token: DevOpen must recover (no self-lockout).
+    assert!(tokens_srv.cp.has_any_token());
+    for id in ["tok-writer", "tok-maint", "tok-admin"] {
+        tokens_srv.cp.tokens.revoke(id).unwrap();
+    }
+    assert!(!tokens_srv.cp.has_any_token());
+    let req = graft_core::wire::AuthorizeGitRequest {
+        owner: "o".into(),
+        name: "revoked".into(),
+        service: "git-upload-pack".into(),
+        actor: "a".into(),
+        view: "default".into(),
+        authorization: String::new(),
+    };
+    let allowed = tokens_srv.cp.authorize_git(req.clone()).unwrap();
+    assert!(
+        allowed.allowed,
+        "revoked-only DevOpen must recover: {allowed:?}"
+    );
+    let mut bad = req;
+    bad.authorization = "Bearer bogus".into();
+    let denied = tokens_srv.cp.authorize_git(bad).unwrap();
+    assert!(!denied.allowed);
+    assert_eq!(denied.auth_status, 401);
+    let (code, body) =
+        tokens_srv.call("POST", "/internal/cp/authorize", None, Some(&internal_body));
+    assert_eq!(code, 200, "revoked-only internal route: {body}");
+    assert_eq!(body["allowed"], true);
+    let (code, body) = tokens_srv.call("GET", "/api/v1/repos", None, None);
+    assert_eq!(code, 200, "revoked-only anonymous API: {body}");
+}
+
+#[test]
+fn streaming_artifact_enforces_dev_open_token_rbac_and_scope() {
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    srv.cp
+        .create_repo(RepoConfig::new("o", "artauth", None))
+        .unwrap();
+    srv.cp
+        .create_repo(RepoConfig::new("o", "artother", None))
+        .unwrap();
+    srv.cp
+        .tokens
+        .try_register_raw(
+            "tok-read",
+            "read-secret",
+            "reader",
+            PrincipalKind::Human,
+            Role::Read,
+            Vec::new(),
+        )
+        .unwrap();
+    srv.cp
+        .tokens
+        .try_register_raw(
+            "tok-scoped",
+            "scoped-secret",
+            "scoped",
+            PrincipalKind::Human,
+            Role::Write,
+            vec!["o/artother".to_string()],
+        )
+        .unwrap();
+    let path = "/api/v1/repos/o/artauth/artifacts?filename=a.txt";
+    let upl = |auth: Option<&str>| {
+        let mut headers = vec![("Content-Type", "application/octet-stream")];
+        if let Some(a) = auth {
+            headers.push(("Authorization", a));
+        }
+        srv.call_raw("POST", path, &headers, b"data")
+    };
+    let (code, body) = upl(None);
+    assert_eq!(code, 401, "anonymous upload must be 401: {body}");
+    let (code, body) = upl(Some("Bearer bogus"));
+    assert_eq!(code, 401, "invalid token upload must be 401: {body}");
+    let (code, body) = upl(Some("Bearer read-secret"));
+    assert_eq!(code, 403, "read token upload must be 403: {body}");
+    let (code, body) = upl(Some("Bearer scoped-secret"));
+    assert_eq!(code, 403, "out-of-scope upload must be 403: {body}");
+    let (code, body) = upl(Some("Bearer writer-secret"));
+    assert_eq!(code, 201, "writer upload must succeed: {body}");
+    let meta: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let digest = meta["digest"].as_str().unwrap();
+    let get_path = format!("/api/v1/repos/o/artauth/artifacts/{digest}");
+    let (code, _) = srv.call_raw("GET", &get_path, &[], b"");
+    assert_eq!(code, 401, "anonymous download must be 401");
+    let (code, body) = srv.call_raw(
+        "GET",
+        &get_path,
+        &[("Authorization", "Bearer read-secret")],
+        b"",
+    );
+    assert_eq!(code, 200, "read download must succeed: {body}");
+    assert_eq!(body, "data");
+}
+
+#[test]
+fn train_guard_miss_keeps_merged_when_branch_revert_fails() {
+    use graft_core::model::ChangeStateKind;
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "trainstay", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    let mut c1 = graft_cp::controlplane::zero_change();
+    c1.title = "one".into();
+    c1.source_ref = "refs/heads/a".into();
+    c1.target_branch = "main".into();
+    c1.head_oid = "1".repeat(40);
+    let s1 = srv.store.upsert_change("o", "trainstay", c1).unwrap();
+    let mut c2 = graft_cp::controlplane::zero_change();
+    c2.title = "two".into();
+    c2.source_ref = "refs/heads/b".into();
+    c2.target_branch = "main".into();
+    c2.head_oid = "2".repeat(40);
+    let s2 = srv.store.upsert_change("o", "trainstay", c2).unwrap();
+    let base_oid = "b".repeat(40);
+    add_train_pass_attestations(&srv.cp, &srv.store, "o", "trainstay");
+
+    let store_cb = srv.store.clone();
+    let num2 = s2.number;
+    let dp_cb = srv.dp.clone();
+    let base_for_hook = base_oid.clone();
+    *srv.dp.on_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        if req.r#ref == "refs/heads/main"
+            && req.expected_old_oid == base_for_hook
+            && !req.new_oid.chars().all(|ch| ch == '0')
+        {
+            *dp_cb.resolve_ref_oid_override.lock().unwrap() = Some(req.new_oid.clone());
+            if let Ok(mut cur) = store_cb.get_change("o", "trainstay", num2) {
+                cur.head_oid = "f".repeat(40);
+                let _ = store_cb.upsert_change("o", "trainstay", cur);
+            }
+        }
+    }));
+    let base_for_fail = base_oid.clone();
+    *srv.dp.fail_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        req.r#ref == "refs/heads/main"
+            && req.new_oid == base_for_fail
+            && req.expected_old_oid != base_for_fail
+    }));
+    let err = srv
+        .cp
+        .execute_train("o", "trainstay", "tester")
+        .expect_err("failed compensating revert must surface an explicit error");
+    assert!(
+        err.to_string().contains("compensation failed"),
+        "unexpected error: {err}"
+    );
+    let after1 = srv.store.get_change("o", "trainstay", s1.number).unwrap();
+    assert_eq!(
+        after1.state,
+        ChangeStateKind::Merged,
+        "branch not confirmed back at base: slot 1 must stay Merged"
+    );
+    let after2 = srv.store.get_change("o", "trainstay", s2.number).unwrap();
+    assert_eq!(after2.state, ChangeStateKind::Open, "slot 2 guard missed");
+}
+
+#[test]
+fn execute_train_aborts_when_default_base_unresolvable() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new("o", "trainbase", None);
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    *srv.dp.resolve_ref_not_found.lock().unwrap() = true;
+    let err = srv
+        .cp
+        .execute_train("o", "trainbase", "tester")
+        .expect_err("unresolvable base must abort");
+    assert!(
+        err.to_string().contains("does not resolve"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        srv.dp.update_ref_requests.lock().unwrap().is_empty(),
+        "must not issue any CAS when base is unresolved"
+    );
+}
+
+#[test]
+fn materialize_train_serializes_under_mutation_lock() {
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    srv.cp
+        .create_repo(RepoConfig::new("o", "matseq", None))
+        .unwrap();
+    let mut c = graft_cp::controlplane::zero_change();
+    c.title = "seq".into();
+    c.source_ref = "refs/heads/feat".into();
+    c.target_branch = "main".into();
+    c.head_oid = "f".repeat(40);
+    srv.store.upsert_change("o", "matseq", c).unwrap();
+
+    let state = Arc::new((Mutex::new(false), Mutex::new(false), Condvar::new()));
+    // (entered, release, cv)
+    let hook_state = state.clone();
+    *srv.dp.on_update_ref.lock().unwrap() = Some(Arc::new(move |req: &UpdateRefRequest| {
+        if req.new_oid.chars().all(|ch| ch == '0') {
+            return;
+        }
+        let (entered, release, cv) = &*hook_state;
+        let mut e = entered.lock().unwrap();
+        if !*e {
+            *e = true;
+            cv.notify_all();
+            drop(e);
+            let mut rel = release.lock().unwrap();
+            while !*rel {
+                rel = cv.wait(rel).unwrap();
+            }
+        }
+    }));
+    let cp1 = srv.cp.clone();
+    let cp2 = srv.cp.clone();
+    std::thread::scope(|scope| {
+        let t1 = scope.spawn(move || cp1.materialize_train("o", "matseq"));
+        {
+            let (entered, _release, cv) = &*state;
+            let mut e = entered.lock().unwrap();
+            while !*e {
+                e = cv.wait(e).unwrap();
+            }
+        }
+        let t2 = scope.spawn(move || cp2.materialize_train("o", "matseq"));
+        std::thread::sleep(Duration::from_millis(80));
+        let during = srv
+            .dp
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == "update_ref")
+            .count();
+        {
+            let (_entered, release, cv) = &*state;
+            *release.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+        assert_eq!(
+            during, 1,
+            "second materialize_train must wait on the per-repo mutation lock"
+        );
+    });
+    assert_eq!(srv.dp.update_ref_requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn reconcile_peer_attempt_serializes_with_shadow_sync_lock_order() {
+    use graft_cp::{GitHubApiMode, ShadowSyncOptions};
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let mut cfg = RepoConfig::new(
+        "o",
+        "peerlock",
+        Some("https://github.com/o/r.git".to_string()),
+    );
+    cfg.mode = graft_core::model::RepoModeKind::Primary;
+    srv.cp.create_repo(cfg).unwrap();
+    let state = Arc::new((Mutex::new(false), Mutex::new(false), Condvar::new()));
+    let hook_state = state.clone();
+    *srv.dp.on_probe_peer.lock().unwrap() = Some(Arc::new(move |_req| {
+        let (entered, release, cv) = &*hook_state;
+        let mut e = entered.lock().unwrap();
+        if !*e {
+            *e = true;
+            cv.notify_all();
+            drop(e);
+            let mut rel = release.lock().unwrap();
+            while !*rel {
+                rel = cv.wait(rel).unwrap();
+            }
+        }
+    }));
+    let cp_r = srv.cp.clone();
+    let cp_s = srv.cp.clone();
+    std::thread::scope(|scope| {
+        let t_reconcile = scope.spawn(move || cp_r.reconcile_peer("o", "peerlock"));
+        {
+            let (entered, _release, cv) = &*state;
+            let mut e = entered.lock().unwrap();
+            while !*e {
+                e = cv.wait(e).unwrap();
+            }
+        }
+        let t_sync = scope.spawn(move || {
+            cp_s.shadow_sync(
+                "o",
+                "peerlock",
+                ShadowSyncOptions {
+                    github_api: GitHubApiMode::Disabled,
+                    ..ShadowSyncOptions::default()
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !srv.dp
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "shadow_fetch"),
+            "shadow_sync must wait for reconcile's mutation->shadow locks"
+        );
+        {
+            let (_entered, release, cv) = &*state;
+            *release.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let reconcile_res = t_reconcile.join().unwrap();
+        assert!(reconcile_res.is_ok(), "reconcile failed: {reconcile_res:?}");
+        let sync_res = t_sync.join().unwrap();
+        assert!(sync_res.is_ok(), "shadow_sync failed: {sync_res:?}");
+    });
+}
+
+#[test]
+fn bulk_rollback_preserves_concurrently_patched_repo() {
+    let srv = TestServer::start_with_tokens(AuthMode::DevOpen {});
+    let addr = srv.addr;
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |req| {
+        if req.name == "bulk-b" {
+            let handle = std::thread::spawn(move || {
+                raw_json_call(
+                    addr,
+                    "PATCH",
+                    "/api/v1/repos/acme/bulk-a",
+                    Some("admin-secret"),
+                    Some(&serde_json::json!({"default_branch": "patched"})),
+                )
+            });
+            let (code, body) = handle.join().unwrap();
+            assert_eq!(code, 200, "concurrent PATCH must succeed: {body}");
+            return true;
+        }
+        false
+    }));
+    let (code, body) = srv.call(
+        "POST",
+        "/api/v1/orgs/acme/repos/bulk",
+        Some("maint-secret"),
+        Some(&serde_json::json!({
+            "repos": [
+                {"name": "bulk-a"},
+                {"name": "bulk-b"},
+                {"name": "bulk-c"}
+            ]
+        })),
+    );
+    assert_ne!(code, 200, "bulk onboarding must fail: {body}");
+    let kept = srv
+        .store
+        .get_repo("acme", "bulk-a")
+        .expect("concurrently patched repo must survive rollback");
+    assert_eq!(kept.default_branch, "patched");
+    assert!(srv.store.get_repo("acme", "bulk-b").is_err());
+    assert!(srv.store.get_repo("acme", "bulk-c").is_err());
+}
+
+#[test]
+fn create_repo_rollback_skips_concurrently_patched_config() {
+    use graft_core::model::RepoPatch;
+    let srv = TestServer::start(AuthMode::DevOpen {});
+    let store_cb = srv.store.clone();
+    *srv.dp.on_ensure_repo.lock().unwrap() = Some(Arc::new(move |req| {
+        if req.name == "condcreate" {
+            let _ = store_cb.update_repo(
+                "o",
+                "condcreate",
+                &RepoPatch {
+                    default_branch: Some("patched".to_string()),
+                    ..RepoPatch::default()
+                },
+            );
+            return true;
+        }
+        false
+    }));
+    let err = srv
+        .cp
+        .create_repo(RepoConfig::new("o", "condcreate", None))
+        .expect_err("ensure_repo failure must fail create_repo");
+    assert!(
+        err.to_string().contains("rollback skipped"),
+        "changed config must not be deleted: {err}"
+    );
+    let kept = srv
+        .store
+        .get_repo("o", "condcreate")
+        .expect("concurrently patched repo must survive");
+    assert_eq!(kept.default_branch, "patched");
 }

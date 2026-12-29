@@ -1249,3 +1249,319 @@ fn p0_1_split_proxy_query_authority_hijack_cannot_reach_internal_dp() {
         Some("application/x-git-upload-pack-advertisement")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Audit 91: DevOpen-with-tokens Git/LFS/artifact/internal-RPC fail-closed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_2_dev_open_with_tokens_blocks_git_lfs_artifacts_and_internal_rpc() {
+    let scratch = ScratchDir::new("p02devopen");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let admin = "audit91-admin";
+    let writer = "audit91-writer";
+    let reader = "audit91-reader";
+    let other = "audit91-other";
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([
+            token_record("tok-admin", admin, "admin", "human", "admin", &[]),
+            token_record(
+                "tok-writer",
+                writer,
+                "writer",
+                "human",
+                "write",
+                &["org/app"]
+            ),
+            token_record(
+                "tok-reader",
+                reader,
+                "reader",
+                "human",
+                "read",
+                &["org/app"]
+            ),
+            token_record(
+                "tok-other",
+                other,
+                "other",
+                "human",
+                "write",
+                &["org/secret"]
+            ),
+        ]),
+    );
+    let addr = free_addr();
+    // DevOpen + tokens with NO --internal-token: daemon must synthesize one and
+    // keep every token-protected surface fail-closed.
+    let _guard = DaemonGuard::spawn(
+        &[
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--auth-mode",
+            "dev-open",
+            "--tokens-file",
+            tokens_path.to_str().unwrap(),
+            "--maintenance-interval",
+            "0",
+            "--shadow-interval",
+            "0",
+        ],
+        &[],
+        addr,
+        &scratch.path().join("graftd.log"),
+    );
+    create_repo(addr, admin, "org", "app");
+    create_repo(addr, admin, "org", "secret");
+
+    // Internal RPC surface rejects empty/absent/wrong internal tokens.
+    for (method, path, body) in [
+        (
+            "POST",
+            "/internal/dp/repos/ensure",
+            br#"{"owner":"org","name":"evil"}"#.as_slice(),
+        ),
+        (
+            "POST",
+            "/internal/dp/git/refs",
+            br#"{"owner":"org","name":"app"}"#.as_slice(),
+        ),
+        (
+            "POST",
+            "/internal/cp/authorize",
+            br#"{"owner":"org","name":"app","service":"git-upload-pack","actor":"a","view":"default","authorization":""}"#.as_slice(),
+        ),
+        (
+            "POST",
+            "/internal/cp/hook",
+            br#"{"kind":"post-receive","repo":"org/app","actor":"a","updates":[]}"#.as_slice(),
+        ),
+    ] {
+        let (code, _, _) = http_call(
+            addr,
+            method,
+            path,
+            &[("Content-Type", "application/json")],
+            None,
+            body,
+        )
+        .unwrap();
+        assert_eq!(code, 403, "{method} {path} must reject unauthenticated call");
+        let (code, _, _) = http_call(
+            addr,
+            method,
+            path,
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Graft-Internal-Token", ""),
+            ],
+            None,
+            body,
+        )
+        .unwrap();
+        assert_eq!(code, 403, "{method} {path} must reject empty internal token");
+    }
+
+    // Git smart HTTP: anonymous 401, invalid 401, wrong scope 403, low role 403.
+    let info = "/org/app.git/info/refs?service=git-upload-pack";
+    let (code, _, _) = http_call(addr, "GET", info, &[], None, &[]).unwrap();
+    assert_eq!(code, 401, "anonymous git info/refs must be 401");
+    let (code, _, _) = http_call(addr, "GET", info, &[], Some("Bearer not-a-token"), &[]).unwrap();
+    assert_eq!(code, 401, "invalid token git info/refs must be 401");
+    let (code, _, _) = http_call(
+        addr,
+        "GET",
+        "/org/secret.git/info/refs?service=git-upload-pack",
+        &[],
+        Some(&format!("Bearer {reader}")),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, 403, "out-of-scope git info/refs must be 403");
+    let (code, _, _) = http_call(
+        addr,
+        "GET",
+        "/org/app.git/info/refs?service=git-receive-pack",
+        &[],
+        Some(&format!("Bearer {reader}")),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, 403, "Read token receive-pack must be 403");
+    let (code, _, _) = http_call(
+        addr,
+        "GET",
+        info,
+        &[],
+        Some(&format!("Bearer {reader}")),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(code, 200, "in-scope Read token upload-pack must succeed");
+
+    // LFS batch API: anonymous 401, Read upload 403.
+    let lfs_path = "/org/app.git/info/lfs/objects/batch";
+    let lfs_body = br#"{"operation":"upload","transfers":["basic"],"objects":[{"oid":"0000000000000000000000000000000000000000000000000000000000000000","size":1}]}"#;
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        lfs_path,
+        &[("Content-Type", "application/vnd.git-lfs+json")],
+        None,
+        lfs_body,
+    )
+    .unwrap();
+    assert_eq!(code, 401, "anonymous LFS batch must be 401");
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        lfs_path,
+        &[("Content-Type", "application/vnd.git-lfs+json")],
+        Some(&format!("Bearer {reader}")),
+        lfs_body,
+    )
+    .unwrap();
+    assert_eq!(code, 403, "Read token LFS upload must be 403");
+
+    // Streaming CAS artifact upload/download: anonymous/invalid 401, low role
+    // or out-of-scope 403, in-scope Write 201.
+    let art_path = "/api/v1/repos/org/app/artifacts?filename=a.txt";
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        art_path,
+        &[("Content-Type", "application/octet-stream")],
+        None,
+        b"artifact-data",
+    )
+    .unwrap();
+    assert_eq!(code, 401, "anonymous artifact upload must be 401");
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        art_path,
+        &[("Content-Type", "application/octet-stream")],
+        Some("Bearer bogus"),
+        b"artifact-data",
+    )
+    .unwrap();
+    assert_eq!(code, 401, "invalid-token artifact upload must be 401");
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        art_path,
+        &[("Content-Type", "application/octet-stream")],
+        Some(&format!("Bearer {reader}")),
+        b"artifact-data",
+    )
+    .unwrap();
+    assert_eq!(code, 403, "Read token artifact upload must be 403");
+    let (code, _, _) = http_call(
+        addr,
+        "POST",
+        art_path,
+        &[("Content-Type", "application/octet-stream")],
+        Some(&format!("Bearer {other}")),
+        b"artifact-data",
+    )
+    .unwrap();
+    assert_eq!(code, 403, "out-of-scope Write artifact upload must be 403");
+    let (code, _, raw) = http_call(
+        addr,
+        "POST",
+        art_path,
+        &[("Content-Type", "application/octet-stream")],
+        Some(&format!("Bearer {writer}")),
+        b"artifact-data",
+    )
+    .unwrap();
+    assert_eq!(
+        code,
+        201,
+        "in-scope Write artifact upload must succeed: {}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
+#[test]
+fn p0_2_split_roles_with_tokens_require_internal_token() {
+    let scratch = ScratchDir::new("p02split");
+    let data_dir = scratch.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let tokens_path = scratch.path().join("tokens.json");
+    write_tokens(
+        &tokens_path,
+        json!([token_record(
+            "tok-admin",
+            "audit91-split-admin",
+            "admin",
+            "human",
+            "admin",
+            &[]
+        )]),
+    );
+    for (role, extra_flag, extra_val) in [
+        ("control-plane", "--dp-url", "http://127.0.0.1:9999"),
+        ("data-plane", "--cp-url", "http://127.0.0.1:9999"),
+    ] {
+        let out = Command::new(graftd_bin())
+            .env_remove("GRAFT_AUTH_MODE")
+            .env_remove("GRAFT_INTERNAL_TOKEN")
+            .env_remove("GRAFT_ADMIN_TOKEN")
+            .args([
+                "--role",
+                role,
+                "--listen",
+                "127.0.0.1:0",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--auth-mode",
+                "dev-open",
+                "--tokens-file",
+                tokens_path.to_str().unwrap(),
+                extra_flag,
+                extra_val,
+            ])
+            .output()
+            .expect("run graftd");
+        assert!(
+            !out.status.success(),
+            "split {role} in dev-open with tokens and no --internal-token must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--internal-token"),
+            "expected clear --internal-token error, got: {stderr}"
+        );
+    }
+    // GRAFT_ADMIN_TOKEN in a split role is also a token source and must demand
+    // an internal token.
+    let out = Command::new(graftd_bin())
+        .env_remove("GRAFT_AUTH_MODE")
+        .env_remove("GRAFT_INTERNAL_TOKEN")
+        .env("GRAFT_ADMIN_TOKEN", "audit91-env-admin")
+        .args([
+            "--role",
+            "control-plane",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--auth-mode",
+            "dev-open",
+            "--dp-url",
+            "http://127.0.0.1:9999",
+        ])
+        .output()
+        .expect("run graftd");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--internal-token"), "stderr: {stderr}");
+}

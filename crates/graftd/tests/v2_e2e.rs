@@ -408,7 +408,8 @@ fn v2_issue_14_federation_cob_quorum_failover_and_spawn_bundle_ingest() {
     run_git(&work, &["commit", "-m", "trusted delegates"]);
     let base_oid = run_git(&work, &["rev-parse", "HEAD"]);
     run_git(&work, &["remote", "add", "origin", &git_url]);
-    run_git(&work, &["push", "-u", "origin", "main"]);
+    let push_auth = format!("http.extraHeader=Authorization: Bearer {admin_token}");
+    run_git(&work, &["-c", &push_auth, "push", "-u", "origin", "main"]);
 
     // Worker creates real Git bundle and delivers via /api/v1/spawn/.../ingest-bundle.
     run_git(&work, &["checkout", "-b", "spawn-task-7"]);
