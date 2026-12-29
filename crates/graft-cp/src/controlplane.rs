@@ -24,6 +24,11 @@ use graft_core::policy::{
     TrustedPolicy, analyze_blast, build_trusted_policy, classify_conflicts, compile_custom_rules,
     evaluate_path_policy, is_mechanical_only, parse_policy_file_strict,
 };
+use graft_core::push_rbac_verified::{
+    GraftPushRbacChangeIdClass, GraftPushRbacGraftRole, GraftPushRbacRefUpdateVerdict,
+    graft_push_rbac_decide_ref_update, graft_push_rbac_is_change_id_reserved_for_hook,
+    graft_push_rbac_role_at_least,
+};
 use graft_core::text::short_oid;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
@@ -249,6 +254,19 @@ fn is_valid_hex_oid(oid: &str) -> bool {
     oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn push_rbac_role(role: Role) -> GraftPushRbacGraftRole {
+    match role {
+        Role::Read => GraftPushRbacGraftRole::Read,
+        Role::Write => GraftPushRbacGraftRole::Write,
+        Role::Maintainer => GraftPushRbacGraftRole::Maintainer,
+        Role::Admin => GraftPushRbacGraftRole::Admin,
+    }
+}
+
+fn role_at_least(caller: Role, required: Role) -> bool {
+    graft_push_rbac_role_at_least(push_rbac_role(caller), push_rbac_role(required))
+}
+
 fn ensure_git_ref_writable(
     cfg: &RepoConfig,
     full_ref: &str,
@@ -271,17 +289,42 @@ fn ensure_git_ref_writable(
         )));
     }
     let default_ref = format!("refs/heads/{}", cfg.default_branch);
-    if full_ref == default_ref && is_delete {
+    let is_default_ref = full_ref == default_ref;
+    if is_default_ref && is_delete {
         return Err(CpError::Forbidden(format!(
             "cannot delete default branch {default_ref:?} via Git Data API"
         )));
     }
-    if (full_ref == default_ref || force) && caller_role < Role::Maintainer {
-        return Err(CpError::Forbidden(
+    // Git Data API policy keeps non-default branch deletion available to
+    // writers; protected default deletion was rejected above.
+    let verdict = graft_push_rbac_decide_ref_update(
+        push_rbac_role(caller_role),
+        is_default_ref,
+        false,
+        force,
+    );
+    match verdict {
+        GraftPushRbacRefUpdateVerdict::Allow => Ok(()),
+        GraftPushRbacRefUpdateVerdict::DenyProtectedDefaultOrForce => Err(CpError::Forbidden(
             "updating default branch or force-updating a ref requires maintainer role".to_string(),
-        ));
+        )),
+        GraftPushRbacRefUpdateVerdict::DenyDeleteRequiresMaintainer => Err(CpError::Forbidden(
+            format!("deleting ref {full_ref:?} requires maintainer role"),
+        )),
+        GraftPushRbacRefUpdateVerdict::DenyInsufficientRole => {
+            if is_default_ref || force {
+                Err(CpError::Forbidden(
+                    "updating default branch or force-updating a ref requires maintainer role"
+                        .to_string(),
+                ))
+            } else {
+                Err(CpError::Forbidden(format!(
+                    "role {} insufficient to update ref {full_ref:?}",
+                    caller_role.as_str()
+                )))
+            }
+        }
     }
-    Ok(())
 }
 
 /// Fields binding a one-time protected-path approval to one exact push update.
@@ -1162,7 +1205,7 @@ impl ControlPlane {
                         ..base
                     });
                 }
-                if rec.role < required_role {
+                if !role_at_least(rec.role, required_role) {
                     return Ok(AuthorizeGitResponse {
                         allowed: false,
                         reason: format!(
@@ -1196,7 +1239,7 @@ impl ControlPlane {
                             ..base
                         });
                     }
-                    if rec.role < required_role {
+                    if !role_at_least(rec.role, required_role) {
                         return Ok(AuthorizeGitResponse {
                             allowed: false,
                             reason: format!(
@@ -4292,20 +4335,28 @@ impl ControlPlane {
                 };
             }
             if u.ref_name == default_ref {
-                if u.new_oid == ZERO_OID && principal_role < Role::Maintainer {
-                    return HookResponse {
-                        allowed: false,
-                        messages: vec![format!(
-                            "[graft] REJECT {}: deleting the default branch requires maintainer role",
-                            u.ref_name
-                        )],
-                        results: Vec::new(),
-                    };
+                if u.new_oid == ZERO_OID {
+                    let verdict = graft_push_rbac_decide_ref_update(
+                        push_rbac_role(principal_role),
+                        true,
+                        true,
+                        false,
+                    );
+                    if verdict != GraftPushRbacRefUpdateVerdict::Allow {
+                        return HookResponse {
+                            allowed: false,
+                            messages: vec![format!(
+                                "[graft] REJECT {}: deleting the default branch requires maintainer role",
+                                u.ref_name
+                            )],
+                            results: Vec::new(),
+                        };
+                    }
                 }
                 if u.new_oid != ZERO_OID
                     && !u.old_oid.is_empty()
                     && u.old_oid != ZERO_OID
-                    && principal_role < Role::Maintainer
+                    && !role_at_least(principal_role, Role::Maintainer)
                 {
                     let is_fast_forward = self
                         .dp
@@ -4318,7 +4369,13 @@ impl ControlPlane {
                             mode: DiffMode::MergeBaseOnly {},
                         })
                         .is_ok_and(|d| d.has_merge_base && d.merge_base == u.old_oid);
-                    if !is_fast_forward {
+                    let verdict = graft_push_rbac_decide_ref_update(
+                        push_rbac_role(principal_role),
+                        false,
+                        false,
+                        !is_fast_forward,
+                    );
+                    if verdict != GraftPushRbacRefUpdateVerdict::Allow {
                         return HookResponse {
                             allowed: false,
                             messages: vec![format!(
@@ -4382,7 +4439,7 @@ impl ControlPlane {
                 }
             };
             let touches_protected = !analyze_blast(&tp, &diff.all).protected_paths.is_empty();
-            let mut protected_authorized = principal_role.at_least(Role::Maintainer);
+            let mut protected_authorized = role_at_least(principal_role, Role::Maintainer);
             if touches_protected && !protected_authorized && !approval_token.is_empty() {
                 // Verify + atomically consume the one-time approval bound to
                 // this exact (repo, ref, head_oid).
@@ -6744,7 +6801,7 @@ pub fn principal_for_hook(req: &HookRequest, opts: &HashMap<String, String>) -> 
 /// the store-layer change ownership context.
 fn hook_change_mutation_auth(principal: &Principal) -> crate::store::ChangeMutationAuth {
     let role = principal.role.unwrap_or(Role::Write);
-    if role >= Role::Maintainer {
+    if role_at_least(role, Role::Maintainer) {
         crate::store::ChangeMutationAuth::Maintainer {}
     } else {
         crate::store::ChangeMutationAuth::Principal {
@@ -6772,8 +6829,14 @@ pub fn is_reserved_change_id(change_id: &str) -> bool {
 /// `change-id=spawn-<task_id>` to update and land Spawn-ingested changes.
 #[must_use]
 pub fn is_reserved_change_id_for_hook(change_id: &str, role: Role) -> bool {
-    is_reserved_change_id(change_id)
-        && !(role.at_least(Role::Maintainer) && change_id.starts_with("spawn-"))
+    let kind = if change_id.starts_with("spawn-") {
+        GraftPushRbacChangeIdClass::SpawnPrefixed
+    } else if is_reserved_change_id(change_id) {
+        GraftPushRbacChangeIdClass::ReservedOther
+    } else {
+        GraftPushRbacChangeIdClass::Regular
+    };
+    graft_push_rbac_is_change_id_reserved_for_hook(push_rbac_role(role), kind)
 }
 
 #[must_use]

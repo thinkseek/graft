@@ -1,0 +1,120 @@
+// Formally verified push-authorization, reserved change-ID hook allowlist,
+// and protected-path policy decision kernel for `crates/graft-core` and
+// `crates/graft-cp`. Mirrors `Role` ordering (`Read < Write < Maintainer < Admin`),
+// the PR #136 `spawn-*` Maintainer+ bridge contract, and the protected-path gate.
+
+unit graft.push_rbac v1
+
+// Closed authorization role set matching `graft_core::model::Role`.
+type GraftRole = Read | Write | Maintainer | Admin
+
+// Closed change-ID namespace classification for hook pushes.
+type ChangeIdClass = Regular | SpawnPrefixed | ReservedOther
+
+// Closed exhaustive ref-update authorization verdict.
+type RefUpdateVerdict = Allow | DenyInsufficientRole | DenyProtectedDefaultOrForce | DenyDeleteRequiresMaintainer
+
+// Closed exhaustive protected-path policy verdict.
+type ProtectedPathVerdict = Allow | RejectProtectedUnauthorized
+
+// Role privilege comparison: Read < Write < Maintainer < Admin.
+op role_at_least(caller: GraftRole, required: GraftRole) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when caller == required => out == true
+  rule   when caller == GraftRole.Admin => out == true
+  rule   when required == GraftRole.Read => out == true
+  rule   when caller == GraftRole.Write && required == GraftRole.Maintainer => out == false
+  rule   when caller == GraftRole.Write && required == GraftRole.Admin => out == false
+  rule   when caller == GraftRole.Maintainer && required == GraftRole.Admin => out == false
+  rule   when caller == GraftRole.Read && required != GraftRole.Read => out == false
+{
+  if caller == required {
+    return true;
+  }
+  if caller == GraftRole.Admin {
+    return true;
+  }
+  if required == GraftRole.Read {
+    return true;
+  }
+  if caller == GraftRole.Maintainer {
+    return required == GraftRole.Write;
+  }
+  return false;
+}
+
+// Ref-update RBAC decision: Read is always denied; Write may only fast-forward
+// ordinary non-delete refs; Maintainer and Admin are always allowed.
+op decide_ref_update(
+  caller: GraftRole,
+  is_default_ref: bool,
+  is_delete: bool,
+  is_force: bool
+) -> RefUpdateVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when caller == GraftRole.Read => out == RefUpdateVerdict.DenyInsufficientRole
+  rule   when caller == GraftRole.Write && is_delete => out == RefUpdateVerdict.DenyDeleteRequiresMaintainer
+  rule   when caller == GraftRole.Write && !is_delete && (is_default_ref || is_force) => out == RefUpdateVerdict.DenyProtectedDefaultOrForce
+  rule   when caller == GraftRole.Write && !is_delete && !is_default_ref && !is_force => out == RefUpdateVerdict.Allow
+  rule   when caller == GraftRole.Maintainer => out == RefUpdateVerdict.Allow
+  rule   when caller == GraftRole.Admin => out == RefUpdateVerdict.Allow
+{
+  if caller == GraftRole.Read {
+    return RefUpdateVerdict.DenyInsufficientRole;
+  }
+  if caller == GraftRole.Write {
+    if is_delete {
+      return RefUpdateVerdict.DenyDeleteRequiresMaintainer;
+    }
+    if is_default_ref || is_force {
+      return RefUpdateVerdict.DenyProtectedDefaultOrForce;
+    }
+    return RefUpdateVerdict.Allow;
+  }
+  return RefUpdateVerdict.Allow;
+}
+
+// Reserved change-ID hook allowlist: `spawn-*` is pushable only by Maintainer+
+// controllers (PR #136 bridge contract); every other reserved namespace stays
+// server-managed for all roles including Admin.
+op is_change_id_reserved_for_hook(caller: GraftRole, kind: ChangeIdClass) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when kind == ChangeIdClass.Regular => out == false
+  rule   when kind == ChangeIdClass.ReservedOther => out == true
+  rule   when kind == ChangeIdClass.SpawnPrefixed && (caller == GraftRole.Maintainer || caller == GraftRole.Admin) => out == false
+  rule   when kind == ChangeIdClass.SpawnPrefixed && (caller == GraftRole.Read || caller == GraftRole.Write) => out == true
+{
+  if kind == ChangeIdClass.Regular {
+    return false;
+  }
+  if kind == ChangeIdClass.ReservedOther {
+    return true;
+  }
+  return !(caller == GraftRole.Maintainer || caller == GraftRole.Admin);
+}
+
+// Protected-path gate: unprotected changes always pass; a protected path needs
+// a Maintainer/Admin caller or a valid one-time approval token.
+op decide_protected_path(
+  has_protected_paths: bool,
+  caller: GraftRole,
+  has_approval_token: bool
+) -> ProtectedPathVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when !has_protected_paths => out == ProtectedPathVerdict.Allow
+  rule   when has_protected_paths && (caller == GraftRole.Maintainer || caller == GraftRole.Admin) => out == ProtectedPathVerdict.Allow
+  rule   when has_protected_paths && has_approval_token => out == ProtectedPathVerdict.Allow
+  rule   when has_protected_paths && (caller == GraftRole.Read || caller == GraftRole.Write) && !has_approval_token => out == ProtectedPathVerdict.RejectProtectedUnauthorized
+{
+  if !has_protected_paths {
+    return ProtectedPathVerdict.Allow;
+  }
+  if caller == GraftRole.Maintainer || caller == GraftRole.Admin || has_approval_token {
+    return ProtectedPathVerdict.Allow;
+  }
+  return ProtectedPathVerdict.RejectProtectedUnauthorized;
+}

@@ -33,6 +33,10 @@ pub mod model;
 pub mod pattern;
 pub mod policy;
 pub mod process;
+/// Cairn-verified zero-unsafe push RBAC / change-ID / protected-path kernel
+/// (`spec/cairn/push_rbac.ca`, `spec/cairn/push_rbac.proof.json`).
+#[rustfmt::skip]
+pub mod push_rbac_verified;
 pub mod text;
 pub mod tls;
 pub mod traits;
