@@ -749,8 +749,10 @@ impl Store {
         self.append_wal_record(&owner, &name, &record)?;
         {
             let mut inner = self.inner.write().expect("store lock poisoned");
-            if let Some(st) = inner.repos.get_mut(key) {
-                let _ = apply_wal_op(st, record.op);
+            if let Some(st) = inner.repos.get_mut(key)
+                && let Err(e) = apply_wal_op(st, record.op)
+            {
+                timex::log_line(format!("store wal live apply {key} failed: {e}"));
             }
             for (kind, payload) in events {
                 self.publish_locked(&mut inner, key, kind, payload);
