@@ -17,6 +17,10 @@ use crate::model::{
     PolicyVerdictKind, RepoConfig,
 };
 use crate::pattern::Regex;
+use crate::push_rbac_verified::{
+    GraftPushRbacGraftRole, GraftPushRbacProtectedPathVerdict,
+    graft_push_rbac_decide_protected_path,
+};
 
 /// Policy parsing error.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -680,7 +684,14 @@ pub fn evaluate_path_policy(
     protected_authorized: bool,
 ) -> PolicyVerdict {
     let blast = analyze_blast(tp, touched_paths);
-    if !blast.protected_paths.is_empty() && !protected_authorized {
+    let caller = if protected_authorized {
+        GraftPushRbacGraftRole::Maintainer
+    } else {
+        GraftPushRbacGraftRole::Write
+    };
+    let gate =
+        graft_push_rbac_decide_protected_path(!blast.protected_paths.is_empty(), caller, false);
+    if gate == GraftPushRbacProtectedPathVerdict::RejectProtectedUnauthorized {
         return PolicyVerdict {
             kind: PolicyVerdictKind::Reject,
             code: "protected_path".to_string(),
