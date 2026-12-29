@@ -323,7 +323,7 @@ fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
     );
 
     // Blob ref write/read round trip.
-    let blob_oid = gitexec::write_blob_ref(
+    let blob_oid = gitexec::write_blob_ref_create_only(
         &bare.display().to_string(),
         "refs/graft/cob/test/x",
         b"{\"ok\":true}",
@@ -367,7 +367,8 @@ fn gitexec_real_bare_merge_tree_bundle_and_unbundle() {
     assert_eq!(oid, m2);
 
     // Disk/pack stats are sane.
-    let (disk, packs) = gitexec::repo_disk_and_pack_stats(&bare.display().to_string());
+    let disk = gitexec::dir_disk_bytes(&bare.display().to_string());
+    let packs = gitexec::count_pack_files(&bare.display().to_string());
     assert!(disk > 0);
     assert!(packs >= 0);
 

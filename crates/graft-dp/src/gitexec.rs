@@ -1006,14 +1006,33 @@ pub fn update_ref(
     must_run(git_dir, &[], &args).map(|_| ())
 }
 
-/// Delete a ref.
-pub fn delete_ref(git_dir: &str, ref_name: &str) -> Result<(), String> {
-    must_run(
+/// Delete 1..N refs in one `git update-ref --stdin -z` transaction.
+pub fn delete_refs_batch(git_dir: &str, ref_names: &[&str]) -> Result<usize, String> {
+    if ref_names.is_empty() {
+        return Ok(0);
+    }
+    let mut stdin: Vec<u8> = Vec::with_capacity(ref_names.len() * 48);
+    for &name in ref_names {
+        if name.is_empty() || name.contains('\0') {
+            return Err(format!("invalid ref name for batch delete: {name:?}"));
+        }
+        stdin.extend_from_slice(b"delete ");
+        stdin.extend_from_slice(name.as_bytes());
+        stdin.extend_from_slice(b"\0\0");
+    }
+    let out = run_with_stdin(
         git_dir,
         &[],
-        &["update-ref".into(), "-d".into(), ref_name.into()],
-    )
-    .map(|_| ())
+        &["update-ref".into(), "--stdin".into(), "-z".into()],
+        Some(&stdin),
+    )?;
+    if out.code != 0 {
+        return Err(format!(
+            "git update-ref --stdin -z failed: {}",
+            out.stderr_lossy()
+        ));
+    }
+    Ok(ref_names.len())
 }
 
 /// List all refs as `(oid, name)`.
@@ -1692,10 +1711,15 @@ fn scan_blobs(
         }
     }
 
+    let has_excludes = !params.exclude_globs.is_empty();
+    if oids.is_empty() && !has_excludes {
+        return Ok(None);
+    }
+
     let mut oid_to_paths: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     // Paths observed in any commit of the range or at `head` (used to decide
-    // base-reused blob exposure).
+    // base-reused blob exposure when `exclude_globs` is non-empty).
     let mut range_head_paths: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
 
@@ -1705,54 +1729,62 @@ fn scan_blobs(
     for change in collect_diff_tree_changes(git_dir, extra_env, &commits)? {
         push_oid_path(&mut oid_to_paths, &change.old_oid, &change.path);
         push_oid_path(&mut oid_to_paths, &change.new_oid, &change.path);
-        push_oid_path(&mut range_head_paths, &change.old_oid, &change.path);
-        push_oid_path(&mut range_head_paths, &change.new_oid, &change.path);
-    }
-
-    // Base/head trees: full tree paths for every blob in each endpoint.
-    let head_tree = list_tree_blob_paths(git_dir, extra_env, params.head)?;
-    let base_tree = if params.base.is_empty() || params.base == ZERO_OID {
-        std::collections::HashMap::new()
-    } else {
-        list_tree_blob_paths(git_dir, extra_env, params.base)?
-    };
-    for (oid, head_paths) in &head_tree {
-        for p in head_paths {
-            push_oid_path(&mut oid_to_paths, oid, p);
-            push_oid_path(&mut range_head_paths, oid, p);
-        }
-    }
-    for (oid, base_paths) in &base_tree {
-        for p in base_paths {
-            push_oid_path(&mut oid_to_paths, oid, p);
+        if has_excludes {
+            push_oid_path(&mut range_head_paths, &change.old_oid, &change.path);
+            push_oid_path(&mut range_head_paths, &change.new_oid, &change.path);
         }
     }
 
-    // Base-reuse detection: `rev-list --objects base..head` omits blobs
-    // already reachable from `base`, even when an excluded blob is newly
-    // exposed at a non-excluded path in an intermediate commit and moved back
-    // before `head`. Scan a reused blob when it was excluded at `base` AND any
-    // path across the range/head is non-excluded.
-    let mut reused: Vec<String> = base_tree
-        .keys()
-        .chain(head_tree.keys())
-        .filter(|oid| !range_oids.contains(*oid))
-        .cloned()
-        .collect();
-    reused.sort();
-    reused.dedup();
-    for oid in reused {
-        if seen_oids.contains(&oid) {
-            continue;
+    // Full endpoint `ls-tree -r -z` walks and base-reuse reconciliation are
+    // only required when exclude globs are active; on the default empty-globs
+    // path every newly introduced blob in `range_oids` is already mapped by
+    // `collect_diff_tree_changes`, keeping scanning O(changed) instead of
+    // O(repo_files).
+    if has_excludes {
+        let head_tree = list_tree_blob_paths(git_dir, extra_env, params.head)?;
+        let base_tree = if params.base.is_empty() || params.base == ZERO_OID {
+            std::collections::HashMap::new()
+        } else {
+            list_tree_blob_paths(git_dir, extra_env, params.base)?
+        };
+        for (oid, head_paths) in &head_tree {
+            for p in head_paths {
+                push_oid_path(&mut oid_to_paths, oid, p);
+                push_oid_path(&mut range_head_paths, oid, p);
+            }
         }
-        let base_was_excluded = base_tree
-            .get(&oid)
-            .is_none_or(|base_paths| all_paths_excluded(base_paths, params.exclude_globs));
-        let range_exposed = range_head_paths
-            .get(&oid)
-            .is_some_and(|paths| !all_paths_excluded(paths, params.exclude_globs));
-        if base_was_excluded && range_exposed && seen_oids.insert(oid.clone()) {
-            oids.push(oid);
+        for (oid, base_paths) in &base_tree {
+            for p in base_paths {
+                push_oid_path(&mut oid_to_paths, oid, p);
+            }
+        }
+
+        // Base-reuse detection: `rev-list --objects base..head` omits blobs
+        // already reachable from `base`, even when an excluded blob is newly
+        // exposed at a non-excluded path in an intermediate commit and moved
+        // back before `head`. Scan a reused blob when it was excluded at `base`
+        // AND any path across the range/head is non-excluded.
+        let mut reused: Vec<String> = base_tree
+            .keys()
+            .chain(head_tree.keys())
+            .filter(|oid| !range_oids.contains(*oid))
+            .cloned()
+            .collect();
+        reused.sort();
+        reused.dedup();
+        for oid in reused {
+            if seen_oids.contains(&oid) {
+                continue;
+            }
+            let base_was_excluded = base_tree
+                .get(&oid)
+                .is_none_or(|base_paths| all_paths_excluded(base_paths, params.exclude_globs));
+            let range_exposed = range_head_paths
+                .get(&oid)
+                .is_some_and(|paths| !all_paths_excluded(paths, params.exclude_globs));
+            if base_was_excluded && range_exposed && seen_oids.insert(oid.clone()) {
+                oids.push(oid);
+            }
         }
     }
 
@@ -2089,6 +2121,69 @@ pub fn read_blob_by_oid(git_dir: &str, oid: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// Read raw blob bytes for many OIDs in a single `git cat-file --batch` call.
+/// Non-hex, missing, or non-blob OIDs yield `None` in their output slot.
+pub fn read_blobs_by_oids(git_dir: &str, oids: &[&str]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results: Vec<Option<Vec<u8>>> = vec![None; oids.len()];
+    let mut valid_indices: Vec<usize> = Vec::with_capacity(oids.len());
+    let mut stdin = String::with_capacity(oids.len() * 42);
+    for (idx, &oid) in oids.iter().enumerate() {
+        if is_hex_oid(oid) {
+            valid_indices.push(idx);
+            stdin.push_str(oid);
+            stdin.push('\n');
+        }
+    }
+    if valid_indices.is_empty() {
+        return Ok(results);
+    }
+    let out = run_with_stdin(
+        git_dir,
+        &[],
+        &["cat-file".into(), "--batch".into()],
+        Some(stdin.as_bytes()),
+    )?;
+    if out.code != 0 {
+        return Err(format!(
+            "git cat-file --batch failed: {}",
+            out.stderr_lossy()
+        ));
+    }
+    let buf = out.stdout.as_slice();
+    let mut pos = 0usize;
+    for slot in valid_indices {
+        let Some(nl_rel) = buf[pos..].iter().position(|&b| b == b'\n') else {
+            return Err("git cat-file --batch truncated header".to_string());
+        };
+        let header = std::str::from_utf8(&buf[pos..pos + nl_rel])
+            .map_err(|_| "invalid utf-8 in git cat-file --batch header".to_string())?;
+        pos += nl_rel + 1;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 2 && parts[1] == "missing" {
+            continue;
+        }
+        if parts.len() < 3 {
+            return Err(format!(
+                "unexpected git cat-file --batch header: {header:?}"
+            ));
+        }
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| format!("invalid size in git cat-file --batch header: {header:?}"))?;
+        if pos + size + 1 > buf.len() || buf[pos + size] != b'\n' {
+            return Err("git cat-file --batch truncated payload".to_string());
+        }
+        if parts[1] == "blob" {
+            results[slot] = Some(buf[pos..pos + size].to_vec());
+        }
+        pos += size + 1;
+    }
+    Ok(results)
+}
+
 /// Write raw bytes as a blob (no ref update).
 pub fn hash_object(git_dir: &str, data: &[u8]) -> Result<String, String> {
     let out = run_with_stdin(
@@ -2101,13 +2196,6 @@ pub fn hash_object(git_dir: &str, data: &[u8]) -> Result<String, String> {
         return Err(format!("git hash-object failed: {}", out.stderr_lossy()));
     }
     Ok(out.stdout_lossy().trim().to_string())
-}
-
-/// Write raw bytes as a Git blob and point `ref_name` at it.
-pub fn write_blob_ref(git_dir: &str, ref_name: &str, data: &[u8]) -> Result<String, String> {
-    let blob_oid = hash_object(git_dir, data)?;
-    update_ref(git_dir, ref_name, &blob_oid, "")?;
-    Ok(blob_oid)
 }
 
 /// Write raw bytes as a Git blob and create `ref_name` only if it does not
@@ -2796,11 +2884,6 @@ pub fn dir_disk_bytes(root: &str) -> i64 {
     total
 }
 
-/// Combined disk + pack stats.
-pub fn repo_disk_and_pack_stats(git_dir: &str) -> (i64, i64) {
-    (dir_disk_bytes(git_dir), count_pack_files(git_dir))
-}
-
 /// Write a commit-graph (best effort).
 pub fn write_commit_graph(git_dir: &str) -> bool {
     run(
@@ -3180,23 +3263,48 @@ pub fn prune_dangling_shallow_entries(git_dir: &str) -> usize {
     let Ok(raw) = fs::read_to_string(&shallow_path) else {
         return 0;
     };
-    let mut kept = Vec::new();
+    let mut candidates: Vec<&str> = Vec::new();
     let mut dropped = 0usize;
     for line in raw.lines() {
         let oid = line.trim();
         if oid.is_empty() {
             continue;
         }
-        let exists = run(
-            git_dir,
-            &[],
-            &["cat-file".into(), "-e".into(), format!("{oid}^{{commit}}")],
-        )
-        .is_ok_and(|o| o.code == 0);
-        if exists {
-            kept.push(oid.to_string());
+        if is_hex_oid(oid) {
+            candidates.push(oid);
         } else {
             dropped += 1;
+        }
+    }
+    let mut kept: Vec<&str> = Vec::with_capacity(candidates.len());
+    if !candidates.is_empty() {
+        let mut stdin = String::with_capacity(candidates.len() * 52);
+        for oid in &candidates {
+            stdin.push_str(oid);
+            stdin.push_str("^{commit}\n");
+        }
+        let Ok(out) = run_with_stdin(
+            git_dir,
+            &[],
+            &["cat-file".into(), "--batch-check".into()],
+            Some(stdin.as_bytes()),
+        ) else {
+            return 0;
+        };
+        if out.code != 0 {
+            return 0;
+        }
+        let stdout = out.stdout_lossy();
+        let results: Vec<&str> = stdout.lines().collect();
+        if results.len() != candidates.len() {
+            return 0;
+        }
+        for (oid, line) in candidates.into_iter().zip(results) {
+            if line.split_whitespace().nth(1) == Some("commit") {
+                kept.push(oid);
+            } else {
+                dropped += 1;
+            }
         }
     }
     if dropped == 0 {
@@ -4383,6 +4491,56 @@ mod tests {
         assert_eq!(dropped, 1);
         assert_eq!(fs::read_to_string(&shallow).unwrap(), format!("{live}\n"));
         assert_eq!(prune_dangling_shallow_entries(bare.to_str().unwrap()), 0);
+
+        // Non-commit (tree) OID + malformed line + missing OID are all pruned in one batch.
+        fs::write(&shallow, format!("{tree}\nnot-an-oid\n{missing}\n")).unwrap();
+        assert_eq!(prune_dangling_shallow_entries(bare.to_str().unwrap()), 3);
+        assert!(!shallow.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_delete_refs_and_read_blobs_by_oids() {
+        let dir = mk_tmp("batch-refs-blobs");
+        let bare = dir.join("repo.git");
+        let bare_s = bare.to_str().unwrap();
+        init_bare(bare_s, "main", "", "").unwrap();
+        let b1 = hash_object(bare_s, b"hello\nworld\0binary").unwrap();
+        let b2 = hash_object(bare_s, b"{\"cob\":2}").unwrap();
+        let tree = write_blob_tree(bare_s);
+        let commit = commit_tree(bare_s, &tree, "", "t", "t@example.com", "c", &[]).unwrap();
+        update_ref(bare_s, "refs/graft/upstream-pr/1", &commit, "").unwrap();
+        update_ref(bare_s, "refs/graft/upstream-pr/2", &commit, "").unwrap();
+
+        let missing = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let blobs = read_blobs_by_oids(bare_s, &[&b1, missing, &commit, "bad-oid", &b2]).unwrap();
+        assert_eq!(blobs.len(), 5);
+        assert_eq!(
+            blobs[0].as_deref(),
+            Some(b"hello\nworld\0binary".as_slice())
+        );
+        assert_eq!(blobs[1], None);
+        assert_eq!(blobs[2], None);
+        assert_eq!(blobs[3], None);
+        assert_eq!(blobs[4].as_deref(), Some(b"{\"cob\":2}".as_slice()));
+
+        assert_eq!(
+            delete_refs_batch(
+                bare_s,
+                &[
+                    "refs/graft/upstream-pr/1",
+                    "refs/graft/upstream-pr/2",
+                    "refs/graft/upstream-pr/999",
+                ]
+            )
+            .unwrap(),
+            3
+        );
+        assert!(
+            list_refs_by_prefix(bare_s, "refs/graft/upstream-pr/")
+                .unwrap()
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

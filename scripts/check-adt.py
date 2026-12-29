@@ -28,9 +28,100 @@ ENUM_RE = re.compile(
 )
 
 
-def strip_cfg_test_tail(src: str) -> str:
-    idx = src.find("#[cfg(test)]")
-    return src[:idx] if idx != -1 else src
+CFG_TEST_MOD_RE = re.compile(
+    r"#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{"
+)
+CHAR_LIT_RE = re.compile(
+    r"'(?:\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\})|[^'\\\n])'"
+)
+
+
+def _skip_raw_string(src: str, pos: int) -> int | None:
+    """If `src[pos:]` starts a Rust raw string (`r#"..."#`), return end index."""
+    if pos > 0 and (src[pos - 1].isalnum() or src[pos - 1] == "_"):
+        return None
+    i = pos
+    if src[i] in ("b", "c") and i + 1 < len(src) and src[i + 1] == "r":
+        i += 1
+    if i >= len(src) or src[i] != "r":
+        return None
+    i += 1
+    hashes = 0
+    while i < len(src) and src[i] == "#":
+        hashes += 1
+        i += 1
+    if i >= len(src) or src[i] != '"':
+        return None
+    close = '"' + "#" * hashes
+    end = src.find(close, i + 1)
+    return len(src) if end == -1 else end + len(close)
+
+
+def strip_cfg_test_mods(src: str) -> str:
+    """Remove only `#[cfg(test)] mod <name> { ... }` blocks via balanced braces.
+
+    Single `#[cfg(test)]` helper items (functions, `impl` blocks, external
+    `mod foo;`) remain in-place so production code after them is still scanned.
+    """
+    out: list[str] = []
+    pos = 0
+    n = len(src)
+    for m in CFG_TEST_MOD_RE.finditer(src):
+        if m.start() < pos:
+            continue
+        out.append(src[pos : m.start()])
+        i = m.end()
+        depth = 1
+        block_comment = 0
+        while i < n and depth > 0:
+            c = src[i]
+            nxt = src[i + 1] if i + 1 < n else ""
+            if block_comment > 0:
+                if c == "/" and nxt == "*":
+                    block_comment += 1
+                    i += 2
+                elif c == "*" and nxt == "/":
+                    block_comment -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if c == "/" and nxt == "/":
+                nl = src.find("\n", i + 2)
+                i = n if nl == -1 else nl + 1
+                continue
+            if c == "/" and nxt == "*":
+                block_comment = 1
+                i += 2
+                continue
+            if c in ("r", "b", "c"):
+                raw_end = _skip_raw_string(src, i)
+                if raw_end is not None:
+                    i = raw_end
+                    continue
+            if c == '"':
+                i += 1
+                while i < n:
+                    if src[i] == "\\":
+                        i += 2
+                    elif src[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                continue
+            if c == "'":
+                cm = CHAR_LIT_RE.match(src, i)
+                i = cm.end() if cm else i + 1
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            i += 1
+        pos = i
+    out.append(src[pos:])
+    return "".join(out)
 
 
 def strip_comments(src: str) -> str:
@@ -54,7 +145,7 @@ def main() -> int:
         if "/tests/" in rel or "/examples/" in rel or rel.endswith("_tests.rs"):
             continue
         raw = path.read_text(encoding="utf-8")
-        prod = strip_comments(strip_cfg_test_tail(raw))
+        prod = strip_comments(strip_cfg_test_mods(raw))
 
         for m in STRUCT_RE.finditer(prod):
             decl, name, body = m.group(0), m.group(1), m.group(2)

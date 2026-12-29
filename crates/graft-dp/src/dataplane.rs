@@ -1369,30 +1369,41 @@ impl DataPlaneClient for DataPlane {
                 &changed_prs,
             ));
             did_fetch = true;
-            for n in &changed_prs {
-                if let Ok((oid, true)) =
-                    gitexec::resolve_ref(&git_dir, &[], &format!("refs/graft/upstream-pr/{n}"))
-                {
-                    pr_heads.insert(*n, oid);
-                }
-            }
-        }
-
-        let mut pruned = 0i64;
-        for name in local_refs.keys() {
-            let Some(rest) = name.strip_prefix("refs/graft/upstream-pr/") else {
-                continue;
-            };
-            let num: Result<i64, _> = rest.parse();
-            match num {
-                Ok(n) if active_prs.contains(&n) => {}
-                _ => {
-                    if gitexec::delete_ref(&git_dir, name).is_ok() {
-                        pruned += 1;
+            if let Ok(fetched_refs) =
+                gitexec::list_refs_by_prefix(&git_dir, "refs/graft/upstream-pr/")
+            {
+                let fetched_map: HashMap<i64, String> = fetched_refs
+                    .into_iter()
+                    .filter_map(|r| {
+                        r.name
+                            .strip_prefix("refs/graft/upstream-pr/")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .map(|n| (n, r.oid))
+                    })
+                    .collect();
+                for n in &changed_prs {
+                    if let Some(oid) = fetched_map.get(n) {
+                        pr_heads.insert(*n, oid.clone());
                     }
                 }
             }
         }
+
+        let stale_pr_refs: Vec<&str> = local_refs
+            .keys()
+            .filter_map(|name| {
+                let rest = name.strip_prefix("refs/graft/upstream-pr/")?;
+                match rest.parse::<i64>() {
+                    Ok(n) if active_prs.contains(&n) => None,
+                    _ => Some(name.as_str()),
+                }
+            })
+            .collect();
+        let pruned = if stale_pr_refs.is_empty() {
+            0
+        } else {
+            gitexec::delete_refs_batch(&git_dir, &stale_pr_refs).unwrap_or(0) as i64
+        };
 
         if did_fetch {
             gitexec::write_commit_graph(&git_dir);
@@ -1525,11 +1536,10 @@ impl DataPlaneClient for DataPlane {
         };
         let git_dir = self.git_dir(&req.owner, &req.name).display().to_string();
         let refs = gitexec::list_refs_by_prefix(&git_dir, &prefix).map_err(internal_err)?;
-        let mut cobs = Vec::new();
-        for r in refs {
-            let Ok(raw) = gitexec::read_blob_by_oid(&git_dir, &r.oid) else {
-                continue;
-            };
+        let oids: Vec<&str> = refs.iter().map(|r| r.oid.as_str()).collect();
+        let blobs = gitexec::read_blobs_by_oids(&git_dir, &oids).map_err(internal_err)?;
+        let mut cobs = Vec::with_capacity(blobs.len());
+        for raw in blobs.into_iter().flatten() {
             if let Ok(c) = serde_json::from_slice::<graft_core::federation::SignedCOB>(&raw) {
                 cobs.push(c);
             }

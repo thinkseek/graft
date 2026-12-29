@@ -34,67 +34,85 @@ impl PatternError {
 // Character sets
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CharSet {
-    /// Inclusive byte ranges.
-    ranges: Vec<(u8, u8)>,
-    /// When true, the set is negated (`[^...]`).
-    negated: bool,
-    /// `.` semantics: any byte except `\n`.
-    any_except_newline: bool,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CharSet([u64; 4]);
 
 impl CharSet {
-    fn any() -> Self {
-        Self {
-            ranges: Vec::new(),
-            negated: false,
-            any_except_newline: true,
+    const EMPTY: Self = Self([0; 4]);
+    const ALL: Self = Self([u64::MAX; 4]);
+
+    fn insert(&mut self, b: u8) {
+        self.0[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+
+    fn insert_range(&mut self, lo: u8, hi: u8) {
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        for b in lo..=hi {
+            self.insert(b);
         }
+    }
+
+    fn invert(&mut self) {
+        for word in &mut self.0 {
+            *word = !*word;
+        }
+    }
+
+    fn any() -> Self {
+        let mut set = Self::ALL;
+        set.0[(b'\n' >> 6) as usize] &= !(1u64 << (b'\n' & 63));
+        set
     }
 
     fn literal(b: u8) -> Self {
-        Self {
-            ranges: vec![(b, b)],
-            negated: false,
-            any_except_newline: false,
-        }
+        let mut set = Self::EMPTY;
+        set.insert(b);
+        set
     }
 
-    fn shorthand(kind: u8, negate: bool) -> Result<Self, PatternError> {
-        let ranges = match kind {
-            b'd' => vec![(b'0', b'9')],
-            b'w' => vec![(b'0', b'9'), (b'A', b'Z'), (b'a', b'z'), (b'_', b'_')],
-            b's' => vec![(b'\t', b'\r'), (b' ', b' '), (11, 12)],
-            b'D' => vec![(0, 47), (58, 255)],
-            b'W' => vec![(0, 47), (58, 64), (91, 96), (123, 255)],
-            b'S' => vec![(0, 8), (14, 31), (33, 255)],
+    fn insert_shorthand(&mut self, kind: u8) -> Result<(), PatternError> {
+        match kind {
+            b'd' => self.insert_range(b'0', b'9'),
+            b'w' => {
+                self.insert_range(b'0', b'9');
+                self.insert_range(b'A', b'Z');
+                self.insert_range(b'a', b'z');
+                self.insert(b'_');
+            }
+            b's' => {
+                self.insert_range(b'\t', b'\r');
+                self.insert(b' ');
+            }
             _ => {
                 return Err(PatternError::new(
                     "",
                     format!("unsupported escape \\{}", kind as char),
                 ));
             }
-        };
-        Ok(Self {
-            ranges,
-            negated: negate,
-            any_except_newline: false,
-        })
+        }
+        Ok(())
     }
 
-    fn contains(&self, b: u8) -> bool {
-        if self.any_except_newline {
-            return b != b'\n';
-        }
-        let mut hit = false;
-        for (lo, hi) in &self.ranges {
-            if b >= *lo && b <= *hi {
-                hit = true;
-                break;
+    fn shorthand(kind: u8) -> Result<Self, PatternError> {
+        let mut set = Self::EMPTY;
+        match kind {
+            b'd' | b'w' | b's' => set.insert_shorthand(kind)?,
+            b'D' | b'W' | b'S' => {
+                set.insert_shorthand(kind.to_ascii_lowercase())?;
+                set.invert();
+            }
+            _ => {
+                return Err(PatternError::new(
+                    "",
+                    format!("unsupported escape \\{}", kind as char),
+                ));
             }
         }
-        if self.negated { !hit } else { hit }
+        Ok(set)
+    }
+
+    fn contains(self, b: u8) -> bool {
+        (self.0[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
     }
 }
 
@@ -326,8 +344,7 @@ impl<'a> Parser<'a> {
             ));
         };
         match e {
-            b'd' | b'w' | b's' => Ok(Ast::Char(CharSet::shorthand(e, false)?)),
-            b'D' | b'W' | b'S' => Ok(Ast::Char(CharSet::shorthand(e, true)?)),
+            b'd' | b'w' | b's' | b'D' | b'W' | b'S' => Ok(Ast::Char(CharSet::shorthand(e)?)),
             b'n' => Ok(Ast::Char(CharSet::literal(b'\n'))),
             b't' => Ok(Ast::Char(CharSet::literal(b'\t'))),
             b'r' => Ok(Ast::Char(CharSet::literal(b'\r'))),
@@ -341,34 +358,26 @@ impl<'a> Parser<'a> {
             negated = true;
             self.bump();
         }
-        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        let mut set = CharSet::EMPTY;
         // A `]` immediately after `[` or `[^` is a literal member.
-        let literal_close = self.peek() == Some(b']');
+        let mut first = true;
         loop {
             let Some(c) = self.peek() else {
                 return Err(PatternError::new(self.pattern, "unclosed character class"));
             };
-            if c == b']' && !literal_close {
+            if c == b']' && !first {
                 self.bump();
-                return Ok(Ast::Char(CharSet {
-                    ranges,
-                    negated,
-                    any_except_newline: false,
-                }));
+                if negated {
+                    set.invert();
+                }
+                return Ok(Ast::Char(set));
             }
+            first = false;
             self.bump();
             let lo = if c == b'\\' {
                 match self.bump() {
-                    Some(b'd') => {
-                        ranges.push((b'0', b'9'));
-                        continue;
-                    }
-                    Some(b'w') => {
-                        ranges.extend([(b'0', b'9'), (b'A', b'Z'), (b'a', b'z'), (b'_', b'_')]);
-                        continue;
-                    }
-                    Some(b's') => {
-                        ranges.extend([(b'\t', b'\r'), (b' ', b' '), (11, 12)]);
+                    Some(esc @ (b'd' | b'w' | b's')) => {
+                        set.insert_shorthand(esc)?;
                         continue;
                     }
                     Some(b'n') => b'\n',
@@ -396,10 +405,9 @@ impl<'a> Parser<'a> {
                 } else {
                     hi_raw
                 };
-                let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                ranges.push((lo, hi));
+                set.insert_range(lo, hi);
             } else {
-                ranges.push((lo, lo));
+                set.insert(lo);
             }
         }
     }
@@ -435,7 +443,7 @@ impl Compiler {
         match ast {
             Ast::Empty => Ok(cont),
             Ast::Char(set) => Ok(self.emit(Inst::Char {
-                set: set.clone(),
+                set: *set,
                 next: cont,
             })),
             Ast::StartAnchor => Ok(self.emit(Inst::AnchorStart { next: cont })),
@@ -707,18 +715,14 @@ fn parse_glob_class(p: &[u8], start: usize) -> (CharSet, usize) {
         negated = true;
         j += 1;
     }
-    let mut ranges = Vec::new();
+    let mut set = CharSet::EMPTY;
     let first = j;
     while j < p.len() {
         if p[j] == b']' && j != first {
-            return (
-                CharSet {
-                    ranges,
-                    negated,
-                    any_except_newline: false,
-                },
-                j - start + 1,
-            );
+            if negated {
+                set.invert();
+            }
+            return (set, j - start + 1);
         }
         let lo = p[j];
         j += 1;
@@ -726,10 +730,9 @@ fn parse_glob_class(p: &[u8], start: usize) -> (CharSet, usize) {
             j += 1;
             let hi = p[j];
             j += 1;
-            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            ranges.push((lo, hi));
+            set.insert_range(lo, hi);
         } else {
-            ranges.push((lo, lo));
+            set.insert(lo);
         }
     }
     (CharSet::literal(b'['), 1)
@@ -819,5 +822,38 @@ mod tests {
         assert!(path_excluded("whitelist/x.txt", &["whitelist/**".into()]));
         assert!(path_excluded("a/b/c", &["**/c".into()]));
         assert!(!path_excluded("a/b/d", &["**/c".into()]));
+    }
+
+    #[test]
+    fn charset_bitmap_ranges_negated_any_and_shorthands() {
+        let any = CharSet::any();
+        for b in 0u8..=255 {
+            assert_eq!(any.contains(b), b != b'\n', "dot semantics failed for {b}");
+        }
+        // Normal and reversed ranges, plus leading literal `]`.
+        assert!(
+            Regex::compile("^[a-f0-9]+$")
+                .unwrap()
+                .is_match("deadbeef09")
+        );
+        assert!(!Regex::compile("^[a-f0-9]+$").unwrap().is_match("xyz"));
+        assert!(Regex::compile("^[z-a]$").unwrap().is_match("m"));
+        assert!(Regex::compile("^[]a]$").unwrap().is_match("]"));
+        assert!(Regex::compile("^[]a]$").unwrap().is_match("a"));
+        // Negated regex and glob classes.
+        assert!(Regex::compile("^[^0-9]+$").unwrap().is_match("abc_"));
+        assert!(!Regex::compile("^[^0-9]+$").unwrap().is_match("ab3"));
+        assert!(Regex::compile("^[!a-z]$").unwrap().is_match("7"));
+        assert!(!Regex::compile("^[!a-z]$").unwrap().is_match("k"));
+        assert!(glob_match("file[!0-9].txt", "filea.txt"));
+        assert!(!glob_match("file[!0-9].txt", "file5.txt"));
+        assert!(glob_match("file[0-9].txt", "file5.txt"));
+        // Positive and negated shorthands.
+        assert!(Regex::compile(r"^\D+$").unwrap().is_match("abc"));
+        assert!(!Regex::compile(r"^\D+$").unwrap().is_match("a1c"));
+        assert!(Regex::compile(r"^\W+$").unwrap().is_match("!- "));
+        assert!(!Regex::compile(r"^\W+$").unwrap().is_match("a"));
+        assert!(Regex::compile(r"^\S+$").unwrap().is_match("abc123"));
+        assert!(!Regex::compile(r"^\S+$").unwrap().is_match("a b"));
     }
 }
