@@ -3330,6 +3330,51 @@ fn dispatch_repo(
                 Ok(r) => send_json(stream, 200, &r),
                 Err(e) => send_cp_error(stream, &e),
             },
+            "plan" if m == "POST" => {
+                let batch_req: graft_core::model::TrainBatchRequest = if req.body.is_empty() {
+                    graft_core::model::TrainBatchRequest::default()
+                } else {
+                    match serde_json::from_slice(&req.body) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            send_error(stream, 400, &format!("invalid train plan body: {e}"));
+                            return DispatchOutcome::Handled {};
+                        }
+                    }
+                };
+                let actor = token_principal
+                    .as_ref()
+                    .map(|p| p.login.clone())
+                    .unwrap_or_else(|| "graft-train".to_string());
+                match cp.plan_train_batch(owner, repo, &batch_req, &actor) {
+                    Ok(r) => send_json(stream, 200, &r),
+                    Err(e) => send_cp_error(stream, &e),
+                }
+            }
+            "bisect" if m == "POST" => {
+                let batch_req: graft_core::model::TrainBatchRequest =
+                    match serde_json::from_slice(&req.body) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            send_error(stream, 400, &format!("invalid train bisect body: {e}"));
+                            return DispatchOutcome::Handled {};
+                        }
+                    };
+                let actor = token_principal
+                    .as_ref()
+                    .map(|p| p.login.clone())
+                    .unwrap_or_else(|| "graft-train".to_string());
+                match cp.bisect_train_batch(
+                    owner,
+                    repo,
+                    &batch_req.changes,
+                    batch_req.materialize,
+                    &actor,
+                ) {
+                    Ok(r) => send_json(stream, 200, &r),
+                    Err(e) => send_cp_error(stream, &e),
+                }
+            }
             "execute" if m == "POST" => {
                 let actor = token_principal
                     .as_ref()
@@ -3649,6 +3694,28 @@ fn handle_persona_list_pulls(
             }
         }
     };
+    let explicit_limit = q
+        .get("limit")
+        .or_else(|| q.get("per_page"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(200));
+    let limit = match (explicit_limit, state_filter) {
+        (Some(n), _) => Some(n),
+        (None, None) => Some(100),
+        (None, Some(_)) => None,
+    };
+    let offset = if let Some(off) = q.get("offset").and_then(|s| s.trim().parse::<usize>().ok()) {
+        off
+    } else if let Some(page) = q
+        .get("page")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&p| p >= 1)
+    {
+        page.saturating_sub(1).saturating_mul(limit.unwrap_or(30))
+    } else {
+        0
+    };
     let (scheme, host) = request_origin(cp, req);
     let changes = match state_filter {
         Some(ChangeStateKind::Open) => cp.store.list_active_changes(owner, repo),
@@ -3656,7 +3723,17 @@ fn handle_persona_list_pulls(
         None => cp.store.list_changes(owner, repo, None),
     };
     match changes {
-        Ok(changes) => {
+        Ok(mut changes) => {
+            if offset > 0 {
+                if offset >= changes.len() {
+                    changes.clear();
+                } else {
+                    changes.drain(..offset);
+                }
+            }
+            if let Some(lim) = limit {
+                changes.truncate(lim);
+            }
             let gates = cp.persona_gates_for_changes(owner, repo, &changes);
             let statuses: Vec<PersonaPRStatus> = changes
                 .iter()
