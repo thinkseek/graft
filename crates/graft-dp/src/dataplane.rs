@@ -226,6 +226,149 @@ impl DataPlane {
         Ok(val)
     }
 
+    fn shadow_fetch_targeted(
+        &self,
+        req: &ShadowFetchRequest,
+        git_dir_path: &Path,
+        git_dir: &str,
+        network_prefix: &[String],
+    ) -> Result<ShadowFetchResponse, RpcError> {
+        if req.targeted_refspecs.len() > 8 {
+            return Err(RpcError::BadRequest(
+                "targeted_refspecs limited to 8 entries".to_string(),
+            ));
+        }
+        let mut validated = Vec::with_capacity(req.targeted_refspecs.len());
+        let mut pr_nums = Vec::new();
+        for spec in &req.targeted_refspecs {
+            let Some(rest) = spec.strip_prefix('+') else {
+                return Err(RpcError::BadRequest(format!(
+                    "targeted refspec must start with '+': {spec}"
+                )));
+            };
+            let Some((src, dst)) = rest.split_once(':') else {
+                return Err(RpcError::BadRequest(format!(
+                    "targeted refspec must be +src:dst: {spec}"
+                )));
+            };
+            let safe_name = |r: &str| -> bool {
+                !r.is_empty()
+                    && r.len() <= 256
+                    && !r.starts_with('-')
+                    && !r.ends_with('/')
+                    && !r.contains("..")
+                    && !r.contains("@{")
+                    && !r.bytes().any(|b| {
+                        b <= b' '
+                            || b == 0x7f
+                            || matches!(b, b'*' | b'?' | b'[' | b'~' | b'^' | b':' | b'\\')
+                    })
+            };
+            if !safe_name(src) || !safe_name(dst) {
+                return Err(RpcError::BadRequest(format!(
+                    "invalid targeted refspec: {spec}"
+                )));
+            }
+            let allowed_pair = if src == dst {
+                let not_hidden = !src.starts_with("refs/graft/")
+                    && matched_prefix(src, &req.hide_ref_prefixes).is_none();
+                let is_pr = src
+                    .strip_prefix("refs/pull/")
+                    .and_then(|s| s.split_once('/'))
+                    .is_some_and(|(num, tail)| {
+                        !num.is_empty()
+                            && num.bytes().all(|b| b.is_ascii_digit())
+                            && matches!(tail, "head" | "merge")
+                    });
+                not_hidden
+                    && (is_pr
+                        || src
+                            .strip_prefix("refs/heads/")
+                            .is_some_and(|s| !s.is_empty() && !s.starts_with("refs/"))
+                        || src
+                            .strip_prefix("refs/tags/")
+                            .is_some_and(|s| !s.is_empty() && !s.starts_with("refs/")))
+            } else if let Some(num_str) = src
+                .strip_prefix("refs/pull/")
+                .and_then(|s| s.strip_suffix("/head"))
+                && !num_str.is_empty()
+                && num_str.bytes().all(|b| b.is_ascii_digit())
+                && dst == format!("refs/graft/upstream-pr/{num_str}")
+            {
+                if let Ok(n) = num_str.parse::<i64>() {
+                    pr_nums.push(n);
+                }
+                true
+            } else {
+                false
+            };
+            if !allowed_pair {
+                return Err(RpcError::BadRequest(format!(
+                    "disallowed targeted refspec: {spec}"
+                )));
+            }
+            validated.push(spec.clone());
+        }
+
+        let run_one = |specs: &[String]| -> Result<(), String> {
+            let mut args = network_prefix.to_vec();
+            args.extend([
+                "fetch".to_string(),
+                "--no-tags".to_string(),
+                "--".to_string(),
+                req.upstream_url.clone(),
+            ]);
+            args.extend(specs.iter().cloned());
+            gitexec::must_run(git_dir, &[], &args).map(|_| ())
+        };
+        let mut warnings = Vec::new();
+        let mut fetched_any = false;
+        match run_one(&validated) {
+            Ok(()) => fetched_any = true,
+            Err(e) if validated.len() == 1 => return Err(internal_err(e)),
+            Err(_) => {
+                for spec in &validated {
+                    match run_one(std::slice::from_ref(spec)) {
+                        Ok(()) => fetched_any = true,
+                        Err(e) => warnings.push(format!("{spec}: {e}")),
+                    }
+                }
+            }
+        }
+
+        if fetched_any {
+            read_cache::invalidate_repo_refs(git_dir_path);
+            self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
+            gitexec::write_commit_graph_incremental(git_dir);
+        }
+        let branch_ref = format!("refs/heads/{}", req.default_branch);
+        let base_oid = gitexec::resolve_ref(git_dir, &[], &branch_ref)
+            .map(|(o, _)| o)
+            .unwrap_or_default();
+        let mut pr_heads = BTreeMap::new();
+        for n in pr_nums {
+            let r = format!("refs/graft/upstream-pr/{n}");
+            if let Ok((oid, true)) = gitexec::resolve_ref(git_dir, &[], &r)
+                && !oid.is_empty()
+            {
+                pr_heads.insert(n, oid);
+            }
+        }
+        let repo_disk_bytes = gitexec::dir_disk_bytes(git_dir);
+        Ok(ShadowFetchResponse {
+            base_oid,
+            upstream_ref_count: 0,
+            kept_ref_count: 0,
+            hidden_ref_count: 0,
+            hidden_prefix_counts: BTreeMap::new(),
+            kept_refs: Vec::new(),
+            pr_heads,
+            pruned_pr_refs: 0,
+            pr_fetch_warnings: warnings,
+            repo_disk_bytes,
+        })
+    }
+
     /// Update the externally reachable public origin (e.g. `https://...` in
     /// TLS mode where `base_url` points to the loopback plain-HTTP hook bridge).
     pub fn set_public_origin(&self, origin: String) {
@@ -1874,6 +2017,10 @@ impl DataPlaneClient for DataPlane {
                 "graft-dp: pruned {pruned_shallow} dangling shallow boundary OID(s) in {}/{}",
                 req.owner, req.name
             ));
+        }
+
+        if !req.targeted_refspecs.is_empty() {
+            return self.shadow_fetch_targeted(&req, &git_dir_path, &git_dir, &network_prefix);
         }
 
         let (remote_heads, remote_pr_oids) =

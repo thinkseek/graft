@@ -3891,6 +3891,9 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
     if let Some(access) = patch.bundle_access {
         candidate.bundle_access = access;
     }
+    if let Some(secret) = &patch.github_webhook_secret {
+        candidate.github_webhook_secret = secret.trim().to_owned();
+    }
     if let Some(github_repo) = &patch.github_repo {
         let trimmed = github_repo.trim();
         if !trimmed.is_empty() && !graft_core::model::is_valid_github_repo_slug(trimmed) {

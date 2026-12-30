@@ -2019,6 +2019,8 @@ pub struct RepoConfig {
     pub bundle_uri: String,
     #[serde(default, skip_serializing_if = "BundleAccess::is_default")]
     pub bundle_access: BundleAccess,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub github_webhook_secret: String,
     #[serde(default)]
     pub hide_ref_prefixes: Vec<String>,
     #[serde(default)]
@@ -2172,6 +2174,7 @@ impl RepoConfig {
             mirror_url: String::new(),
             bundle_uri: String::new(),
             bundle_access: BundleAccess::default(),
+            github_webhook_secret: String::new(),
             hide_ref_prefixes: Vec::new(),
             protected_paths: Vec::new(),
             hotspot_paths: Vec::new(),
@@ -2217,6 +2220,8 @@ pub struct RepoPatch {
     pub bundle_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_access: Option<BundleAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_webhook_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

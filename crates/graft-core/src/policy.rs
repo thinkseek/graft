@@ -1353,6 +1353,7 @@ mod tests {
             mirror_url: String::new(),
             bundle_uri: String::new(),
             bundle_access: crate::model::BundleAccess::default(),
+            github_webhook_secret: String::new(),
             hide_ref_prefixes: Vec::new(),
             protected_paths: vec!["docs/SUPER_RULES.md".into(), ".github/".into()],
             hotspot_paths: vec!["web/package-lock.json".into()],
