@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use graft_core::http_body::{
@@ -686,8 +687,237 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
     smart_reply(&content_type, &body, opts)
 }
 
+/// Maximum `git-upload-pack` request body buffered for read-through pull-on-miss
+/// inspection. Requests larger than this stream straight through untouched.
+const MAX_READ_THROUGH_INSPECT_BYTES: usize = 256 * 1024;
+/// Upper bound on distinct wanted OIDs/refs fetched per upload-pack request.
+const MAX_READ_THROUGH_WANTS: usize = 32;
+const READ_THROUGH_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn read_through_lock(git_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        guard
+            .entry(git_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+fn is_safe_read_through_ref(r: &str, hide_prefixes: &[String], show_all: bool) -> bool {
+    if r.is_empty()
+        || r.len() > 256
+        || r.ends_with('/')
+        || r.starts_with('-')
+        || r.contains("..")
+        || r.contains("@{")
+        || r.bytes().any(|b| {
+            b <= b' ' || b == 0x7f || matches!(b, b'*' | b'?' | b'[' | b'~' | b'^' | b':' | b'\\')
+        })
+    {
+        return false;
+    }
+    if r.starts_with("refs/graft/")
+        || (!show_all && crate::gitexec::is_hidden_ref_name(r, hide_prefixes))
+    {
+        return false;
+    }
+    if let Some(rest) = r.strip_prefix("refs/pull/") {
+        if let Some((num, tail)) = rest.split_once('/') {
+            return !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && matches!(tail, "head" | "merge");
+        }
+        return false;
+    }
+    r.strip_prefix("refs/heads/")
+        .is_some_and(|s| !s.is_empty() && !s.starts_with("refs/"))
+        || r.strip_prefix("refs/tags/")
+            .is_some_and(|s| !s.is_empty() && !s.starts_with("refs/"))
+}
+
+/// Extract wanted OIDs and explicit refs from a Git Smart HTTP v0/v1 or v2
+/// `git-upload-pack` request payload.
+pub(crate) fn parse_upload_pack_wants(body: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut oids = Vec::new();
+    let mut refs = Vec::new();
+    let mut pos = 0usize;
+    let mut is_ls_refs = false;
+    while pos + 4 <= body.len() && oids.len() + refs.len() < MAX_READ_THROUGH_WANTS {
+        let Ok(len_str) = std::str::from_utf8(&body[pos..pos + 4]) else {
+            break;
+        };
+        let Ok(pkt_len) = usize::from_str_radix(len_str, 16) else {
+            break;
+        };
+        if pkt_len <= 2 {
+            pos += 4;
+            continue;
+        }
+        if pkt_len < 4 || pos + pkt_len > body.len() {
+            break;
+        }
+        let line = std::str::from_utf8(&body[pos + 4..pos + pkt_len])
+            .unwrap_or("")
+            .trim_end_matches(['\r', '\n']);
+        pos += pkt_len;
+        if line == "command=ls-refs" {
+            is_ls_refs = true;
+            continue;
+        }
+        if line == "command=fetch" {
+            is_ls_refs = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("want ") {
+            let tok = rest.split([' ', '\0']).next().unwrap_or("");
+            if crate::gitexec::is_hex_oid(tok) && !oids.iter().any(|x| x == tok) {
+                oids.push(tok.to_string());
+            }
+        } else if let Some(r) = line.strip_prefix("want-ref ") {
+            let tok = r.trim();
+            if !tok.is_empty() && !refs.iter().any(|x| x == tok) {
+                refs.push(tok.to_string());
+            }
+        } else if is_ls_refs && let Some(r) = line.strip_prefix("ref-prefix ") {
+            let tok = r.trim();
+            if !tok.is_empty() && !tok.ends_with('/') && !refs.iter().any(|x| x == tok) {
+                refs.push(tok.to_string());
+            }
+        }
+    }
+    (oids, refs)
+}
+
+fn wait_child_timeout(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// On-demand read-through pull-on-miss for shadow mirrors: if a `git-upload-pack`
+/// request asks for an OID or explicit ref not yet in `git_dir`, coalesce under
+/// a per-repo lock and fetch only the missing delta from `upstream`.
+fn ensure_read_through_objects(
+    git_dir: &Path,
+    upstream: &str,
+    opts: &SmartGitOptions,
+    body: &[u8],
+) {
+    if upstream.is_empty() || body.is_empty() {
+        return;
+    }
+    let (oids, refs) = parse_upload_pack_wants(body);
+    if oids.is_empty() && refs.is_empty() {
+        return;
+    }
+    let dir = git_dir.display().to_string();
+    let show_all = opts.flags.has(SmartFlags::SHOW_ALL);
+    let safe_refs: Vec<String> = refs
+        .into_iter()
+        .filter(|r| is_safe_read_through_ref(r, &opts.hide_ref_prefixes, show_all))
+        .collect();
+    let has_miss = |oids: &[String], refs: &[String]| -> (Vec<String>, Vec<String>) {
+        let mo: Vec<String> = oids
+            .iter()
+            .filter(|oid| !crate::gitexec::object_exists(&dir, oid))
+            .cloned()
+            .collect();
+        let mr: Vec<String> = refs
+            .iter()
+            .filter(|r| {
+                !matches!(crate::gitexec::resolve_ref(&dir, &[], r), Ok((oid, true)) if !oid.is_empty())
+            })
+            .cloned()
+            .collect();
+        (mo, mr)
+    };
+    let (miss_oids, miss_refs) = has_miss(&oids, &safe_refs);
+    if miss_oids.is_empty() && miss_refs.is_empty() {
+        return;
+    }
+    let lock = read_through_lock(git_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (miss_oids, miss_refs) = has_miss(&oids, &safe_refs);
+    if miss_oids.is_empty() && miss_refs.is_empty() {
+        return;
+    }
+    let Ok(prefix) = crate::gitexec::network_git_prefix(upstream) else {
+        return;
+    };
+    let mut refspecs: Vec<String> = miss_refs.iter().map(|r| format!("+{r}:{r}")).collect();
+    refspecs.extend(miss_oids.iter().cloned());
+    let run_fetch = |specs: &[String]| -> bool {
+        let mut cmd = Command::new("git");
+        cmd.args(["--git-dir", &dir])
+            .args(&prefix)
+            .args(["fetch", "--no-tags", upstream])
+            .args(specs)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn()
+            .is_ok_and(|mut c| wait_child_timeout(&mut c, READ_THROUGH_TIMEOUT))
+    };
+    let mut fetched_any = run_fetch(&refspecs);
+    if !fetched_any && refspecs.len() > 1 {
+        // Git's `ls-refs` expands short ref names into candidate pairs like
+        // `refs/heads/<x>` + `refs/tags/<x>`; if one candidate is absent
+        // upstream, retry individual specs (bounded) so the real ref succeeds.
+        for spec in refspecs.iter().take(8) {
+            if run_fetch(std::slice::from_ref(spec)) {
+                fetched_any = true;
+            }
+        }
+    }
+    if fetched_any {
+        for oid in &miss_oids {
+            if crate::gitexec::object_exists(&dir, oid) {
+                let pin = format!("refs/graft/ondemand/{oid}");
+                let _ = Command::new("git")
+                    .args(["--git-dir", &dir, "update-ref", &pin, oid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
 /// POST /.../git-{upload-pack,receive-pack,upload-archive}.
 pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOptions) -> Reply {
+    serve_rpc_read_through(req, git_dir, service, opts, "")
+}
+
+/// POST /.../git-* with optional shadow read-through upstream pull-on-miss.
+pub fn serve_rpc_read_through(
+    req: &Request,
+    git_dir: &Path,
+    service: &str,
+    opts: &SmartGitOptions,
+    read_through_upstream: &str,
+) -> Reply {
     if !req.method.eq_ignore_ascii_case("POST") {
         let mut headers = vec![
             h("Content-Type", "text/plain; charset=utf-8"),
@@ -762,6 +992,9 @@ pub fn serve_rpc(req: &Request, git_dir: &Path, service: &str, opts: &SmartGitOp
         ];
         headers.extend(no_cache_headers());
         return Reply::buf(403, headers, format!("{reason}\n").into_bytes());
+    }
+    if service == "git-upload-pack" && !read_through_upstream.is_empty() {
+        ensure_read_through_objects(git_dir, read_through_upstream, opts, &body);
     }
 
     let subcmd = service.trim_start_matches("git-");
@@ -934,18 +1167,30 @@ fn write_stream_error<W: Write>(out: &mut W, status: u16, msg: &str) {
     let _ = out.flush();
 }
 
+/// Target repository/service parameters for streaming Smart HTTP RPCs.
+pub struct RpcStreamTarget<'a> {
+    pub git_dir: &'a Path,
+    pub service: &'a str,
+    pub opts: &'a SmartGitOptions,
+    pub read_through_upstream: &'a str,
+}
+
 /// Stream a Git Smart HTTP RPC (`git-receive-pack`, `git-upload-pack`,
-/// `git-upload-archive`) end-to-end without buffering the request packfile or
-/// the upload-pack response in RAM.
-pub fn serve_rpc_stream<S: Read + Write>(
+/// `git-upload-archive`) end-to-end with optional shadow read-through
+/// pull-on-miss, without buffering request packfiles or upload-pack responses.
+pub fn serve_rpc_stream_read_through<S: Read + Write>(
     reader: &mut BufReader<S>,
     req: &Request,
     framing: BodyFraming,
     expect: ExpectContinue,
-    git_dir: &Path,
-    service: &str,
-    opts: &SmartGitOptions,
+    target: RpcStreamTarget<'_>,
 ) {
+    let RpcStreamTarget {
+        git_dir,
+        service,
+        opts,
+        read_through_upstream,
+    } = target;
     if !req.method.eq_ignore_ascii_case("POST") {
         write_stream_error(reader.get_mut(), 405, "method not allowed\n");
         return;
@@ -986,12 +1231,14 @@ pub fn serve_rpc_stream<S: Read + Write>(
     }
 
     let subcmd = service.trim_start_matches("git-");
-    let mut buffered_archive_body: Option<Vec<u8>> = None;
+    let is_gzip = req
+        .header("Content-Encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+    let mut buffered_body: Option<Vec<u8>> = None;
+    let mut overflow_prefix: Option<Vec<u8>> = None;
+    let mut stream_reader: Option<FramedBodyReader<'_, BufReader<S>>> = None;
     if archive_request {
         let mut raw = Vec::new();
-        let is_gzip = req
-            .header("Content-Encoding")
-            .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
         let (read_res, exceeded) = {
             let mut body_reader = FramedBodyReader::new(reader, framing, archive_limit);
             let res = if is_gzip {
@@ -1027,7 +1274,51 @@ pub fn serve_rpc_stream<S: Read + Write>(
             write_stream_error(reader.get_mut(), 403, &format!("{reason}\n"));
             return;
         }
-        buffered_archive_body = Some(raw);
+        buffered_body = Some(raw);
+    } else if service == "git-upload-pack" && !read_through_upstream.is_empty() {
+        let cap = MAX_READ_THROUGH_INSPECT_BYTES;
+        let mut body_reader = FramedBodyReader::new(reader, framing, max_bytes);
+        let mut raw = Vec::new();
+        let read_res = (&mut body_reader)
+            .take((cap + 1) as u64)
+            .read_to_end(&mut raw);
+        if body_reader.exceeded_limit() {
+            write_stream_error(reader.get_mut(), 413, "request body too large\n");
+            return;
+        }
+        if read_res.is_err() {
+            write_stream_error(reader.get_mut(), 400, "invalid request body\n");
+            return;
+        }
+        if raw.len() <= cap {
+            let decoded = if is_gzip {
+                let mut dec = flate2::read::GzDecoder::new(&raw[..]);
+                let mut out = Vec::new();
+                if dec
+                    .by_ref()
+                    .take(MAX_BUFFERED_GZIP_BYTES + 1)
+                    .read_to_end(&mut out)
+                    .is_err()
+                {
+                    write_stream_error(reader.get_mut(), 400, "invalid gzip body\n");
+                    return;
+                }
+                if out.len() as u64 > MAX_BUFFERED_GZIP_BYTES {
+                    write_stream_error(reader.get_mut(), 413, "request body too large\n");
+                    return;
+                }
+                out
+            } else {
+                raw
+            };
+            ensure_read_through_objects(git_dir, read_through_upstream, opts, &decoded);
+            buffered_body = Some(decoded);
+        } else {
+            overflow_prefix = Some(raw);
+            stream_reader = Some(body_reader);
+        }
+    } else {
+        stream_reader = Some(FramedBodyReader::new(reader, framing, max_bytes));
     }
     let mut args = build_service_args(subcmd, opts);
     if service != "git-upload-archive" {
@@ -1080,19 +1371,23 @@ pub fn serve_rpc_stream<S: Read + Write>(
         (child_stdout, spool, first_live)
     });
 
-    let is_gzip = req
-        .header("Content-Encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
     let outcome = if let Some(mut sin) = child_stdin.take() {
-        if let Some(data) = buffered_archive_body.as_deref() {
+        if let Some(data) = buffered_body.as_deref() {
             if sin.write_all(data).is_ok() {
                 PumpOutcome::Ok {}
             } else {
                 PumpOutcome::ClientIo {}
             }
-        } else {
-            let mut body_reader = FramedBodyReader::new(reader, framing, max_bytes);
-            let res = if is_gzip {
+        } else if let Some(mut body_reader) = stream_reader.take() {
+            let res = if let Some(prefix) = overflow_prefix.take() {
+                let mut chained = std::io::Cursor::new(prefix).chain(&mut body_reader);
+                if is_gzip {
+                    let mut dec = flate2::read::GzDecoder::new(&mut chained);
+                    pump_request_body(&mut dec, &mut sin, max_bytes, true)
+                } else {
+                    pump_request_body(&mut chained, &mut sin, max_bytes, false)
+                }
+            } else if is_gzip {
                 let mut dec = flate2::read::GzDecoder::new(&mut body_reader);
                 pump_request_body(&mut dec, &mut sin, max_bytes, true)
             } else {
@@ -1103,6 +1398,8 @@ pub fn serve_rpc_stream<S: Read + Write>(
             } else {
                 res
             }
+        } else {
+            PumpOutcome::Ok {}
         }
     } else {
         PumpOutcome::Ok {}
@@ -1629,7 +1926,7 @@ mod tests {
 
     #[test]
     fn upload_archive_streaming_caps_compressed_and_decompressed_body() {
-        use super::{SmartGitOptions, serve_rpc_stream};
+        use super::{RpcStreamTarget, SmartGitOptions, serve_rpc_stream_read_through};
         use crate::httpmod::Request;
         use graft_core::http_body::{BodyFraming, ExpectContinue};
         use std::io::Write;
@@ -1684,14 +1981,17 @@ mod tests {
         };
         {
             let mut reader = std::io::BufReader::new(&mut duplex);
-            serve_rpc_stream(
+            serve_rpc_stream_read_through(
                 &mut reader,
                 &req,
                 BodyFraming::ContentLength((1024 * 1024 + 1) as u64),
                 ExpectContinue::None {},
-                &dir,
-                service,
-                &opts,
+                RpcStreamTarget {
+                    git_dir: &dir,
+                    service,
+                    opts: &opts,
+                    read_through_upstream: "",
+                },
             );
         }
         let text = String::from_utf8_lossy(&duplex.output);
@@ -1721,14 +2021,17 @@ mod tests {
         };
         {
             let mut reader = std::io::BufReader::new(&mut duplex);
-            serve_rpc_stream(
+            serve_rpc_stream_read_through(
                 &mut reader,
                 &gz_req,
                 framing,
                 ExpectContinue::None {},
-                &dir,
-                service,
-                &opts,
+                RpcStreamTarget {
+                    git_dir: &dir,
+                    service,
+                    opts: &opts,
+                    read_through_upstream: "",
+                },
             );
         }
         let text = String::from_utf8_lossy(&duplex.output);
@@ -1800,5 +2103,93 @@ mod tests {
         std::fs::remove_file(dir.join("config")).unwrap();
         assert!(get_any_file_enabled(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_upload_pack_wants_and_ref_filter() {
+        use super::{is_safe_read_through_ref, parse_upload_pack_wants};
+        let pkt = |s: &str| format!("{:04x}{s}", s.len() + 4);
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+
+        // Protocol v2 fetch: want + want-ref + dedup.
+        let v2_fetch = format!(
+            "{}0001{}{}{}0000",
+            pkt("command=fetch\n"),
+            pkt(&format!("want {oid_a}\n")),
+            pkt(&format!("want {oid_a}\n")),
+            pkt("want-ref refs/pull/42/merge\n"),
+        );
+        let (oids, refs) = parse_upload_pack_wants(v2_fetch.as_bytes());
+        assert_eq!(oids, vec![oid_a.clone()]);
+        assert_eq!(refs, vec!["refs/pull/42/merge"]);
+
+        // Protocol v2 ls-refs: ref-prefix skips trailing slash prefixes.
+        let v2_ls = format!(
+            "{}0001{}{}{}0000",
+            pkt("command=ls-refs\n"),
+            pkt("ref-prefix refs/heads/\n"),
+            pkt("ref-prefix refs/pull/99/merge\n"),
+            pkt("ref-prefix refs/heads/refs/pull/99/merge\n"),
+        );
+        let (oids2, refs2) = parse_upload_pack_wants(v2_ls.as_bytes());
+        assert!(oids2.is_empty());
+        assert_eq!(
+            refs2,
+            vec!["refs/pull/99/merge", "refs/heads/refs/pull/99/merge"]
+        );
+
+        // Protocol v0/v1 want with capabilities.
+        let v1 = format!("{}0000", pkt(&format!("want {oid_b} multi_ack_detailed\n")));
+        let (oids3, refs3) = parse_upload_pack_wants(v1.as_bytes());
+        assert_eq!(oids3, vec![oid_b]);
+        assert!(refs3.is_empty());
+
+        // Ref safety filter.
+        let hidden = vec!["refs/heads/artifacts/".to_string()];
+        assert!(is_safe_read_through_ref(
+            "refs/pull/42/merge",
+            &hidden,
+            false
+        ));
+        assert!(is_safe_read_through_ref(
+            "refs/pull/42/head",
+            &hidden,
+            false
+        ));
+        assert!(is_safe_read_through_ref("refs/heads/main", &hidden, false));
+        assert!(is_safe_read_through_ref("refs/tags/v1.0.0", &hidden, false));
+        assert!(!is_safe_read_through_ref(
+            "refs/heads/artifacts/a",
+            &hidden,
+            false
+        ));
+        assert!(is_safe_read_through_ref(
+            "refs/heads/artifacts/a",
+            &hidden,
+            true
+        ));
+        assert!(!is_safe_read_through_ref(
+            "refs/heads/refs/pull/42/merge",
+            &hidden,
+            false
+        ));
+        assert!(!is_safe_read_through_ref(
+            "refs/graft/ondemand/abc",
+            &hidden,
+            true
+        ));
+        assert!(!is_safe_read_through_ref(
+            "refs/pull/42/other",
+            &hidden,
+            false
+        ));
+        assert!(!is_safe_read_through_ref(
+            "--upload-pack=evil",
+            &hidden,
+            true
+        ));
+        assert!(!is_safe_read_through_ref("refs/heads/a..b", &hidden, true));
+        assert!(!is_safe_read_through_ref("refs/heads/*", &hidden, true));
     }
 }

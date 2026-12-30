@@ -1121,7 +1121,18 @@ impl DataPlane {
                 }
                 let opts = self.smart_options(&owner, &repo, all, &auth);
                 let git_dir = self.git_dir(&owner, &repo);
-                smart::serve_rpc_stream(reader, req, framing, expect, &git_dir, &service, &opts);
+                smart::serve_rpc_stream_read_through(
+                    reader,
+                    req,
+                    framing,
+                    expect,
+                    smart::RpcStreamTarget {
+                        git_dir: &git_dir,
+                        service: &service,
+                        opts: &opts,
+                        read_through_upstream: &auth.read_through_upstream,
+                    },
+                );
                 true
             }
             Some(GitPath::Bundle { owner, repo, file }) => {
@@ -1258,7 +1269,7 @@ impl DataPlane {
         let auth = match self.git_authorization(
             owner,
             repo,
-            "git-upload-pack",
+            "git-bundle-read",
             &actor,
             "default",
             authorization,
@@ -1584,6 +1595,7 @@ impl DataPlane {
                 mode: graft_core::model::RepoModeKind::Primary,
                 hide_ref_prefixes: Vec::new(),
                 bundle_uri: String::new(),
+                read_through_upstream: String::new(),
                 principal: Some(graft_core::model::Principal {
                     kind: graft_core::model::PrincipalKind::Human,
                     login: actor.to_string(),
@@ -1727,7 +1739,7 @@ impl DataPlane {
         }
         let opts = self.smart_options(owner, repo, view == "all", &auth);
         let git_dir = self.git_dir(owner, repo);
-        smart::serve_rpc(req, &git_dir, service, &opts)
+        smart::serve_rpc_read_through(req, &git_dir, service, &opts, &auth.read_through_upstream)
     }
 
     fn handle_bundle(&self, req: &HttpRequest, owner: &str, repo: &str, file: &str) -> Reply {
@@ -1736,7 +1748,7 @@ impl DataPlane {
         let auth = match self.git_authorization(
             owner,
             repo,
-            "git-upload-pack",
+            "git-bundle-read",
             &actor,
             "default",
             authorization,

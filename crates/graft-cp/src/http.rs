@@ -2613,6 +2613,7 @@ fn privileged_repo_create_field(
         ("max_scan_bytes", "max_scan_bytes"),
         ("lease_enforcement", "lease_enforcement"),
         ("bundle_uri", "bundle_uri"),
+        ("bundle_access", "bundle_access"),
     ] {
         if raw_body_field_supplied(raw, key) {
             return Some(label);
@@ -2636,6 +2637,9 @@ fn privileged_repo_patch_field(
     }
     if patch.bundle_uri.is_some() || raw_body_field_supplied(raw, "bundle_uri") {
         return Some("bundle_uri");
+    }
+    if patch.bundle_access.is_some() || raw_body_field_supplied(raw, "bundle_access") {
+        return Some("bundle_access");
     }
     if patch.github_repo.is_some() || raw_body_field_supplied(raw, "github_repo") {
         return Some("github_repo");

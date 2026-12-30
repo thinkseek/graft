@@ -919,6 +919,10 @@ pub struct AuthorizeGitResponse {
     pub hide_ref_prefixes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bundle_uri: String,
+    /// Validated upstream URL for read-through pull-on-miss during shadow
+    /// `git-upload-pack` fetches (empty for non-shadow or write services).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub read_through_upstream: String,
     /// Server-authenticated principal bound to the verified token (or the
     /// dev-open principal). Never derived from a client header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
