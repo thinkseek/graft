@@ -838,6 +838,8 @@ pub struct ShadowFetchRequest {
     pub fetch_all_kept: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_numbers: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targeted_refspecs: Vec<String>,
     pub fencing_epoch: u64,
 }
 

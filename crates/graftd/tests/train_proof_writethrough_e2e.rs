@@ -6421,3 +6421,211 @@ fn test_shadow_read_through_pull_on_miss_and_public_bundle_access() {
         "authenticated bundle-uri on shallow mirror must still succeed"
     );
 }
+
+#[test]
+fn test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh() {
+    let scratch = ScratchDir::new("gh-webhook-sync");
+    let tokens = TokenSet {
+        reader: "w5-wh-reader-0001".into(),
+        writer: "w5-wh-writer-0002".into(),
+        maintainer: "w5-wh-maint-0003".into(),
+        admin: "w5-wh-admin-0004".into(),
+    };
+    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(
+        scratch.path(),
+        &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+    );
+    let work = init_work(&scratch.path().join("work"));
+    git_ok(&work, &["remote", "add", "up", upstream.to_str().unwrap()]);
+    fs::write(work.join("f.txt"), "v1\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "v1"]);
+    let v1_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "main"]);
+    git_ok(&work, &["push", "up", "HEAD:refs/pull/42/head"]);
+    git_ok(&work, &["push", "up", "HEAD:refs/pull/42/merge"]);
+
+    let up_url = format!("file://{}", upstream.display());
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "wh",
+        json!({
+            "mode": "shadow_read_only",
+            "default_branch": "main",
+            "upstream_url": up_url,
+        }),
+    );
+    let (sc, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/sync",
+        Some(&tokens.maintainer),
+        Some(&json!({})),
+    );
+    assert_eq!(sc, 200);
+
+    // 1. Fail-closed when webhook secret is not configured.
+    let (c_unconf, _, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/webhook/github",
+        &[("X-GitHub-Event", "ping")],
+        None,
+        b"{}",
+    )
+    .unwrap();
+    assert_eq!(
+        c_unconf, 403,
+        "unconfigured webhook secret must fail closed"
+    );
+
+    // Writer cannot configure github_webhook_secret; Maintainer can, and GET redacts it.
+    let secret = "super-secret-gh-hmac-key";
+    let (c_wr, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/wh",
+        Some(&tokens.writer),
+        Some(&json!({"github_webhook_secret": secret})),
+    );
+    assert_eq!(c_wr, 403);
+    let (c_mt, patch_body) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/wh",
+        Some(&tokens.maintainer),
+        Some(&json!({"github_webhook_secret": secret})),
+    );
+    assert_eq!(c_mt, 200, "maintainer patch failed: {patch_body}");
+    assert!(
+        !patch_body.to_string().contains(secret),
+        "PATCH response must redact github_webhook_secret"
+    );
+    let (c_get, get_body) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/wh",
+        Some(&tokens.admin),
+        None,
+    );
+    assert_eq!(c_get, 200);
+    assert!(
+        !get_body.to_string().contains(secret),
+        "GET response must redact github_webhook_secret"
+    );
+
+    let sign = |payload: &[u8]| -> String {
+        format!(
+            "sha256={}",
+            graft_cp::webhook::hmac_sha256_hex(secret.as_bytes(), payload)
+        )
+    };
+
+    // 2. Wrong/missing HMAC signature -> 401; valid ping -> 200.
+    let (c_bad, _, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/webhook/github",
+        &[
+            ("X-GitHub-Event", "ping"),
+            ("X-Hub-Signature-256", "sha256=deadbeef"),
+        ],
+        None,
+        b"{}",
+    )
+    .unwrap();
+    assert_eq!(c_bad, 401);
+
+    let ping_sig = sign(b"{}");
+    let (c_ping, _, _) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/webhook/github",
+        &[
+            ("X-GitHub-Event", "ping"),
+            ("X-Hub-Signature-256", ping_sig.as_str()),
+        ],
+        None,
+        b"{}",
+    )
+    .unwrap();
+    assert_eq!(c_ping, 200);
+
+    // 3. Push c2 to upstream `main`, fire signed `push` webhook -> client
+    // fetching by branch name (`main`, already existing locally at v1) sees c2 immediately!
+    let client = init_work(&scratch.path().join("client"));
+    let graft_url = auth_url(addr, "acme", "wh", &tokens.reader);
+    git_ok(&client, &["fetch", &graft_url, "refs/heads/main"]);
+    assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), v1_oid);
+
+    fs::write(work.join("f.txt"), "v2\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "v2"]);
+    let v2_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "main"]);
+
+    let push_body = serde_json::to_vec(&json!({"ref": "refs/heads/main"})).unwrap();
+    let push_sig = sign(&push_body);
+    let (c_push, _, push_resp) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/webhook/github",
+        &[
+            ("X-GitHub-Event", "push"),
+            ("X-Hub-Signature-256", push_sig.as_str()),
+        ],
+        None,
+        &push_body,
+    )
+    .unwrap();
+    assert_eq!(
+        c_push,
+        200,
+        "push webhook failed: {}",
+        String::from_utf8_lossy(&push_resp)
+    );
+    git_ok(&client, &["fetch", &graft_url, "refs/heads/main"]);
+    assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), v2_oid);
+
+    // 4. Force-push PR #42 merge ref, fire signed `pull_request` synchronize
+    // webhook -> existing cached `refs/pull/42/merge` updates immediately!
+    git_ok(&client, &["fetch", &graft_url, "refs/pull/42/merge"]);
+    assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), v1_oid);
+
+    git_ok(&work, &["checkout", "-b", "pr42-v2"]);
+    fs::write(work.join("pr.txt"), "force pushed\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "pr42 v2"]);
+    let pr42_v2 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "-f", "up", "HEAD:refs/pull/42/head"]);
+    git_ok(&work, &["push", "-f", "up", "HEAD:refs/pull/42/merge"]);
+
+    let pr_body = serde_json::to_vec(&json!({"action": "synchronize", "number": 42})).unwrap();
+    let pr_sig = sign(&pr_body);
+    let (c_pr, _, pr_resp) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/webhook/github",
+        &[
+            ("X-GitHub-Event", "pull_request"),
+            ("X-Hub-Signature-256", pr_sig.as_str()),
+        ],
+        None,
+        &pr_body,
+    )
+    .unwrap();
+    assert_eq!(
+        c_pr,
+        200,
+        "pull_request webhook failed: {}",
+        String::from_utf8_lossy(&pr_resp)
+    );
+    git_ok(&client, &["fetch", &graft_url, "refs/pull/42/merge"]);
+    assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), pr42_v2);
+}

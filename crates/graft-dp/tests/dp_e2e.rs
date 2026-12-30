@@ -1325,6 +1325,7 @@ fn shadow_fetch_combines_branch_and_pr_refs_and_falls_back_on_missing_pr() {
             shallow_depth: 0,
             fetch_all_kept: false,
             pr_numbers: vec![1, 2],
+            targeted_refspecs: Vec::new(),
             fencing_epoch: 0,
         })
         .unwrap();
@@ -1359,6 +1360,7 @@ fn shadow_fetch_combines_branch_and_pr_refs_and_falls_back_on_missing_pr() {
             shallow_depth: 0,
             fetch_all_kept: false,
             pr_numbers: vec![1, 99],
+            targeted_refspecs: Vec::new(),
             fencing_epoch: 0,
         })
         .unwrap();

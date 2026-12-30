@@ -1679,6 +1679,25 @@ fn dispatch(
         return DispatchOutcome::Handled {};
     }
 
+    // -- inbound GitHub shadow webhook (HMAC-SHA256 auth via X-Hub-Signature-256) --
+    if segs.len() == 8
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "shadow"
+        && segs[6] == "webhook"
+        && segs[7] == "github"
+        && graft_core::model::valid_segment(&segs[3])
+        && graft_core::model::valid_segment(&segs[4])
+    {
+        if m == "POST" {
+            handle_shadow_github_webhook(cp, stream, req, &segs[3], &segs[4]);
+        } else {
+            send_error(stream, 405, "method not allowed");
+        }
+        return DispatchOutcome::Handled {};
+    }
+
     // -- external API AuthN/AuthZ (#16) -------------------------------------
     let auth = cp.authenticate_http(header(req, "Authorization"));
     if segs.first().is_some_and(|s| s == "api" || s == "persona") || segs == ["metrics"] {
@@ -1843,6 +1862,7 @@ fn dispatch(
                     .list_repos()
                     .into_iter()
                     .filter(|c| token_allows_repo(&auth, &c.owner, &c.name))
+                    .map(redact_repo_config)
                     .collect();
                 send_json(stream, 200, &repos);
             }
@@ -1890,7 +1910,7 @@ fn dispatch(
                     return DispatchOutcome::Handled {};
                 }
                 match cp.create_repo(cfg) {
-                    Ok(c) => send_json(stream, 201, &c),
+                    Ok(c) => send_json(stream, 201, &redact_repo_config(c)),
                     Err(CpError::AlreadyExists(_)) => {
                         send_error(stream, 409, "repository already exists")
                     }
@@ -1918,6 +1938,7 @@ fn dispatch(
                         .list_repos()
                         .into_iter()
                         .filter(|c| c.owner == *org && token_allows_repo(&auth, &c.owner, &c.name))
+                        .map(redact_repo_config)
                         .collect();
                     send_json_value(
                         stream,
@@ -2614,6 +2635,7 @@ fn privileged_repo_create_field(
         ("lease_enforcement", "lease_enforcement"),
         ("bundle_uri", "bundle_uri"),
         ("bundle_access", "bundle_access"),
+        ("github_webhook_secret", "github_webhook_secret"),
     ] {
         if raw_body_field_supplied(raw, key) {
             return Some(label);
@@ -2640,6 +2662,11 @@ fn privileged_repo_patch_field(
     }
     if patch.bundle_access.is_some() || raw_body_field_supplied(raw, "bundle_access") {
         return Some("bundle_access");
+    }
+    if patch.github_webhook_secret.is_some()
+        || raw_body_field_supplied(raw, "github_webhook_secret")
+    {
+        return Some("github_webhook_secret");
     }
     if patch.github_repo.is_some() || raw_body_field_supplied(raw, "github_repo") {
         return Some("github_repo");
@@ -2798,9 +2825,9 @@ fn handle_org_bulk_repos(
         let owner = cfg.owner.clone();
         let name = cfg.name.clone();
         match cp.create_repo(cfg) {
-            Ok(saved) => created.push(saved),
+            Ok(saved) => created.push(redact_repo_config(saved)),
             Err(CpError::AlreadyExists(_)) => match cp.store.get_repo(&owner, &name) {
-                Ok(cur) => existing.push(cur),
+                Ok(cur) => existing.push(redact_repo_config(cur)),
                 Err(e) => {
                     rollback_bulk_created(cp, stream, &created, &e);
                     return;
@@ -2990,7 +3017,7 @@ fn dispatch_repo(
     if tail.is_empty() {
         match m {
             "GET" => match cp.store.get_repo(owner, repo) {
-                Ok(cfg) => send_json(stream, 200, &cfg),
+                Ok(cfg) => send_json(stream, 200, &redact_repo_config(cfg)),
                 Err(e) => send_store_error(stream, &e),
             },
             "PATCH" => {
@@ -3021,7 +3048,7 @@ fn dispatch_repo(
                     }
                 }
                 match cp.update_repo(owner, repo, &patch) {
-                    Ok(cfg) => send_json(stream, 200, &cfg),
+                    Ok(cfg) => send_json(stream, 200, &redact_repo_config(cfg)),
                     Err(CpError::NotFound(_)) => send_error(stream, 404, "repository not found"),
                     Err(e) => send_cp_error(stream, &e),
                 }
@@ -7151,6 +7178,176 @@ fn handle_shadow_sync(
                 serde_json::json!({"error": e.to_string(), "status": status}),
             );
         }
+    }
+}
+
+fn redact_repo_config(mut cfg: graft_core::model::RepoConfig) -> graft_core::model::RepoConfig {
+    cfg.github_webhook_secret.clear();
+    cfg
+}
+
+fn handle_shadow_github_webhook(
+    cp: &ControlPlane,
+    stream: &mut TransportStream,
+    req: &RawHttpRequest,
+    owner: &str,
+    repo: &str,
+) {
+    let cfg = match cp.store.get_repo(owner, repo) {
+        Ok(c) => c,
+        Err(e) => {
+            send_store_error(stream, &e);
+            return;
+        }
+    };
+    if !matches!(
+        cfg.mode,
+        RepoModeKind::ShadowReadOnly | RepoModeKind::ShadowWriteThrough
+    ) {
+        send_error(
+            stream,
+            409,
+            "inbound GitHub webhook requires shadow_read_only or shadow_write_through mode",
+        );
+        return;
+    }
+    let secret = if !cfg.github_webhook_secret.is_empty() {
+        cfg.github_webhook_secret.clone()
+    } else {
+        std::env::var("GRAFT_GITHUB_WEBHOOK_SECRET")
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    if secret.is_empty() {
+        send_error(
+            stream,
+            403,
+            "inbound GitHub webhook secret is not configured for this repository",
+        );
+        return;
+    }
+    let sig_header = header(req, "X-Hub-Signature-256").unwrap_or("").trim();
+    let expected = format!(
+        "sha256={}",
+        crate::webhook::hmac_sha256_hex(secret.as_bytes(), &req.body)
+    );
+    if sig_header.is_empty()
+        || !graft_core::http_body::constant_time_eq_secret(sig_header, &expected)
+    {
+        send_error(stream, 401, "invalid X-Hub-Signature-256 signature");
+        return;
+    }
+
+    let event = header(req, "X-GitHub-Event")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if event == "ping" {
+        send_json_value(
+            stream,
+            200,
+            serde_json::json!({"ok": true, "event": "ping", "action": "pong"}),
+        );
+        return;
+    }
+    let payload: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid webhook JSON: {e}"));
+            return;
+        }
+    };
+
+    let refspecs: Vec<String> = match event.as_str() {
+        "push" => {
+            if payload["deleted"].as_bool().unwrap_or(false) {
+                send_json_value(
+                    stream,
+                    200,
+                    serde_json::json!({"ok": true, "event": "push", "action": "deleted_ignored"}),
+                );
+                return;
+            }
+            let Some(git_ref) = payload["ref"].as_str().map(str::trim) else {
+                send_error(stream, 400, "push webhook missing ref");
+                return;
+            };
+            if graft_core::model::is_hidden_ref(git_ref, &cfg.hide_ref_prefixes)
+                || git_ref.starts_with("refs/graft/")
+            {
+                send_json_value(
+                    stream,
+                    200,
+                    serde_json::json!({"ok": true, "event": "push", "action": "hidden_ignored"}),
+                );
+                return;
+            }
+            if !(git_ref.starts_with("refs/heads/") || git_ref.starts_with("refs/tags/")) {
+                send_json_value(
+                    stream,
+                    200,
+                    serde_json::json!({"ok": true, "event": "push", "action": "ignored"}),
+                );
+                return;
+            }
+            vec![format!("+{git_ref}:{git_ref}")]
+        }
+        "pull_request" => {
+            let action = payload["action"].as_str().unwrap_or("");
+            let Some(num) = payload["number"]
+                .as_i64()
+                .or_else(|| payload["pull_request"]["number"].as_i64())
+                .filter(|&n| n > 0)
+            else {
+                send_error(stream, 400, "pull_request webhook missing positive number");
+                return;
+            };
+            if !matches!(
+                action,
+                "opened"
+                    | "synchronize"
+                    | "reopened"
+                    | "edited"
+                    | "ready_for_review"
+                    | "converted_to_draft"
+            ) {
+                send_json_value(
+                    stream,
+                    200,
+                    serde_json::json!({"ok": true, "event": "pull_request", "number": num, "action": "ignored"}),
+                );
+                return;
+            }
+            vec![
+                format!("+refs/pull/{num}/head:refs/graft/upstream-pr/{num}"),
+                format!("+refs/pull/{num}/merge:refs/pull/{num}/merge"),
+            ]
+        }
+        _ => {
+            send_json_value(
+                stream,
+                200,
+                serde_json::json!({"ok": true, "event": event, "action": "ignored"}),
+            );
+            return;
+        }
+    };
+
+    match cp.shadow_webhook_sync(owner, repo, refspecs.clone()) {
+        Ok(fetched) => send_json_value(
+            stream,
+            200,
+            serde_json::json!({
+                "ok": true,
+                "event": event,
+                "synced_refspecs": refspecs,
+                "base_oid": fetched.base_oid,
+                "pr_heads": fetched.pr_heads,
+                "warnings": fetched.pr_fetch_warnings,
+            }),
+        ),
+        Err(e) => send_cp_error(stream, &e),
     }
 }
 

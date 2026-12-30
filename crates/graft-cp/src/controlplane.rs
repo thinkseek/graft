@@ -5512,6 +5512,7 @@ impl ControlPlane {
                 shallow_depth: opts.shallow_depth,
                 fetch_all_kept: opts.fetch_all_kept == FetchAllKept::On,
                 pr_numbers: pr_nums.clone(),
+                targeted_refspecs: Vec::new(),
                 fencing_epoch: epoch,
             })
         }) {
@@ -6043,6 +6044,67 @@ impl ControlPlane {
             return Err(self.record_shadow_err(owner, name, &cfg, e));
         }
         Ok(status)
+    }
+
+    /// Targeted sub-second shadow fetch driven by an inbound GitHub webhook
+    /// (`push` or `pull_request`), refreshing only the affected branch/tag/PR
+    /// refspecs without scanning all upstream refs.
+    pub fn shadow_webhook_sync(
+        &self,
+        owner: &str,
+        name: &str,
+        targeted_refspecs: Vec<String>,
+    ) -> CpResult<graft_core::wire::ShadowFetchResponse> {
+        let cfg = self.store.get_repo(owner, name)?;
+        if !matches!(
+            cfg.mode,
+            graft_core::model::RepoModeKind::ShadowReadOnly
+                | graft_core::model::RepoModeKind::ShadowWriteThrough
+        ) {
+            return Err(CpError::Rpc(graft_core::traits::RpcError::Conflict(
+                format!(
+                    "repo {} is in {:?} mode; inbound GitHub shadow webhook requires shadow mode",
+                    cfg.full_name(),
+                    cfg.mode
+                ),
+            )));
+        }
+        if cfg.upstream_url.is_empty() {
+            return Err(CpError::invalid(format!(
+                "repo {} has no upstream_url configured",
+                cfg.full_name()
+            )));
+        }
+        if targeted_refspecs.is_empty() || targeted_refspecs.len() > 8 {
+            return Err(CpError::invalid(
+                "targeted_refspecs must contain 1..=8 refspecs",
+            ));
+        }
+        let fetched = self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.shadow_fetch(ShadowFetchRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                upstream_url: cfg.upstream_url.clone(),
+                default_branch: cfg.default_branch.clone(),
+                hide_ref_prefixes: cfg.hide_ref_prefixes.clone(),
+                shallow_depth: 0,
+                fetch_all_kept: false,
+                pr_numbers: Vec::new(),
+                targeted_refspecs: targeted_refspecs.clone(),
+                fencing_epoch: epoch,
+            })
+        })?;
+        self.count_metric_deferred(owner, name, |m| m.shadow_sync_ok += 1);
+        let _ = self.store.emit(
+            &cfg.full_name(),
+            "shadow.webhook_synced",
+            serde_json::json!({
+                "base_oid": fetched.base_oid,
+                "refspecs": targeted_refspecs,
+                "warnings": fetched.pr_fetch_warnings,
+            }),
+        );
+        Ok(fetched)
     }
 
     fn record_shadow_err(
