@@ -579,6 +579,26 @@ def post_monitor_report(report_url: str, token_file: Path, sample: dict[str, Any
     return f"ok:{st}" if 200 <= st < 300 else f"err:{st}:{err[:80]}"
 
 
+def trigger_peer_sync(base_url: str, token: str, repo: str) -> tuple[bool, str]:
+    # Explicit JSON Content-Type prevents urllib from injecting
+    # application/x-www-form-urlencoded, which graft-cp CSRF guard rejects (415).
+    hdrs = {"Content-Type": "application/json"}
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    st, _ms, _h, _b, err = http_req(
+        f"{base_url}/api/v1/repos/{repo}/peer/sync",
+        method="POST",
+        headers=hdrs,
+        body=b"{}",
+        timeout=30.0,
+        no_proxy=True,
+    )
+    if 200 <= st < 300:
+        return True, f"peer_sync:{repo}"
+    detail = str(st) if st else err[:40]
+    return False, f"peer_sync_err:{repo}:{detail}"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Graft long-term monitor, L1 healer & Guardian alerter")
     p.add_argument("--home", default="/data01/graft")
@@ -663,16 +683,8 @@ def main() -> int:
         for repo in list(local["unhealthy_peers"]):
             rstate = local["repo_states"].get(repo, "")
             if rstate in ("pending_push", "failed", "") and not dry:
-                hdrs = {"Authorization": f"Bearer {token}"} if token else {}
-                http_req(
-                    f"{args.url}/api/v1/repos/{repo}/peer/sync",
-                    method="POST",
-                    headers=hdrs,
-                    body=b"{}",
-                    timeout=30.0,
-                    no_proxy=True,
-                )
-                l1_actions.append(f"peer_sync:{repo}")
+                _ok, action = trigger_peer_sync(args.url, token, repo)
+                l1_actions.append(action)
                 retried = True
         if retried:
             local = probe_local_graft(args.url, token)

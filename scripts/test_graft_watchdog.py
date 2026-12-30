@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/graft-watchdog.py observability & ground-truth self-checks."""
 
+import http.server
 import importlib.util
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -124,6 +126,49 @@ class GraftWatchdogTests(unittest.TestCase):
             self.assertFalse(bad["ok"])
             self.assertIn("comments_only", bad["err"])
             self.assertEqual(bad["outbox_pending"], 2)
+
+    def test_trigger_peer_sync_sends_json_content_type_and_surfaces_errors(self) -> None:
+        seen: list[dict[str, str]] = []
+        reply_code = [200]
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ct = (self.headers.get("Content-Type") or "").lower()
+                auth = self.headers.get("Authorization") or ""
+                n = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(n).decode("utf-8", errors="replace") if n else ""
+                seen.append({"path": self.path, "ct": ct, "auth": auth, "body": body})
+                if "application/x-www-form-urlencoded" in ct or not ct.startswith("application/json"):
+                    self.send_response(415)
+                    self.end_headers()
+                    return
+                self.send_response(reply_code[0])
+                self.end_headers()
+                self.wfile.write(b'{"state":{"kind":"synced"}}')
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            ok, action = MOD.trigger_peer_sync(f"http://127.0.0.1:{port}", "tok-123", "thinkseek/media")
+            self.assertTrue(ok)
+            self.assertEqual(action, "peer_sync:thinkseek/media")
+            self.assertEqual(seen[-1]["path"], "/api/v1/repos/thinkseek/media/peer/sync")
+            self.assertEqual(seen[-1]["ct"], "application/json")
+            self.assertEqual(seen[-1]["auth"], "Bearer tok-123")
+            self.assertEqual(seen[-1]["body"], "{}")
+
+            reply_code[0] = 502
+            ok2, action2 = MOD.trigger_peer_sync(f"http://127.0.0.1:{port}", "tok-123", "thinkseek/media")
+            self.assertFalse(ok2)
+            self.assertEqual(action2, "peer_sync_err:thinkseek/media:502")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
