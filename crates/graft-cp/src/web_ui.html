@@ -108,18 +108,21 @@ input::placeholder,textarea::placeholder{color:var(--muted); opacity:1}
 .topbar .brand{font-size:18px; cursor:pointer}
 .topbar .brand .mark{width:28px;height:28px;font-size:15px;border-radius:8px}
 .topbar-spacer{flex:1}
-.who{position:relative; display:flex; align-items:center; gap:10px; font-size:13px; min-width:0}
-.who-identity,.who-meta{display:contents}
-.who .login{font-weight:650; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.acct-toggle{display:none}
+.who{position:relative; display:flex; align-items:center; gap:8px; font-size:13px; min-width:0}
+.acct-toggle{display:inline-flex; align-items:center; gap:8px; height:36px; padding:0 10px 0 6px; border-radius:9px;
+  border:1px solid var(--border); background:var(--surface-2); color:var(--ink); cursor:pointer; font-size:13px; min-width:0}
+.acct-toggle:hover{border-color:var(--faint)}
+.acct-toggle .acct-name{font-family:var(--mono); font-weight:620; max-width:14ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.acct-toggle .acct-caret{color:var(--faint); font-size:10px; line-height:1}
 .acct-avatar{width:24px; height:24px; border-radius:999px; background:var(--accent-soft); color:var(--accent);
   font:700 12px/1 var(--mono); display:grid; place-items:center; flex:none}
-@media (min-width:561px){
-  .who .login{order:1}
-  .who .badge{order:2}
-  #themeBtn{order:3}
-  #signOutBtn{order:4}
-}
+.who-identity{display:none; position:absolute; top:calc(100% + 8px); right:0; z-index:60; min-width:224px;
+  padding:12px; border-radius:12px; background:var(--surface); border:1px solid var(--border); box-shadow:var(--shadow);
+  flex-direction:column; align-items:stretch; gap:10px}
+.who.open .who-identity{display:flex}
+.who-meta{display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0}
+.who-identity .login{font-weight:650; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.who-identity #signOutBtn{width:100%; justify-content:center; border-color:var(--border)}
 .badge{display:inline-flex; align-items:center; gap:6px; font-size:11.5px; font-weight:700;
   letter-spacing:.02em; text-transform:uppercase; padding:3px 9px; border-radius:999px; border:1px solid var(--border);
   background:var(--surface-2); color:var(--muted); white-space:nowrap;}
@@ -170,8 +173,13 @@ main{flex:1 0 auto; padding:26px 0 70px}
 .pill.info{color:var(--blue);background:var(--blue-soft);border-color:transparent}
 
 /* search */
-.search-row{display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; flex-wrap:wrap}
-.search-wrap{position:relative; flex:1; min-width:0; max-width:560px}
+.search-row{display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:16px; flex-wrap:wrap}
+.search-wrap{position:relative; flex:1 1 280px; min-width:0}
+.repo-filters{display:inline-flex; align-items:center; gap:4px; padding:3px; border-radius:10px; background:var(--surface); border:1px solid var(--border); flex:none}
+.repo-filter{padding:6px 11px; border-radius:7px; border:0; background:transparent; color:var(--muted); font-size:12.5px; font-weight:600; cursor:pointer; white-space:nowrap; transition:background .12s, color .12s}
+.repo-filter:hover{color:var(--ink)}
+.repo-filter.active{background:var(--surface-2); color:var(--ink)}
+.repo-list-foot{margin-top:12px; padding:2px 2px 0; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:12px; color:var(--faint)}
 .search-wrap .ico{position:absolute; left:13px; top:50%; transform:translateY(-50%); color:var(--faint); font-size:14px; display:grid; place-items:center; pointer-events:none}
 .search-input{width:100%; padding:11px 38px 11px 37px; border-radius:11px; border:1px solid var(--border);
   background:var(--surface); color:var(--ink); font-size:14px}
@@ -189,19 +197,17 @@ main{flex:1 0 auto; padding:26px 0 70px}
 #newRepoBtn .btn-short{display:none}
 @media (max-width:560px){
   .search-wrap{flex:1 1 100%}
+  .repo-filters{width:100%; justify-content:space-between}
+  .repo-filter{flex:1; min-height:44px; display:inline-flex; align-items:center; justify-content:center}
   #newRepoBtn{padding:0 14px}
   #newRepoBtn .btn-full{display:none}
   #newRepoBtn .btn-short{display:inline}
-  .acct-toggle{display:grid; place-items:center}
-  .who-identity{display:none; position:absolute; top:calc(100% + 8px); right:0; z-index:60; min-width:216px;
-    padding:12px; border-radius:12px; background:var(--surface); border:1px solid var(--border); box-shadow:var(--shadow);
-    flex-direction:column; align-items:stretch; gap:10px}
-  .who.open .who-identity{display:flex}
-  .who-meta{display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0}
-  .who-identity .login{max-width:none}
-  .who-identity #signOutBtn{width:100%; justify-content:center; border-color:var(--border)}
+  .acct-toggle{width:44px; height:44px; padding:0; justify-content:center}
+  .acct-toggle .acct-name,.acct-toggle .acct-caret,.acct-toggle .badge{display:none}
   .topbar .brand .parent{display:none}
   .topbar .brand .sub{color:var(--ink); font-weight:660; font-size:16px}
+  .repo-list{gap:16px}
+  .repo-head{flex-wrap:nowrap}
 }
 
 /* repo table / cards */
@@ -583,6 +589,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
       <a class="brand" href="#/" aria-label="ThinkSeek Graft home"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="txt"><span class="parent">ThinkSeek<span class="sep">/</span></span><span class="sub">Graft</span></span></a>
       <div class="topbar-spacer"></div>
       <div class="who" id="whoWrap">
+        <button class="icon-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle light/dark theme">◐</button>
+        <button class="acct-toggle" id="acctToggle" type="button" aria-expanded="false" aria-controls="acctPanel" aria-label="Account menu"><span class="acct-avatar" id="acctAvatar" aria-hidden="true">?</span><span class="acct-name" id="acctLabel"></span><span class="badge" id="whoRoleInline"></span><span class="acct-caret" aria-hidden="true">▾</span></button>
         <div class="who-identity" id="acctPanel">
           <div class="who-meta">
             <span class="login mono" id="whoLogin"></span>
@@ -590,8 +598,6 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
           </div>
           <button class="btn btn-sm btn-ghost" id="signOutBtn">Sign out</button>
         </div>
-        <button class="icon-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle light/dark theme">◐</button>
-        <button class="icon-btn acct-toggle" id="acctToggle" type="button" aria-expanded="false" aria-controls="acctPanel" aria-label="Account menu"><span class="acct-avatar" id="acctAvatar" aria-hidden="true">?</span></button>
       </div>
     </div>
   </header>
@@ -1053,11 +1059,15 @@ function enterApp(me){
   var login=$("#whoLogin");
   login.textContent=me.login||"principal";
   login.title=login.textContent;
+  var lbl=$("#acctLabel");
+  if(lbl) lbl.textContent=login.textContent;
   var av=$("#acctAvatar");
   if(av) av.textContent=(login.textContent.trim().charAt(0)||"U").toUpperCase();
   var role=$("#whoRole");
   role.textContent=me.role||"read";
   role.className="badge role-"+(me.role||"read");
+  var roleIn=$("#whoRoleInline");
+  if(roleIn){ roleIn.textContent=role.textContent; roleIn.className=role.className; }
   $("#footVersion").textContent=(me.version||"")+" · "+String(me.commit||"").slice(0,8);
   if(!location.hash || location.hash==="#") location.hash="#/";
   route();
@@ -1256,11 +1266,24 @@ async function renderOverview(view, gen){
     '<div class="health" id="statusbar">Checking system health…</div>'+
     '<div class="search-row"><div class="search-wrap"><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg></span>'+
     '<input class="search-input" id="repoSearch" type="search" placeholder="Search repositories, owner, mode…" aria-label="Search repositories" aria-keyshortcuts="/">'+
-    '<kbd class="kbd-hint" aria-hidden="true">/</kbd></div></div>'+
+    '<kbd class="kbd-hint" aria-hidden="true">/</kbd></div>'+
+    '<div class="repo-filters" role="group" aria-label="Filter repositories">'+
+      '<button type="button" class="repo-filter active" data-rfilter="all">All</button>'+
+      '<button type="button" class="repo-filter" data-rfilter="review">Needs review</button>'+
+      '<button type="button" class="repo-filter" data-rfilter="primary">Primary</button>'+
+    '</div></div>'+
     '<div class="repo-list" id="repoList"><div class="loading"><div class="spinner"></div></div></div>';
 
   var search=$("#repoSearch");
   search.addEventListener("input",function(){ paintRepos(); });
+  state.repoFilter="all";
+  $$(".repo-filter", view).forEach(function(btn){
+    btn.addEventListener("click", function(){
+      state.repoFilter=btn.getAttribute("data-rfilter")||"all";
+      $$(".repo-filter", view).forEach(function(b){ b.classList.toggle("active", b===btn); });
+      paintRepos();
+    });
+  });
 
   try{
     var results=await Promise.allSettled([ api("/api/v1/metrics"), api("/api/v1/repos") ]);
@@ -1355,24 +1378,31 @@ function repoStat(label, count, activeClass){
 function paintRepos(){
   var host=$("#repoList"); if(!host) return;
   var q=($("#repoSearch")&&$("#repoSearch").value||"").trim().toLowerCase();
+  var metricsByRepo={};
+  ((state.metrics&&state.metrics.repos)||[]).forEach(function(s){ metricsByRepo[s.repo]=s; });
+  var rf=state.repoFilter||"all";
   var repos=state.repos.filter(function(c){
+    var key=c.owner+"/"+c.name;
+    var m=metricsByRepo[key];
+    if(rf==="review" && !(m && m.open_changes>0)) return false;
+    if(rf==="primary" && c.mode!=="primary") return false;
     if(!q) return true;
     var hay=((c.owner||"")+"/"+(c.name||"")+" "+(c.mode||"")+" "+(c.description||"")).toLowerCase();
     return hay.indexOf(q)>=0;
   });
   var rc=$("#repoCount");
   if(rc){
-    rc.textContent=state.repos.length ? (q ? repos.length+" of "+state.repos.length : state.repos.length+" "+(state.repos.length===1?"repo":"repos")) : "";
+    rc.textContent=state.repos.length ? ((q||rf!=="all") ? repos.length+" of "+state.repos.length : state.repos.length+" "+(state.repos.length===1?"repo":"repos")) : "";
   }
   if(!state.repos.length){
     host.innerHTML='<div class="card card-pad"><div class="empty"><div class="big">◇</div>'+
       '<div>No repositories yet.</div><div class="faint" style="margin-top:6px">Create one with the graft CLI or API to begin.</div></div></div>';
     return;
   }
-  if(!repos.length){ host.innerHTML='<div class="card card-pad"><div class="empty">No repositories match “'+esc(q)+'”.</div></div>'; return; }
+  if(!repos.length){ host.innerHTML='<div class="card card-pad"><div class="empty">No repositories match the current filter.</div></div>'; return; }
 
-  var metricsByRepo={};
-  ((state.metrics&&state.metrics.repos)||[]).forEach(function(s){ metricsByRepo[s.repo]=s; });
+  var totalOpen=0;
+  state.repos.forEach(function(c){ var m=metricsByRepo[c.owner+"/"+c.name]; if(m&&m.open_changes>0) totalOpen+=m.open_changes; });
 
   host.innerHTML='<div class="repo-list">'+repos.map(function(c){
     var key=c.owner+"/"+c.name;
@@ -1389,8 +1419,10 @@ function paintRepos(){
     var commitHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/commits/"+enc(ref);
     var changesHref="#/repo/"+enc(c.owner)+"/"+enc(c.name)+"/changes";
     var status=open>0
-      ? '<a class="pill-hit" href="'+changesHref+'"><span class="pill warn">'+esc(open)+' open change'+(open===1?'':'s')+' · review</span></a>'
-      : open===0 ? 'No pending reviews'+(m.merged_changes>0?' · '+esc(m.merged_changes)+' merged':'') : 'Review status unavailable';
+      ? '<a class="pill-hit" href="'+changesHref+'" style="color:var(--ink)"><span><strong>'+esc(open)+'</strong> open change'+(open===1?'':'s')+' awaiting review</span></a>'
+      : open===0
+        ? ('No pending reviews'+(m.merged_changes>0?' · '+esc(m.merged_changes)+' merged':(!hasActivity?' · idle':'')))
+        : 'Review status unavailable';
     var sync=repoSyncDetail(p,c.upstream_url);
     var headHtml='';
     if(h && h.oid){
@@ -1403,8 +1435,8 @@ function paintRepos(){
     } else if(h && h.empty){
       headHtml='<div class="repo-head"><span class="repo-head-meta">Empty repository · push initial commit</span></div>';
     }
-    var idleNote=!hasActivity && m
-      ? '<div class="repo-activity">'+(open>0?'No landings yet':'Idle · no landings yet')+'</div>'
+    var idleNote=!hasActivity && m && open>0
+      ? '<div class="repo-activity">No landings yet</div>'
       : '';
     var statsHtml=hasActivity
       ? '<div class="repo-stats">'+
@@ -1430,7 +1462,7 @@ function paintRepos(){
         '<a class="btn btn-sm'+(open>0?' btn-pending':'')+'" href="'+changesHref+'">Changes'+(open>0?' · '+esc(open):'')+'</a>'+
       '</div>'+
     "</article>";
-  }).join("")+"</div>";
+  }).join("")+'</div><div class="repo-list-foot mono"><span>Showing '+esc(repos.length)+' of '+esc(state.repos.length)+' '+(state.repos.length===1?'repository':'repositories')+(totalOpen?' · '+esc(totalOpen)+' awaiting review':' · no pending reviews')+'</span><span>'+esc(state.me&&state.me.role?state.me.role+' access':'')+'</span></div>';
 }
 
 /* ============================================================
