@@ -1284,6 +1284,17 @@ impl DataPlane {
             write_reply(out, Self::auth_failure_reply(&auth));
             return;
         }
+        if auth.reason == "public_bundle_read" && self.git_dir(owner, repo).join("shallow").exists()
+        {
+            write_reply(
+                out,
+                error_reply(
+                    409,
+                    "public bundle-uri requires a full-history mirror (repository is shallow)",
+                ),
+            );
+            return;
+        }
         let Some(path) = self.static_bundle_path(owner, repo, file) else {
             write_reply(out, error_reply(404, "bundle not found"));
             return;
@@ -1758,6 +1769,13 @@ impl DataPlane {
         };
         if !auth.allowed {
             return Self::auth_failure_reply(&auth);
+        }
+        if auth.reason == "public_bundle_read" && self.git_dir(owner, repo).join("shallow").exists()
+        {
+            return error_reply(
+                409,
+                "public bundle-uri requires a full-history mirror (repository is shallow)",
+            );
         }
         let Some(path) = self.static_bundle_path(owner, repo, file) else {
             return error_reply(404, "bundle not found");

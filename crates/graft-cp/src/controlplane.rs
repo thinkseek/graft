@@ -1170,7 +1170,7 @@ impl ControlPlane {
                 "git-receive-pack" => {
                     self.count_metric_deferred(&req.owner, &req.name, |m| m.git_pushes += 1);
                 }
-                "git-upload-pack" | "git-upload-archive" => {
+                "git-upload-pack" | "git-upload-archive" | "git-bundle-read" => {
                     self.count_metric_deferred(&req.owner, &req.name, |m| m.git_fetches += 1);
                 }
                 _ => {}
@@ -1245,7 +1245,9 @@ impl ControlPlane {
             && presented.is_none()
             && req.authorization.trim().is_empty()
         {
-            return Ok(base);
+            let mut public_resp = base;
+            public_resp.reason = "public_bundle_read".to_string();
+            return Ok(public_resp);
         }
 
         match self.auth_mode {
