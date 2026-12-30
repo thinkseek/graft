@@ -6394,4 +6394,30 @@ fn test_shadow_read_through_pull_on_miss_and_public_bundle_access() {
         git_code, 401,
         "git-upload-pack must stay authenticated even when bundle_access is public_read"
     );
+
+    // 3. Shallow mirror guard: unauthenticated public bundle-uri returns 409 Conflict
+    // (avoiding unresolved-delta failures against full GitHub clones), while
+    // authenticated internal runners cloning from Graft still get 200 OK.
+    let bare = bare_repo(&_data_dir, "acme", "rt");
+    fs::write(bare.join("shallow"), format!("{c2_oid}\n")).unwrap();
+    let (sh_pub_code, _, _) =
+        http_call(addr, "GET", "/acme/rt/bundles/list", &[], None, &[]).unwrap();
+    assert_eq!(
+        sh_pub_code, 409,
+        "unauthenticated public bundle-uri must reject shallow mirrors with 409"
+    );
+    let auth_hdr = format!("Bearer {}", tokens.reader);
+    let (sh_auth_code, _, _) = http_call(
+        addr,
+        "GET",
+        "/acme/rt/bundles/list",
+        &[],
+        Some(&auth_hdr),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        sh_auth_code, 200,
+        "authenticated bundle-uri on shallow mirror must still succeed"
+    );
 }

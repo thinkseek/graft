@@ -141,7 +141,6 @@ pub struct DataPlane {
     require_internal_auth: AtomicBool,
     hook_token: String,
     inner: RwLock<Inner>,
-    shadow_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     ensured_repos: Mutex<HashMap<String, (String, String, String)>>,
     read_cache: OdbReadCache,
@@ -180,7 +179,6 @@ impl DataPlane {
                 cp,
                 epochs: BTreeMap::new(),
             }),
-            shadow_locks: Mutex::new(BTreeMap::new()),
             epoch_locks: Mutex::new(BTreeMap::new()),
             ensured_repos: Mutex::new(HashMap::new()),
             read_cache: read_cache::new_odb_cache(),
@@ -1781,16 +1779,7 @@ impl DataPlaneClient for DataPlane {
         })?;
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
-        let repo_lock = {
-            let mut map = self
-                .shadow_locks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(
-                map.entry(format!("{}/{}", req.owner, req.name))
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
+        let repo_lock = gitexec::repo_op_lock(&git_dir_path);
         let _guard = repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1868,16 +1857,7 @@ impl DataPlaneClient for DataPlane {
         })?;
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
-        let repo_lock = {
-            let mut map = self
-                .shadow_locks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(
-                map.entry(format!("{}/{}", req.owner, req.name))
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
+        let repo_lock = gitexec::repo_op_lock(&git_dir_path);
         let _guard = repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2082,16 +2062,7 @@ impl DataPlaneClient for DataPlane {
         read_cache::bump_maintain_gen();
         self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
         read_cache::invalidate_repo_refs(&git_dir_path);
-        let repo_lock = {
-            let mut map = self
-                .shadow_locks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(
-                map.entry(format!("{}/{}", req.owner, req.name))
-                    .or_insert_with(|| Arc::new(Mutex::new(()))),
-            )
-        };
+        let repo_lock = gitexec::repo_op_lock(&git_dir_path);
         let _guard = repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -692,19 +692,42 @@ pub fn serve_info_refs(req: &Request, git_dir: &Path, opts: &SmartGitOptions) ->
 const MAX_READ_THROUGH_INSPECT_BYTES: usize = 256 * 1024;
 /// Upper bound on distinct wanted OIDs/refs fetched per upload-pack request.
 const MAX_READ_THROUGH_WANTS: usize = 32;
-const READ_THROUGH_TIMEOUT: Duration = Duration::from_secs(20);
+const READ_THROUGH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_THROUGH_TOTAL_BUDGET: Duration = Duration::from_secs(25);
+const READ_THROUGH_NEG_CACHE_TTL: Duration = Duration::from_secs(60);
+const READ_THROUGH_NEG_CACHE_MAX: usize = 4096;
 
-fn read_through_lock(git_dir: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map
+fn read_through_neg_cache() -> &'static Mutex<HashMap<(PathBuf, String), Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_neg_cached(git_dir: &Path, key: &str, now: Instant) -> bool {
+    let guard = read_through_neg_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(
-        guard
-            .entry(git_dir.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
-    )
+    guard
+        .get(&(git_dir.to_path_buf(), key.to_string()))
+        .is_some_and(|exp| *exp > now)
+}
+
+fn record_neg_cache(git_dir: &Path, keys: &[String], now: Instant) {
+    if keys.is_empty() {
+        return;
+    }
+    let exp = now + READ_THROUGH_NEG_CACHE_TTL;
+    let mut guard = read_through_neg_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() + keys.len() > READ_THROUGH_NEG_CACHE_MAX {
+        guard.retain(|_, v| *v > now);
+        if guard.len() + keys.len() > READ_THROUGH_NEG_CACHE_MAX {
+            guard.clear();
+        }
+    }
+    for k in keys {
+        guard.insert((git_dir.to_path_buf(), k.clone()), exp);
+    }
 }
 
 fn is_safe_read_through_ref(r: &str, hide_prefixes: &[String], show_all: bool) -> bool {
@@ -814,7 +837,8 @@ fn wait_child_timeout(child: &mut std::process::Child, timeout: Duration) -> boo
 
 /// On-demand read-through pull-on-miss for shadow mirrors: if a `git-upload-pack`
 /// request asks for an OID or explicit ref not yet in `git_dir`, coalesce under
-/// a per-repo lock and fetch only the missing delta from `upstream`.
+/// the shared per-repo lock and fetch only the missing delta from `upstream`,
+/// with batch existence checks, a 60s negative cache, and a bounded total budget.
 fn ensure_read_through_objects(
     git_dir: &Path,
     upstream: &str,
@@ -824,83 +848,134 @@ fn ensure_read_through_objects(
     if upstream.is_empty() || body.is_empty() {
         return;
     }
-    let (oids, refs) = parse_upload_pack_wants(body);
-    if oids.is_empty() && refs.is_empty() {
+    let (raw_oids, raw_refs) = parse_upload_pack_wants(body);
+    if raw_oids.is_empty() && raw_refs.is_empty() {
         return;
     }
+    let now = Instant::now();
     let dir = git_dir.display().to_string();
     let show_all = opts.flags.has(SmartFlags::SHOW_ALL);
-    let safe_refs: Vec<String> = refs
+    let oids: Vec<String> = raw_oids
         .into_iter()
-        .filter(|r| is_safe_read_through_ref(r, &opts.hide_ref_prefixes, show_all))
+        .filter(|o| !is_neg_cached(git_dir, o, now))
         .collect();
-    let has_miss = |oids: &[String], refs: &[String]| -> (Vec<String>, Vec<String>) {
-        let mo: Vec<String> = oids
-            .iter()
-            .filter(|oid| !crate::gitexec::object_exists(&dir, oid))
-            .cloned()
-            .collect();
-        let mr: Vec<String> = refs
-            .iter()
-            .filter(|r| {
-                !matches!(crate::gitexec::resolve_ref(&dir, &[], r), Ok((oid, true)) if !oid.is_empty())
-            })
-            .cloned()
-            .collect();
-        (mo, mr)
-    };
-    let (miss_oids, miss_refs) = has_miss(&oids, &safe_refs);
+    let safe_refs: Vec<String> = raw_refs
+        .into_iter()
+        .filter(|r| {
+            is_safe_read_through_ref(r, &opts.hide_ref_prefixes, show_all)
+                && !is_neg_cached(git_dir, r, now)
+        })
+        .collect();
+    if oids.is_empty() && safe_refs.is_empty() {
+        return;
+    }
+    let miss_oids = crate::gitexec::batch_missing_objects(&dir, &oids);
+    let miss_refs = crate::gitexec::batch_missing_refs(&dir, &safe_refs);
     if miss_oids.is_empty() && miss_refs.is_empty() {
         return;
     }
-    let lock = read_through_lock(git_dir);
+    let lock = crate::gitexec::repo_op_lock(git_dir);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (miss_oids, miss_refs) = has_miss(&oids, &safe_refs);
+    let now = Instant::now();
+    let oids: Vec<String> = miss_oids
+        .into_iter()
+        .filter(|o| !is_neg_cached(git_dir, o, now))
+        .collect();
+    let refs: Vec<String> = miss_refs
+        .into_iter()
+        .filter(|r| !is_neg_cached(git_dir, r, now))
+        .collect();
+    let miss_oids = crate::gitexec::batch_missing_objects(&dir, &oids);
+    let miss_refs = crate::gitexec::batch_missing_refs(&dir, &refs);
     if miss_oids.is_empty() && miss_refs.is_empty() {
         return;
     }
     let Ok(prefix) = crate::gitexec::network_git_prefix(upstream) else {
         return;
     };
-    let mut refspecs: Vec<String> = miss_refs.iter().map(|r| format!("+{r}:{r}")).collect();
-    refspecs.extend(miss_oids.iter().cloned());
+    let deadline = Instant::now() + READ_THROUGH_TOTAL_BUDGET;
     let run_fetch = |specs: &[String]| -> bool {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        if rem.is_zero() {
+            return false;
+        }
         let mut cmd = Command::new("git");
         cmd.args(["--git-dir", &dir])
             .args(&prefix)
             .args(["fetch", "--no-tags", upstream])
             .args(specs)
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         cmd.spawn()
-            .is_ok_and(|mut c| wait_child_timeout(&mut c, READ_THROUGH_TIMEOUT))
+            .is_ok_and(|mut c| wait_child_timeout(&mut c, rem.min(READ_THROUGH_ATTEMPT_TIMEOUT)))
     };
-    let mut fetched_any = run_fetch(&refspecs);
-    if !fetched_any && refspecs.len() > 1 {
-        // Git's `ls-refs` expands short ref names into candidate pairs like
-        // `refs/heads/<x>` + `refs/tags/<x>`; if one candidate is absent
-        // upstream, retry individual specs (bounded) so the real ref succeeds.
-        for spec in refspecs.iter().take(8) {
-            if run_fetch(std::slice::from_ref(spec)) {
-                fetched_any = true;
+
+    // Fetch refs and OIDs separately so one speculative `ls-refs` candidate never
+    // sabotages an exact OID fetch.
+    if !miss_refs.is_empty() {
+        let refspecs: Vec<String> = miss_refs.iter().map(|r| format!("+{r}:{r}")).collect();
+        if !run_fetch(&refspecs) && refspecs.len() > 1 {
+            for spec in &refspecs {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let _ = run_fetch(std::slice::from_ref(spec));
             }
         }
     }
-    if fetched_any {
+    if !miss_oids.is_empty()
+        && Instant::now() < deadline
+        && !run_fetch(&miss_oids)
+        && miss_oids.len() > 1
+    {
         for oid in &miss_oids {
-            if crate::gitexec::object_exists(&dir, oid) {
-                let pin = format!("refs/graft/ondemand/{oid}");
-                let _ = Command::new("git")
-                    .args(["--git-dir", &dir, "update-ref", &pin, oid])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            if Instant::now() >= deadline {
+                break;
             }
+            let _ = run_fetch(std::slice::from_ref(oid));
+        }
+    }
+
+    let still_missing_oids = crate::gitexec::batch_missing_objects(&dir, &miss_oids);
+    let still_missing_refs = crate::gitexec::batch_missing_refs(&dir, &miss_refs);
+    let done_now = Instant::now();
+    record_neg_cache(git_dir, &still_missing_oids, done_now);
+    record_neg_cache(git_dir, &still_missing_refs, done_now);
+
+    if !miss_oids.is_empty() {
+        let missing_set: std::collections::HashSet<&str> =
+            still_missing_oids.iter().map(String::as_str).collect();
+        let unix_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut updates = String::new();
+        for oid in &miss_oids {
+            if !missing_set.contains(oid.as_str()) {
+                updates.push_str(&format!(
+                    "update refs/graft/ondemand/{unix_ts}-{oid} {oid}\n"
+                ));
+            }
+        }
+        if !updates.is_empty()
+            && let Ok(mut child) = Command::new("git")
+                .args(["--git-dir", &dir, "update-ref", "--stdin"])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            if let Some(mut sin) = child.stdin.take() {
+                let _ = sin.write_all(updates.as_bytes());
+            }
+            let _ = child.wait();
         }
     }
 }
@@ -2191,5 +2266,17 @@ mod tests {
         ));
         assert!(!is_safe_read_through_ref("refs/heads/a..b", &hidden, true));
         assert!(!is_safe_read_through_ref("refs/heads/*", &hidden, true));
+
+        // Bounded negative cache records and expires absent keys cleanly.
+        let p = std::path::Path::new("/data00/tmp/graft-neg-cache-unit");
+        let now = std::time::Instant::now();
+        assert!(!super::is_neg_cached(p, "refs/pull/999999/merge", now));
+        super::record_neg_cache(p, &["refs/pull/999999/merge".to_string()], now);
+        assert!(super::is_neg_cached(p, "refs/pull/999999/merge", now));
+        assert!(!super::is_neg_cached(
+            p,
+            "refs/pull/999999/merge",
+            now + super::READ_THROUGH_NEG_CACHE_TTL + std::time::Duration::from_secs(1)
+        ));
     }
 }

@@ -5,12 +5,14 @@
 //! caller-supplied `KEY=VALUE` environment entries. No Git library is linked;
 //! the reference implementation itself shells out.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use graft_core::mechanical::{MechanicalStrategy, PathResolution, union_sorted_lines};
@@ -3902,9 +3904,202 @@ pub fn clean_stale_tmp_packs(git_dir: &str, max_age: std::time::Duration) -> usi
 /// compaction + commit-graph (#18).
 ///
 /// Prunes dangling shallow boundaries after repacking so shallow repositories
+/// Shared per-repository operation lock serialized across `shadow_fetch`,
+/// `peer_sync`, `maintain`, and Smart HTTP read-through pull-on-miss so
+/// concurrent `git fetch` and `git repack` / `pack-refs` never collide.
+#[must_use]
+pub fn repo_op_lock(git_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() > 256 {
+        guard.retain(|k, v| k == git_dir || Arc::strong_count(v) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry(git_dir.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+/// Return the subset of `oids` missing from `git_dir` using a single
+/// `git cat-file --batch-check` subprocess.
+#[must_use]
+pub fn batch_missing_objects(git_dir: &str, oids: &[String]) -> Vec<String> {
+    if oids.is_empty() {
+        return Vec::new();
+    }
+    let mut input = String::with_capacity(oids.len() * 41);
+    for oid in oids {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "--git-dir",
+        git_dir,
+        "cat-file",
+        "--batch-check=%(objectname)",
+    ])
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("LC_ALL", "C")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return oids.to_vec();
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(input.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return oids.to_vec();
+    };
+    if !out.status.success() {
+        return oids.to_vec();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut missing = Vec::new();
+    for (oid, line) in oids.iter().zip(stdout.lines()) {
+        if line.ends_with(" missing") || line.is_empty() {
+            missing.push(oid.clone());
+        }
+    }
+    if stdout.lines().count() < oids.len() {
+        missing.extend(oids[stdout.lines().count()..].iter().cloned());
+    }
+    missing
+}
+
+/// Return the subset of exact `refs` not currently present in `git_dir` using a
+/// single `git for-each-ref` subprocess.
+#[must_use]
+pub fn batch_missing_refs(git_dir: &str, refs: &[String]) -> Vec<String> {
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    let mut args = vec![
+        "for-each-ref".to_string(),
+        "--format=%(refname)".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(refs.iter().cloned());
+    let Ok(out) = run(git_dir, &[], &args) else {
+        return refs.to_vec();
+    };
+    if out.code != 0 {
+        return refs.to_vec();
+    }
+    let present: HashSet<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .filter(|l| !l.is_empty())
+        .collect();
+    refs.iter()
+        .filter(|r| !present.contains(r.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Prune expired ephemeral read-through refs (`refs/graft/ondemand/*` and
+/// `refs/pull/*`) so on-demand fetches never cause unbounded ref/ODB growth.
+pub fn prune_ephemeral_read_through_refs(
+    git_dir: &str,
+    max_age_secs: u64,
+    max_pull_refs: usize,
+) -> usize {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let Ok(out) = run(
+        git_dir,
+        &[],
+        &[
+            "for-each-ref".to_string(),
+            "--format=%(refname)\t%(committerdate:unix)".to_string(),
+            "refs/graft/ondemand/".to_string(),
+            "refs/pull/".to_string(),
+        ],
+    ) else {
+        return 0;
+    };
+    if out.code != 0 || out.stdout.is_empty() {
+        return 0;
+    }
+    let mut to_delete: Vec<String> = Vec::new();
+    let mut pull_refs: Vec<(u64, String)> = Vec::new();
+    let mut ondemand_refs: Vec<(u64, String)> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((name, ts_raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let commit_ts = ts_raw.trim().parse::<u64>().unwrap_or(0);
+        if let Some(rest) = name.strip_prefix("refs/graft/ondemand/") {
+            let ref_ts = rest
+                .split_once('-')
+                .and_then(|(s, _)| s.parse::<u64>().ok())
+                .unwrap_or(commit_ts);
+            if now.saturating_sub(ref_ts) > max_age_secs {
+                to_delete.push(name.to_string());
+            } else {
+                ondemand_refs.push((ref_ts, name.to_string()));
+            }
+        } else if name.starts_with("refs/pull/") {
+            if now.saturating_sub(commit_ts) > max_age_secs {
+                to_delete.push(name.to_string());
+            } else {
+                pull_refs.push((commit_ts, name.to_string()));
+            }
+        }
+    }
+    if pull_refs.len() > max_pull_refs {
+        pull_refs.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, name) in pull_refs.into_iter().skip(max_pull_refs) {
+            to_delete.push(name);
+        }
+    }
+    const MAX_ONDEMAND_REFS: usize = 256;
+    if ondemand_refs.len() > MAX_ONDEMAND_REFS {
+        ondemand_refs.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, name) in ondemand_refs.into_iter().skip(MAX_ONDEMAND_REFS) {
+            to_delete.push(name);
+        }
+    }
+    if to_delete.is_empty() {
+        return 0;
+    }
+    let mut stdin_buf = String::with_capacity(to_delete.len() * 64);
+    for r in &to_delete {
+        stdin_buf.push_str("delete ");
+        stdin_buf.push_str(r);
+        stdin_buf.push('\n');
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["--git-dir", git_dir, "update-ref", "--stdin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return 0;
+    };
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(stdin_buf.as_bytes());
+    }
+    if child.wait().is_ok_and(|s| s.success()) {
+        to_delete.len()
+    } else {
+        0
+    }
+}
+
 /// stay consistent.
 pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     let _ = clean_stale_tmp_packs(git_dir, std::time::Duration::from_secs(3600));
+    let _ = prune_ephemeral_read_through_refs(git_dir, 24 * 3600, 64);
     let packs_before = count_pack_files(git_dir);
     let ref_tables_before = count_ref_fragments(git_dir);
     let is_shallow = Path::new(git_dir).join("shallow").exists();
@@ -8021,5 +8216,78 @@ mod tests {
             "included egress proxy must be forwarded when GRAFT_ALLOW_PROXY_UPSTREAM=1"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_missing_and_ephemeral_read_through_prune() {
+        let dir = std::env::temp_dir().join(format!(
+            "graft-rt-prune-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let bare = dir.join("repo.git");
+        let work = dir.join("work");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&bare, &["init", "--bare", "-b", "main"]);
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.name", "t"]);
+        git(&work, &["config", "user.email", "t@local"]);
+        fs::write(work.join("a"), "1\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "c1"]);
+        let c1 = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["push", bare.to_str().unwrap(), "main"]);
+
+        let bare_str = bare.to_str().unwrap();
+        let missing_oid = "f".repeat(40);
+        assert_eq!(
+            batch_missing_objects(bare_str, &[c1.clone(), missing_oid.clone()]),
+            vec![missing_oid]
+        );
+        assert_eq!(
+            batch_missing_refs(
+                bare_str,
+                &[
+                    "refs/heads/main".to_string(),
+                    "refs/pull/99/merge".to_string()
+                ]
+            ),
+            vec!["refs/pull/99/merge".to_string()]
+        );
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old_pin = format!("refs/graft/ondemand/100-{c1}");
+        let fresh_pin = format!("refs/graft/ondemand/{now}-{c1}");
+        git(&bare, &["update-ref", &old_pin, &c1]);
+        git(&bare, &["update-ref", &fresh_pin, &c1]);
+        git(&bare, &["update-ref", "refs/pull/1/merge", &c1]);
+        git(&bare, &["update-ref", "refs/pull/2/merge", &c1]);
+
+        let pruned = prune_ephemeral_read_through_refs(bare_str, 3600, 1);
+        assert_eq!(
+            pruned, 2,
+            "must prune 1 expired ondemand pin + 1 overflow pull ref"
+        );
+        assert!(batch_missing_refs(bare_str, &[old_pin]).len() == 1);
+        assert!(batch_missing_refs(bare_str, &[fresh_pin]).is_empty());
+        assert!(batch_missing_refs(bare_str, &["refs/heads/main".to_string()]).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
