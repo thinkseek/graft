@@ -4020,6 +4020,7 @@ pub fn prune_ephemeral_read_through_refs(
             "for-each-ref".to_string(),
             "--format=%(refname)\t%(committerdate:unix)".to_string(),
             "refs/graft/ondemand/".to_string(),
+            "refs/graft/train/batch/".to_string(),
             "refs/pull/".to_string(),
         ],
     ) else {
@@ -4046,7 +4047,7 @@ pub fn prune_ephemeral_read_through_refs(
             } else {
                 ondemand_refs.push((ref_ts, name.to_string()));
             }
-        } else if name.starts_with("refs/pull/") {
+        } else if name.starts_with("refs/pull/") || name.starts_with("refs/graft/train/batch/") {
             if now.saturating_sub(commit_ts) > max_age_secs {
                 to_delete.push(name.to_string());
             } else {

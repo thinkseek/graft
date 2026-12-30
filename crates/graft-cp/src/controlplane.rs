@@ -2408,6 +2408,433 @@ impl ControlPlane {
         Ok(report)
     }
 
+    fn select_batch_candidates(
+        &self,
+        owner: &str,
+        name: &str,
+        cfg: &RepoConfig,
+        base_oid: &str,
+        requested: &[i64],
+    ) -> CpResult<(Vec<Change>, Vec<TrainEntry>)> {
+        let mut selected = Vec::new();
+        let mut excluded = Vec::new();
+        if requested.is_empty() {
+            for c in self.train_candidates(owner, name, cfg)? {
+                if c.draft {
+                    excluded.push(skipped_train_entry(&c, base_oid, "draft", Vec::new()));
+                } else {
+                    selected.push(c);
+                }
+            }
+            return Ok((selected, excluded));
+        }
+        let mut seen = HashSet::new();
+        for &num in requested.iter().take(64) {
+            if !seen.insert(num) {
+                continue;
+            }
+            match self.store.get_change(owner, name, num) {
+                Ok(c) if matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued) => {
+                    if c.draft {
+                        excluded.push(skipped_train_entry(&c, base_oid, "draft", Vec::new()));
+                    } else if change_target_branch(&c, cfg) != cfg.default_branch.as_str() {
+                        excluded.push(skipped_train_entry(
+                            &c,
+                            base_oid,
+                            "different target branch",
+                            Vec::new(),
+                        ));
+                    } else {
+                        selected.push(c);
+                    }
+                }
+                Ok(c) => excluded.push(skipped_train_entry(
+                    &c,
+                    base_oid,
+                    "change is not open or queued",
+                    Vec::new(),
+                )),
+                Err(_) => excluded.push(TrainEntry {
+                    position: 0,
+                    change_number: num,
+                    change_id: String::new(),
+                    title: String::new(),
+                    base_oid: base_oid.to_string(),
+                    head_oid: String::new(),
+                    status: TrainEntryStatus::Blocked,
+                    cumulative_tree_oid: String::new(),
+                    speculative_commit_oid: String::new(),
+                    conflict_paths: Vec::new(),
+                    mechanical_only: false,
+                    auto_resolved_paths: Vec::new(),
+                    hotspot_hits: Vec::new(),
+                    reason: "change not found".to_string(),
+                }),
+            }
+        }
+        Ok((selected, excluded))
+    }
+
+    fn evaluate_main_drift(
+        &self,
+        owner: &str,
+        name: &str,
+        previous_base_oid: &str,
+        base_oid: &str,
+        touched_set: &std::collections::BTreeSet<String>,
+    ) -> Option<graft_core::model::MainDriftVerdict> {
+        use graft_core::model::MainDriftVerdict;
+        let prev = previous_base_oid.trim();
+        if prev.is_empty() {
+            return None;
+        }
+        if prev == base_oid {
+            return Some(MainDriftVerdict::Unchanged {});
+        }
+        if prev.len() != 40 || !prev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(MainDriftVerdict::Unverifiable {
+                reason: "previous_base_oid must be a 40-hex commit OID".to_string(),
+            });
+        }
+        match self.dp.diff(DiffRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            base: prev.to_string(),
+            head: base_oid.to_string(),
+            git_env: Vec::new(),
+            mode: graft_core::wire::DiffMode::RequireMergeBase {},
+        }) {
+            Ok(diff) if diff.has_merge_base => {
+                let overlap: Vec<String> = diff
+                    .all
+                    .into_iter()
+                    .filter(|p| touched_set.contains(p))
+                    .collect();
+                if overlap.is_empty() {
+                    Some(MainDriftVerdict::DisjointClean {})
+                } else {
+                    Some(MainDriftVerdict::Overlapping {
+                        overlapping_paths: overlap,
+                    })
+                }
+            }
+            Ok(_) => Some(MainDriftVerdict::Unverifiable {
+                reason: "previous_base_oid has no common merge-base with current base".to_string(),
+            }),
+            Err(e) => Some(MainDriftVerdict::Unverifiable {
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    /// Compute a targeted speculative batch plan over caller-selected eligible
+    /// changes (e.g. `ma-review`-approved PRs), with deterministic `batch_digest`
+    /// provenance binding, optional combined commit materialization under
+    /// `refs/graft/train/batch/<digest12>`, and optional disjoint-`main` drift
+    /// verification.
+    pub fn plan_train_batch(
+        &self,
+        owner: &str,
+        name: &str,
+        req: &graft_core::model::TrainBatchRequest,
+        author: &str,
+    ) -> CpResult<graft_core::model::TrainBatchPlan> {
+        use graft_core::model::TrainBatchPlan;
+        use sha2::{Digest as _, Sha256};
+
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        let base_oid = if base_res.found {
+            base_res.oid
+        } else {
+            String::new()
+        };
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+        let max_batch = if req.max_batch == 0 {
+            16
+        } else {
+            req.max_batch.min(64)
+        };
+        if base_oid.is_empty() {
+            return Ok(TrainBatchPlan {
+                repo: cfg.full_name(),
+                base_branch: cfg.default_branch,
+                base_oid,
+                policy_hash: tp.policy_hash,
+                final_tree_oid: String::new(),
+                batch_digest: String::new(),
+                speculative_commit_oid: String::new(),
+                speculative_ref: String::new(),
+                included: Vec::new(),
+                excluded: Vec::new(),
+                touched_paths: Vec::new(),
+                drift_verdict: None,
+                generated_at: timex::now(),
+            });
+        }
+
+        let _permit = self.analysis_gate.acquire();
+        let mut cur_tree = self.resolve_train_base_tree(owner, name, &base_oid)?;
+        let (selected, mut excluded) =
+            self.select_batch_candidates(owner, name, &cfg, &base_oid, &req.changes)?;
+        let all_idx: Vec<usize> = (0..selected.len()).collect();
+        let mb_map: HashMap<usize, String> = self
+            .prefetch_merge_bases(owner, name, &base_oid, &selected, &all_idx)
+            .into_iter()
+            .filter_map(|(i, mb)| mb.map(|m| (i, m)))
+            .collect();
+        let mut chain_slots: Vec<(usize, String)> = all_idx
+            .into_iter()
+            .filter_map(|i| mb_map.get(&i).map(|mb| (i, mb.clone())))
+            .collect();
+        let run_chain = |base_tree: &str, slots: &[(usize, String)]| -> Vec<MergeTreeResult> {
+            if slots.is_empty() {
+                return Vec::new();
+            }
+            let steps = slots
+                .iter()
+                .map(|(i, mb)| ChainMergeTreeStep {
+                    merge_base: mb.clone(),
+                    head: selected[*i].head_oid.clone(),
+                })
+                .collect();
+            match self.dp.chain_merge_tree(ChainMergeTreeRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                git_env: Vec::new(),
+                base_tree: base_tree.to_string(),
+                steps,
+            }) {
+                Ok(resp) if resp.results.len() == slots.len() => resp.results,
+                Ok(_) => {
+                    vec![MergeTreeResult::error("chain_merge_tree count mismatch"); slots.len()]
+                }
+                Err(e) => vec![MergeTreeResult::error(e.to_string()); slots.len()],
+            }
+        };
+        let mut chain_results = run_chain(&cur_tree, &chain_slots);
+        let mut chain_pos = 0usize;
+        let mut included = Vec::new();
+        let mut touched_set = std::collections::BTreeSet::new();
+
+        for (i, c) in selected.iter().enumerate() {
+            if included.len() >= max_batch {
+                excluded.push(skipped_train_entry(
+                    c,
+                    &base_oid,
+                    "batch limit reached",
+                    c.hotspot_hits.clone(),
+                ));
+                continue;
+            }
+            let Some(mb) = mb_map.get(&i) else {
+                excluded.push(blocked_entry(
+                    c,
+                    &base_oid,
+                    "no common merge-base with ".to_string() + &cfg.default_branch,
+                ));
+                continue;
+            };
+            let mut mr = chain_results[chain_pos].clone();
+            chain_pos += 1;
+            if !mr.error.is_empty() {
+                excluded.push(blocked_entry(c, &base_oid, mr.error));
+                continue;
+            }
+            if !mr.clean {
+                let job = MergeTreeJob {
+                    merge_base: mb.clone(),
+                    tree_a: cur_tree.clone(),
+                    tree_b: c.head_oid.clone(),
+                    resolutions: Vec::new(),
+                };
+                mr = self.resolve_if_mechanical(&cfg.owner, &cfg.name, &[], &job, mr, &tp)?;
+                if !mr.clean {
+                    excluded.push(conflict_entry(c, &base_oid, &mr));
+                    continue;
+                }
+                cur_tree = mr.tree_oid.clone();
+                chain_slots = chain_slots.split_off(chain_pos);
+                chain_results = run_chain(&cur_tree, &chain_slots);
+                chain_pos = 0;
+            } else {
+                cur_tree = mr.tree_oid.clone();
+            }
+            if !c.touched_paths.is_empty() {
+                touched_set.extend(c.touched_paths.iter().cloned());
+            } else if let Ok(diff) = self.dp.diff(DiffRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                base: mb.clone(),
+                head: c.head_oid.clone(),
+                git_env: Vec::new(),
+                mode: graft_core::wire::DiffMode::FallbackTwoDot {},
+            }) {
+                touched_set.extend(diff.all);
+            }
+            let auto_resolved = !mr.auto_resolved_paths.is_empty();
+            included.push(TrainEntry {
+                position: (included.len() + 1) as i64,
+                change_number: c.number,
+                change_id: c.change_id.clone(),
+                title: c.title.clone(),
+                base_oid: base_oid.clone(),
+                head_oid: c.head_oid.clone(),
+                status: TrainEntryStatus::Clean,
+                cumulative_tree_oid: cur_tree.clone(),
+                speculative_commit_oid: String::new(),
+                conflict_paths: Vec::new(),
+                mechanical_only: auto_resolved,
+                auto_resolved_paths: mr.auto_resolved_paths,
+                hotspot_hits: c.hotspot_hits.clone(),
+                reason: String::new(),
+            });
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"graft-train-batch-v1\n");
+        h.update(base_oid.as_bytes());
+        h.update(b"\n");
+        h.update(tp.policy_hash.as_bytes());
+        h.update(b"\n");
+        h.update(cur_tree.as_bytes());
+        h.update(b"\n");
+        for e in &included {
+            h.update(format!("{}:{}\n", e.change_number, e.head_oid).as_bytes());
+        }
+        let batch_digest = graft_core::text::hex_encode(&h.finalize());
+
+        let (mut speculative_commit_oid, mut speculative_ref) = (String::new(), String::new());
+        if req.materialize && !included.is_empty() {
+            let nums: Vec<String> = included
+                .iter()
+                .map(|e| {
+                    format!(
+                        "#{} ({})",
+                        e.change_number,
+                        &e.head_oid[..e.head_oid.len().min(12)]
+                    )
+                })
+                .collect();
+            let message = format!(
+                "graft speculative train batch ({} changes)\n\nChanges: {}\nGraft-Batch-Digest: {batch_digest}\n",
+                included.len(),
+                nums.join(", ")
+            );
+            let committed = self.dp.commit_tree(CommitTreeRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                tree_oid: cur_tree.clone(),
+                parent_oid: base_oid.clone(),
+                author_name: author.to_string(),
+                author_email: format!("{author}@nwverse.local"),
+                message,
+                git_env: Vec::new(),
+            })?;
+            speculative_commit_oid = committed.commit_oid;
+            speculative_ref = format!("refs/graft/train/batch/{}", &batch_digest[..12]);
+            let old = self
+                .dp
+                .resolve_ref(ResolveRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    rev: speculative_ref.clone(),
+                    git_env: Vec::new(),
+                })
+                .ok()
+                .filter(|r| r.found && !r.oid.is_empty())
+                .map_or_else(|| ZERO_OID.to_string(), |r| r.oid);
+            self.run_fenced_epoch(owner, name, |epoch| {
+                self.dp.update_ref(UpdateRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    r#ref: speculative_ref.clone(),
+                    new_oid: speculative_commit_oid.clone(),
+                    expected_old_oid: old.clone(),
+                    fencing_epoch: epoch,
+                })
+            })?;
+        }
+
+        let drift_verdict =
+            self.evaluate_main_drift(owner, name, &req.previous_base_oid, &base_oid, &touched_set);
+        Ok(TrainBatchPlan {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch,
+            base_oid,
+            policy_hash: tp.policy_hash,
+            final_tree_oid: cur_tree,
+            batch_digest,
+            speculative_commit_oid,
+            speculative_ref,
+            included,
+            excluded,
+            touched_paths: touched_set.into_iter().collect(),
+            drift_verdict,
+            generated_at: timex::now(),
+        })
+    }
+
+    /// Split a semantically failing speculative batch (`len >= 2`) into two
+    /// ready-to-verify halves (`O(log2 N)` culprit isolation).
+    pub fn bisect_train_batch(
+        &self,
+        owner: &str,
+        name: &str,
+        changes: &[i64],
+        materialize: bool,
+        author: &str,
+    ) -> CpResult<graft_core::model::TrainBisectPlan> {
+        let mut dedup = Vec::with_capacity(changes.len().min(64));
+        let mut seen = HashSet::new();
+        for &n in changes.iter().take(64) {
+            if seen.insert(n) {
+                dedup.push(n);
+            }
+        }
+        if dedup.len() < 2 {
+            return Err(CpError::invalid(
+                "train bisect requires at least 2 distinct change numbers",
+            ));
+        }
+        let split_index = dedup.len() / 2;
+        let left = self.plan_train_batch(
+            owner,
+            name,
+            &graft_core::model::TrainBatchRequest {
+                changes: dedup[..split_index].to_vec(),
+                max_batch: split_index,
+                materialize,
+                previous_base_oid: String::new(),
+            },
+            author,
+        )?;
+        let right = self.plan_train_batch(
+            owner,
+            name,
+            &graft_core::model::TrainBatchRequest {
+                changes: dedup[split_index..].to_vec(),
+                max_batch: dedup.len() - split_index,
+                materialize,
+                previous_base_oid: String::new(),
+            },
+            author,
+        )?;
+        Ok(graft_core::model::TrainBisectPlan {
+            repo: left.repo.clone(),
+            base_oid: left.base_oid.clone(),
+            input_changes: dedup,
+            split_index,
+            left,
+            right,
+        })
+    }
+
     // -- #32 exact proof gate ---------------------------------------------
 
     /// Live policy triple + Persona-facing gate evaluation for one change.

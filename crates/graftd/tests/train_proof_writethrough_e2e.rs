@@ -6629,3 +6629,171 @@ fn test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh() {
     git_ok(&client, &["fetch", &graft_url, "refs/pull/42/merge"]);
     assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), pr42_v2);
 }
+
+#[test]
+fn test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination() {
+    let scratch = ScratchDir::new("phase2-train-plan");
+    let tokens = TokenSet {
+        reader: "w6-p2-reader-0001".into(),
+        writer: "w6-p2-writer-0002".into(),
+        maintainer: "w6-p2-maint-0003".into(),
+        admin: "w6-p2-admin-0004".into(),
+    };
+    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "p2",
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+
+    let remote = auth_url(addr, "acme", "p2", &tokens.writer);
+    let maint_remote = auth_url(addr, "acme", "p2", &tokens.maintainer);
+    let work = init_work(&scratch.path().join("work"));
+    git_ok(&work, &["remote", "add", "origin", &remote]);
+    fs::write(work.join("shared.txt"), "base\n").unwrap();
+    fs::write(work.join("unrelated.txt"), "base\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "base"]);
+    let base0 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", &maint_remote, "main:refs/heads/main"]);
+
+    // Create 4 PRs: #1 (unreviewed conflict on shared.txt), #2/#3/#4 (independent clean PRs).
+    let mut pr_nums = Vec::new();
+    for (branch, file, content) in [
+        ("feat/p1", "shared.txt", "p1-conflict\n"),
+        ("feat/p2", "f2.txt", "two\n"),
+        ("feat/p3", "f3.txt", "three\n"),
+        ("feat/p4", "f4.txt", "four\n"),
+    ] {
+        git_ok(&work, &["checkout", "-b", branch, &base0]);
+        fs::write(work.join(file), content).unwrap();
+        git_ok(&work, &["add", "."]);
+        git_ok(&work, &["commit", "-m", branch]);
+        git_ok(&work, &["push", "origin", branch]);
+        let (code, body) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/p2/changes",
+            Some(&tokens.writer),
+            Some(
+                &json!({"title": branch, "source_ref": format!("refs/heads/{branch}"), "target_branch": "main"}),
+            ),
+        );
+        assert!(code == 200 || code == 201, "create {branch}: {body}");
+        pr_nums.push(body["number"].as_i64().unwrap());
+    }
+    let [p1, p2, p3, p4] = [pr_nums[0], pr_nums[1], pr_nums[2], pr_nums[3]];
+
+    // 1. Persona pulls pagination + default open state.
+    let (pc, pl) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/acme/p2/pulls?limit=2&offset=1",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(pc, 200, "paginated persona pulls: {pl}");
+    assert_eq!(pl.as_array().unwrap().len(), 2);
+
+    // 2. Subset /train/plan over only approved [p2, p3, p4] ignores p1 and materializes
+    // one combined speculative commit fetchable directly by exact OID!
+    let (c_plan, plan) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({
+            "changes": [p2, p3, p4],
+            "materialize": true,
+            "previous_base_oid": base0,
+        })),
+    );
+    assert_eq!(c_plan, 200, "train/plan failed: {plan}");
+    assert_eq!(plan["included"].as_array().unwrap().len(), 3);
+    assert_eq!(plan["drift_verdict"]["kind"], "unchanged");
+    let digest1 = plan["batch_digest"].as_str().unwrap().to_string();
+    assert_eq!(digest1.len(), 64);
+    let spec_oid = plan["speculative_commit_oid"].as_str().unwrap().to_string();
+    assert_eq!(spec_oid.len(), 40);
+
+    // CI runner fetches the exact materialized batch commit OID cleanly!
+    let runner = init_work(&scratch.path().join("runner"));
+    let reader_url = auth_url(addr, "acme", "p2", &tokens.reader);
+    git_ok(&runner, &["fetch", &reader_url, &spec_oid]);
+    assert_eq!(git_ok(&runner, &["rev-parse", "FETCH_HEAD"]), spec_oid);
+
+    // 3. O(log2 N) /train/bisect splits [p1, p2, p3, p4] into left [p1, p2] and right [p3, p4].
+    let (c_bi, bi) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/bisect",
+        Some(&tokens.writer),
+        Some(&json!({"changes": [p1, p2, p3, p4], "materialize": true})),
+    );
+    assert_eq!(c_bi, 200, "train/bisect failed: {bi}");
+    assert_eq!(bi["split_index"], 2);
+    assert_eq!(bi["left"]["included"].as_array().unwrap().len(), 2);
+    assert_eq!(bi["right"]["included"].as_array().unwrap().len(), 2);
+    assert_ne!(bi["left"]["batch_digest"], bi["right"]["batch_digest"]);
+
+    // 4. Advance main on a DISJOINT file (unrelated.txt) -> drift_verdict = disjoint_clean.
+    git_ok(&work, &["checkout", "main"]);
+    fs::write(work.join("unrelated.txt"), "main moved safely\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "disjoint main move"]);
+    let base1 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", &maint_remote, "main:refs/heads/main"]);
+
+    let (c_d1, d1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({"changes": [p2, p3, p4], "previous_base_oid": base0})),
+    );
+    assert_eq!(c_d1, 200, "disjoint drift plan: {d1}");
+    assert_eq!(d1["drift_verdict"]["kind"], "disjoint_clean");
+
+    // 5. Advance main on an OVERLAPPING file (f2.txt) -> drift_verdict = overlapping.
+    fs::write(work.join("f2.txt"), "main touched f2\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "overlapping main move"]);
+    git_ok(&work, &["push", &maint_remote, "main:refs/heads/main"]);
+
+    let (c_d2, d2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({"changes": [p2, p3, p4], "previous_base_oid": base1})),
+    );
+    assert_eq!(c_d2, 200, "overlapping drift plan: {d2}");
+    // p2 now conflicts with main on f2.txt -> p2 excluded cleanly, p3 & p4 stay included!
+    assert_eq!(d2["included"].as_array().unwrap().len(), 2);
+    assert_eq!(d2["excluded"].as_array().unwrap().len(), 1);
+    assert_eq!(d2["excluded"][0]["change_number"], p2);
+    // And checking overlap directly when p2 doesn't conflict (on p3 touching f3.txt vs main touching f3.txt):
+    fs::write(work.join("f3.txt"), "three\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "identical f3 on main"]);
+    git_ok(&work, &["push", &maint_remote, "main:refs/heads/main"]);
+    let (c_d3, d3) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({"changes": [p3, p4], "previous_base_oid": base1})),
+    );
+    assert_eq!(c_d3, 200, "overlap check: {d3}");
+    assert_eq!(d3["drift_verdict"]["kind"], "overlapping");
+    assert!(
+        d3["drift_verdict"]["overlapping_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "f3.txt"),
+        "must identify f3.txt overlap: {d3}"
+    );
+}

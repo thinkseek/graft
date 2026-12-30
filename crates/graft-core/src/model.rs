@@ -2676,6 +2676,72 @@ pub struct TrainExecutionReport {
     pub entries: Vec<TrainEntry>,
 }
 
+/// Closed verdict for whether `main` movement since a prior verification base
+/// is disjoint from a speculative batch's touched paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MainDriftVerdict {
+    Unchanged {},
+    DisjointClean {},
+    Overlapping { overlapping_paths: Vec<String> },
+    Unverifiable { reason: String },
+}
+
+/// Request parameters for `POST /api/v1/repos/{owner}/{repo}/train/plan`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainBatchRequest {
+    /// Ordered candidate change numbers (empty => all active non-draft changes).
+    #[serde(default)]
+    pub changes: Vec<i64>,
+    /// Maximum clean changes to include in the batch (0 => default 16, cap 64).
+    #[serde(default)]
+    pub max_batch: usize,
+    /// When true, mints one combined speculative commit pinned at
+    /// `refs/graft/train/batch/<digest12>` for single-run CI verification.
+    #[serde(default)]
+    pub materialize: bool,
+    /// Optional prior `base_oid` to verify whether `main` drift is strictly
+    /// path-disjoint from this batch.
+    #[serde(default)]
+    pub previous_base_oid: String,
+}
+
+/// Deterministic speculative batch plan with cryptographic provenance binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainBatchPlan {
+    pub repo: String,
+    pub base_branch: String,
+    pub base_oid: String,
+    pub policy_hash: String,
+    pub final_tree_oid: String,
+    /// SHA-256 binding `(base_oid, policy_hash, final_tree_oid, included [(num, head_oid)])`.
+    pub batch_digest: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative_commit_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speculative_ref: String,
+    pub included: Vec<TrainEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded: Vec<TrainEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touched_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_verdict: Option<MainDriftVerdict>,
+    pub generated_at: Timestamp,
+}
+
+/// Binary-search bisection plan (`O(log2 N)`) splitting a semantically failing
+/// speculative batch into two ready-to-verify halves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainBisectPlan {
+    pub repo: String,
+    pub base_oid: String,
+    pub input_changes: Vec<i64>,
+    pub split_index: usize,
+    pub left: TrainBatchPlan,
+    pub right: TrainBatchPlan,
+}
+
 /// Compact shadow-sync status.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowStatus {
