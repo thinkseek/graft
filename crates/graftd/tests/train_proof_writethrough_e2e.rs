@@ -6210,3 +6210,188 @@ fn test_maintain_prunes_shallow_cruft_and_heals_bundle_lock() {
         "subsequent shallow fetch must succeed"
     );
 }
+
+#[test]
+fn test_shadow_read_through_pull_on_miss_and_public_bundle_access() {
+    let scratch = ScratchDir::new("read-through-bundle");
+    let tokens = TokenSet {
+        reader: "w4-rt-reader-0001".into(),
+        writer: "w4-rt-writer-0002".into(),
+        maintainer: "w4-rt-maint-0003".into(),
+        admin: "w4-rt-admin-0004".into(),
+    };
+    let (addr, _daemon, _data_dir) = spawn_strict(&scratch, &tokens);
+
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(
+        scratch.path(),
+        &["init", "--bare", "-b", "main", upstream.to_str().unwrap()],
+    );
+    git_ok(
+        &upstream,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+
+    let work = init_work(&scratch.path().join("work"));
+    git_ok(&work, &["remote", "add", "up", upstream.to_str().unwrap()]);
+    fs::write(work.join("a.txt"), "v1\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "c1"]);
+    git_ok(&work, &["push", "up", "main"]);
+
+    let up_url = format!("file://{}", upstream.display());
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "rt",
+        json!({
+            "mode": "shadow_read_only",
+            "default_branch": "main",
+            "upstream_url": up_url,
+        }),
+    );
+
+    // Seed initial mirror + static bundle.
+    let (s_code, s_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/rt/shadow/sync",
+        Some(&tokens.maintainer),
+        Some(&json!({})),
+    );
+    assert_eq!(s_code, 200, "initial shadow sync failed: {s_body}");
+    let (m_code, m_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/rt/maintenance",
+        Some(&tokens.maintainer),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(m_code, 200, "maintenance bundle build failed: {m_body}");
+
+    // 1. Push brand-new synthetic PR merge commit & fresh main commit to upstream
+    // WITHOUT triggering shadow/sync on graftd.
+    git_ok(&work, &["checkout", "-b", "pr-42"]);
+    fs::write(work.join("pr42.txt"), "synthetic merge\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "pr42 merge"]);
+    let pr_merge_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "HEAD:refs/pull/42/merge"]);
+
+    git_ok(&work, &["checkout", "main"]);
+    fs::write(work.join("a.txt"), "v2\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "c2"]);
+    let c2_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", "up", "main"]);
+
+    // Also push a hidden artifact ref that must NOT be exposed by read-through.
+    git_ok(&work, &["push", "up", "HEAD:refs/heads/artifacts/secret"]);
+
+    // Client fetches directly from graftd: read-through pulls both on demand!
+    let client = init_work(&scratch.path().join("client"));
+    let graft_url = auth_url(addr, "acme", "rt", &tokens.reader);
+    git_ok(&client, &["fetch", &graft_url, "refs/pull/42/merge"]);
+    assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), pr_merge_oid);
+
+    git_ok(&client, &["fetch", &graft_url, &c2_oid]);
+    assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), c2_oid);
+
+    // Ensure on-demand pin refs stay hidden from default ls-remote.
+    let advertised = git_ok(&client, &["ls-remote", &graft_url]);
+    assert!(
+        !advertised.contains("refs/graft/ondemand/"),
+        "internal on-demand pins must stay hidden: {advertised}"
+    );
+
+    let hidden_out = git_cmd(
+        &client,
+        &["fetch", &graft_url, "refs/heads/artifacts/secret"],
+    );
+    assert!(
+        !hidden_out.status.success(),
+        "hidden artifact ref must not be fetched via default read-through view"
+    );
+
+    // 2. Public bundle access: fail-closed by default, maintainer-gated,
+    // serves static bundles unauthenticated without opening git-upload-pack.
+    let (b0_code, _, _) = http_call(addr, "GET", "/acme/rt/bundles/list", &[], None, &[]).unwrap();
+    assert_eq!(b0_code, 401, "bundle list must fail closed by default");
+
+    let (w_code, _) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/rt",
+        Some(&tokens.writer),
+        Some(&json!({"bundle_access": {"kind": "public_read"}})),
+    );
+    assert_eq!(w_code, 403, "write role must not enable public_bundle_read");
+
+    let (p_code, p_body) = api_json(
+        addr,
+        "PATCH",
+        "/api/v1/repos/acme/rt",
+        Some(&tokens.maintainer),
+        Some(&json!({"bundle_access": {"kind": "public_read"}})),
+    );
+    assert_eq!(p_code, 200, "maintainer patch failed: {p_body}");
+
+    let (b1_code, _, b1_raw) =
+        http_call(addr, "GET", "/acme/rt/bundles/list", &[], None, &[]).unwrap();
+    assert_eq!(
+        b1_code, 200,
+        "public bundle list must succeed unauthenticated"
+    );
+    assert!(String::from_utf8_lossy(&b1_raw).contains("base.bundle"));
+
+    let (b2_code, _, b2_raw) =
+        http_call(addr, "GET", "/acme/rt/bundles/base.bundle", &[], None, &[]).unwrap();
+    assert_eq!(
+        b2_code, 200,
+        "public base.bundle must succeed unauthenticated"
+    );
+    assert!(!b2_raw.is_empty());
+
+    // Real `git clone --bundle-uri=...` succeeds unauthenticated against upstream.
+    let bundle_clone = scratch.path().join("bundle-clone");
+    let bundle_list_url = format!("http://127.0.0.1:{}/acme/rt/bundles/list", addr.port());
+    git_ok(
+        scratch.path(),
+        &[
+            "clone",
+            &format!("--bundle-uri={bundle_list_url}"),
+            &up_url,
+            bundle_clone.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git_ok(&bundle_clone, &["rev-parse", "HEAD"]), c2_oid);
+
+    // Invalid credentials must still be rejected even on public bundles.
+    let (bad_code, _, _) = http_call(
+        addr,
+        "GET",
+        "/acme/rt/bundles/list",
+        &[],
+        Some("Bearer invalid-token"),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(bad_code, 401, "invalid bearer token must still be rejected");
+
+    // Normal Smart HTTP git-upload-pack remains strictly authenticated.
+    let (git_code, _, _) = http_call(
+        addr,
+        "GET",
+        "/acme/rt.git/info/refs?service=git-upload-pack",
+        &[],
+        None,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        git_code, 401,
+        "git-upload-pack must stay authenticated even when bundle_access is public_read"
+    );
+}

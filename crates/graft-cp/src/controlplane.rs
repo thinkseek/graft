@@ -1190,6 +1190,7 @@ impl ControlPlane {
                     mode: graft_core::model::RepoModeKind::Primary,
                     hide_ref_prefixes: Vec::new(),
                     bundle_uri: String::new(),
+                    read_through_upstream: String::new(),
                     principal: None,
                     auth_status: 404,
                 });
@@ -1199,8 +1200,21 @@ impl ControlPlane {
 
         let required_role = match req.service.as_str() {
             "git-receive-pack" => Role::Write,
-            // upload-pack / upload-archive and unknown read services need Read.
+            // upload-pack / upload-archive / bundle-read need Read.
             _ => Role::Read,
+        };
+        let read_through_upstream = if req.service == "git-upload-pack"
+            && matches!(
+                cfg.mode,
+                graft_core::model::RepoModeKind::ShadowReadOnly
+                    | graft_core::model::RepoModeKind::ShadowWriteThrough
+            )
+            && !cfg.upstream_url.is_empty()
+            && graft_core::model::validate_repo_upstream_url(&cfg.upstream_url).is_ok()
+        {
+            cfg.upstream_url.clone()
+        } else {
+            String::new()
         };
 
         // Verify the presented credential (if any).
@@ -1214,9 +1228,25 @@ impl ControlPlane {
             mode: cfg.mode,
             hide_ref_prefixes: cfg.hide_ref_prefixes.clone(),
             bundle_uri: cfg.bundle_uri.clone(),
+            read_through_upstream,
             principal: None,
             auth_status: 200,
         };
+
+        // Opt-in public read-only static bundle access (`list`, `base.bundle`,
+        // `inc-*.bundle`) for public mirrors / GitHub-hosted CI runners. Only
+        // applies to the dedicated `git-bundle-read` service when no invalid
+        // credential header was presented.
+        if req.service == "git-bundle-read"
+            && matches!(
+                cfg.bundle_access,
+                graft_core::model::BundleAccess::PublicRead {}
+            )
+            && presented.is_none()
+            && req.authorization.trim().is_empty()
+        {
+            return Ok(base);
+        }
 
         match self.auth_mode {
             AuthMode::Strict {} => {

@@ -559,6 +559,7 @@ impl ControlPlaneClient for MockCp {
             mode: graft_core::model::RepoModeKind::Primary,
             hide_ref_prefixes: vec!["refs/secret/".into()],
             bundle_uri: String::new(),
+            read_through_upstream: String::new(),
             principal: Some(graft_core::model::Principal {
                 kind: graft_core::model::PrincipalKind::Human,
                 login: "alice".into(),

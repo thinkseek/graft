@@ -3888,6 +3888,9 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
     if let Some(bundle) = &patch.bundle_uri {
         candidate.bundle_uri = bundle.trim().to_owned();
     }
+    if let Some(access) = patch.bundle_access {
+        candidate.bundle_access = access;
+    }
     if let Some(github_repo) = &patch.github_repo {
         let trimmed = github_repo.trim();
         if !trimmed.is_empty() && !graft_core::model::is_valid_github_repo_slug(trimmed) {

@@ -1352,6 +1352,7 @@ mod tests {
             upstream_url: String::new(),
             mirror_url: String::new(),
             bundle_uri: String::new(),
+            bundle_access: crate::model::BundleAccess::default(),
             hide_ref_prefixes: Vec::new(),
             protected_paths: vec!["docs/SUPER_RULES.md".into(), ".github/".into()],
             hotspot_paths: vec!["web/package-lock.json".into()],

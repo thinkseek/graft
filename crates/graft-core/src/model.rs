@@ -1970,6 +1970,31 @@ pub fn path_prefix_overlaps(a_raw: &str, b_raw: &str) -> bool {
 // Core structs
 // ---------------------------------------------------------------------------
 
+/// Access policy for `GET /{owner}/{repo}/bundles/*` static bundle-uri files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BundleAccess {
+    /// Require standard repository Read authentication (fail-closed default).
+    Authenticated {},
+    /// Allow unauthenticated read-only access to static bundle files
+    /// (`list`, `base.bundle`, `inc-*.bundle`) for public mirrors and
+    /// GitHub-hosted CI runners.
+    PublicRead {},
+}
+
+impl Default for BundleAccess {
+    fn default() -> Self {
+        Self::Authenticated {}
+    }
+}
+
+impl BundleAccess {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Authenticated {})
+    }
+}
+
 /// Repository configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
@@ -1992,6 +2017,8 @@ pub struct RepoConfig {
     pub mirror_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bundle_uri: String,
+    #[serde(default, skip_serializing_if = "BundleAccess::is_default")]
+    pub bundle_access: BundleAccess,
     #[serde(default)]
     pub hide_ref_prefixes: Vec<String>,
     #[serde(default)]
@@ -2144,6 +2171,7 @@ impl RepoConfig {
             upstream_url: upstream,
             mirror_url: String::new(),
             bundle_uri: String::new(),
+            bundle_access: BundleAccess::default(),
             hide_ref_prefixes: Vec::new(),
             protected_paths: Vec::new(),
             hotspot_paths: Vec::new(),
@@ -2187,6 +2215,8 @@ pub struct RepoPatch {
     pub upstream_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_access: Option<BundleAccess>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
