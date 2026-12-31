@@ -7503,7 +7503,10 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
     assert_eq!(rtc["findings"][0]["path"], "link_target");
 
     // 12. P2-7 regression: Malformed .graft/policy.json on default branch must fail closed (400).
-    git_ok(&work, &["checkout", "-b", "feat/badpolicy", &main_oid]);
+    git_ok(
+        &work,
+        &["checkout", "-f", "-b", "feat/badpolicy", &main_oid],
+    );
     fs::write(work.join(".graft/policy.json"), "{not-valid-json").unwrap();
     git_ok(&work, &["add", ".graft/policy.json"]);
     git_ok(&work, &["commit", "-m", "corrupt default-branch policy"]);
