@@ -2399,7 +2399,7 @@ fn scan_blob_contents(
 /// One regular tracked blob entry returned for zero-checkout ODB scanning.
 #[derive(Debug, Clone)]
 pub struct TreeBlobEntry {
-    pub path: String,
+    pub path: Vec<u8>,
     pub oid: String,
     pub size: Option<u64>,
 }
@@ -2413,86 +2413,128 @@ pub enum BlobScanVerdict {
     Matched { code: &'static str, rule_id: String },
 }
 
+/// One regular-file change between two Git trees for incremental Merkle scan
+/// updates (`old_oid` / `new_oid` are `Some` strictly for regular `100644`/`100755` blobs).
+#[derive(Debug, Clone)]
+pub struct TreeDiffBlobChange {
+    pub path: Vec<u8>,
+    pub old_oid: Option<String>,
+    pub new_oid: Option<String>,
+}
+
 /// Aggregated result from [`scan_blobs_batch_parallel`].
 pub struct BatchBlobScanResult {
-    pub verdicts: Vec<(String, BlobScanVerdict)>,
+    pub verdicts: Vec<(String, BlobScanVerdict, u64)>,
     pub scanned_bytes: u64,
     pub budget_truncated: bool,
 }
 
-/// List regular blobs (`100644`/`100755`) for either full-tree (`base = None`,
-/// `ls-tree -r -l -z`) or delta (`base = Some(mb)`, `diff-tree --diff-filter=AMT`).
-pub fn list_scan_blobs(
+/// Diff two Git trees for incremental Merkle scan updates. Returns `Ok(None)`
+/// when the change count exceeds `max_changes` so the caller falls back to a
+/// full `ls-tree` scan. Pure chmod changes (`100644 <-> 100755`, same OID) and
+/// non-regular transitions (e.g. symlink->symlink) are omitted.
+pub fn diff_tree_scan_changes(
     git_dir: &str,
-    base: Option<&str>,
-    rev: &str,
-) -> Result<Vec<TreeBlobEntry>, String> {
-    validate_git_rev_arg(rev)?;
-    let raw: &[&str] = match base {
-        None => &["ls-tree", "-r", "-l", "-z", "--end-of-options", rev],
-        Some(b) => {
-            validate_git_rev_arg(b)?;
-            &[
-                "diff-tree",
-                "-r",
-                "-z",
-                "--raw",
-                "--no-abbrev",
-                "--no-renames",
-                "--diff-filter=AMT",
-                "--end-of-options",
-                b,
-                rev,
-            ]
-        }
-    };
+    old_tree: &str,
+    new_tree: &str,
+    max_changes: usize,
+) -> Result<Option<Vec<TreeDiffBlobChange>>, String> {
+    validate_git_rev_arg(old_tree)?;
+    validate_git_rev_arg(new_tree)?;
+    let raw = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--end-of-options",
+        old_tree,
+        new_tree,
+    ];
     let args: Vec<String> = raw.iter().map(|s| (*s).into()).collect();
     let out = run(git_dir, &[], &args)?;
     if out.code != 0 {
         return Err(out.stderr_lossy().trim().to_string());
     }
-    let mut entries = Vec::new();
-    if base.is_none() {
-        for rec in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let tab = rec.iter().position(|&b| b == b'\t').ok_or("bad ls-tree")?;
-            let mut p = std::str::from_utf8(&rec[..tab])
-                .map_err(|_| "non-utf8 ls-tree")?
-                .split_whitespace();
-            let (Some(m), Some(k), Some(oid), Some(sz)) = (p.next(), p.next(), p.next(), p.next())
-            else {
-                return Err("truncated ls-tree".into());
-            };
-            if matches!(m, "100644" | "100755") && k == "blob" {
-                let size = sz.parse().map_err(|_| format!("bad blob size {sz:?}"))?;
-                entries.push(TreeBlobEntry {
-                    path: String::from_utf8_lossy(&rec[tab + 1..]).into_owned(),
-                    oid: oid.into(),
-                    size: Some(size),
-                });
-            }
+    let reg = |m: &str, oid: &str| matches!(m, "100644" | "100755") && oid != ZERO_OID;
+    let mut changes = Vec::new();
+    let mut parts = out.stdout.split(|&b| b == 0);
+    while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+        if meta.is_empty() {
+            continue;
         }
-    } else {
-        let mut parts = out.stdout.split(|&b| b == 0);
-        while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
-            if meta.is_empty() {
-                continue;
-            }
-            let rest = std::str::from_utf8(meta)
-                .ok()
-                .and_then(|s| s.strip_prefix(':'))
-                .ok_or("bad diff-tree")?;
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            if f.len() >= 5
-                && matches!(f[1], "100644" | "100755")
-                && f[3] != ZERO_OID
-                && !(matches!(f[0], "100644" | "100755") && f[2] == f[3])
-            {
-                entries.push(TreeBlobEntry {
-                    path: String::from_utf8_lossy(path).into_owned(),
-                    oid: f[3].into(),
+        let rest = std::str::from_utf8(meta)
+            .ok()
+            .and_then(|s| s.strip_prefix(':'))
+            .ok_or("bad diff-tree")?;
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() < 5 {
+            continue;
+        }
+        let old_oid = reg(f[0], f[2]).then(|| f[2].into());
+        let new_oid = reg(f[1], f[3]).then(|| f[3].into());
+        if old_oid == new_oid {
+            continue;
+        }
+        if changes.len() >= max_changes {
+            return Ok(None);
+        }
+        changes.push(TreeDiffBlobChange {
+            path: path.to_vec(),
+            old_oid,
+            new_oid,
+        });
+    }
+    Ok(Some(changes))
+}
+
+/// List regular blobs (`100644`/`100755`) for either full-tree (`base = None`,
+/// `ls-tree -r -l -z`) or delta (`base = Some(mb)`, `diff-tree` via [`diff_tree_scan_changes`]).
+pub fn list_scan_blobs(
+    git_dir: &str,
+    base: Option<&str>,
+    rev: &str,
+) -> Result<Vec<TreeBlobEntry>, String> {
+    if let Some(b) = base {
+        let changes = diff_tree_scan_changes(git_dir, b, rev, usize::MAX)?.unwrap_or_default();
+        return Ok(changes
+            .into_iter()
+            .filter_map(|c| {
+                c.new_oid.map(|oid| TreeBlobEntry {
+                    path: c.path,
+                    oid,
                     size: None,
-                });
-            }
+                })
+            })
+            .collect());
+    }
+    validate_git_rev_arg(rev)?;
+    let args: Vec<String> = ["ls-tree", "-r", "-l", "-z", "--end-of-options", rev]
+        .iter()
+        .map(|s| (*s).into())
+        .collect();
+    let out = run(git_dir, &[], &args)?;
+    if out.code != 0 {
+        return Err(out.stderr_lossy().trim().to_string());
+    }
+    let mut entries = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = rec.iter().position(|&b| b == b'\t').ok_or("bad ls-tree")?;
+        let mut p = std::str::from_utf8(&rec[..tab])
+            .map_err(|_| "non-utf8 ls-tree")?
+            .split_whitespace();
+        let (Some(m), Some(k), Some(oid), Some(sz)) = (p.next(), p.next(), p.next(), p.next())
+        else {
+            return Err("truncated ls-tree".into());
+        };
+        if matches!(m, "100644" | "100755") && k == "blob" {
+            let size = sz.parse().map_err(|_| format!("bad blob size {sz:?}"))?;
+            entries.push(TreeBlobEntry {
+                path: rec[tab + 1..].to_vec(),
+                oid: oid.into(),
+                size: Some(size),
+            });
         }
     }
     Ok(entries)
@@ -2505,7 +2547,7 @@ fn scan_blob_shard(
     oids: &[String],
     total_bytes: &std::sync::atomic::AtomicU64,
     truncated: &std::sync::atomic::AtomicBool,
-) -> Result<Vec<(String, BlobScanVerdict)>, String> {
+) -> Result<Vec<(String, BlobScanVerdict, u64)>, String> {
     use std::sync::atomic::Ordering;
     let ioe = |e: std::io::Error| format!("cat-file: {e}");
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
@@ -2558,7 +2600,7 @@ fn scan_blob_shard(
             {
                 return Err("cat-file truncated oversized".into());
             }
-            out.push((oid.clone(), BlobScanVerdict::Oversized {}));
+            out.push((oid.clone(), BlobScanVerdict::Oversized {}, size));
             continue;
         }
         buf.resize(need as usize, 0);
@@ -2584,7 +2626,7 @@ fn scan_blob_shard(
                 BlobScanVerdict::Clean {}
             }
         };
-        out.push((oid.clone(), verdict));
+        out.push((oid.clone(), verdict, size));
     }
     let ok = if early {
         drop((reader, child));

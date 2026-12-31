@@ -133,7 +133,118 @@ struct Inner {
 }
 
 const BLOB_SCAN_CACHE_MAX_ENTRIES: usize = 262_144;
+const TREE_SCAN_SNAPSHOT_MAX: usize = 8;
+const TREE_SCAN_SNAPSHOT_MAX_BYTES: usize = 48 * 1024 * 1024;
+const TREE_SCAN_SNAPSHOT_MAX_ENTRIES: u64 = 250_000;
+const TREE_SCAN_DIFF_MAX_CHANGES: usize = 5_000;
 type BlobScanKey = ([u8; 20], [u8; 32]);
+type BlobScanCache = (
+    HashMap<BlobScanKey, (gitexec::BlobScanVerdict, u64)>,
+    std::collections::VecDeque<BlobScanKey>,
+);
+type TreeSnapshotKey = (PathBuf, [u8; 32]);
+
+struct ScanTreeCtx<'a> {
+    path: &'a Path,
+    dir: &'a str,
+    req: &'a ScanTreeRequest,
+    rules: &'a [graft_core::policy::CompiledCustomRule],
+    config_digest: [u8; 32],
+    blob_digest: [u8; 32],
+    max_blob: u64,
+    cap: usize,
+    start: Instant,
+}
+
+struct ScanBatchOut {
+    verdicts: HashMap<String, gitexec::BlobScanVerdict>,
+    scanned: u64,
+    cached: u64,
+    bytes: u64,
+    budget_truncated: bool,
+}
+
+/// Compact per-(repo, config) full-tree scan snapshot enabling `O(changed)`
+/// incremental Merkle updates via `git diff-tree` without re-walking `ls-tree`.
+/// Internal maps use raw Git path bytes (`Vec<u8>`) to avoid lossy UTF-8 collisions.
+struct TreeScanSnapshot {
+    env: read_cache::RepoEnvStamp,
+    tree_oid: String,
+    total_entries: u64,
+    excluded_paths: u64,
+    oversized_paths: std::collections::BTreeSet<Vec<u8>>,
+    binary_paths: std::collections::BTreeSet<Vec<u8>>,
+    findings_by_path: BTreeMap<Vec<u8>, TreeScanFinding>,
+    oid_counts: HashMap<[u8; 20], u32>,
+}
+
+fn snap_bytes(s: &TreeScanSnapshot) -> usize {
+    let path_sum =
+        |set: &std::collections::BTreeSet<Vec<u8>>| set.iter().map(|p| p.len() + 32).sum::<usize>();
+    s.oid_counts.len() * 48
+        + path_sum(&s.oversized_paths)
+        + path_sum(&s.binary_paths)
+        + s.findings_by_path
+            .iter()
+            .map(|(k, f)| k.len() + f.path.len() + f.rule_id.len() + 128)
+            .sum::<usize>()
+        + 512
+}
+
+fn scan_outcome(
+    ctx: &ScanTreeCtx<'_>,
+    budget_truncated: bool,
+    findings_capped: bool,
+    findings_empty: bool,
+    oversized_blobs: u64,
+) -> TreeScanOutcome {
+    if budget_truncated {
+        TreeScanOutcome::Truncated {
+            reason: format!(
+                "exceeded max_scan_bytes={} or deadline",
+                ctx.req.max_scan_bytes
+            ),
+        }
+    } else if findings_capped {
+        TreeScanOutcome::Truncated {
+            reason: format!("findings capped at {}", ctx.cap),
+        }
+    } else if !findings_empty {
+        TreeScanOutcome::Findings {}
+    } else if oversized_blobs > 0 {
+        TreeScanOutcome::Truncated {
+            reason: format!(
+                "{oversized_blobs} blob(s) > max_blob_bytes={}",
+                ctx.max_blob
+            ),
+        }
+    } else {
+        TreeScanOutcome::Clean {}
+    }
+}
+
+fn cached_scan_hit(
+    mut rep: TreeScanReport,
+    rev_oid: String,
+    merge_base_oid: String,
+    start: Instant,
+) -> TreeScanReport {
+    rep.rev_oid = rev_oid;
+    rep.merge_base_oid = merge_base_oid;
+    rep.cached_blobs = rep.cached_blobs.saturating_add(rep.scanned_blobs);
+    rep.scanned_blobs = 0;
+    rep.scanned_bytes = 0;
+    rep.duration_ms = start.elapsed().as_millis() as u64;
+    rep
+}
+
+fn tree_scan_report_bytes(r: &TreeScanReport) -> usize {
+    r.findings
+        .iter()
+        .map(|f| f.path.len() + f.blob_oid.len() + f.code.len() + f.rule_id.len() + 96)
+        .sum::<usize>()
+        + 512
+}
 
 fn decode_sha1_oid(hex: &str) -> Option<[u8; 20]> {
     (hex.len() == 40).then_some(())?;
@@ -157,10 +268,8 @@ pub struct DataPlane {
     epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     ensured_repos: Mutex<HashMap<String, (String, String, String)>>,
     read_cache: OdbReadCache,
-    blob_scan_cache: Mutex<(
-        HashMap<BlobScanKey, gitexec::BlobScanVerdict>,
-        std::collections::VecDeque<BlobScanKey>,
-    )>,
+    blob_scan_cache: Mutex<BlobScanCache>,
+    tree_scan_snapshots: Mutex<std::collections::VecDeque<(TreeSnapshotKey, TreeScanSnapshot)>>,
 }
 
 impl DataPlane {
@@ -200,6 +309,7 @@ impl DataPlane {
             ensured_repos: Mutex::new(HashMap::new()),
             read_cache: read_cache::new_odb_cache(),
             blob_scan_cache: Mutex::default(),
+            tree_scan_snapshots: Mutex::default(),
         };
         dp.load_persisted_epochs();
         Ok(dp)
@@ -1130,6 +1240,357 @@ impl DataPlane {
                 .put(key, Arc::new((res.clone(), backing)), bytes);
         }
     }
+
+    fn put_odb_if_fresh<T: Clone + Send + Sync + 'static>(
+        &self,
+        path: &Path,
+        env: &read_cache::RepoEnvStamp,
+        op: OdbOp,
+        val: T,
+        bytes: usize,
+    ) {
+        if read_cache::repo_env_stamp(path).as_ref() == Some(env) {
+            self.read_cache
+                .put(OdbKey(env.clone(), op), Arc::new(val), bytes);
+        }
+    }
+
+    fn resolve_commit_and_tree(
+        &self,
+        path: &Path,
+        dir: &str,
+        env: Option<&read_cache::RepoEnvStamp>,
+        rev: &str,
+    ) -> Result<(String, String), RpcError> {
+        gitexec::validate_rev(rev).map_err(browse_err)?;
+        if gitexec::is_hex_oid(rev)
+            && let Some(e) = env
+            && let Some(tree) =
+                self.get_odb::<String>(&OdbKey(e.clone(), OdbOp::CommitTree(rev.into())))
+        {
+            return Ok((rev.into(), tree));
+        }
+        let oid = gitexec::resolve_commit_oid(dir, &[], rev).map_err(browse_err)?;
+        if let Some(e) = env
+            && let Some(tree) =
+                self.get_odb::<String>(&OdbKey(e.clone(), OdbOp::CommitTree(oid.clone())))
+        {
+            return Ok((oid, tree));
+        }
+        let (tree, found) =
+            gitexec::resolve_ref(dir, &[], &format!("{oid}^{{tree}}")).map_err(internal_err)?;
+        if !found || tree.is_empty() {
+            return Err(RpcError::NotFound(format!("tree for {oid} not found")));
+        }
+        if let Some(e) = env {
+            self.put_odb_if_fresh(
+                path,
+                e,
+                OdbOp::CommitTree(oid.clone()),
+                tree.clone(),
+                tree.len() + 128,
+            );
+        }
+        Ok((oid, tree))
+    }
+
+    fn resolve_delta_merge_base(
+        &self,
+        path: &Path,
+        dir: &str,
+        env: Option<&read_cache::RepoEnvStamp>,
+        base: &str,
+        head: &str,
+    ) -> Result<(String, String), RpcError> {
+        gitexec::validate_rev(base).map_err(browse_err)?;
+        gitexec::validate_rev(head).map_err(browse_err)?;
+        let mb_op = |a: &str, b: &str| OdbOp::MergeBase(a.into(), b.into());
+        if gitexec::is_hex_oid(base)
+            && gitexec::is_hex_oid(head)
+            && let Some(e) = env
+            && let Some(mb) = self.get_odb::<String>(&OdbKey(e.clone(), mb_op(base, head)))
+        {
+            return Ok((mb, head.into()));
+        }
+        let (b, h) = (
+            gitexec::resolve_commit_oid(dir, &[], base).map_err(browse_err)?,
+            gitexec::resolve_commit_oid(dir, &[], head).map_err(browse_err)?,
+        );
+        let op = mb_op(&b, &h);
+        if let Some(e) = env
+            && let Some(mb) = self.get_odb::<String>(&OdbKey(e.clone(), op.clone()))
+        {
+            return Ok((mb, h));
+        }
+        let (mb, ok) = gitexec::merge_base(dir, &[], &b, &h).map_err(internal_err)?;
+        if !ok || mb.is_empty() {
+            return Err(RpcError::BadRequest("no common merge-base".into()));
+        }
+        if let Some(e) = env {
+            self.put_odb_if_fresh(path, e, op, mb.clone(), mb.len() + 128);
+        }
+        Ok((mb, h))
+    }
+
+    fn scan_oids_with_cache(
+        &self,
+        ctx: &ScanTreeCtx<'_>,
+        unique_oids: &[String],
+        can_cache: bool,
+    ) -> Result<ScanBatchOut, RpcError> {
+        use gitexec::BlobScanVerdict::Oversized;
+        let (mut verdicts, mut missed, mut cached) =
+            (HashMap::with_capacity(unique_oids.len()), Vec::new(), 0u64);
+        if can_cache {
+            let c = self
+                .blob_scan_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for oid in unique_oids {
+                match decode_sha1_oid(oid).and_then(|r| c.0.get(&(r, ctx.blob_digest))) {
+                    Some((_, sz)) if *sz > ctx.max_blob => {
+                        verdicts.insert(oid.clone(), Oversized {});
+                    }
+                    Some((v, _)) => {
+                        verdicts.insert(oid.clone(), v.clone());
+                        cached += 1;
+                    }
+                    None => missed.push(oid.clone()),
+                }
+            }
+        } else {
+            missed.extend(unique_oids.iter().cloned());
+        }
+        let (mut scanned, mut bytes, mut budget_truncated) = (0u64, 0u64, false);
+        if !missed.is_empty() {
+            let batch = gitexec::scan_blobs_batch_parallel(ctx.dir, ctx.req, ctx.rules, &missed)
+                .map_err(internal_err)?;
+            (bytes, budget_truncated) = (batch.scanned_bytes, batch.budget_truncated);
+            let mut c = self
+                .blob_scan_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (oid, v, sz) in batch.verdicts {
+                if !matches!(v, Oversized {}) {
+                    scanned += 1;
+                    if can_cache
+                        && let Some(raw) = decode_sha1_oid(&oid)
+                        && !c.0.contains_key(&(raw, ctx.blob_digest))
+                    {
+                        if c.1.len() >= BLOB_SCAN_CACHE_MAX_ENTRIES
+                            && let Some(old) = c.1.pop_front()
+                        {
+                            c.0.remove(&old);
+                        }
+                        c.1.push_back((raw, ctx.blob_digest));
+                        c.0.insert((raw, ctx.blob_digest), (v.clone(), sz));
+                    }
+                }
+                verdicts.insert(oid, v);
+            }
+        }
+        Ok(ScanBatchOut {
+            verdicts,
+            scanned,
+            cached,
+            bytes,
+            budget_truncated,
+        })
+    }
+
+    fn save_tree_snapshot(&self, key: TreeSnapshotKey, snap: TreeScanSnapshot) {
+        let need = snap_bytes(&snap);
+        if need > TREE_SCAN_SNAPSHOT_MAX_BYTES {
+            return;
+        }
+        let mut q = self
+            .tree_scan_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.retain(|(k, _)| *k != key);
+        while !q.is_empty()
+            && (q.len() >= TREE_SCAN_SNAPSHOT_MAX
+                || q.iter().map(|(_, s)| snap_bytes(s)).sum::<usize>() + need
+                    > TREE_SCAN_SNAPSHOT_MAX_BYTES)
+        {
+            q.pop_front();
+        }
+        q.push_back((key, snap));
+    }
+
+    fn try_incremental_tree_scan(
+        &self,
+        ctx: &ScanTreeCtx<'_>,
+        env: &read_cache::RepoEnvStamp,
+        rev_oid: &str,
+        tree_oid: &str,
+    ) -> Option<TreeScanReport> {
+        use gitexec::BlobScanVerdict::{Binary, Matched, Oversized};
+        let snap_key = (ctx.path.to_path_buf(), ctx.config_digest);
+        let prev_tree = self
+            .tree_scan_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(k, s)| *k == snap_key && s.env == *env && s.tree_oid != tree_oid)
+            .map(|(_, s)| s.tree_oid.clone())?;
+        let changes = gitexec::diff_tree_scan_changes(
+            ctx.dir,
+            &prev_tree,
+            tree_oid,
+            TREE_SCAN_DIFF_MAX_CHANGES,
+        )
+        .ok()??;
+        let (mut unique_new, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let excluded: Vec<bool> = changes
+            .iter()
+            .map(|ch| {
+                let p = String::from_utf8_lossy(&ch.path);
+                let ex =
+                    graft_core::policy::matches_any_prefix_or_glob(&p, &ctx.req.scan_exclude_globs);
+                if !ex
+                    && let Some(ref oid) = ch.new_oid
+                    && seen.insert(oid.clone())
+                {
+                    unique_new.push(oid.clone());
+                }
+                ex
+            })
+            .collect();
+        let out = self.scan_oids_with_cache(ctx, &unique_new, true).ok()?;
+        let (verdicts, scanned_blobs, scanned_bytes) = (out.verdicts, out.scanned, out.bytes);
+        if out.budget_truncated || read_cache::repo_env_stamp(ctx.path).as_ref() != Some(env) {
+            return None;
+        }
+        let mut q = self
+            .tree_scan_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pos = q
+            .iter()
+            .position(|(k, s)| *k == snap_key && s.env == *env && s.tree_oid == prev_tree)?;
+        let snap = &mut q[pos].1;
+
+        let (mut add_ent, mut rem_ent, mut add_ex, mut rem_ex, mut add_f, mut rem_f) =
+            (0u64, 0u64, 0u64, 0u64, 0usize, 0usize);
+        let mut rem_oids: HashMap<[u8; 20], u32> = HashMap::new();
+        for (ch, &ex) in changes.iter().zip(&excluded) {
+            if let Some(ref oid) = ch.old_oid {
+                rem_ent += 1;
+                if ex {
+                    rem_ex += 1;
+                } else {
+                    if !snap.oversized_paths.contains(&ch.path) {
+                        *rem_oids.entry(decode_sha1_oid(oid)?).or_default() += 1;
+                    }
+                    rem_f += usize::from(snap.findings_by_path.contains_key(&ch.path));
+                }
+            }
+            if let Some(ref oid) = ch.new_oid {
+                add_ent += 1;
+                if ex {
+                    add_ex += 1;
+                } else {
+                    let v = verdicts.get(oid)?;
+                    if !matches!(v, Oversized {}) {
+                        decode_sha1_oid(oid)?;
+                    }
+                    add_f += usize::from(matches!(v, Matched { .. }));
+                }
+            }
+        }
+        let next_entries = snap
+            .total_entries
+            .checked_add(add_ent)?
+            .checked_sub(rem_ent)?;
+        let next_excluded = snap
+            .excluded_paths
+            .checked_add(add_ex)?
+            .checked_sub(rem_ex)?;
+        if next_entries > TREE_SCAN_SNAPSHOT_MAX_ENTRIES
+            || snap.findings_by_path.len() - rem_f + add_f > ctx.cap
+            || rem_oids
+                .iter()
+                .any(|(r, c)| snap.oid_counts.get(r).copied().unwrap_or(0) < *c)
+        {
+            return None;
+        }
+        (snap.tree_oid, snap.total_entries, snap.excluded_paths) =
+            (tree_oid.into(), next_entries, next_excluded);
+        for (ch, _) in changes.iter().zip(&excluded).filter(|(_, e)| !**e) {
+            if let Some(ref oid) = ch.old_oid {
+                if !snap.oversized_paths.remove(&ch.path)
+                    && let Some(raw) = decode_sha1_oid(oid)
+                    && let Some(c) = snap.oid_counts.get_mut(&raw)
+                {
+                    *c -= 1;
+                    if *c == 0 {
+                        snap.oid_counts.remove(&raw);
+                    }
+                }
+                snap.binary_paths.remove(&ch.path);
+                snap.findings_by_path.remove(&ch.path);
+            }
+            if let Some(ref oid) = ch.new_oid
+                && let Some(v) = verdicts.get(oid)
+            {
+                if matches!(v, Oversized {}) {
+                    snap.oversized_paths.insert(ch.path.clone());
+                } else if let Some(raw) = decode_sha1_oid(oid) {
+                    *snap.oid_counts.entry(raw).or_default() += 1;
+                    if matches!(v, Binary {}) {
+                        snap.binary_paths.insert(ch.path.clone());
+                    } else if let Matched { code, rule_id } = v {
+                        snap.findings_by_path.insert(
+                            ch.path.clone(),
+                            TreeScanFinding {
+                                path: String::from_utf8_lossy(&ch.path).into_owned(),
+                                blob_oid: oid.clone(),
+                                code: (*code).into(),
+                                rule_id: rule_id.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let (unique_blobs, oversized_blobs) = (
+            snap.oid_counts.len() as u64,
+            snap.oversized_paths.len() as u64,
+        );
+        let findings: Vec<TreeScanFinding> = snap.findings_by_path.values().cloned().collect();
+        let report = TreeScanReport {
+            outcome: scan_outcome(ctx, false, false, findings.is_empty(), oversized_blobs),
+            repo: String::new(),
+            policy_base_oid: String::new(),
+            policy_hash: String::new(),
+            rev_oid: rev_oid.into(),
+            merge_base_oid: String::new(),
+            total_entries: snap.total_entries,
+            unique_blobs,
+            scanned_blobs,
+            cached_blobs: unique_blobs.saturating_sub(scanned_blobs),
+            excluded_paths: snap.excluded_paths,
+            oversized_blobs,
+            binary_blobs: snap.binary_paths.len() as u64,
+            scanned_bytes,
+            duration_ms: ctx.start.elapsed().as_millis() as u64,
+            findings,
+        };
+        let updated = q.remove(pos);
+        drop(q);
+        if let Some((k, s)) = updated {
+            self.save_tree_snapshot(k, s);
+        }
+        self.put_odb_if_fresh(
+            ctx.path,
+            env,
+            OdbOp::ScanFullTree(tree_oid.into(), ctx.config_digest),
+            report.clone(),
+            tree_scan_report_bytes(&report),
+        );
+        Some(report)
+    }
 }
 
 impl DataPlaneClient for DataPlane {
@@ -1191,7 +1652,7 @@ impl DataPlaneClient for DataPlane {
             && gitexec::is_hex_oid(commit_oid)
             && let Some(env) = read_cache::repo_env_stamp(&path)
         {
-            let key = OdbKey(env, OdbOp::CommitTree(commit_oid.to_string()));
+            let key = OdbKey(env, OdbOp::PeelTree(commit_oid.to_string()));
             if let Some(oid) = self.get_odb::<String>(&key) {
                 return Ok(ResolveRefResponse { oid, found: true });
             }
@@ -1807,51 +2268,24 @@ impl DataPlaneClient for DataPlane {
         use gitexec::BlobScanVerdict::{Binary, Matched, Oversized};
         use graft_core::model::{DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_SCAN_BYTES};
         let start = Instant::now();
-        let dir = self.git_dir(&req.owner, &req.name).display().to_string();
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
         let rules = graft_core::policy::compile_custom_rules(&req.custom_rules)
             .map_err(RpcError::BadRequest)?;
         let clamp_nz = |v: u64, def: u64, hi: u64| if v == 0 { def } else { v.min(hi) };
         let max_blob = clamp_nz(req.req.max_blob_bytes, DEFAULT_MAX_BLOB_BYTES, 64 << 20);
+        let cap = clamp_nz(req.req.max_findings as u64, 200, 1000) as usize;
         req.req.max_blob_bytes = max_blob;
         req.max_scan_bytes = clamp_nz(req.max_scan_bytes, DEFAULT_MAX_SCAN_BYTES, 2 << 30);
-        let res = |r: &str| {
-            gitexec::validate_rev(r).map_err(browse_err)?;
-            gitexec::resolve_commit_oid(&dir, &[], r).map_err(browse_err)
+
+        let env = read_cache::repo_env_stamp(&path);
+        let can_cache = match &env {
+            Some(e) => matches!(e.replace, read_cache::ReplaceStamp::None {}),
+            None => gitexec::list_replace_refs_raw(&dir).is_ok_and(|raw| raw.is_empty()),
         };
-        let (rev_oid, merge_base_oid, entries) = match &req.req.scope {
-            TreeScanScope::FullTree { rev } => {
-                let oid = res(rev)?;
-                let list = gitexec::list_scan_blobs(&dir, None, &oid).map_err(internal_err)?;
-                (oid, String::new(), list)
-            }
-            TreeScanScope::Delta { base, head } => {
-                let (b, h) = (res(base)?, res(head)?);
-                let (mb, ok) = gitexec::merge_base(&dir, &[], &b, &h).map_err(internal_err)?;
-                if !ok || mb.is_empty() {
-                    return Err(RpcError::BadRequest("no common merge-base".into()));
-                }
-                let list = gitexec::list_scan_blobs(&dir, Some(&mb), &h).map_err(internal_err)?;
-                (h, mb, list)
-            }
-        };
-        let total_entries = entries.len() as u64;
-        let (mut excluded_paths, mut oversized_blobs) = (0u64, 0u64);
-        let mut candidates = Vec::with_capacity(entries.len());
-        let mut unique_oids = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for e in entries {
-            if graft_core::policy::matches_any_prefix_or_glob(&e.path, &req.scan_exclude_globs) {
-                excluded_paths += 1;
-            } else if e.size.is_some_and(|s| s > max_blob) {
-                oversized_blobs += 1;
-            } else {
-                if seen.insert(e.oid.clone()) {
-                    unique_oids.push(e.oid.clone());
-                }
-                candidates.push(e);
-            }
-        }
-        let digest: [u8; 32] = Sha256::digest(
+        let cache_env = can_cache.then(|| env.clone()).flatten();
+
+        let blob_digest: [u8; 32] = Sha256::digest(
             serde_json::to_vec(&(
                 "graft-blob-scan-v1",
                 req.req.binary_mode,
@@ -1861,88 +2295,155 @@ impl DataPlaneClient for DataPlane {
             .map_err(|e| internal_err(format!("digest: {e}")))?,
         )
         .into();
-        let can_cache = gitexec::list_replace_refs_raw(&dir).is_ok_and(|raw| raw.is_empty());
-        let (mut verdicts, mut missed) = (HashMap::with_capacity(unique_oids.len()), Vec::new());
-        if can_cache {
-            let c = self
-                .blob_scan_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for oid in &unique_oids {
-                if let Some(v) = decode_sha1_oid(oid).and_then(|r| c.0.get(&(r, digest))) {
-                    verdicts.insert(oid.clone(), v.clone());
-                } else {
-                    missed.push(oid.clone());
+        let config_digest: [u8; 32] = Sha256::digest(
+            serde_json::to_vec(&(
+                "graft-tree-scan-v1",
+                blob_digest,
+                max_blob,
+                req.max_scan_bytes,
+                cap,
+                &req.scan_exclude_globs,
+            ))
+            .map_err(|e| internal_err(format!("digest: {e}")))?,
+        )
+        .into();
+
+        let ctx = ScanTreeCtx {
+            path: &path,
+            dir: &dir,
+            req: &req,
+            rules: &rules,
+            config_digest,
+            blob_digest,
+            max_blob,
+            cap,
+            start,
+        };
+
+        let (rev_oid, merge_base_oid, full_tree_oid, entries) = match &req.req.scope {
+            TreeScanScope::FullTree { rev } => {
+                let (oid, tree_oid) =
+                    self.resolve_commit_and_tree(&path, &dir, env.as_ref(), rev)?;
+                if let Some(ref e) = cache_env {
+                    let op = OdbOp::ScanFullTree(tree_oid.clone(), config_digest);
+                    if let Some(rep) = self.get_odb::<TreeScanReport>(&OdbKey(e.clone(), op)) {
+                        return Ok(cached_scan_hit(rep, oid, String::new(), start));
+                    }
+                    if let Some(rep) = self.try_incremental_tree_scan(&ctx, e, &oid, &tree_oid) {
+                        return Ok(rep);
+                    }
                 }
+                let list = gitexec::list_scan_blobs(&dir, None, &tree_oid).map_err(internal_err)?;
+                (oid, String::new(), Some(tree_oid), list)
             }
-        } else {
-            missed.clone_from(&unique_oids);
+            TreeScanScope::Delta { base, head } => {
+                let (mb, h) =
+                    self.resolve_delta_merge_base(&path, &dir, env.as_ref(), base, head)?;
+                if let Some(ref e) = cache_env {
+                    let op = OdbOp::ScanDelta(mb.clone(), h.clone(), config_digest);
+                    if let Some(rep) = self.get_odb::<TreeScanReport>(&OdbKey(e.clone(), op)) {
+                        return Ok(cached_scan_hit(rep, h, mb, start));
+                    }
+                }
+                let list = gitexec::list_scan_blobs(&dir, Some(&mb), &h).map_err(internal_err)?;
+                (h, mb, None, list)
+            }
+        };
+        let total_entries = entries.len() as u64;
+        let (mut excluded_paths, mut oversized_blobs) = (0u64, 0u64);
+        let mut oversized_paths = std::collections::BTreeSet::new();
+        let (mut candidates, mut unique_oids, mut seen) = (
+            Vec::with_capacity(entries.len()),
+            Vec::new(),
+            std::collections::HashSet::new(),
+        );
+        for e in entries {
+            let lossy = String::from_utf8_lossy(&e.path);
+            if graft_core::policy::matches_any_prefix_or_glob(&lossy, &req.scan_exclude_globs) {
+                excluded_paths += 1;
+            } else if e.size.is_some_and(|s| s > max_blob) {
+                oversized_blobs += 1;
+                if full_tree_oid.is_some() {
+                    oversized_paths.insert(e.path);
+                }
+            } else {
+                if seen.insert(e.oid.clone()) {
+                    unique_oids.push(e.oid.clone());
+                }
+                candidates.push(e);
+            }
         }
-        let cached_blobs = verdicts.len() as u64;
-        let batch = gitexec::scan_blobs_batch_parallel(&dir, &req, &rules, &missed)
-            .map_err(internal_err)?;
-        let mut scanned_blobs = 0u64;
-        if !batch.verdicts.is_empty() {
-            let mut c = self
-                .blob_scan_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (oid, v) in &batch.verdicts {
-                if !matches!(v, Oversized {}) {
-                    scanned_blobs += 1;
-                    if can_cache
-                        && let Some(raw) = decode_sha1_oid(oid)
-                        && !c.0.contains_key(&(raw, digest))
-                    {
-                        if c.1.len() >= BLOB_SCAN_CACHE_MAX_ENTRIES
-                            && let Some(old) = c.1.pop_front()
-                        {
-                            c.0.remove(&old);
+        let ScanBatchOut {
+            verdicts,
+            scanned: scanned_blobs,
+            cached: cached_blobs,
+            bytes: scanned_bytes,
+            budget_truncated,
+        } = self.scan_oids_with_cache(&ctx, &unique_oids, can_cache)?;
+        let (mut binary_blobs, mut findings, mut trunc) = (0u64, Vec::new(), false);
+        let mut snap_state = (full_tree_oid.is_some()
+            && cache_env.is_some()
+            && !budget_truncated
+            && total_entries <= TREE_SCAN_SNAPSHOT_MAX_ENTRIES)
+            .then(|| {
+                (
+                    std::collections::BTreeSet::new(),
+                    BTreeMap::new(),
+                    HashMap::<[u8; 20], u32>::new(),
+                )
+            });
+        for c in candidates {
+            match verdicts.get(&c.oid) {
+                Some(Oversized {}) => {
+                    oversized_blobs += 1;
+                    if snap_state.is_some() {
+                        oversized_paths.insert(c.path);
+                    }
+                }
+                v => {
+                    if let Some((_, _, ref mut counts)) = snap_state {
+                        if let Some(raw) = decode_sha1_oid(&c.oid) {
+                            *counts.entry(raw).or_default() += 1;
+                        } else {
+                            snap_state = None;
                         }
-                        c.1.push_back((raw, digest));
-                        c.0.insert((raw, digest), v.clone());
+                    }
+                    match v {
+                        Some(Binary {}) => {
+                            binary_blobs += 1;
+                            if let Some((ref mut bins, _, _)) = snap_state {
+                                bins.insert(c.path);
+                            }
+                        }
+                        Some(Matched { code, rule_id }) if findings.len() < cap => {
+                            let f = TreeScanFinding {
+                                path: String::from_utf8_lossy(&c.path).into_owned(),
+                                blob_oid: c.oid,
+                                code: (*code).into(),
+                                rule_id: rule_id.clone(),
+                            };
+                            if let Some((_, ref mut fmap, _)) = snap_state {
+                                fmap.insert(c.path, f.clone());
+                            }
+                            findings.push(f);
+                        }
+                        Some(Matched { .. }) => {
+                            trunc = true;
+                            snap_state = None;
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        verdicts.extend(batch.verdicts);
-        let cap = clamp_nz(req.req.max_findings as u64, 200, 1000) as usize;
-        let (mut binary_blobs, mut findings, mut trunc) = (0u64, Vec::new(), false);
-        for c in candidates {
-            match verdicts.get(&c.oid) {
-                Some(Binary {}) => binary_blobs += 1,
-                Some(Oversized {}) => oversized_blobs += 1,
-                Some(Matched { code, rule_id }) if findings.len() < cap => {
-                    findings.push(TreeScanFinding {
-                        path: c.path,
-                        blob_oid: c.oid,
-                        code: (*code).into(),
-                        rule_id: rule_id.clone(),
-                    });
-                }
-                Some(Matched { .. }) => trunc = true,
-                _ => {}
-            }
-        }
-        let outcome = if batch.budget_truncated {
-            TreeScanOutcome::Truncated {
-                reason: format!("exceeded max_scan_bytes={} or deadline", req.max_scan_bytes),
-            }
-        } else if trunc {
-            TreeScanOutcome::Truncated {
-                reason: format!("findings capped at {cap}"),
-            }
-        } else if !findings.is_empty() {
-            TreeScanOutcome::Findings {}
-        } else if oversized_blobs > 0 {
-            TreeScanOutcome::Truncated {
-                reason: format!("{oversized_blobs} blob(s) > max_blob_bytes={max_blob}"),
-            }
-        } else {
-            TreeScanOutcome::Clean {}
-        };
-        Ok(TreeScanReport {
-            outcome,
+        let report = TreeScanReport {
+            outcome: scan_outcome(
+                &ctx,
+                budget_truncated,
+                trunc,
+                findings.is_empty(),
+                oversized_blobs,
+            ),
             repo: String::new(),
             policy_base_oid: String::new(),
             policy_hash: String::new(),
@@ -1955,10 +2456,46 @@ impl DataPlaneClient for DataPlane {
             excluded_paths,
             oversized_blobs,
             binary_blobs,
-            scanned_bytes: batch.scanned_bytes,
+            scanned_bytes,
             duration_ms: start.elapsed().as_millis() as u64,
             findings,
-        })
+        };
+        if !budget_truncated && let Some(ref e) = cache_env {
+            let op = match &full_tree_oid {
+                Some(t) => OdbOp::ScanFullTree(t.clone(), config_digest),
+                None => OdbOp::ScanDelta(
+                    report.merge_base_oid.clone(),
+                    report.rev_oid.clone(),
+                    config_digest,
+                ),
+            };
+            self.put_odb_if_fresh(
+                &path,
+                e,
+                op,
+                report.clone(),
+                tree_scan_report_bytes(&report),
+            );
+            if let (Some(tree_oid), Some((binary_paths, findings_by_path, oid_counts))) =
+                (full_tree_oid, snap_state)
+                && read_cache::repo_env_stamp(&path).as_ref() == Some(e)
+            {
+                self.save_tree_snapshot(
+                    (path, config_digest),
+                    TreeScanSnapshot {
+                        env: e.clone(),
+                        tree_oid,
+                        total_entries,
+                        excluded_paths,
+                        oversized_paths,
+                        binary_paths,
+                        findings_by_path,
+                        oid_counts,
+                    },
+                );
+            }
+        }
+        Ok(report)
     }
 
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {

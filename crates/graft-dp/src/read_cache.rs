@@ -48,7 +48,7 @@ pub(crate) struct RepoEnvStamp {
     pub(crate) git_dir: PathBuf,
     dir_id: (u64, u64),
     maintain_gen: u64,
-    replace: ReplaceStamp,
+    pub(crate) replace: ReplaceStamp,
     files: [Option<FileStamp>; 5],
 }
 
@@ -313,9 +313,13 @@ pub(crate) enum OdbOp {
     ListCommits(String, String, String, usize, usize, Option<FileStamp>),
     CommitInfo(String),
     CommitTree(String),
+    PeelTree(String),
+    MergeBase(String, String),
     ReadBlob(String, String),
     DiffStat(String, String, u8),
     MergeTree(String, String, String),
+    ScanFullTree(String, [u8; 32]),
+    ScanDelta(String, String, [u8; 32]),
 }
 
 impl OdbOp {
