@@ -155,11 +155,32 @@ pub struct ChangesArgs {
 }
 
 /// `graft train` subcommand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrainAction {
     Status,
     Materialize,
     Execute,
+    Plan {
+        changes: Vec<i64>,
+        max_batch: usize,
+        materialize: bool,
+        previous_base_oid: String,
+    },
+    Bisect {
+        changes: Vec<i64>,
+        materialize: bool,
+    },
+}
+
+/// `graft scan` arguments (zero-checkout bare-ODB content-addressed scanner).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanArgs {
+    pub global: GlobalOpts,
+    pub repo: RepoRef,
+    pub scope: graft_core::wire::TreeScanScope,
+    pub binary_mode: graft_core::wire::TreeScanBinaryMode,
+    pub max_blob_bytes: u64,
+    pub max_findings: usize,
 }
 
 /// `train [materialize|execute]` arguments.
@@ -496,7 +517,9 @@ pub enum Command {
     ApprovalCreate(ApprovalCreateArgs),
     /// `graft radar ...`
     Radar(CommonArgs),
-    /// `graft train [materialize|execute] ...`
+    /// `graft scan ...`
+    Scan(ScanArgs),
+    /// `graft train [materialize|execute|plan|bisect] ...`
     Train(TrainArgs),
     /// `graft land <num> ...`
     Land(LandArgs),
@@ -557,6 +580,7 @@ impl Command {
             Command::Review(a) => Some(&a.global),
             Command::ApprovalCreate(a) => Some(&a.global),
             Command::Radar(a) => Some(&a.global),
+            Command::Scan(a) => Some(&a.global),
             Command::Train(a) => Some(&a.global),
             Command::Land(a) => Some(&a.global),
             Command::LeaseClaim(a) => Some(&a.global),
@@ -668,6 +692,14 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("line", ValueKind::Integer),
     ("ref", ValueKind::String),
     ("reason", ValueKind::String),
+    ("rev", ValueKind::String),
+    ("skip-binary", ValueKind::Boolean),
+    ("max-blob-bytes", ValueKind::Integer),
+    ("max-findings", ValueKind::Integer),
+    ("changes", ValueKind::String),
+    ("max-batch", ValueKind::Integer),
+    ("materialize", ValueKind::Boolean),
+    ("prev-base", ValueKind::String),
 ];
 
 fn spec_for(raw_name: &str) -> Option<(&'static str, ValueKind)> {
@@ -1254,6 +1286,85 @@ fn opt_pos_i64(bag: &FlagBag, name: &str, cmd: &str) -> Result<Option<i64>, Pars
     Ok(Some(n))
 }
 
+fn parse_change_list(raw: &str, cmd: &str) -> Result<Vec<i64>, ParseError> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let n = trimmed
+            .parse::<i64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                ParseError::new(format!(
+                    "invalid change number {trimmed:?} for {cmd} --changes"
+                ))
+            })?;
+        out.push(n);
+    }
+    Ok(out)
+}
+
+fn parse_scan(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+    env: &Env,
+) -> Result<Command, ParseError> {
+    let rev = bag
+        .string("rev")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let base = bag
+        .string("base")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let head = bag
+        .string("head")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let scope = match (rev, base, head) {
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            return Err(ParseError::new(
+                "scan accepts either --rev OR --base + --head, not both",
+            ));
+        }
+        (None, Some(b), Some(h)) => graft_core::wire::TreeScanScope::Delta { base: b, head: h },
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            return Err(ParseError::new(
+                "scan delta requires both --base and --head",
+            ));
+        }
+        (Some(r), None, None) => graft_core::wire::TreeScanScope::FullTree { rev: r },
+        (None, None, None) => graft_core::wire::TreeScanScope::FullTree {
+            rev: "HEAD".to_owned(),
+        },
+    };
+    let max_blob = bag.integer("max-blob-bytes", 0)?;
+    if max_blob < 0 {
+        return Err(ParseError::new("scan --max-blob-bytes must be >= 0"));
+    }
+    let max_findings = bag.integer("max-findings", 0)?;
+    if !(0..=1000).contains(&max_findings) {
+        return Err(ParseError::new("scan --max-findings must be in 0..=1000"));
+    }
+    let binary_mode = if bag.boolean("skip-binary", false)? {
+        graft_core::wire::TreeScanBinaryMode::SkipBinary {}
+    } else {
+        graft_core::wire::TreeScanBinaryMode::ScanRaw {}
+    };
+    Ok(Command::Scan(ScanArgs {
+        global: global.clone(),
+        repo: resolve_repo(bag, positionals, env)?,
+        scope,
+        binary_mode,
+        max_blob_bytes: max_blob as u64,
+        max_findings: max_findings as usize,
+    }))
+}
+
 fn parse_train(
     global: &GlobalOpts,
     bag: &FlagBag,
@@ -1263,11 +1374,46 @@ fn parse_train(
     let (action, rest) = match positionals.split_first() {
         Some((s, rest)) if s == "materialize" => (TrainAction::Materialize, rest),
         Some((s, rest)) if s == "execute" => (TrainAction::Execute, rest),
+        Some((s, rest)) if s == "plan" => {
+            let changes = match bag.string("changes") {
+                Some(raw) => parse_change_list(&raw, "train plan")?,
+                None => Vec::new(),
+            };
+            let max_batch = bag.integer("max-batch", 0)?;
+            if !(0..=64).contains(&max_batch) {
+                return Err(ParseError::new("train plan --max-batch must be in 0..=64"));
+            }
+            (
+                TrainAction::Plan {
+                    changes,
+                    max_batch: max_batch as usize,
+                    materialize: bag.boolean("materialize", false)?,
+                    previous_base_oid: bag.string("prev-base").unwrap_or_default(),
+                },
+                rest,
+            )
+        }
+        Some((s, rest)) if s == "bisect" => {
+            let raw = req_flag(bag, "changes", "train bisect")?;
+            let changes = parse_change_list(&raw, "train bisect")?;
+            if changes.len() < 2 {
+                return Err(ParseError::new(
+                    "train bisect --changes requires at least 2 change numbers",
+                ));
+            }
+            (
+                TrainAction::Bisect {
+                    changes,
+                    materialize: bag.boolean("materialize", false)?,
+                },
+                rest,
+            )
+        }
         None => (TrainAction::Status, positionals),
         Some((p, _)) if p.contains('/') => (TrainAction::Status, positionals),
         Some((other, _)) => {
             return Err(ParseError::new(format!(
-                "unknown train subcommand {other:?} (expected materialize|execute)"
+                "unknown train subcommand {other:?} (expected materialize|execute|plan|bisect)"
             )));
         }
     };
@@ -1431,6 +1577,7 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
         "artifact" => parse_artifact(&global, &bag, rest, &env)?,
         "events" => parse_events(&global, &bag, rest, &env)?,
         "radar" => Command::Radar(common_args(&global, &bag, rest, &env)?),
+        "scan" => parse_scan(&global, &bag, rest, &env)?,
         "train" => parse_train(&global, &bag, rest, &env)?,
         "changes" | "pulls" => {
             let limit = if bag.values.contains_key("limit") {
@@ -1508,7 +1655,10 @@ Commands:
   graft review comment <num> [owner/name] --body T [--path P] [--line N] [--commit SHA]
   graft approval create [owner/name] --ref REF --head OID [--ttl SECS] [--reason T]
   graft radar         --server URL --repo owner/name
+  graft scan          [owner/name] [--rev REF | --base BASE --head HEAD] [--skip-binary] [--max-blob-bytes N] [--max-findings N]
   graft train [materialize|execute] [owner/name]
+  graft train plan    [owner/name] [--changes N1,N2,...] [--max-batch N] [--materialize] [--prev-base OID]
+  graft train bisect  [owner/name] --changes N1,N2,... [--materialize]
   graft land <num>    --server URL --repo owner/name
   graft lease claim   --server URL --repo owner/name --kind issue|path_prefix --value SCOPE --login USER [--agent ID] [--machine ID] [--ttl 7200]
   graft lease list    --server URL --repo owner/name

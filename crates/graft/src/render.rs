@@ -114,8 +114,11 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
         ),
         Command::ApprovalCreate(_) => render_approval_create(&value),
         Command::Radar(_) => render_radar(&value),
+        Command::Scan(_) => render_scan(&value),
         Command::Train(args) => match args.action {
             crate::args::TrainAction::Execute => render_train_execute(&value),
+            crate::args::TrainAction::Plan { .. } => render_train_plan(&value),
+            crate::args::TrainAction::Bisect { .. } => render_train_bisect(&value),
             _ => render_train(&value),
         },
         Command::Land(_) => render_land(&value),
@@ -497,6 +500,112 @@ fn render_train(value: &Value) -> String {
     if !final_tree.is_empty() {
         let _ = writeln!(out, "  final tree: {}", short_oid(final_tree));
     }
+    out
+}
+
+fn render_scan(value: &Value) -> String {
+    let mut out = String::new();
+    let outcome = value.get("outcome").unwrap_or(&Value::Null);
+    let kind = as_str(outcome, "kind");
+    let reason = as_str(outcome, "reason");
+    let label = kind.to_ascii_uppercase();
+    if reason.is_empty() {
+        let _ = writeln!(out, "Scan {}: {label}", as_str(value, "repo"));
+    } else {
+        let _ = writeln!(out, "Scan {}: {label} ({reason})", as_str(value, "repo"));
+    }
+    let _ = write!(out, "  rev: {}", short_oid(as_str(value, "rev_oid")));
+    let mb = as_str(value, "merge_base_oid");
+    if !mb.is_empty() {
+        let _ = write!(out, "  merge-base: {}", short_oid(mb));
+    }
+    let pol = as_str(value, "policy_hash");
+    if !pol.is_empty() {
+        let _ = write!(out, "  policy: {}", short_oid(pol));
+    }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  entries: {}  unique: {} (scanned={}, cached={})  excluded: {}  oversized: {}  binary: {}  bytes: {}  {}ms",
+        as_i64(value, "total_entries"),
+        as_i64(value, "unique_blobs"),
+        as_i64(value, "scanned_blobs"),
+        as_i64(value, "cached_blobs"),
+        as_i64(value, "excluded_paths"),
+        as_i64(value, "oversized_blobs"),
+        as_i64(value, "binary_blobs"),
+        as_i64(value, "scanned_bytes"),
+        as_i64(value, "duration_ms"),
+    );
+    for f in as_array(value, "findings") {
+        let _ = writeln!(
+            out,
+            "  - [{}/{}] {} ({})",
+            as_str(f, "code"),
+            as_str(f, "rule_id"),
+            as_str(f, "path"),
+            short_oid(as_str(f, "blob_oid"))
+        );
+    }
+    out
+}
+
+fn render_batch_plan_body(value: &Value, indent: &str, out: &mut String) {
+    let _ = writeln!(
+        out,
+        "{indent}base: {}  batch: {}  tree: {}  included: {}  excluded: {}",
+        short_oid(as_str(value, "base_oid")),
+        short_oid(as_str(value, "batch_digest")),
+        short_oid(as_str(value, "final_tree_oid")),
+        as_array(value, "included").len(),
+        as_array(value, "excluded").len(),
+    );
+    let spec_ref = as_str(value, "speculative_ref");
+    let spec_oid = as_str(value, "speculative_commit_oid");
+    if !spec_ref.is_empty() || !spec_oid.is_empty() {
+        let _ = writeln!(
+            out,
+            "{indent}materialized: {} ({})",
+            spec_ref,
+            short_oid(spec_oid)
+        );
+    }
+    if let Some(dv) = value.get("drift_verdict").filter(|v| !v.is_null()) {
+        let kind = as_str(dv, "kind");
+        let extra = as_str(dv, "reason");
+        let overlaps = as_array(dv, "overlapping_paths");
+        if !extra.is_empty() {
+            let _ = writeln!(out, "{indent}drift: {kind} ({extra})");
+        } else if !overlaps.is_empty() {
+            let _ = writeln!(out, "{indent}drift: {kind} ({} paths)", overlaps.len());
+        } else {
+            let _ = writeln!(out, "{indent}drift: {kind}");
+        }
+    }
+    render_train_entries(as_array(value, "included"), out);
+    render_train_entries(as_array(value, "excluded"), out);
+}
+
+fn render_train_plan(value: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Train plan for {}", as_str(value, "repo"));
+    render_batch_plan_body(value, "  ", &mut out);
+    out
+}
+
+fn render_train_bisect(value: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Train bisect for {} (base={}, split={})",
+        as_str(value, "repo"),
+        short_oid(as_str(value, "base_oid")),
+        as_i64(value, "split_index"),
+    );
+    let _ = writeln!(out, "  Left:");
+    render_batch_plan_body(value.get("left").unwrap_or(&Value::Null), "    ", &mut out);
+    let _ = writeln!(out, "  Right:");
+    render_batch_plan_body(value.get("right").unwrap_or(&Value::Null), "    ", &mut out);
     out
 }
 

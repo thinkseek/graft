@@ -12,7 +12,7 @@ use crate::args::{
     ApprovalCreateArgs, ArtifactGetArgs, ArtifactListArgs, ArtifactMigrateRefsArgs,
     ArtifactPutArgs, ChangeCreateArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
     EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseRenewArgs, MaintainArgs, PeerAction,
-    PeerArgs, RepoCreateArgs, RepoUpdateArgs, ReviewAction, ReviewArgs, ShadowSyncArgs,
+    PeerArgs, RepoCreateArgs, RepoUpdateArgs, ReviewAction, ReviewArgs, ScanArgs, ShadowSyncArgs,
     TrainAction,
 };
 use crate::httpclient::{HttpClient, HttpError, Response};
@@ -155,20 +155,68 @@ impl Api {
                 command,
                 global,
             ),
-            Command::Train(args) => {
-                let (method, suffix) = match args.action {
-                    TrainAction::Status => ("GET", "/train"),
-                    TrainAction::Materialize => ("POST", "/train/materialize"),
-                    TrainAction::Execute => ("POST", "/train/execute"),
-                };
-                self.send_and_render(
-                    method,
-                    &repo_suffix(&args.repo, suffix),
+            Command::Scan(args) => self.scan(args, global, command),
+            Command::Train(args) => match &args.action {
+                TrainAction::Status => self.send_and_render(
+                    "GET",
+                    &repo_suffix(&args.repo, "/train"),
                     None,
                     command,
                     global,
-                )
-            }
+                ),
+                TrainAction::Materialize => self.send_and_render(
+                    "POST",
+                    &repo_suffix(&args.repo, "/train/materialize"),
+                    None,
+                    command,
+                    global,
+                ),
+                TrainAction::Execute => self.send_and_render(
+                    "POST",
+                    &repo_suffix(&args.repo, "/train/execute"),
+                    None,
+                    command,
+                    global,
+                ),
+                TrainAction::Plan {
+                    changes,
+                    max_batch,
+                    materialize,
+                    previous_base_oid,
+                } => {
+                    let payload = graft_core::model::TrainBatchRequest {
+                        changes: changes.clone(),
+                        max_batch: *max_batch,
+                        materialize: *materialize,
+                        previous_base_oid: previous_base_oid.clone(),
+                    };
+                    self.send_json_and_render(
+                        "POST",
+                        &repo_suffix(&args.repo, "/train/plan"),
+                        &payload,
+                        command,
+                        global,
+                    )
+                }
+                TrainAction::Bisect {
+                    changes,
+                    materialize,
+                } => {
+                    let payload = graft_core::model::TrainBatchRequest {
+                        changes: changes.clone(),
+                        max_batch: 0,
+                        materialize: *materialize,
+                        previous_base_oid: String::new(),
+                    };
+                    self.send_json_and_render(
+                        "POST",
+                        &repo_suffix(&args.repo, "/train/bisect"),
+                        &payload,
+                        command,
+                        global,
+                    )
+                }
+            },
             Command::Land(args) => {
                 let path = repo_suffix(&args.repo, &format!("/pulls/{}/land", args.number));
                 let payload = (!args.mode.is_default()).then(|| {
@@ -243,6 +291,36 @@ impl Api {
 
     fn send(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, CliError> {
         check_status(self.http.request(method, path, body)?)
+    }
+
+    fn scan(
+        &self,
+        args: &ScanArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let payload = graft_core::wire::TreeScanRequest {
+            scope: args.scope.clone(),
+            binary_mode: args.binary_mode,
+            max_blob_bytes: args.max_blob_bytes,
+            max_findings: args.max_findings,
+        };
+        let bytes = serde_json::to_vec(&payload).expect("scan request serializes");
+        let body = self.send("POST", &repo_suffix(&args.repo, "/scan"), Some(&bytes))?;
+        let clean = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("outcome")
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(|k| k == "clean")
+            })
+            .unwrap_or(false);
+        Ok(Outcome {
+            text: render::render(command, &body, global.json),
+            ok: clean,
+            raw: None,
+        })
     }
 
     fn repo_create(
@@ -1546,5 +1624,144 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn scan_train_plan_and_bisect_wire_payloads_and_exit_status() {
+        let mock = MockServer::start(|req| match req.target.as_str() {
+            "/api/v1/repos/o/r/scan"
+                if String::from_utf8_lossy(&req.body).contains("\"delta\"") =>
+            {
+                MockReply::json(
+                    200,
+                    r#"{"outcome":{"kind":"findings"},"repo":"o/r","policy_base_oid":"111111111111","policy_hash":"abcd1234","rev_oid":"222222222222","merge_base_oid":"111111111111","total_entries":2,"unique_blobs":2,"scanned_blobs":1,"cached_blobs":1,"excluded_paths":0,"oversized_blobs":0,"binary_blobs":0,"scanned_bytes":64,"duration_ms":3,"findings":[{"path":"a.txt","blob_oid":"333333333333","code":"privacy_violation","rule_id":"github-pat"}]}"#,
+                )
+            }
+            "/api/v1/repos/o/r/scan" => MockReply::json(
+                200,
+                r#"{"outcome":{"kind":"clean"},"repo":"o/r","policy_base_oid":"111111111111","policy_hash":"abcd1234","rev_oid":"111111111111","total_entries":10,"unique_blobs":8,"scanned_blobs":0,"cached_blobs":8,"excluded_paths":1,"oversized_blobs":0,"binary_blobs":0,"scanned_bytes":0,"duration_ms":1,"findings":[]}"#,
+            ),
+            "/api/v1/repos/o/r/train/plan" => MockReply::json(
+                200,
+                r#"{"repo":"o/r","base_branch":"main","base_oid":"111111111111","policy_hash":"abcd1234","final_tree_oid":"444444444444","batch_digest":"555555555555","speculative_commit_oid":"666666666666","speculative_ref":"refs/graft/train/batch/555555555555","included":[{"position":1,"change_number":10,"title":"PR 10","status":"clean"}],"excluded":[],"touched_paths":["src/a.rs"],"drift_verdict":{"kind":"disjoint_clean"},"generated_at":"2026-12-31T00:00:00Z"}"#,
+            ),
+            "/api/v1/repos/o/r/train/bisect" => MockReply::json(
+                200,
+                r#"{"repo":"o/r","base_oid":"111111111111","input_changes":[10,11],"split_index":1,"left":{"repo":"o/r","base_branch":"main","base_oid":"111111111111","policy_hash":"abcd1234","final_tree_oid":"777777777777","batch_digest":"888888888888","included":[{"position":1,"change_number":10,"title":"PR 10","status":"clean"}],"excluded":[],"generated_at":"2026-12-31T00:00:00Z"},"right":{"repo":"o/r","base_branch":"main","base_oid":"111111111111","policy_hash":"abcd1234","final_tree_oid":"999999999999","batch_digest":"aaaaaaaaaaaa","included":[{"position":1,"change_number":11,"title":"PR 11","status":"clean"}],"excluded":[],"generated_at":"2026-12-31T00:00:00Z"}}"#,
+            ),
+            _ => MockReply::json(404, r#"{"error":"not found"}"#),
+        });
+        let api = api_for(&mock);
+
+        // Clean full-tree scan -> ok=true.
+        let clean = api
+            .execute(&parse_cmd(
+                &["scan", "o/r", "--rev", "main", "--skip-binary"],
+                &mock.base_url,
+            ))
+            .unwrap();
+        assert!(clean.ok && clean.text.contains("CLEAN"), "{}", clean.text);
+
+        // Delta scan with findings -> ok=false (CI gate exit 1) while rendering finding path.
+        let dirty = api
+            .execute(&parse_cmd(
+                &[
+                    "scan",
+                    "o/r",
+                    "--base",
+                    "main",
+                    "--head",
+                    "feat",
+                    "--max-blob-bytes",
+                    "1024",
+                    "--max-findings",
+                    "10",
+                ],
+                &mock.base_url,
+            ))
+            .unwrap();
+        assert!(
+            !dirty.ok && dirty.text.contains("FINDINGS") && dirty.text.contains("a.txt"),
+            "{}",
+            dirty.text
+        );
+
+        // Train plan + drift verdict + materialize.
+        let plan = api
+            .execute(&parse_cmd(
+                &[
+                    "train",
+                    "plan",
+                    "o/r",
+                    "--changes",
+                    "10,11",
+                    "--max-batch",
+                    "8",
+                    "--materialize",
+                    "--prev-base",
+                    "000000000001",
+                ],
+                &mock.base_url,
+            ))
+            .unwrap();
+        assert!(
+            plan.ok
+                && plan.text.contains("batch: 555555555555")
+                && plan.text.contains("disjoint_clean"),
+            "{}",
+            plan.text
+        );
+
+        // Train bisect.
+        let bisect = api
+            .execute(&parse_cmd(
+                &[
+                    "train",
+                    "bisect",
+                    "o/r",
+                    "--changes",
+                    "10,11",
+                    "--materialize",
+                ],
+                &mock.base_url,
+            ))
+            .unwrap();
+        assert!(
+            bisect.ok && bisect.text.contains("Left") && bisect.text.contains("Right"),
+            "{}",
+            bisect.text
+        );
+
+        // Verify exact request payloads.
+        assert_eq!(
+            recorded_json(&mock, 0),
+            json!({"scope":{"kind":"full_tree","rev":"main"},"binary_mode":{"kind":"skip_binary"},"max_blob_bytes":0,"max_findings":0})
+        );
+        assert_eq!(
+            recorded_json(&mock, 1),
+            json!({"scope":{"kind":"delta","base":"main","head":"feat"},"binary_mode":{"kind":"scan_raw"},"max_blob_bytes":1024,"max_findings":10})
+        );
+        assert_eq!(
+            recorded_json(&mock, 2),
+            json!({"changes":[10,11],"max_batch":8,"materialize":true,"previous_base_oid":"000000000001"})
+        );
+        assert_eq!(
+            recorded_json(&mock, 3),
+            json!({"changes":[10,11],"max_batch":0,"materialize":true,"previous_base_oid":""})
+        );
+
+        // Invalid CLI combinations rejected cleanly.
+        for bad in [
+            vec!["scan", "o/r", "--base", "main"],
+            vec!["scan", "o/r", "--rev", "main", "--base", "a", "--head", "b"],
+            vec!["train", "bisect", "o/r", "--changes", "10"],
+            vec!["train", "plan", "o/r", "--changes", "abc"],
+        ] {
+            let owned: Vec<String> = bad.into_iter().map(str::to_owned).collect();
+            assert!(
+                crate::args::parse(&owned, crate::args::Env::default()).is_err(),
+                "expected parse error for {owned:?}"
+            );
+        }
     }
 }
