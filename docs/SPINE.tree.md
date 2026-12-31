@@ -55,6 +55,8 @@ thinkseek/graft :: SPINE [LIVE · v0.2]
 │   ├── PolicyVerdict:= Allow { warnings[], core_paths[], blast_modules[], hotspot_hits[] } | Reject { code, rule_id, summary, paths[] }
 │   ├── Attestation  := Pass | Fail { base_also_failed } | InfraError  # 严格绑定 (base_oid, head_oid, check_id, policy_hash)
 │   ├── Principal    := Human { login } | Agent { login, agent_id, machine_id, session_id }
+│   ├── BundleAccess := AuthenticatedOnly {} | PublicRead {}
+│   ├── MainDriftVerdict := Unchanged {} | DisjointClean {} | Overlapping { overlapping_paths[] } | Unverifiable { reason }  # 严格调度提示，绝不绕过精确 base 门禁
 │   └── FencingEpoch := 单调递增 `uint64` (由控制面按仓库签发，数据面所有写操作必须检验 epoch 严防脑裂/过期覆写)
 │
 ├── 3_Package_Layout (Rust workspace · 零外部 Git 依赖 · 单静态二进制 · 强制平面隔离)
@@ -71,9 +73,9 @@ thinkseek/graft :: SPINE [LIVE · v0.2]
 │   │                             Radar/Train/Materialize/Execute/Shadow/Hook 编排；`store.rs` WAL+分页；
 │   │                             `auth.rs` RBAC/Principal；`nodes.rs` 多 DP 注册表；`github.rs`；`compat.rs` Go JSON 兼容
 │   ├── crates/graft-dp/        ──> 数据面 crate:
-│   │                             `dataplane.rs` DP 服务/epoch/CAS/artifact；`gitexec.rs` ODB/`merge-tree --stdin`/
-│   │                             `hash-object`+临时 index `write-tree`/机械冲突重建/GC；`hooks.rs` pre/post-receive；
-│   │                             `rpc.rs` `/internal/dp/*`；`httpdcompat/` Smart HTTP v2 + 手写 HTTP/2/HPACK；
+│   │                             `dataplane.rs` DP 服务/epoch/CAS/artifact；`read_cache.rs` 每仓 `maintain_gen` + 内容寻址 ODB/CommitTree/MergeTree 缓存；
+│   │                             `gitexec.rs` ODB/`merge-tree --stdin`/批量缺对象检查/`maintain_odb` 空闲快路径/机械冲突重建/GC；`hooks.rs` pre/post-receive；
+│   │                             `rpc.rs` `/internal/dp/*`；`httpdcompat/` Smart HTTP v2 (read-through pull-on-miss + 256 KiB gzip 预读上限) + 手写 HTTP/2/HPACK；
 │   │                             `lfs.rs` Git LFS Batch API；`ssh.rs` SSH 传输
 │   ├── ref/git-testsuite/      ──> 上游 `git/git@v2.52.0` 一致性套件锁定参考与执行器 (`UPSTREAM.lock` / `run.sh`)
 │   ├── scripts/                ──> `check.sh`(V0)、`run-git-suite.sh`(V1)、`release.sh`、`upgrade-systemd.sh`、`verify-and-tag.sh`
@@ -90,6 +92,8 @@ thinkseek/graft :: SPINE [LIVE · v0.2]
     ├── CAP-07 · ExactHead_Attestations     ──> `store.rs` + `persona_gate`               <- `train_proof_writethrough_e2e.rs::test_issue32_*`
     ├── CAP-08 · DP_CAS_Artifact_Offload    ──> `dataplane.rs` artifact + `http_body.rs` <- `artifact_put_get_and_attestation` (crates/graft-cp/tests/http_e2e.rs:265)
     ├── CAP-09 · Persona_Shadow_Sync         ──> `controlplane` + DP fetch + mock GitHub    <- `train_proof_writethrough_e2e.rs::test_issue34_*` (本地 mock 实跑；未直连 nwverse/persona)
-    ├── CAP-10 · Persona_CodeHost_Contract  ──> `http.rs` `/api/v1/persona/repos/*` (完整读/写适配，#36 已交付) <- `train_proof_writethrough_e2e.rs::test_issue36_persona_code_host_adapter_full_contract`
-    └── CAP-11 · Git_Suite_Conformance      ──> `httpdcompat/{smart,dispatch,h2}.rs` + `graft-git` <- `./scripts/run-git-suite.sh --mode httpd` (30/30; 详见 [docs/GIT-CONFORMANCE.tree.md](GIT-CONFORMANCE.tree.md))
+    ├── CAP-10 · Persona_CodeHost_Contract  ──> `http.rs` `/api/v1/persona/repos/*` (分页读/写适配 + 严格 `(base,head)` `merge_proof`/`delivery_gate` 一致性，#36/#158/#159) <- `train_proof_writethrough_e2e.rs::test_issue36_persona_code_host_adapter_full_contract`
+    ├── CAP-11 · Git_Suite_Conformance      ──> `httpdcompat/{smart,dispatch,h2}.rs` + `graft-git` <- `./scripts/run-git-suite.sh --mode httpd` (30/30; 详见 [docs/GIT-CONFORMANCE.tree.md](GIT-CONFORMANCE.tree.md))
+    ├── CAP-12 · ZeroLag_Shadow_ReadThrough ──> `smart.rs` pull-on-miss + 60s 负缓存 + 公开 `bundle-uri` + HMAC-SHA256 入站 webhook (`#155`–`#157`/`#159`) <- `test_shadow_read_through_pull_on_miss_and_public_bundle_access` & `test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh`
+    └── CAP-13 · Train_Plan_Bisect_Drift    ──> `controlplane.rs` 子集批规划 (`graft-train-batch-v2` + 幂等 `materialize`) + 单快照 `O(log2 N)` 二分 + fail-closed 调度态漂移检查 (`#158`–`#159`) <- `test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination`
 ```
