@@ -2468,8 +2468,15 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
             return Some(Role::Maintainer);
         }
     }
-    // GET /metrics and GET /api/v1/metrics -> Read (explicit for observability).
+    // GET /metrics, GET /api/v1/metrics, and read-only POST .../repos/{o}/{r}/scan -> Read.
     if method == "GET" && (segs == ["metrics"] || segs == ["api", "v1", "metrics"]) {
+        return Some(Role::Read);
+    }
+    if method == "POST"
+        && segs.len() == 6
+        && segs[..3] == ["api", "v1", "repos"]
+        && segs[5] == "scan"
+    {
         return Some(Role::Read);
     }
     // Multi-DP node administration (#17): every /api/v1/admin/nodes* route
@@ -3094,6 +3101,22 @@ fn dispatch_repo(
     }
     if tail.len() == 2 && tail[0] == "compare" && m == "GET" {
         handle_compare(cp, stream, owner, repo, &tail[1], q);
+        return DispatchOutcome::Handled {};
+    }
+
+    if m == "POST" && tail == ["scan"] {
+        match serde_json::from_slice::<graft_core::wire::TreeScanRequest>(&req.body) {
+            Ok(sr) => match cp.scan_tree(
+                owner,
+                repo,
+                &sr,
+                matches!(auth.role(), Some(Role::Maintainer | Role::Admin)),
+            ) {
+                Ok(rep) => send_json(stream, 200, &rep),
+                Err(e) => send_cp_error(stream, &e),
+            },
+            Err(e) => send_error(stream, 400, &format!("invalid scan request body: {e}")),
+        }
         return DispatchOutcome::Handled {};
     }
 

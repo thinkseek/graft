@@ -36,9 +36,9 @@ use graft_core::wire::{
     BlobRef, ChainMergeTreeRequest, ChainMergeTreeStep, CommitInfoRequest, CommitTreeRequest,
     DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, HookRefResult, HookRequest,
     HookResponse, LandRequest, MaintainRequest, MergeTreeJob, MergeTreeResult, PeerProbeRequest,
-    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ShadowFetchRequest,
-    UpdateRefRequest, UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options,
-    strict_lease_enabled,
+    ReadBlobRequest, Ref, RepoKey, ResolveRefRequest, ScanRequest, ScanTreeRequest,
+    ShadowFetchRequest, TreeScanReport, TreeScanRequest, TreeScanScope, UpdateRefRequest,
+    UpstreamPushPolicy, UpstreamPushRequest, lease_id_from_push_options, strict_lease_enabled,
 };
 
 use crate::auth::{
@@ -454,6 +454,14 @@ impl ConcurrencyGate {
         *active += 1;
         GatePermit { gate: self }
     }
+
+    fn try_acquire(&self) -> Option<GatePermit<'_>> {
+        let mut active = self.active.lock().expect("gate lock poisoned");
+        (*active < self.limit).then(|| {
+            *active += 1;
+            GatePermit { gate: self }
+        })
+    }
 }
 
 const MAX_CONCURRENT_ANALYSIS: usize = 8;
@@ -501,6 +509,8 @@ pub struct ControlPlane {
     train_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Global bound on simultaneous cross-repo radar/train Git recomputations.
     analysis_gate: ConcurrencyGate,
+    /// Dedicated non-blocking concurrency cap for `/scan` so scans never starve `/train` or `/radar`.
+    scan_gate: ConcurrencyGate,
     /// Exact per-repository lock map for shadow sync / peer push / maintenance.
     /// Keyed only by validated `owner/name` coordinates so distinct repos never
     /// collide on a shared stripe.
@@ -633,6 +643,7 @@ impl ControlPlane {
             radar_locks: Mutex::new(HashMap::new()),
             train_locks: Mutex::new(HashMap::new()),
             analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
+            scan_gate: ConcurrencyGate::new(4),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
             mutation_locks: Mutex::new(HashMap::new()),
@@ -3095,6 +3106,95 @@ impl ControlPlane {
             self.materialize_batch_plan(owner, name, &mut plan, author)?;
         }
         Ok(plan)
+    }
+
+    /// Zero-checkout bare-ODB full-tree or delta content scan backed by the
+    /// Data Plane's content-addressed `(blob_oid, rules_digest)` verdict cache.
+    /// Policy is loaded strictly from the repository's trusted default branch.
+    pub fn scan_tree(
+        &self,
+        owner: &str,
+        name: &str,
+        req: &TreeScanRequest,
+        show_all: bool,
+    ) -> CpResult<TreeScanReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let head_target = repo_head_target(self, &cfg);
+        let check_rev = |r: &str| -> CpResult<()> {
+            let t = r.trim();
+            graft_core::model::validate_git_revision(t).map_err(CpError::invalid)?;
+            let train = t
+                .strip_prefix("refs/graft/train/")
+                .is_some_and(graft_core::model::valid_branch_name);
+            if !show_all
+                && !train
+                && is_hidden_revision_with_head(t, &cfg.hide_ref_prefixes, head_target.as_deref())
+            {
+                return Err(CpError::not_found(format!("revision {t} not found")));
+            }
+            Ok(())
+        };
+        let is_full = match &req.scope {
+            TreeScanScope::FullTree { rev } => {
+                check_rev(rev)?;
+                true
+            }
+            TreeScanScope::Delta { base, head } => {
+                check_rev(base)?;
+                check_rev(head)?;
+                false
+            }
+        };
+        let _permit = self
+            .scan_gate
+            .try_acquire()
+            .ok_or_else(|| CpError::NodeUnavailable("too many concurrent scans".into()))?;
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.into(),
+            name: name.into(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        let base_oid = if base_res.found {
+            base_res.oid
+        } else {
+            String::new()
+        };
+        if !base_oid.is_empty()
+            && let pb = self.dp.read_blob(ReadBlobRequest {
+                owner: owner.into(),
+                name: name.into(),
+                rev: base_oid.clone(),
+                path: ".graft/policy.json".into(),
+                git_env: Vec::new(),
+            })?
+            && pb.found
+        {
+            parse_policy_file_strict(&pb.content).map_err(|e| CpError::invalid(e.to_string()))?;
+        }
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+        let (mut dp_req, mut max_scan_bytes) = (req.clone(), tp.max_scan_bytes);
+        dp_req.max_blob_bytes = if req.max_blob_bytes == 0 {
+            tp.max_blob_bytes
+        } else {
+            req.max_blob_bytes.min(tp.max_blob_bytes)
+        };
+        if is_full && max_scan_bytes == graft_core::model::DEFAULT_MAX_SCAN_BYTES {
+            max_scan_bytes = 1536 << 20;
+        }
+        let mut rep = self.dp.scan_tree(ScanTreeRequest {
+            owner: owner.into(),
+            name: name.into(),
+            req: dp_req,
+            privacy_literals: tp.privacy_literals,
+            custom_rules: tp.custom_rules,
+            scan_exclude_globs: tp.scan_exclude_globs,
+            max_scan_bytes,
+        })?;
+        rep.repo = cfg.full_name();
+        rep.policy_base_oid = base_oid;
+        rep.policy_hash = tp.policy_hash;
+        Ok(rep)
     }
 
     /// Split a semantically failing speculative batch (`len >= 2`) into two

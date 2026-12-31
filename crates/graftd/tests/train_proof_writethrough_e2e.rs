@@ -6984,3 +6984,550 @@ fn test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination() {
         "stale mergeability must be pending, never ready: {p4_status}"
     );
 }
+
+#[test]
+fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
+    let scratch = ScratchDir::new("odb-tree-scan");
+    let tokens = TokenSet {
+        reader: "w7-scan-reader-0001".into(),
+        writer: "w7-scan-writer-0002".into(),
+        maintainer: "w7-scan-maint-0003".into(),
+        admin: "w7-scan-admin-0004".into(),
+    };
+    let (addr, _daemon, data_dir) = spawn_strict(&scratch, &tokens);
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "scanrepo",
+        json!({
+            "default_branch": "main",
+            "mode": "primary",
+            "hide_ref_prefixes": ["refs/heads/artifacts/"],
+        }),
+    );
+
+    let bare_repo = data_dir.join("dp-repos/acme/scanrepo/repo.git");
+    let maint_remote = auth_url(addr, "acme", "scanrepo", &tokens.maintainer);
+    let work = init_work(&scratch.path().join("work"));
+    fs::create_dir_all(work.join(".graft")).unwrap();
+    fs::write(
+        work.join(".graft/policy.json"),
+        serde_json::to_string_pretty(&json!({
+            "scan_exclude_globs": ["vendor/**"],
+            "custom_rules": [
+                {
+                    "id": "no-corp-canary",
+                    "pattern": "CORP_CANARY_TOKEN_[0-9]{4}",
+                    "description": "Reject synthetic canary markers"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(work.join("README.md"), "# Clean repo\n").unwrap();
+    fs::write(work.join("src_a.txt"), "hello world\n").unwrap();
+    fs::write(work.join("src_b.txt"), "hello world\n").unwrap(); // duplicate blob OID of src_a.txt
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "clean main with trusted policy"]);
+    let main_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(&work, &["push", &maint_remote, "main:refs/heads/main"]);
+
+    // 1. Cold FullTree scan on clean main with Read token -> Clean, 0 cached, 3 unique blobs
+    // (.graft/policy.json, README.md, and deduplicated src_a.txt == src_b.txt).
+    let (c1, r1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/heads/main"}})),
+    );
+    assert_eq!(c1, 200, "cold full_tree scan failed: {r1}");
+    assert_eq!(r1["outcome"]["kind"], "clean", "{r1}");
+    assert_eq!(r1["repo"], "acme/scanrepo");
+    assert_eq!(r1["policy_base_oid"], main_oid);
+    assert_eq!(r1["rev_oid"], main_oid);
+    assert_eq!(r1["total_entries"], 4);
+    assert_eq!(r1["unique_blobs"], 3);
+    assert_eq!(r1["scanned_blobs"], 3);
+    assert_eq!(r1["cached_blobs"], 0);
+
+    // 2. Warm FullTree scan on identical main -> 100% content-addressed cache hit (0 blobs read!).
+    let (c2, r2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/heads/main"}})),
+    );
+    assert_eq!(c2, 200, "warm full_tree scan failed: {r2}");
+    assert_eq!(r2["outcome"]["kind"], "clean");
+    assert_eq!(r2["unique_blobs"], 3);
+    assert_eq!(
+        r2["scanned_blobs"], 0,
+        "warm scan must hit cache 100%: {r2}"
+    );
+    assert_eq!(
+        r2["cached_blobs"], 3,
+        "warm scan must hit all 3 blobs: {r2}"
+    );
+
+    // 3. Create untrusted PR branch directly in bare ODB (simulating mirrored GitHub PR) that:
+    //    - injects a GitHub PAT secret in TWO files with identical content (duplicate blob OID),
+    //    - injects a custom-rule canary match,
+    //    - places a secret under excluded `vendor/secret.txt`,
+    //    - places a secret inside a NUL-byte binary blob `assets/bin.dat`,
+    //    - attempts to tamper `.graft/policy.json` to disable all rules & exclude everything (`**`).
+    let synth_pat = format!("{}_{}", "ghp", "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6Q7R8");
+    git_ok(&work, &["checkout", "-b", "feat/scan", &main_oid]);
+    fs::create_dir_all(work.join("leaks")).unwrap();
+    fs::create_dir_all(work.join("vendor")).unwrap();
+    fs::create_dir_all(work.join("assets")).unwrap();
+    fs::write(
+        work.join("leaks/secret.txt"),
+        format!("token={synth_pat}\n"),
+    )
+    .unwrap();
+    fs::write(
+        work.join("leaks/secret_dup.txt"),
+        format!("token={synth_pat}\n"),
+    )
+    .unwrap();
+    fs::write(
+        work.join("leaks/custom.txt"),
+        "marker=CORP_CANARY_TOKEN_9042\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join("vendor/secret.txt"),
+        format!("ignored={synth_pat}\n"),
+    )
+    .unwrap();
+    let mut bin_payload = vec![0u8, 1u8, 2u8, 0u8];
+    bin_payload.extend_from_slice(format!("binary_token={synth_pat}\n").as_bytes());
+    fs::write(work.join("assets/bin.dat"), &bin_payload).unwrap();
+    fs::write(
+        work.join(".graft/policy.json"),
+        r#"{"scan_exclude_globs":["**"],"custom_rules":[]}"#,
+    )
+    .unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(
+        &work,
+        &["commit", "-m", "untrusted PR with leaks and policy tamper"],
+    );
+    let feat_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/scan:refs/heads/feat/scan",
+        ],
+    );
+    // Also create a hidden ref and an allowed train ref pointing to main.
+    git_ok(
+        &bare_repo,
+        &["update-ref", "refs/heads/artifacts/secret", &main_oid],
+    );
+    git_ok(
+        &bare_repo,
+        &["update-ref", "refs/graft/internal", &main_oid],
+    );
+    git_ok(
+        &bare_repo,
+        &["update-ref", "refs/graft/train/batch-1", &main_oid],
+    );
+
+    // 4. FullTree scan on feat/scan with default SkipBinary:
+    //    - Trusted main policy still applies (tampered PR policy ignored!).
+    //    - Unchanged README.md + src_a.txt/src_b.txt hit cache (2 cached blobs!).
+    //    - Both leaks/secret.txt & leaks/secret_dup.txt reported from 1 scanned duplicate blob.
+    //    - leaks/custom.txt caught by main's custom rule.
+    //    - vendor/secret.txt excluded (excluded_paths == 1).
+    //    - assets/bin.dat skipped as binary (binary_blobs == 1).
+    // 4. FullTree scan on feat/scan with default ScanRaw (fail-closed):
+    //    - Trusted main policy still applies (tampered PR policy ignored!).
+    //    - Unchanged README.md + src_a.txt/src_b.txt hit cache (2 cached blobs!).
+    //    - Both leaks/secret.txt & leaks/secret_dup.txt reported from 1 scanned duplicate blob.
+    //    - leaks/custom.txt caught by main's custom rule.
+    //    - assets/bin.dat ALSO caught by default ScanRaw!
+    //    - vendor/secret.txt excluded (excluded_paths == 1).
+    let (c3, r3) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/heads/feat/scan"}})),
+    );
+    assert_eq!(c3, 200, "full_tree feat/scan failed: {r3}");
+    assert_eq!(r3["outcome"]["kind"], "findings", "{r3}");
+    assert_eq!(r3["policy_base_oid"], main_oid);
+    assert_eq!(
+        r3["cached_blobs"], 2,
+        "unchanged blobs from main must hit cache: {r3}"
+    );
+    assert_eq!(r3["excluded_paths"], 1, "vendor/** must be excluded: {r3}");
+    assert_eq!(
+        r3["binary_blobs"], 0,
+        "ScanRaw default scans binary blobs: {r3}"
+    );
+    let paths3: Vec<&str> = r3["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(paths3.contains(&"leaks/secret.txt"), "{r3}");
+    assert!(
+        paths3.contains(&"leaks/secret_dup.txt"),
+        "duplicate tainted blob must report every non-excluded path: {r3}"
+    );
+    assert!(
+        paths3.contains(&"leaks/custom.txt"),
+        "trusted custom rule must hold: {r3}"
+    );
+    assert!(
+        paths3.contains(&"assets/bin.dat"),
+        "default ScanRaw must catch secrets inside binary blobs: {r3}"
+    );
+    assert!(!paths3.contains(&"vendor/secret.txt"), "{r3}");
+
+    // 5. Explicit SkipBinary opt-in binds binary_mode into rules_digest -> skips assets/bin.dat without cache collision!
+    let (c4, r4) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "full_tree", "rev": "refs/heads/feat/scan"},
+            "binary_mode": {"kind": "skip_binary"}
+        })),
+    );
+    assert_eq!(c4, 200, "skip_binary failed: {r4}");
+    assert_eq!(r4["outcome"]["kind"], "findings");
+    assert_eq!(
+        r4["binary_blobs"], 1,
+        "SkipBinary must skip NUL binary: {r4}"
+    );
+    assert!(
+        !r4["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "assets/bin.dat"),
+        "skip_binary must not collide with scan_raw cache entries: {r4}"
+    );
+
+    // 6. Delta { base, head } scans ONLY changed entries (6 changed files, 0 blobs scanned due to warm cache!).
+    let (c5, r5) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": "refs/heads/main", "head": "refs/heads/feat/scan"}
+        })),
+    );
+    assert_eq!(c5, 200, "delta scan failed: {r5}");
+    assert_eq!(r5["outcome"]["kind"], "findings");
+    assert_eq!(r5["rev_oid"], feat_oid);
+    assert_eq!(r5["merge_base_oid"], main_oid);
+    assert_eq!(
+        r5["total_entries"], 6,
+        "only the 6 added/modified files in delta: {r5}"
+    );
+    assert_eq!(
+        r5["scanned_blobs"], 0,
+        "all delta blobs already cached from full_tree: {r5}"
+    );
+    assert_eq!(r5["findings"].as_array().unwrap().len(), 4, "{r5}");
+
+    // 7. Fail-closed max_findings truncation -> outcome.kind == "truncated".
+    let (c6, r6) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": "main", "head": "feat/scan"},
+            "max_findings": 1
+        })),
+    );
+    assert_eq!(c6, 200, "truncated scan failed: {r6}");
+    assert_eq!(r6["outcome"]["kind"], "truncated", "{r6}");
+    assert_eq!(r6["findings"].as_array().unwrap().len(), 1);
+
+    // 8. Tight max_blob_bytes on a fresh commit marks oversized WITHOUT poisoning cache!
+    git_ok(&work, &["checkout", "-b", "feat/oversized", &main_oid]);
+    fs::write(
+        work.join("big_secret.txt"),
+        format!("prefix-padding-to-exceed-16-bytes-{synth_pat}\n"),
+    )
+    .unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "oversized secret blob"]);
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/oversized:refs/heads/feat/oversized",
+        ],
+    );
+    let (c7a, r7a) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": "main", "head": "feat/oversized"},
+            "max_blob_bytes": 16
+        })),
+    );
+    assert_eq!(c7a, 200, "tight max_blob_bytes delta failed: {r7a}");
+    assert_eq!(r7a["oversized_blobs"], 1, "{r7a}");
+    assert_eq!(
+        r7a["scanned_blobs"], 0,
+        "oversized blob must not count as scanned: {r7a}"
+    );
+    assert_eq!(
+        r7a["outcome"]["kind"], "truncated",
+        "oversized blob must fail closed as truncated, never clean: {r7a}"
+    );
+    // Re-scanning with default max_blob_bytes must NOT hit a poisoned Oversized cache entry!
+    let (c7b, r7b) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": "main", "head": "feat/oversized"}
+        })),
+    );
+    assert_eq!(
+        c7b, 200,
+        "default max_blob_bytes delta after tight cap failed: {r7b}"
+    );
+    assert_eq!(
+        r7b["outcome"]["kind"], "findings",
+        "Oversized must never poison cache: {r7b}"
+    );
+    assert_eq!(r7b["scanned_blobs"], 1, "{r7b}");
+    assert_eq!(r7b["findings"][0]["path"], "big_secret.txt");
+
+    // 9. Hidden-ref & internal-ref isolation for Read tokens vs allowed refs/graft/train/*.
+    for hidden in [
+        "refs/heads/artifacts/secret",
+        "artifacts/secret",
+        "refs/graft/internal",
+        "refs/graft/train/../../internal",
+    ] {
+        let (ch, bh) = api_json(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/scanrepo/scan",
+            Some(&tokens.reader),
+            Some(&json!({"scope": {"kind": "full_tree", "rev": hidden}})),
+        );
+        assert!(
+            ch == 400 || ch == 404,
+            "hidden/invalid rev {hidden} must be rejected (got {ch}): {bh}"
+        );
+    }
+    let (ct, rt) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/graft/train/batch-1"}})),
+    );
+    assert_eq!(
+        ct, 200,
+        "refs/graft/train/* must be scannable by Read CI tokens: {rt}"
+    );
+    assert_eq!(rt["outcome"]["kind"], "clean");
+
+    // 10. Multi-worker parallel cat-file --batch path (>= 70 unique blobs) + refs/replace/* cache bypass.
+    git_ok(&work, &["checkout", "-b", "feat/parallel", &main_oid]);
+    fs::create_dir_all(work.join("bulk")).unwrap();
+    for i in 0..72 {
+        let body = if i == 55 {
+            format!("file {i} carries {synth_pat}\n")
+        } else {
+            format!("clean file payload #{i}\n")
+        };
+        fs::write(work.join(format!("bulk/f_{i:03}.txt")), body).unwrap();
+    }
+    git_ok(&work, &["add", "."]);
+    git_ok(
+        &work,
+        &["commit", "-m", "72 unique blobs for parallel worker fanout"],
+    );
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/parallel:refs/heads/feat/parallel",
+        ],
+    );
+    let (cp1, rp1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/heads/feat/parallel"}})),
+    );
+    assert_eq!(cp1, 200, "parallel 72-blob scan failed: {rp1}");
+    assert_eq!(rp1["outcome"]["kind"], "findings", "{rp1}");
+    assert_eq!(
+        rp1["scanned_blobs"], 72,
+        "72 new blobs must be scanned in parallel: {rp1}"
+    );
+    assert_eq!(rp1["cached_blobs"], 3, "3 main blobs must hit cache: {rp1}");
+    assert_eq!(rp1["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(rp1["findings"][0]["path"], "bulk/f_055.txt");
+
+    // Warm repeat hits 100% cache (75 cached, 0 scanned).
+    let (cp2, rp2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/heads/feat/parallel"}})),
+    );
+    assert_eq!(cp2, 200);
+    assert_eq!(rp2["scanned_blobs"], 0);
+    assert_eq!(rp2["cached_blobs"], 75);
+    assert_eq!(rp2["findings"][0]["path"], "bulk/f_055.txt");
+
+    // Install a refs/replace/<blob_oid> replacing clean bulk/f_000.txt with the tainted blob ->
+    // BlobScanCache MUST bypass so the replaced secret is detected immediately!
+    let clean_blob = git_ok(
+        &bare_repo,
+        &["rev-parse", "refs/heads/feat/parallel:bulk/f_000.txt"],
+    );
+    let tainted_blob = git_ok(
+        &bare_repo,
+        &["rev-parse", "refs/heads/feat/parallel:bulk/f_055.txt"],
+    );
+    git_ok(
+        &bare_repo,
+        &[
+            "update-ref",
+            &format!("refs/replace/{clean_blob}"),
+            &tainted_blob,
+        ],
+    );
+    let (cp3, rp3) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": "refs/heads/feat/parallel"}})),
+    );
+    assert_eq!(cp3, 200, "refs/replace scan failed: {rp3}");
+    assert_eq!(
+        rp3["cached_blobs"], 0,
+        "refs/replace/* must bypass blob scan cache: {rp3}"
+    );
+    let repl_paths: Vec<&str> = rp3["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        repl_paths.contains(&"bulk/f_000.txt"),
+        "refs/replace tainted blob must be detected: {rp3}"
+    );
+    // Clean up replace ref so subsequent checks exercise normal cacheable flow.
+    git_ok(
+        &bare_repo,
+        &["update-ref", "-d", &format!("refs/replace/{clean_blob}")],
+    );
+
+    // 11. P1-1 regression: Delta must catch symlink (120000) -> regular file (100644) typechange
+    //     containing a secret, while skipping pure chmod (100644 -> 100755) with identical blob OID!
+    git_ok(&work, &["checkout", "-b", "feat/typebase", &main_oid]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("README.md", work.join("link_target")).unwrap();
+    git_ok(&work, &["add", "link_target"]);
+    git_ok(&work, &["commit", "-m", "add symlink"]);
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/typebase:refs/heads/feat/typebase",
+        ],
+    );
+    git_ok(&work, &["checkout", "-b", "feat/typechange"]);
+    fs::remove_file(work.join("link_target")).unwrap();
+    fs::write(
+        work.join("link_target"),
+        format!("typechange_secret={synth_pat}\n"),
+    )
+    .unwrap();
+    git_ok(&work, &["update-index", "--chmod=+x", "src_a.txt"]);
+    git_ok(&work, &["add", "link_target"]);
+    git_ok(
+        &work,
+        &["commit", "-m", "symlink->regular secret + pure chmod"],
+    );
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/typechange:refs/heads/feat/typechange",
+        ],
+    );
+    let (ctc, rtc) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": "feat/typebase", "head": "feat/typechange"}
+        })),
+    );
+    assert_eq!(ctc, 200, "typechange delta failed: {rtc}");
+    assert_eq!(rtc["outcome"]["kind"], "findings", "{rtc}");
+    assert_eq!(
+        rtc["total_entries"], 1,
+        "only symlink->regular file must enter delta, pure chmod src_a.txt skipped: {rtc}"
+    );
+    assert_eq!(rtc["findings"][0]["path"], "link_target");
+
+    // 12. P2-7 regression: Malformed .graft/policy.json on default branch must fail closed (400).
+    git_ok(
+        &work,
+        &["checkout", "-f", "-b", "feat/badpolicy", &main_oid],
+    );
+    fs::write(work.join(".graft/policy.json"), "{not-valid-json").unwrap();
+    git_ok(&work, &["add", ".graft/policy.json"]);
+    git_ok(&work, &["commit", "-m", "corrupt default-branch policy"]);
+    let bad_policy_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/badpolicy:refs/heads/main",
+        ],
+    );
+    let (cbp, bbp) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": bad_policy_oid}})),
+    );
+    assert_eq!(
+        cbp, 400,
+        "malformed .graft/policy.json on default branch must fail closed with 400: {bbp}"
+    );
+}

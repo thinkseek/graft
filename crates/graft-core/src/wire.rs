@@ -647,6 +647,96 @@ pub struct ScanResponse {
     pub paths: Vec<String>,
 }
 
+/// Scope selector for zero-checkout bare-ODB tree/delta content scanning.
+/// `Delta` compares `merge_base(base, head)..head` (final added/modified/typechanged blobs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TreeScanScope {
+    FullTree { rev: String },
+    Delta { base: String, head: String },
+}
+
+/// Explicit binary-blob policy for bare-ODB tree scanning.
+/// Defaults to `ScanRaw` (fail-closed, scanning all blobs); `SkipBinary` is an
+/// explicit caller opt-in that skips blobs containing NUL in the first 8 KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TreeScanBinaryMode {
+    SkipBinary {},
+    ScanRaw {},
+}
+
+impl Default for TreeScanBinaryMode {
+    fn default() -> Self {
+        Self::ScanRaw {}
+    }
+}
+
+/// Closed fail-closed outcome of a bare-ODB tree/delta scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TreeScanOutcome {
+    Clean {},
+    Findings {},
+    Truncated { reason: String },
+}
+
+/// One secret/privacy/custom-rule match produced by zero-checkout ODB scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeScanFinding {
+    pub path: String,
+    pub blob_oid: String,
+    pub code: String,
+    pub rule_id: String,
+}
+
+/// Public HTTP request body for `POST /api/v1/repos/{owner}/{repo}/scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeScanRequest {
+    pub scope: TreeScanScope,
+    #[serde(default)]
+    pub binary_mode: TreeScanBinaryMode,
+    #[serde(default)]
+    pub max_blob_bytes: u64,
+    #[serde(default)]
+    pub max_findings: usize,
+}
+
+/// Internal DP RPC request for `/internal/dp/git/scan-tree`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanTreeRequest {
+    pub owner: String,
+    pub name: String,
+    pub req: TreeScanRequest,
+    pub privacy_literals: Vec<String>,
+    pub custom_rules: Vec<CustomScanRule>,
+    pub scan_exclude_globs: Vec<String>,
+    pub max_scan_bytes: u64,
+}
+
+/// Result of a zero-checkout bare-ODB scan (shared by DP RPC and public API).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeScanReport {
+    pub outcome: TreeScanOutcome,
+    pub repo: String,
+    pub policy_base_oid: String,
+    pub policy_hash: String,
+    pub rev_oid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merge_base_oid: String,
+    pub total_entries: u64,
+    pub unique_blobs: u64,
+    pub scanned_blobs: u64,
+    pub cached_blobs: u64,
+    pub excluded_paths: u64,
+    pub oversized_blobs: u64,
+    pub binary_blobs: u64,
+    pub scanned_bytes: u64,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<TreeScanFinding>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateRefRequest {
     pub owner: String,
