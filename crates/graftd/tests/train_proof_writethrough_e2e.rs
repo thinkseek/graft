@@ -7531,3 +7531,247 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
         "malformed .graft/policy.json on default branch must fail closed with 400: {bbp}"
     );
 }
+
+#[test]
+fn test_merkle_scan_incremental_parity_and_tight_blob_limit() {
+    let scratch = ScratchDir::new("merkle-scan-parity");
+    let tokens = TokenSet {
+        reader: "w8-merkle-reader-0001".into(),
+        writer: "w8-merkle-writer-0002".into(),
+        maintainer: "w8-merkle-maint-0003".into(),
+        admin: "w8-merkle-admin-0004".into(),
+    };
+    let (addr, _daemon, data_dir) = spawn_strict(&scratch, &tokens);
+    let _ = create_repo(
+        addr,
+        &tokens.admin,
+        "acme",
+        "merkle",
+        json!({"default_branch": "main", "mode": "primary"}),
+    );
+    let bare = data_dir.join("dp-repos/acme/merkle/repo.git");
+    let remote = auth_url(addr, "acme", "merkle", &tokens.maintainer);
+    let work = init_work(&scratch.path().join("work"));
+    let pat = format!("{}_{}", "ghp", "Z9Y8X7W6V5U4T3S2R1Q0P9O8N7M6L5K4J3I2");
+
+    // Base main: clean trusted policy pushed via HTTP.
+    fs::create_dir_all(work.join(".graft")).unwrap();
+    fs::write(
+        work.join(".graft/policy.json"),
+        r#"{"scan_exclude_globs":["vendor/**"]}"#,
+    )
+    .unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "clean trusted policy"]);
+    git_ok(&work, &["push", &remote, "main:refs/heads/main"]);
+
+    // Commit 1 (mirrored branch): clean + excluded + oversized (200B when max_blob=100) + symlink + binary + secret.
+    fs::create_dir_all(work.join("vendor")).unwrap();
+    fs::write(work.join("a_clean.txt"), "hello clean world\n").unwrap();
+    fs::write(work.join("b_dup.txt"), "hello clean world\n").unwrap();
+    fs::write(work.join("c_big.txt"), "x".repeat(200)).unwrap();
+    fs::write(work.join("d_reg_to_link.txt"), format!("old={pat}\n")).unwrap();
+    fs::write(work.join("e_bin.dat"), b"\0\x01binary-payload\n").unwrap();
+    fs::write(work.join("vendor/ign.txt"), format!("skip={pat}\n")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a_clean.txt", work.join("f_link_to_reg")).unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-m", "c1 base"]);
+    let c1 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &bare,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/main:refs/heads/feat/merkle-1",
+        ],
+    );
+
+    // Prime warm snapshot for both ScanRaw (max_blob=100) and SkipBinary (max_blob=100).
+    let req_raw = |rev: &str| {
+        json!({
+            "scope": {"kind": "full_tree", "rev": rev},
+            "max_blob_bytes": 100
+        })
+    };
+    let req_skip = |rev: &str| {
+        json!({
+            "scope": {"kind": "full_tree", "rev": rev},
+            "binary_mode": {"kind": "skip_binary"},
+            "max_blob_bytes": 100
+        })
+    };
+    let (s1, r1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&req_raw(&c1)),
+    );
+    assert_eq!(s1, 200, "{r1}");
+    assert_eq!(r1["oversized_blobs"], 1, "{r1}");
+    assert_eq!(r1["findings"].as_array().unwrap().len(), 1, "{r1}");
+    let (s1s, r1s) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&req_skip(&c1)),
+    );
+    assert_eq!(s1s, 200, "{r1s}");
+    assert_eq!(r1s["binary_blobs"], 1, "{r1s}");
+
+    // Commit 2: exercise every Merkle transition at once:
+    // - shrink c_big.txt (oversized -> normal)
+    // - grow a_clean.txt (normal -> oversized)
+    // - pure chmod on b_dup.txt (same OID -> 0 change)
+    // - replace d_reg_to_link.txt (regular finding -> symlink, finding disappears!)
+    // - replace f_link_to_reg (symlink -> regular with secret!)
+    // - add g_secret.txt & h_secret_dup.txt (duplicate tainted OID)
+    // - delete vendor/ign.txt (excluded_paths decrements)
+    // - delete e_bin.dat (binary_blobs decrements under SkipBinary)
+    fs::write(work.join("c_big.txt"), "small now\n").unwrap();
+    fs::write(work.join("a_clean.txt"), "y".repeat(220)).unwrap();
+    git_ok(&work, &["update-index", "--chmod=+x", "b_dup.txt"]);
+    fs::remove_file(work.join("d_reg_to_link.txt")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("b_dup.txt", work.join("d_reg_to_link.txt")).unwrap();
+    fs::remove_file(work.join("f_link_to_reg")).unwrap();
+    fs::write(work.join("f_link_to_reg"), format!("link_now={pat}\n")).unwrap();
+    fs::write(work.join("g_secret.txt"), format!("dup={pat}\n")).unwrap();
+    fs::write(work.join("h_secret_dup.txt"), format!("dup={pat}\n")).unwrap();
+    fs::remove_file(work.join("vendor/ign.txt")).unwrap();
+    fs::remove_file(work.join("e_bin.dat")).unwrap();
+    git_ok(&work, &["add", "-A"]);
+    git_ok(&work, &["commit", "-m", "c2 complex merkle transitions"]);
+    let c2 = git_ok(&work, &["rev-parse", "HEAD"]);
+    // Commit 3: empty commit sharing identical tree_oid with c2 (tests ScanFullTree exact hit with distinct rev_oid).
+    git_ok(&work, &["commit", "--allow-empty", "-m", "c3 same tree"]);
+    let c3 = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &bare,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/main:refs/heads/feat/merkle",
+        ],
+    );
+
+    // Incremental Merkle scan on c2 (both ScanRaw & SkipBinary).
+    let (s2, r2_inc) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&req_raw(&c2)),
+    );
+    assert_eq!(s2, 200, "{r2_inc}");
+    assert_eq!(r2_inc["outcome"]["kind"], "findings", "{r2_inc}");
+    assert_eq!(r2_inc["oversized_blobs"], 1, "{r2_inc}");
+    assert_eq!(r2_inc["excluded_paths"], 0, "{r2_inc}");
+    let (s2s, r2s_inc) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&req_skip(&c2)),
+    );
+    assert_eq!(s2s, 200, "{r2s_inc}");
+    assert_eq!(r2s_inc["binary_blobs"], 0, "{r2s_inc}");
+
+    // Same-tree commit c3 must hit ScanFullTree cache (0 scanned, rev_oid == c3).
+    let (s3, r3_hit) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&req_raw(&c3)),
+    );
+    assert_eq!(s3, 200, "{r3_hit}");
+    assert_eq!(r3_hit["rev_oid"], c3);
+    assert_eq!(r3_hit["scanned_blobs"], 0, "{r3_hit}");
+    assert_eq!(r3_hit["findings"], r2_inc["findings"]);
+
+    // Cross-check 100% field-for-field parity against a cold scan (bypassing cache via fresh max_findings=199).
+    let (sc, r2_cold) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "full_tree", "rev": c2},
+            "max_blob_bytes": 100,
+            "max_findings": 199
+        })),
+    );
+    assert_eq!(sc, 200, "{r2_cold}");
+    for field in [
+        "outcome",
+        "total_entries",
+        "unique_blobs",
+        "excluded_paths",
+        "oversized_blobs",
+        "binary_blobs",
+        "findings",
+    ] {
+        assert_eq!(
+            r2_inc[field], r2_cold[field],
+            "Merkle incremental mismatch on {field}: inc={r2_inc} cold={r2_cold}"
+        );
+    }
+
+    // Tight-after-wide max_blob_bytes regression: cache a 200B clean blob at max_blob=1024,
+    // then scan Delta and FullTree at max_blob=64 -> MUST report oversized/truncated, never clean!
+    let (sw, rw) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": c1, "head": c2},
+            "max_blob_bytes": 1024
+        })),
+    );
+    assert_eq!(sw, 200, "{rw}");
+    assert_eq!(rw["oversized_blobs"], 0, "{rw}");
+    let (st, rt) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": c1, "head": c2},
+            "max_blob_bytes": 64
+        })),
+    );
+    assert_eq!(st, 200, "{rt}");
+    assert_eq!(
+        rt["oversized_blobs"], 1,
+        "tight max_blob_bytes after wider cached scan must still detect oversized blob: {rt}"
+    );
+
+    // Findings-cap fallback: scanning c2 with max_findings=1 after priming c1 with max_findings=1
+    // must fail-closed as Truncated with exactly 1 finding.
+    let (sm1, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(
+            &json!({"scope": {"kind": "full_tree", "rev": c1}, "max_blob_bytes": 100, "max_findings": 1}),
+        ),
+    );
+    assert_eq!(sm1, 200);
+    let (sm2, rm2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(
+            &json!({"scope": {"kind": "full_tree", "rev": c2}, "max_blob_bytes": 100, "max_findings": 1}),
+        ),
+    );
+    assert_eq!(sm2, 200, "{rm2}");
+    assert_eq!(rm2["outcome"]["kind"], "truncated", "{rm2}");
+    assert_eq!(rm2["findings"].as_array().unwrap().len(), 1, "{rm2}");
+}
