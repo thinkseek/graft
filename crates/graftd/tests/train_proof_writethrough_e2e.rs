@@ -7147,6 +7147,13 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
     //    - leaks/custom.txt caught by main's custom rule.
     //    - vendor/secret.txt excluded (excluded_paths == 1).
     //    - assets/bin.dat skipped as binary (binary_blobs == 1).
+    // 4. FullTree scan on feat/scan with default ScanRaw (fail-closed):
+    //    - Trusted main policy still applies (tampered PR policy ignored!).
+    //    - Unchanged README.md + src_a.txt/src_b.txt hit cache (2 cached blobs!).
+    //    - Both leaks/secret.txt & leaks/secret_dup.txt reported from 1 scanned duplicate blob.
+    //    - leaks/custom.txt caught by main's custom rule.
+    //    - assets/bin.dat ALSO caught by default ScanRaw!
+    //    - vendor/secret.txt excluded (excluded_paths == 1).
     let (c3, r3) = api_json(
         addr,
         "POST",
@@ -7163,8 +7170,8 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
     );
     assert_eq!(r3["excluded_paths"], 1, "vendor/** must be excluded: {r3}");
     assert_eq!(
-        r3["binary_blobs"], 1,
-        "NUL binary must be skipped under SkipBinary: {r3}"
+        r3["binary_blobs"], 0,
+        "ScanRaw default scans binary blobs: {r3}"
     );
     let paths3: Vec<&str> = r3["findings"]
         .as_array()
@@ -7181,10 +7188,13 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
         paths3.contains(&"leaks/custom.txt"),
         "trusted custom rule must hold: {r3}"
     );
+    assert!(
+        paths3.contains(&"assets/bin.dat"),
+        "default ScanRaw must catch secrets inside binary blobs: {r3}"
+    );
     assert!(!paths3.contains(&"vendor/secret.txt"), "{r3}");
-    assert!(!paths3.contains(&"assets/bin.dat"), "{r3}");
 
-    // 5. ScanRaw mode binds binary_mode into rules_digest -> also detects secret inside assets/bin.dat!
+    // 5. Explicit SkipBinary opt-in binds binary_mode into rules_digest -> skips assets/bin.dat without cache collision!
     let (c4, r4) = api_json(
         addr,
         "POST",
@@ -7192,19 +7202,22 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
         Some(&tokens.reader),
         Some(&json!({
             "scope": {"kind": "full_tree", "rev": "refs/heads/feat/scan"},
-            "binary_mode": {"kind": "scan_raw"}
+            "binary_mode": {"kind": "skip_binary"}
         })),
     );
-    assert_eq!(c4, 200, "scan_raw failed: {r4}");
+    assert_eq!(c4, 200, "skip_binary failed: {r4}");
     assert_eq!(r4["outcome"]["kind"], "findings");
-    assert_eq!(r4["binary_blobs"], 0);
+    assert_eq!(
+        r4["binary_blobs"], 1,
+        "SkipBinary must skip NUL binary: {r4}"
+    );
     assert!(
-        r4["findings"]
+        !r4["findings"]
             .as_array()
             .unwrap()
             .iter()
             .any(|f| f["path"] == "assets/bin.dat"),
-        "scan_raw must inspect binary blobs without cache collision with skip_binary: {r4}"
+        "skip_binary must not collide with scan_raw cache entries: {r4}"
     );
 
     // 6. Delta { base, head } scans ONLY changed entries (6 changed files, 0 blobs scanned due to warm cache!).
@@ -7229,7 +7242,7 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
         r5["scanned_blobs"], 0,
         "all delta blobs already cached from full_tree: {r5}"
     );
-    assert_eq!(r5["findings"].as_array().unwrap().len(), 3, "{r5}");
+    assert_eq!(r5["findings"].as_array().unwrap().len(), 4, "{r5}");
 
     // 7. Fail-closed max_findings truncation -> outcome.kind == "truncated".
     let (c6, r6) = api_json(
@@ -7275,7 +7288,14 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
     );
     assert_eq!(c7a, 200, "tight max_blob_bytes delta failed: {r7a}");
     assert_eq!(r7a["oversized_blobs"], 1, "{r7a}");
-    assert_eq!(r7a["outcome"]["kind"], "clean", "{r7a}");
+    assert_eq!(
+        r7a["scanned_blobs"], 0,
+        "oversized blob must not count as scanned: {r7a}"
+    );
+    assert_eq!(
+        r7a["outcome"]["kind"], "truncated",
+        "oversized blob must fail closed as truncated, never clean: {r7a}"
+    );
     // Re-scanning with default max_blob_bytes must NOT hit a poisoned Oversized cache entry!
     let (c7b, r7b) = api_json(
         addr,
@@ -7312,7 +7332,7 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
             Some(&json!({"scope": {"kind": "full_tree", "rev": hidden}})),
         );
         assert!(
-            ch == 400 || ch == 403,
+            ch == 400 || ch == 404,
             "hidden/invalid rev {hidden} must be rejected (got {ch}): {bh}"
         );
     }
@@ -7422,5 +7442,89 @@ fn test_zero_checkout_odb_tree_and_delta_scan_caching_and_security() {
     assert!(
         repl_paths.contains(&"bulk/f_000.txt"),
         "refs/replace tainted blob must be detected: {rp3}"
+    );
+    // Clean up replace ref so subsequent checks exercise normal cacheable flow.
+    git_ok(
+        &bare_repo,
+        &["update-ref", "-d", &format!("refs/replace/{clean_blob}")],
+    );
+
+    // 11. P1-1 regression: Delta must catch symlink (120000) -> regular file (100644) typechange
+    //     containing a secret, while skipping pure chmod (100644 -> 100755) with identical blob OID!
+    git_ok(&work, &["checkout", "-b", "feat/typebase", &main_oid]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("README.md", work.join("link_target")).unwrap();
+    git_ok(&work, &["add", "link_target"]);
+    git_ok(&work, &["commit", "-m", "add symlink"]);
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/typebase:refs/heads/feat/typebase",
+        ],
+    );
+    git_ok(&work, &["checkout", "-b", "feat/typechange"]);
+    fs::remove_file(work.join("link_target")).unwrap();
+    fs::write(
+        work.join("link_target"),
+        format!("typechange_secret={synth_pat}\n"),
+    )
+    .unwrap();
+    git_ok(&work, &["update-index", "--chmod=+x", "src_a.txt"]);
+    git_ok(&work, &["add", "link_target"]);
+    git_ok(
+        &work,
+        &["commit", "-m", "symlink->regular secret + pure chmod"],
+    );
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/typechange:refs/heads/feat/typechange",
+        ],
+    );
+    let (ctc, rtc) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": "feat/typebase", "head": "feat/typechange"}
+        })),
+    );
+    assert_eq!(ctc, 200, "typechange delta failed: {rtc}");
+    assert_eq!(rtc["outcome"]["kind"], "findings", "{rtc}");
+    assert_eq!(
+        rtc["total_entries"], 1,
+        "only symlink->regular file must enter delta, pure chmod src_a.txt skipped: {rtc}"
+    );
+    assert_eq!(rtc["findings"][0]["path"], "link_target");
+
+    // 12. P2-7 regression: Malformed .graft/policy.json on default branch must fail closed (400).
+    git_ok(&work, &["checkout", "-b", "feat/badpolicy", &main_oid]);
+    fs::write(work.join(".graft/policy.json"), "{not-valid-json").unwrap();
+    git_ok(&work, &["add", ".graft/policy.json"]);
+    git_ok(&work, &["commit", "-m", "corrupt default-branch policy"]);
+    let bad_policy_oid = git_ok(&work, &["rev-parse", "HEAD"]);
+    git_ok(
+        &bare_repo,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "refs/heads/feat/badpolicy:refs/heads/main",
+        ],
+    );
+    let (cbp, bbp) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/scanrepo/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": bad_policy_oid}})),
+    );
+    assert_eq!(
+        cbp, 400,
+        "malformed .graft/policy.json on default branch must fail closed with 400: {bbp}"
     );
 }

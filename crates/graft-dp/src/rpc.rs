@@ -32,9 +32,10 @@ use graft_core::wire::{
     ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse, PatchDiffRequest,
     PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
     ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, Ref,
-    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest,
-    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest,
-    UpstreamPushRequest, UpstreamPushResponse,
+    RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ScanTreeRequest,
+    ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    SpawnBundleIngestDPResponse, TreeScanReport, UpdateRefRequest, UpstreamPushRequest,
+    UpstreamPushResponse,
 };
 
 use crate::dataplane::DataPlane;
@@ -285,10 +286,7 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
         self.post("/internal/dp/git/scan", &req)
     }
-    fn scan_tree(
-        &self,
-        req: graft_core::wire::ScanTreeRequest,
-    ) -> Result<graft_core::wire::TreeScanReport, RpcError> {
+    fn scan_tree(&self, req: ScanTreeRequest) -> Result<TreeScanReport, RpcError> {
         self.post("/internal/dp/git/scan-tree", &req)
     }
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {

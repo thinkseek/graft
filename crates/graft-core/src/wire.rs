@@ -648,6 +648,7 @@ pub struct ScanResponse {
 }
 
 /// Scope selector for zero-checkout bare-ODB tree/delta content scanning.
+/// `Delta` compares `merge_base(base, head)..head` (final added/modified/typechanged blobs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TreeScanScope {
@@ -656,6 +657,8 @@ pub enum TreeScanScope {
 }
 
 /// Explicit binary-blob policy for bare-ODB tree scanning.
+/// Defaults to `ScanRaw` (fail-closed, scanning all blobs); `SkipBinary` is an
+/// explicit caller opt-in that skips blobs containing NUL in the first 8 KiB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TreeScanBinaryMode {
@@ -665,7 +668,7 @@ pub enum TreeScanBinaryMode {
 
 impl Default for TreeScanBinaryMode {
     fn default() -> Self {
-        Self::SkipBinary {}
+        Self::ScanRaw {}
     }
 }
 
@@ -685,7 +688,6 @@ pub struct TreeScanFinding {
     pub blob_oid: String,
     pub code: String,
     pub rule_id: String,
-    pub summary: String,
 }
 
 /// Public HTTP request body for `POST /api/v1/repos/{owner}/{repo}/scan`.

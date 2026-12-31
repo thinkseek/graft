@@ -2474,9 +2474,7 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     }
     if method == "POST"
         && segs.len() == 6
-        && segs[0] == "api"
-        && segs[1] == "v1"
-        && segs[2] == "repos"
+        && segs[..3] == ["api", "v1", "repos"]
         && segs[5] == "scan"
     {
         return Some(Role::Read);
@@ -3106,16 +3104,17 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
 
-    // Zero-checkout bare-ODB content-addressed tree/delta scan.
-    if m == "POST" && tail.len() == 1 && tail[0] == "scan" {
+    if m == "POST" && tail == ["scan"] {
         match serde_json::from_slice::<graft_core::wire::TreeScanRequest>(&req.body) {
-            Ok(scan_req) => {
-                let show_all = matches!(auth.role(), Some(Role::Maintainer | Role::Admin));
-                match cp.scan_tree(owner, repo, &scan_req, show_all) {
-                    Ok(rep) => send_json(stream, 200, &rep),
-                    Err(e) => send_cp_error(stream, &e),
-                }
-            }
+            Ok(sr) => match cp.scan_tree(
+                owner,
+                repo,
+                &sr,
+                matches!(auth.role(), Some(Role::Maintainer | Role::Admin)),
+            ) {
+                Ok(rep) => send_json(stream, 200, &rep),
+                Err(e) => send_cp_error(stream, &e),
+            },
             Err(e) => send_error(stream, 400, &format!("invalid scan request body: {e}")),
         }
         return DispatchOutcome::Handled {};

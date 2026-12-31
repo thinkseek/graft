@@ -134,19 +134,14 @@ struct Inner {
 
 const BLOB_SCAN_CACHE_MAX_ENTRIES: usize = 131_072;
 type BlobScanKey = ([u8; 20], [u8; 32]);
-type BlobScanCache = (
-    HashMap<BlobScanKey, gitexec::BlobScanVerdict>,
-    std::collections::VecDeque<BlobScanKey>,
-);
 
 fn decode_sha1_oid(hex: &str) -> Option<[u8; 20]> {
-    (hex.len() == 40).then(|| {
-        let mut out = [0u8; 20];
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
-        }
-        Some(out)
-    })?
+    (hex.len() == 40).then_some(())?;
+    let mut out = [0u8; 20];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// The production data plane.
@@ -162,7 +157,10 @@ pub struct DataPlane {
     epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     ensured_repos: Mutex<HashMap<String, (String, String, String)>>,
     read_cache: OdbReadCache,
-    blob_scan_cache: Mutex<BlobScanCache>,
+    blob_scan_cache: Mutex<(
+        HashMap<BlobScanKey, gitexec::BlobScanVerdict>,
+        std::collections::VecDeque<BlobScanKey>,
+    )>,
 }
 
 impl DataPlane {
@@ -1805,43 +1803,46 @@ impl DataPlaneClient for DataPlane {
         })
     }
 
-    fn scan_tree(&self, req: ScanTreeRequest) -> Result<TreeScanReport, RpcError> {
+    fn scan_tree(&self, mut req: ScanTreeRequest) -> Result<TreeScanReport, RpcError> {
+        use gitexec::BlobScanVerdict::{Binary, Matched, Oversized};
+        use graft_core::model::{DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_SCAN_BYTES};
         let start = Instant::now();
         let dir = self.git_dir(&req.owner, &req.name).display().to_string();
         let rules = graft_core::policy::compile_custom_rules(&req.custom_rules)
             .map_err(RpcError::BadRequest)?;
-        let inner = &req.req;
-        let (rev_oid, merge_base_oid, entries) = match &inner.scope {
+        let clamp_nz = |v: u64, def: u64, hi: u64| if v == 0 { def } else { v.min(hi) };
+        let max_blob = clamp_nz(req.req.max_blob_bytes, DEFAULT_MAX_BLOB_BYTES, 64 << 20);
+        req.req.max_blob_bytes = max_blob;
+        req.max_scan_bytes = clamp_nz(req.max_scan_bytes, DEFAULT_MAX_SCAN_BYTES, 2 << 30);
+        let res = |r: &str| {
+            gitexec::validate_rev(r).map_err(browse_err)?;
+            gitexec::resolve_commit_oid(&dir, &[], r).map_err(browse_err)
+        };
+        let (rev_oid, merge_base_oid, entries) = match &req.req.scope {
             TreeScanScope::FullTree { rev } => {
-                gitexec::validate_rev(rev).map_err(browse_err)?;
-                let oid = gitexec::resolve_commit_oid(&dir, &[], rev).map_err(browse_err)?;
-                let list = gitexec::list_tree_blobs_for_scan(&dir, &oid).map_err(internal_err)?;
+                let oid = res(rev)?;
+                let list = gitexec::list_scan_blobs(&dir, None, &oid).map_err(internal_err)?;
                 (oid, String::new(), list)
             }
             TreeScanScope::Delta { base, head } => {
-                gitexec::validate_rev(base).map_err(browse_err)?;
-                gitexec::validate_rev(head).map_err(browse_err)?;
-                let b = gitexec::resolve_commit_oid(&dir, &[], base).map_err(browse_err)?;
-                let h = gitexec::resolve_commit_oid(&dir, &[], head).map_err(browse_err)?;
+                let (b, h) = (res(base)?, res(head)?);
                 let (mb, ok) = gitexec::merge_base(&dir, &[], &b, &h).map_err(internal_err)?;
                 if !ok || mb.is_empty() {
                     return Err(RpcError::BadRequest("no common merge-base".into()));
                 }
-                let list =
-                    gitexec::diff_tree_blobs_for_scan(&dir, &mb, &h).map_err(internal_err)?;
+                let list = gitexec::list_scan_blobs(&dir, Some(&mb), &h).map_err(internal_err)?;
                 (h, mb, list)
             }
         };
         let total_entries = entries.len() as u64;
         let (mut excluded_paths, mut oversized_blobs) = (0u64, 0u64);
         let mut candidates = Vec::with_capacity(entries.len());
-        let (mut unique_oids, mut seen) = (Vec::new(), std::collections::HashSet::new());
+        let mut unique_oids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for e in entries {
-            if !req.scan_exclude_globs.is_empty()
-                && graft_core::policy::matches_any_prefix_or_glob(&e.path, &req.scan_exclude_globs)
-            {
+            if graft_core::policy::matches_any_prefix_or_glob(&e.path, &req.scan_exclude_globs) {
                 excluded_paths += 1;
-            } else if inner.max_blob_bytes > 0 && e.size.is_some_and(|s| s > inner.max_blob_bytes) {
+            } else if e.size.is_some_and(|s| s > max_blob) {
                 oversized_blobs += 1;
             } else {
                 if seen.insert(e.oid.clone()) {
@@ -1853,26 +1854,25 @@ impl DataPlaneClient for DataPlane {
         let digest: [u8; 32] = Sha256::digest(
             serde_json::to_vec(&(
                 "graft-blob-scan-v1",
-                inner.binary_mode,
+                req.req.binary_mode,
                 &req.privacy_literals,
                 &req.custom_rules,
             ))
-            .unwrap_or_default(),
+            .map_err(|e| internal_err(format!("digest: {e}")))?,
         )
         .into();
         let can_cache = gitexec::list_replace_refs_raw(&dir).is_ok_and(|raw| raw.is_empty());
         let (mut verdicts, mut missed) = (HashMap::with_capacity(unique_oids.len()), Vec::new());
         if can_cache {
-            let cache = self
+            let c = self
                 .blob_scan_cache
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(|e| e.into_inner());
             for oid in &unique_oids {
-                match decode_sha1_oid(oid).and_then(|r| cache.0.get(&(r, digest))) {
-                    Some(v) => {
-                        verdicts.insert(oid.clone(), v.clone());
-                    }
-                    None => missed.push(oid.clone()),
+                if let Some(v) = decode_sha1_oid(oid).and_then(|r| c.0.get(&(r, digest))) {
+                    verdicts.insert(oid.clone(), v.clone());
+                } else {
+                    missed.push(oid.clone());
                 }
             }
         } else {
@@ -1881,64 +1881,65 @@ impl DataPlaneClient for DataPlane {
         let cached_blobs = verdicts.len() as u64;
         let batch = gitexec::scan_blobs_batch_parallel(&dir, &req, &rules, &missed)
             .map_err(internal_err)?;
-        let scanned_blobs = batch.verdicts.len() as u64;
-        if can_cache && !batch.verdicts.is_empty() {
-            let mut cache = self
+        let mut scanned_blobs = 0u64;
+        if !batch.verdicts.is_empty() {
+            let mut c = self
                 .blob_scan_cache
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(|e| e.into_inner());
             for (oid, v) in &batch.verdicts {
-                if !matches!(v, gitexec::BlobScanVerdict::Oversized {})
-                    && let Some(raw) = decode_sha1_oid(oid)
-                    && !cache.0.contains_key(&(raw, digest))
-                {
-                    if cache.1.len() >= BLOB_SCAN_CACHE_MAX_ENTRIES
-                        && let Some(old) = cache.1.pop_front()
+                if !matches!(v, Oversized {}) {
+                    scanned_blobs += 1;
+                    if can_cache
+                        && let Some(raw) = decode_sha1_oid(oid)
+                        && !c.0.contains_key(&(raw, digest))
                     {
-                        cache.0.remove(&old);
+                        if c.1.len() >= BLOB_SCAN_CACHE_MAX_ENTRIES
+                            && let Some(old) = c.1.pop_front()
+                        {
+                            c.0.remove(&old);
+                        }
+                        c.1.push_back((raw, digest));
+                        c.0.insert((raw, digest), v.clone());
                     }
-                    cache.1.push_back((raw, digest));
-                    cache.0.insert((raw, digest), v.clone());
                 }
             }
         }
         verdicts.extend(batch.verdicts);
-        let cap = match inner.max_findings {
-            0 => 200,
-            n => n.min(1000),
-        };
-        let (mut binary_blobs, mut findings, mut findings_truncated) = (0u64, Vec::new(), false);
+        let cap = clamp_nz(req.req.max_findings as u64, 200, 1000) as usize;
+        let (mut binary_blobs, mut findings, mut trunc) = (0u64, Vec::new(), false);
         for c in candidates {
             match verdicts.get(&c.oid) {
-                Some(gitexec::BlobScanVerdict::Binary {}) => binary_blobs += 1,
-                Some(gitexec::BlobScanVerdict::Oversized {}) => oversized_blobs += 1,
-                Some(gitexec::BlobScanVerdict::Matched { code, rule_id })
-                    if findings.len() < cap =>
-                {
+                Some(Binary {}) => binary_blobs += 1,
+                Some(Oversized {}) => oversized_blobs += 1,
+                Some(Matched { code, rule_id }) if findings.len() < cap => {
                     findings.push(TreeScanFinding {
-                        summary: format!("blob matched {code} rule {rule_id} in {}", c.path),
                         path: c.path,
                         blob_oid: c.oid,
-                        code: (*code).to_string(),
+                        code: (*code).into(),
                         rule_id: rule_id.clone(),
                     });
                 }
-                Some(gitexec::BlobScanVerdict::Matched { .. }) => findings_truncated = true,
+                Some(Matched { .. }) => trunc = true,
                 _ => {}
             }
         }
         let outcome = if batch.budget_truncated {
             TreeScanOutcome::Truncated {
-                reason: format!("scan exceeded max_scan_bytes={}", req.max_scan_bytes),
+                reason: format!("exceeded max_scan_bytes={} or deadline", req.max_scan_bytes),
             }
-        } else if findings_truncated {
+        } else if trunc {
             TreeScanOutcome::Truncated {
                 reason: format!("findings capped at {cap}"),
             }
-        } else if findings.is_empty() {
-            TreeScanOutcome::Clean {}
-        } else {
+        } else if !findings.is_empty() {
             TreeScanOutcome::Findings {}
+        } else if oversized_blobs > 0 {
+            TreeScanOutcome::Truncated {
+                reason: format!("{oversized_blobs} blob(s) > max_blob_bytes={max_blob}"),
+            }
+        } else {
+            TreeScanOutcome::Clean {}
         };
         Ok(TreeScanReport {
             outcome,
