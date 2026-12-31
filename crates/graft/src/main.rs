@@ -83,7 +83,7 @@ fn main() -> ExitCode {
 fn is_repo_scoped_invocation(argv: &[String]) -> bool {
     // Locate the top-level command token (global flags may precede it).
     let heads = [
-        "repo", "lease", "check", "artifact", "events", "shadow", "peer", "radar", "train",
+        "repo", "lease", "check", "artifact", "events", "shadow", "peer", "radar", "scan", "train",
         "changes", "pulls", "change", "review", "approval", "land", "maintain",
     ];
     let Some(idx) = argv.iter().position(|a| heads.contains(&a.as_str())) else {
@@ -92,7 +92,7 @@ fn is_repo_scoped_invocation(argv: &[String]) -> bool {
     let head = argv[idx].as_str();
     let sub = argv.get(idx + 1).map(String::as_str);
     match head {
-        "radar" | "train" | "changes" | "pulls" | "change" | "land" | "maintain" => true,
+        "radar" | "scan" | "train" | "changes" | "pulls" | "change" | "land" | "maintain" => true,
         "review" => matches!(sub, Some("approve" | "request-changes" | "comment")),
         "approval" => matches!(sub, Some("create")),
         "repo" => matches!(sub, Some("create" | "update" | "delete")),
