@@ -285,6 +285,12 @@ impl DataPlaneClient for RemoteDataPlaneClient {
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
         self.post("/internal/dp/git/scan", &req)
     }
+    fn scan_tree(
+        &self,
+        req: graft_core::wire::ScanTreeRequest,
+    ) -> Result<graft_core::wire::TreeScanReport, RpcError> {
+        self.post("/internal/dp/git/scan-tree", &req)
+    }
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError> {
         self.post_unit("/internal/dp/git/update-ref", &req)
     }
@@ -1446,6 +1452,9 @@ impl DataPlane {
             }
             ("POST", "/internal/dp/git/scan") => {
                 self.rpc_json(req, DataPlaneClient::scan_quarantine)
+            }
+            ("POST", "/internal/dp/git/scan-tree") => {
+                self.rpc_json(req, DataPlaneClient::scan_tree)
             }
             ("POST", "/internal/dp/git/update-ref") => {
                 let r: UpdateRefRequest = match decode_json(req) {

@@ -2396,6 +2396,263 @@ fn scan_blob_contents(
     Ok(None)
 }
 
+/// One regular tracked blob entry returned for zero-checkout ODB scanning.
+#[derive(Debug, Clone)]
+pub struct TreeBlobEntry {
+    pub path: String,
+    pub oid: String,
+    pub size: Option<u64>,
+}
+
+/// Content-addressed per-blob scan outcome (path-independent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobScanVerdict {
+    Clean {},
+    Binary {},
+    Oversized {},
+    Matched { code: &'static str, rule_id: String },
+}
+
+/// Aggregated result from [`scan_blobs_batch_parallel`].
+pub struct BatchBlobScanResult {
+    pub verdicts: Vec<(String, BlobScanVerdict)>,
+    pub scanned_bytes: u64,
+    pub budget_truncated: bool,
+}
+
+fn run_scan_bytes(git_dir: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let out = run(git_dir, &[], &owned)?;
+    if out.code != 0 {
+        return Err(out.stderr_lossy().trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// List regular blobs (`100644`/`100755`) in `rev`'s tree (`git ls-tree -r -l -z`).
+pub fn list_tree_blobs_for_scan(git_dir: &str, rev: &str) -> Result<Vec<TreeBlobEntry>, String> {
+    validate_git_rev_arg(rev)?;
+    let out = run_scan_bytes(
+        git_dir,
+        &["ls-tree", "-r", "-l", "-z", "--end-of-options", rev],
+    )?;
+    Ok(out
+        .split(|&b| b == 0)
+        .filter_map(|rec| {
+            let tab = rec.iter().position(|&b| b == b'\t')?;
+            let mut p = std::str::from_utf8(&rec[..tab]).ok()?.split_whitespace();
+            let (Some("100644" | "100755"), Some("blob"), Some(oid), Some(sz)) =
+                (p.next(), p.next(), p.next(), p.next())
+            else {
+                return None;
+            };
+            Some(TreeBlobEntry {
+                path: String::from_utf8_lossy(&rec[tab + 1..]).into_owned(),
+                oid: oid.into(),
+                size: Some(sz.parse().ok()?),
+            })
+        })
+        .collect())
+}
+
+/// List added/modified regular blobs across `base..head` (`git diff-tree -r -z --raw`).
+pub fn diff_tree_blobs_for_scan(
+    git_dir: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<TreeBlobEntry>, String> {
+    validate_git_rev_arg(base)?;
+    validate_git_rev_arg(head)?;
+    let args = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--diff-filter=AM",
+        "--end-of-options",
+        base,
+        head,
+    ];
+    let out = run_scan_bytes(git_dir, &args)?;
+    let (mut entries, mut parts) = (Vec::new(), out.split(|&b| b == 0));
+    while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+        let Some(rest) = std::str::from_utf8(meta)
+            .ok()
+            .and_then(|s| s.strip_prefix(':'))
+        else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() >= 5 && matches!(f[1], "100644" | "100755") && f[3] != ZERO_OID {
+            entries.push(TreeBlobEntry {
+                path: String::from_utf8_lossy(path).into_owned(),
+                oid: f[3].into(),
+                size: None,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn scan_blob_shard(
+    git_dir: &str,
+    req: &graft_core::wire::ScanTreeRequest,
+    rules: &[CompiledCustomRule],
+    oids: &[String],
+    total_bytes: &std::sync::atomic::AtomicU64,
+    truncated: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<(String, BlobScanVerdict)>, String> {
+    use std::sync::atomic::Ordering;
+    let mut cmd = Command::new("git");
+    cmd.args(["--git-dir", git_dir, "cat-file", "--batch"]);
+    apply_env(&mut cmd, &[]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = ChildReaper::new(cmd.spawn().map_err(|e| format!("spawn cat-file: {e}"))?);
+    let input = oids.join("\n") + "\n";
+    let writer = child.child_mut().stdin.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let _ = s.write_all(input.as_bytes());
+        })
+    });
+    let mut reader = BufReader::with_capacity(
+        256 * 1024,
+        child.child_mut().stdout.take().ok_or("cat-file stdout")?,
+    );
+    let skip_bin = matches!(
+        req.req.binary_mode,
+        graft_core::wire::TreeScanBinaryMode::SkipBinary {}
+    );
+    let (mut hdr, mut buf, mut out, mut early) = (
+        String::new(),
+        Vec::new(),
+        Vec::with_capacity(oids.len()),
+        false,
+    );
+    for oid in oids {
+        if truncated.load(Ordering::Acquire) {
+            early = true;
+            break;
+        }
+        hdr.clear();
+        if reader
+            .read_line(&mut hdr)
+            .map_err(|e| format!("read header: {e}"))?
+            == 0
+        {
+            return Err("git cat-file --batch ended early".into());
+        }
+        let mut f = hdr.split_whitespace();
+        let (Some(got), Some("blob"), Some(sz)) = (f.next(), f.next(), f.next()) else {
+            return Err(format!("unexpected cat-file header: {hdr:?}"));
+        };
+        let size: u64 = sz.parse().map_err(|_| format!("invalid size: {hdr:?}"))?;
+        if got != oid {
+            return Err(format!("mismatched oid: {hdr:?}"));
+        }
+        if req.req.max_blob_bytes > 0 && size > req.req.max_blob_bytes {
+            std::io::copy(&mut reader.by_ref().take(size + 1), &mut std::io::sink())
+                .map_err(|e| format!("skip oversized: {e}"))?;
+            out.push((oid.clone(), BlobScanVerdict::Oversized {}));
+            continue;
+        }
+        let prev = total_bytes.fetch_add(size, Ordering::AcqRel);
+        if req.max_scan_bytes > 0 && prev.saturating_add(size) > req.max_scan_bytes {
+            total_bytes.fetch_sub(size, Ordering::AcqRel);
+            truncated.store(true, Ordering::Release);
+            early = true;
+            break;
+        }
+        buf.resize(size as usize, 0);
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("read blob: {e}"))?;
+        let mut nl = [0u8; 1];
+        reader
+            .read_exact(&mut nl)
+            .map_err(|e| format!("read nl: {e}"))?;
+        let verdict = if skip_bin && buf[..buf.len().min(8192)].contains(&0) {
+            BlobScanVerdict::Binary {}
+        } else {
+            let text = String::from_utf8_lossy(&buf);
+            if let Some(id) = secret_rule_id(&text, &req.privacy_literals) {
+                BlobScanVerdict::Matched {
+                    code: "privacy_violation",
+                    rule_id: id.into(),
+                }
+            } else if let Some(r) = rules.iter().find(|r| r.matches(&text)) {
+                BlobScanVerdict::Matched {
+                    code: "custom_rule",
+                    rule_id: r.rule.id.clone(),
+                }
+            } else {
+                BlobScanVerdict::Clean {}
+            }
+        };
+        out.push((oid.clone(), verdict));
+    }
+    let ok = if early {
+        drop((reader, child));
+        true
+    } else {
+        child
+            .into_child()
+            .wait()
+            .map_err(|e| format!("cat-file wait: {e}"))?
+            .success()
+    };
+    if let Some(h) = writer {
+        let _ = h.join();
+    }
+    ok.then_some(out)
+        .ok_or_else(|| "git cat-file --batch exited non-zero".into())
+}
+
+/// Stream unique cache-missed blob OIDs directly from the bare ODB in parallel
+/// `git cat-file --batch` workers without creating any working tree.
+pub fn scan_blobs_batch_parallel(
+    git_dir: &str,
+    req: &graft_core::wire::ScanTreeRequest,
+    rules: &[CompiledCustomRule],
+    oids: &[String],
+) -> Result<BatchBlobScanResult, String> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    if oids.is_empty() {
+        return Ok(BatchBlobScanResult {
+            verdicts: Vec::new(),
+            scanned_bytes: 0,
+            budget_truncated: false,
+        });
+    }
+    let (total_bytes, truncated) = (AtomicU64::new(0), AtomicBool::new(false));
+    let workers = if oids.len() >= 64 {
+        std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .min(8)
+    } else {
+        1
+    };
+    let mut verdicts = Vec::with_capacity(oids.len());
+    std::thread::scope(|s| -> Result<(), String> {
+        let hs: Vec<_> = oids
+            .chunks(oids.len().div_ceil(workers))
+            .map(|p| s.spawn(|| scan_blob_shard(git_dir, req, rules, p, &total_bytes, &truncated)))
+            .collect();
+        for h in hs {
+            verdicts.extend(h.join().map_err(|_| "blob scan worker panicked")??);
+        }
+        Ok(())
+    })?;
+    Ok(BatchBlobScanResult {
+        verdicts,
+        scanned_bytes: total_bytes.load(Ordering::Acquire),
+        budget_truncated: truncated.load(Ordering::Acquire),
+    })
+}
+
 /// Derive `<data>/dp-lfs/<owner>/<repo>` from the canonical bare repo layout
 /// `<data>/dp-repos/<owner>/<repo>/repo.git`.
 fn lfs_repo_root_for_git_dir(git_dir: &str) -> Option<PathBuf> {

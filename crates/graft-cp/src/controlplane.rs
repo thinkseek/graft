@@ -3097,6 +3097,85 @@ impl ControlPlane {
         Ok(plan)
     }
 
+    /// Zero-checkout bare-ODB full-tree or delta content scan backed by the
+    /// Data Plane's content-addressed `(blob_oid, rules_digest)` verdict cache.
+    /// Policy is loaded strictly from the repository's trusted default branch.
+    pub fn scan_tree(
+        &self,
+        owner: &str,
+        name: &str,
+        req: &graft_core::wire::TreeScanRequest,
+        show_all: bool,
+    ) -> CpResult<graft_core::wire::TreeScanReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let head_target = repo_head_target(self, &cfg);
+        let check_rev = |r: &str| -> CpResult<()> {
+            let t = r.trim();
+            graft_core::model::validate_git_revision(t).map_err(CpError::invalid)?;
+            let train_ref = t
+                .strip_prefix("refs/graft/train/")
+                .is_some_and(graft_core::model::valid_branch_name);
+            if !show_all
+                && !train_ref
+                && is_hidden_revision_with_head(t, &cfg.hide_ref_prefixes, head_target.as_deref())
+            {
+                return Err(CpError::Forbidden(format!("revision {t} is hidden")));
+            }
+            Ok(())
+        };
+        let is_full = match &req.scope {
+            graft_core::wire::TreeScanScope::FullTree { rev } => {
+                check_rev(rev)?;
+                true
+            }
+            graft_core::wire::TreeScanScope::Delta { base, head } => {
+                check_rev(base)?;
+                check_rev(head)?;
+                false
+            }
+        };
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.into(),
+            name: name.into(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        let policy_base_oid = if base_res.found {
+            base_res.oid
+        } else {
+            String::new()
+        };
+        let tp = self.load_trusted_policy(&cfg, &policy_base_oid, &[]);
+        let mut dp_req = req.clone();
+        dp_req.max_blob_bytes = match req.max_blob_bytes {
+            0 => tp.max_blob_bytes,
+            n => n.min(tp.max_blob_bytes),
+        };
+        dp_req.max_findings = match req.max_findings {
+            0 => 200,
+            n => n.min(1000),
+        };
+        let max_scan_bytes = if is_full {
+            2 << 30
+        } else {
+            tp.max_scan_bytes.max(64 << 20)
+        };
+        let _permit = self.analysis_gate.acquire();
+        let mut rep = self.dp.scan_tree(graft_core::wire::ScanTreeRequest {
+            owner: owner.into(),
+            name: name.into(),
+            req: dp_req,
+            privacy_literals: tp.privacy_literals,
+            custom_rules: tp.custom_rules,
+            scan_exclude_globs: tp.scan_exclude_globs,
+            max_scan_bytes,
+        })?;
+        rep.repo = cfg.full_name();
+        rep.policy_base_oid = policy_base_oid;
+        rep.policy_hash = tp.policy_hash;
+        Ok(rep)
+    }
+
     /// Split a semantically failing speculative batch (`len >= 2`) into two
     /// ready-to-verify halves (`O(log2 N)` culprit isolation) evaluated against
     /// a single atomic `base_oid` + change snapshot.

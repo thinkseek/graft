@@ -17,9 +17,9 @@ use crate::wire::{
     PatchDiffRequest, PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest,
     PeerSyncResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest,
     ReadBlobResponse, ReadGitBlobRequest, ReadGitBlobResponse, Ref, RepoKey, ResolveRefRequest,
-    ResolveRefResponse, ScanRequest, ScanResponse, ShadowFetchRequest, ShadowFetchResponse,
-    SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, UpdateRefRequest, UpstreamPushRequest,
-    UpstreamPushResponse,
+    ResolveRefResponse, ScanRequest, ScanResponse, ScanTreeRequest, ShadowFetchRequest,
+    ShadowFetchResponse, SpawnBundleIngestDPRequest, SpawnBundleIngestDPResponse, TreeScanReport,
+    UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
 
 /// Closed error sum type across CP <-> DP boundaries.
@@ -142,6 +142,11 @@ pub trait DataPlaneClient: Send + Sync {
         Ok(ChainMergeTreeResponse { results })
     }
     fn scan_quarantine(&self, req: ScanRequest) -> Result<ScanResponse, RpcError>;
+    /// Zero-checkout bare-ODB full-tree or delta content scan with
+    /// content-addressed `(blob_oid, rules_digest)` verdict caching.
+    fn scan_tree(&self, _req: ScanTreeRequest) -> Result<TreeScanReport, RpcError> {
+        Err(RpcError::Internal("scan_tree not implemented".to_string()))
+    }
     fn update_ref(&self, req: UpdateRefRequest) -> Result<(), RpcError>;
     fn commit_tree(&self, req: CommitTreeRequest) -> Result<CommitTreeResponse, RpcError>;
     fn push_upstream(&self, req: UpstreamPushRequest) -> Result<UpstreamPushResponse, RpcError>;
