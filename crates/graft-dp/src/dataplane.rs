@@ -179,10 +179,15 @@ struct TreeScanSnapshot {
 }
 
 fn snap_bytes(s: &TreeScanSnapshot) -> usize {
+    let path_sum =
+        |set: &std::collections::BTreeSet<Vec<u8>>| set.iter().map(|p| p.len() + 32).sum::<usize>();
     s.oid_counts.len() * 48
-        + s.oversized_paths.len() * 64
-        + s.binary_paths.len() * 64
-        + s.findings_by_path.len() * 192
+        + path_sum(&s.oversized_paths)
+        + path_sum(&s.binary_paths)
+        + s.findings_by_path
+            .iter()
+            .map(|(k, f)| k.len() + f.path.len() + f.rule_id.len() + 128)
+            .sum::<usize>()
         + 512
 }
 
@@ -1402,16 +1407,13 @@ impl DataPlane {
             .tree_scan_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = q.iter().position(|(k, _)| *k == key) {
-            q.remove(pos);
-        }
-        while q.len() >= TREE_SCAN_SNAPSHOT_MAX
-            || q.iter().map(|(_, s)| snap_bytes(s)).sum::<usize>() + need
-                > TREE_SCAN_SNAPSHOT_MAX_BYTES
+        q.retain(|(k, _)| *k != key);
+        while !q.is_empty()
+            && (q.len() >= TREE_SCAN_SNAPSHOT_MAX
+                || q.iter().map(|(_, s)| snap_bytes(s)).sum::<usize>() + need
+                    > TREE_SCAN_SNAPSHOT_MAX_BYTES)
         {
-            if q.pop_front().is_none() {
-                break;
-            }
+            q.pop_front();
         }
         q.push_back((key, snap));
     }
@@ -1575,10 +1577,11 @@ impl DataPlane {
             duration_ms: ctx.start.elapsed().as_millis() as u64,
             findings,
         };
-        if let Some(item) = q.remove(pos) {
-            q.push_back(item);
-        }
+        let updated = q.remove(pos);
         drop(q);
+        if let Some((k, s)) = updated {
+            self.save_tree_snapshot(k, s);
+        }
         self.put_odb_if_fresh(
             ctx.path,
             env,
