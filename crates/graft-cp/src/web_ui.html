@@ -151,7 +151,7 @@ input::placeholder,textarea::placeholder{color:var(--muted); opacity:1}
 
 /* ---------- Layout ---------- */
 #appView{min-height:100vh; min-height:100dvh; display:flex; flex-direction:column}
-#view.view-enter{animation:whisper-enter var(--dur-enter) var(--ease-out-expo) both}
+#view.view-enter{animation:view-lift var(--dur-enter) var(--ease-out-expo)}
 main{flex:1 0 auto; padding:26px 0 70px}
 .page-head{display:flex; align-items:flex-start; gap:16px; flex-wrap:wrap; margin-bottom:20px}
 .page-title{font-size:24px; line-height:1.25; font-weight:650; letter-spacing:-.025em; margin:0}
@@ -463,6 +463,7 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .toast{background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--accent);
   border-radius:11px; padding:12px 15px; font-size:13.5px; box-shadow:var(--shadow); animation:whisper-enter var(--dur-enter) var(--ease-out-expo) both}
 .toast.error{border-left-color:var(--red)} .toast.warn{border-left-color:var(--amber)}
+@keyframes view-lift{from{transform:translateY(4px)}to{transform:none}}
 @keyframes whisper-enter{from{opacity:0; transform:translateY(4px)}to{opacity:1;transform:none}}
 @keyframes whisper-drop{from{opacity:0; transform:translateY(-4px)}to{opacity:1;transform:none}}
 @keyframes fade-in{from{opacity:0}to{opacity:1}}
