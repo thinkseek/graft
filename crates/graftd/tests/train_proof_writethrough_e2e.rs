@@ -6519,6 +6519,37 @@ fn test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh() {
         !get_body.to_string().contains(secret),
         "GET response must redact github_webhook_secret"
     );
+    // P1-1: SSE event replay for repo.updated must redact github_webhook_secret.
+    let mut sse = TcpStream::connect(addr).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let sse_req = format!(
+        "GET /api/v1/repos/acme/wh/events?since=0 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nAccept: text/event-stream\r\n\r\n",
+        tokens.reader
+    );
+    sse.write_all(sse_req.as_bytes()).unwrap();
+    let mut sse_txt = String::new();
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match sse.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                sse_txt.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                if sse_txt.contains("repo.updated") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        sse_txt.contains("repo.updated"),
+        "expected repo.updated in SSE replay: {sse_txt}"
+    );
+    assert!(
+        !sse_txt.contains(secret),
+        "repo.updated SSE event must redact github_webhook_secret: {sse_txt}"
+    );
 
     let sign = |payload: &[u8]| -> String {
         format!(
@@ -6614,6 +6645,7 @@ fn test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh() {
         "/api/v1/repos/acme/wh/shadow/webhook/github",
         &[
             ("X-GitHub-Event", "pull_request"),
+            ("X-GitHub-Delivery", "deliv-pr42-sync-1"),
             ("X-Hub-Signature-256", pr_sig.as_str()),
         ],
         None,
@@ -6628,6 +6660,52 @@ fn test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh() {
     );
     git_ok(&client, &["fetch", &graft_url, "refs/pull/42/merge"]);
     assert_eq!(git_ok(&client, &["rev-parse", "FETCH_HEAD"]), pr42_v2);
+
+    // 5. Replaying the exact same X-GitHub-Delivery is deduplicated idempotently.
+    let (c_dup, _, dup_resp) = http_call(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/wh/shadow/webhook/github",
+        &[
+            ("X-GitHub-Event", "pull_request"),
+            ("X-GitHub-Delivery", "deliv-pr42-sync-1"),
+            ("X-Hub-Signature-256", pr_sig.as_str()),
+        ],
+        None,
+        &pr_body,
+    )
+    .unwrap();
+    assert_eq!(c_dup, 200);
+    assert!(
+        String::from_utf8_lossy(&dup_resp).contains("duplicate_delivery_ignored"),
+        "expected duplicate_delivery_ignored: {}",
+        String::from_utf8_lossy(&dup_resp)
+    );
+
+    // 6. All-failed targeted pull_request fetch (non-existent PR) must NOT return fake 200,
+    // and retrying the same failed X-GitHub-Delivery must NOT be swallowed as a duplicate!
+    let bad_pr_body =
+        serde_json::to_vec(&json!({"action": "synchronize", "number": 999999})).unwrap();
+    let bad_pr_sig = sign(&bad_pr_body);
+    for attempt in 0..2 {
+        let (c_bad_pr, _, _) = http_call(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/wh/shadow/webhook/github",
+            &[
+                ("X-GitHub-Event", "pull_request"),
+                ("X-GitHub-Delivery", "deliv-pr999999-missing"),
+                ("X-Hub-Signature-256", bad_pr_sig.as_str()),
+            ],
+            None,
+            &bad_pr_body,
+        )
+        .unwrap();
+        assert!(
+            c_bad_pr >= 500,
+            "attempt {attempt}: all-failed targeted webhook must not report 200 ok: got {c_bad_pr}"
+        );
+    }
 }
 
 #[test]
@@ -6686,7 +6764,7 @@ fn test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination() {
     }
     let [p1, p2, p3, p4] = [pr_nums[0], pr_nums[1], pr_nums[2], pr_nums[3]];
 
-    // 1. Persona pulls pagination + default open state.
+    // 1. Persona pulls pagination + limit=0 validation + default open state.
     let (pc, pl) = api_json(
         addr,
         "GET",
@@ -6696,6 +6774,14 @@ fn test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination() {
     );
     assert_eq!(pc, 200, "paginated persona pulls: {pl}");
     assert_eq!(pl.as_array().unwrap().len(), 2);
+    let (c_zero, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/acme/p2/pulls?limit=0",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(c_zero, 400, "limit=0 must be rejected with 400");
 
     // 2. Subset /train/plan over only approved [p2, p3, p4] ignores p1 and materializes
     // one combined speculative commit fetchable directly by exact OID!
@@ -6723,6 +6809,44 @@ fn test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination() {
     let reader_url = auth_url(addr, "acme", "p2", &tokens.reader);
     git_ok(&runner, &["fetch", &reader_url, &spec_oid]);
     assert_eq!(git_ok(&runner, &["rev-parse", "FETCH_HEAD"]), spec_oid);
+
+    // Repeating materialize=true on identical state is idempotent and preserves exact commit OID!
+    let (c_plan2, plan2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({
+            "changes": [p2, p3, p4],
+            "materialize": true,
+            "previous_base_oid": base0,
+        })),
+    );
+    assert_eq!(c_plan2, 200, "warm idempotent train/plan: {plan2}");
+    assert_eq!(
+        plan2["speculative_commit_oid"].as_str().unwrap(),
+        spec_oid,
+        "idempotent materialize must reuse exact commit OID"
+    );
+
+    // Reject > 64 requested changes explicitly instead of silently truncating.
+    let too_many: Vec<i64> = (1..=65).collect();
+    let (c_over, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({"changes": too_many})),
+    );
+    assert_eq!(c_over, 400);
+    let (c_bi_over, _) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/bisect",
+        Some(&tokens.writer),
+        Some(&json!({"changes": too_many})),
+    );
+    assert_eq!(c_bi_over, 400);
 
     // 3. O(log2 N) /train/bisect splits [p1, p2, p3, p4] into left [p1, p2] and right [p3, p4].
     let (c_bi, bi) = api_json(
@@ -6795,5 +6919,68 @@ fn test_phase2_train_plan_bisect_drift_check_and_persona_pulls_pagination() {
             .iter()
             .any(|v| v == "f3.txt"),
         "must identify f3.txt overlap: {d3}"
+    );
+
+    // 6. Soundness: ZERO_OID and non-ancestor previous_base_oid must return unverifiable,
+    // never false disjoint_clean.
+    let (c_z, dz) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({"changes": [p3, p4], "previous_base_oid": "0".repeat(40)})),
+    );
+    assert_eq!(c_z, 200);
+    assert_eq!(dz["drift_verdict"]["kind"], "unverifiable");
+
+    let p4_head = d3["included"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["change_number"] == p4)
+        .unwrap()["head_oid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (c_na, dna) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/p2/train/plan",
+        Some(&tokens.writer),
+        Some(&json!({"changes": [p3, p4], "previous_base_oid": p4_head})),
+    );
+    assert_eq!(c_na, 200);
+    assert_eq!(
+        dna["drift_verdict"]["kind"], "unverifiable",
+        "non-ancestor previous_base_oid must be unverifiable: {dna}"
+    );
+
+    // 7. Soundness (P1-6): After main advanced, stale mergeability on p4 must NOT
+    // pair live base_oid with stale merge_tree_oid or report delivery_gate=ready.
+    let (c_st, st_list) = api_json(
+        addr,
+        "GET",
+        "/api/v1/persona/repos/acme/p2/pulls?state=open",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(c_st, 200);
+    let p4_str = p4.to_string();
+    let p4_status = st_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["number"].as_str() == Some(p4_str.as_str()))
+        .unwrap();
+    assert_eq!(
+        p4_status["merge_proof"]["merge_tree_oid"]
+            .as_str()
+            .unwrap_or(""),
+        "",
+        "stale mergeability must not emit stale merge_tree_oid: {p4_status}"
+    );
+    assert_eq!(
+        p4_status["delivery_gate"]["kind"], "pending",
+        "stale mergeability must be pending, never ready: {p4_status}"
     );
 }

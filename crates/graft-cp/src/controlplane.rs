@@ -158,21 +158,63 @@ struct CachedGithubPrs {
 }
 
 /// Immutable cache key for [`TrustedPolicy`] pinned to `(repo, base_oid)` and
-/// all policy-relevant fields of [`RepoConfig`].
+/// a SHA-256 fingerprint of all policy-relevant [`RepoConfig`] fields.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PolicyCacheKey {
     repo: String,
     base_oid: String,
-    default_branch: String,
-    hotspot_paths: Vec<String>,
-    protected_paths: Vec<String>,
-    privacy_literals: Vec<String>,
-    required_checks: Vec<String>,
-    custom_rules: Vec<(String, String, String)>,
-    max_blob_bytes: u64,
-    max_scan_bytes: u64,
-    scan_exclude_globs: Vec<String>,
-    reject_ai_trailer: bool,
+    config_digest: [u8; 32],
+}
+
+fn policy_config_digest(cfg: &RepoConfig) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    let feed = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let feed_slice = |h: &mut Sha256, xs: &[String]| {
+        h.update((xs.len() as u64).to_le_bytes());
+        for s in xs {
+            feed(h, s);
+        }
+    };
+    feed(&mut h, &cfg.default_branch);
+    feed_slice(&mut h, &cfg.hotspot_paths);
+    feed_slice(&mut h, &cfg.protected_paths);
+    feed_slice(&mut h, &cfg.privacy_literals);
+    feed_slice(&mut h, &cfg.required_checks);
+    h.update((cfg.custom_rules.len() as u64).to_le_bytes());
+    for r in &cfg.custom_rules {
+        feed(&mut h, &r.id);
+        feed(&mut h, &r.pattern);
+        feed(&mut h, &r.description);
+    }
+    h.update(cfg.max_blob_bytes.to_le_bytes());
+    h.update(cfg.max_scan_bytes.to_le_bytes());
+    feed_slice(&mut h, &cfg.scan_exclude_globs);
+    h.update([u8::from(cfg.reject_ai_trailer)]);
+    h.finalize().into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TrainPlanCacheKey {
+    repo: String,
+    base_oid: String,
+    policy_hash: String,
+    max_batch: usize,
+    previous_base_oid: String,
+    input_fingerprint: [u8; 32],
+}
+
+const TRAIN_PLAN_CACHE_MAX_ENTRIES: usize = 128;
+const WEBHOOK_DELIVERY_DEDUP_MAX: usize = 1_024;
+
+struct TrainBatchSnapshot<'a> {
+    cfg: &'a RepoConfig,
+    base_oid: &'a str,
+    tp: &'a TrustedPolicy,
+    shared_mb: Option<&'a HashMap<i64, String>>,
 }
 
 /// Shared live runtime counters & gauges updated by the HTTP server and read
@@ -451,6 +493,8 @@ pub struct ControlPlane {
     policy_cache: Mutex<PolicyCache>,
     radar_cache: RwLock<HashMap<String, (RadarCacheKey, Arc<RadarReport>)>>,
     train_cache: RwLock<HashMap<String, (TrainCacheKey, Arc<TrainReport>)>>,
+    train_plan_cache: RwLock<HashMap<TrainPlanCacheKey, Arc<graft_core::model::TrainBatchPlan>>>,
+    webhook_deliveries: Mutex<(std::collections::VecDeque<String>, HashSet<String>)>,
     /// Per-repo singleflight locks preventing cold-cache stampedes on `/radar`
     /// and `/train` under high-concurrency reads.
     radar_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -492,7 +536,7 @@ const POLICY_CACHE_MAX_ENTRIES: usize = 1_024;
 
 #[derive(Default)]
 struct PolicyCache {
-    entries: HashMap<PolicyCacheKey, (u64, TrustedPolicy)>,
+    entries: HashMap<PolicyCacheKey, (u64, Arc<TrustedPolicy>)>,
     tick: u64,
 }
 
@@ -507,14 +551,14 @@ impl PolicyCache {
         self.entries.is_empty()
     }
 
-    fn get(&mut self, key: &PolicyCacheKey) -> Option<TrustedPolicy> {
+    fn get(&mut self, key: &PolicyCacheKey) -> Option<Arc<TrustedPolicy>> {
         let entry = self.entries.get_mut(key)?;
         self.tick = self.tick.wrapping_add(1);
         entry.0 = self.tick;
-        Some(entry.1.clone())
+        Some(Arc::clone(&entry.1))
     }
 
-    fn insert(&mut self, key: PolicyCacheKey, value: TrustedPolicy) {
+    fn insert(&mut self, key: PolicyCacheKey, value: Arc<TrustedPolicy>) {
         self.tick = self.tick.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.0 = self.tick;
@@ -584,6 +628,8 @@ impl ControlPlane {
             policy_cache: Mutex::new(PolicyCache::default()),
             radar_cache: RwLock::new(HashMap::new()),
             train_cache: RwLock::new(HashMap::new()),
+            train_plan_cache: RwLock::new(HashMap::new()),
+            webhook_deliveries: Mutex::new((std::collections::VecDeque::new(), HashSet::new())),
             radar_locks: Mutex::new(HashMap::new()),
             train_locks: Mutex::new(HashMap::new()),
             analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
@@ -747,6 +793,10 @@ impl ControlPlane {
             .write()
             .expect("train cache poisoned")
             .remove(&key);
+        self.train_plan_cache
+            .write()
+            .expect("train plan cache poisoned")
+            .retain(|k, _| k.repo != key);
         self.pr_cache
             .lock()
             .expect("pr cache poisoned")
@@ -1080,78 +1130,131 @@ impl ControlPlane {
         base_oid: &str,
         git_env: &[String],
     ) -> TrustedPolicy {
-        let cacheable = !base_oid.is_empty() && base_oid != ZERO_OID;
-        let cache_key = if cacheable {
-            let key = PolicyCacheKey {
-                repo: cfg.full_name(),
-                base_oid: base_oid.to_string(),
-                default_branch: cfg.default_branch.clone(),
-                hotspot_paths: cfg.hotspot_paths.clone(),
-                protected_paths: cfg.protected_paths.clone(),
-                privacy_literals: cfg.privacy_literals.clone(),
-                required_checks: cfg.required_checks.clone(),
-                custom_rules: cfg
-                    .custom_rules
-                    .iter()
-                    .map(|r| (r.id.clone(), r.pattern.clone(), r.description.clone()))
-                    .collect(),
-                max_blob_bytes: cfg.max_blob_bytes,
-                max_scan_bytes: cfg.max_scan_bytes,
-                scan_exclude_globs: cfg.scan_exclude_globs.clone(),
-                reject_ai_trailer: cfg.reject_ai_trailer,
-            };
-            if let Some(hit) = self
-                .policy_cache
-                .lock()
-                .expect("policy cache poisoned")
-                .get(&key)
-            {
-                return hit;
-            }
-            Some(key)
-        } else {
-            None
-        };
+        let mut map = self.load_trusted_policies_batch(cfg, &[base_oid], git_env);
+        map.remove(base_oid)
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| build_trusted_policy(cfg, "", "", ""))
+    }
 
-        let [mut core_raw, mut attrs_raw, mut overlay_raw] =
-            [String::new(), String::new(), String::new()];
-        if !base_oid.is_empty() && base_oid != ZERO_OID {
-            let items = [
-                "schema/core-paths.txt",
-                ".gitattributes",
-                ".graft/policy.json",
-            ]
-            .into_iter()
-            .map(|p| BlobRef {
-                rev: base_oid.to_string(),
-                path: p.to_string(),
-            })
-            .collect();
-            if let Ok(resp) = self.dp.batch_read_blobs(BatchReadBlobsRequest {
-                owner: cfg.owner.clone(),
-                name: cfg.name.clone(),
-                git_env: git_env.to_vec(),
-                items,
-                max_bytes: 0,
-            }) {
-                for (dst, r) in [&mut core_raw, &mut attrs_raw, &mut overlay_raw]
-                    .into_iter()
-                    .zip(resp.blobs)
-                {
-                    if r.found {
-                        *dst = r.content;
-                    }
+    /// Batch-load [`TrustedPolicy`] for many distinct `base_oid`s in a single
+    /// `dp.batch_read_blobs` RPC for all cache-missed bases (eliminates serial
+    /// per-base git forks on paginated `/persona/pulls` listings).
+    pub(crate) fn load_trusted_policies_batch(
+        &self,
+        cfg: &RepoConfig,
+        base_oids: &[&str],
+        git_env: &[String],
+    ) -> HashMap<String, Arc<TrustedPolicy>> {
+        const POLICY_PATHS: [&str; 3] = [
+            "schema/core-paths.txt",
+            ".gitattributes",
+            ".graft/policy.json",
+        ];
+        let mut out: HashMap<String, Arc<TrustedPolicy>> = HashMap::with_capacity(base_oids.len());
+        let repo = cfg.full_name();
+        let config_digest = policy_config_digest(cfg);
+        let mut missed: Vec<(String, PolicyCacheKey)> = Vec::new();
+        {
+            let mut cache = self.policy_cache.lock().expect("policy cache poisoned");
+            for &base in base_oids {
+                if out.contains_key(base) {
+                    continue;
+                }
+                if base.is_empty() || base == ZERO_OID {
+                    out.insert(
+                        base.to_string(),
+                        Arc::new(build_trusted_policy(cfg, "", "", "")),
+                    );
+                    continue;
+                }
+                let key = PolicyCacheKey {
+                    repo: repo.clone(),
+                    base_oid: base.to_string(),
+                    config_digest,
+                };
+                if let Some(hit) = cache.get(&key) {
+                    out.insert(base.to_string(), hit);
+                } else {
+                    missed.push((base.to_string(), key));
                 }
             }
         }
-        let tp = build_trusted_policy(cfg, &core_raw, &attrs_raw, &overlay_raw);
-        if let Some(key) = cache_key {
-            self.policy_cache
-                .lock()
-                .expect("policy cache poisoned")
-                .insert(key, tp.clone());
+        if missed.is_empty() {
+            return out;
         }
-        tp
+        let mut items = Vec::with_capacity(missed.len() * POLICY_PATHS.len());
+        for (base, _) in &missed {
+            for p in POLICY_PATHS {
+                items.push(BlobRef {
+                    rev: base.clone(),
+                    path: p.to_string(),
+                });
+            }
+        }
+        let blobs_res = self.dp.batch_read_blobs(BatchReadBlobsRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            git_env: git_env.to_vec(),
+            items,
+            max_bytes: 0,
+        });
+        let (blobs_ok, blobs) = match blobs_res {
+            Ok(r) => (true, r.blobs),
+            Err(_) => (false, Vec::new()),
+        };
+        let mut cache = self.policy_cache.lock().expect("policy cache poisoned");
+        for (idx, (base, key)) in missed.into_iter().enumerate() {
+            let mut raw = ["", "", ""];
+            let start = idx * POLICY_PATHS.len();
+            for (j, slot) in raw.iter_mut().enumerate() {
+                if let Some(b) = blobs.get(start + j)
+                    && b.found
+                {
+                    *slot = b.content.as_str();
+                }
+            }
+            let tp = Arc::new(build_trusted_policy(cfg, raw[0], raw[1], raw[2]));
+            if blobs_ok {
+                cache.insert(key, Arc::clone(&tp));
+            }
+            out.insert(base, tp);
+        }
+        out
+    }
+
+    /// Check whether an authenticated GitHub webhook delivery id was already
+    /// successfully processed recently.
+    pub fn has_webhook_delivery(&self, repo_key: &str, delivery_id: &str) -> bool {
+        let id = delivery_id.trim();
+        !id.is_empty()
+            && self
+                .webhook_deliveries
+                .lock()
+                .expect("webhook delivery dedup poisoned")
+                .1
+                .contains(&format!("{repo_key}:{id}"))
+    }
+
+    /// Record an authenticated GitHub webhook delivery id after successful
+    /// handling so transient 5xx failures remain retryable.
+    pub fn record_webhook_delivery(&self, repo_key: &str, delivery_id: &str) {
+        let id = delivery_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let key = format!("{repo_key}:{id}");
+        let mut g = self
+            .webhook_deliveries
+            .lock()
+            .expect("webhook delivery dedup poisoned");
+        if g.1.insert(key.clone()) {
+            if g.0.len() >= WEBHOOK_DELIVERY_DEDUP_MAX
+                && let Some(old) = g.0.pop_front()
+            {
+                g.1.remove(&old);
+            }
+            g.0.push_back(key);
+        }
     }
 
     /// Authorize a Data Plane Git operation and build the virtual-ref view.
@@ -2416,12 +2519,26 @@ impl ControlPlane {
         base_oid: &str,
         requested: &[i64],
     ) -> CpResult<(Vec<Change>, Vec<TrainEntry>)> {
+        if requested.len() > 64 {
+            return Err(CpError::invalid(
+                "train batch accepts at most 64 requested change numbers",
+            ));
+        }
         let mut selected = Vec::new();
         let mut excluded = Vec::new();
         if requested.is_empty() {
             for c in self.train_candidates(owner, name, cfg)? {
                 if c.draft {
                     excluded.push(skipped_train_entry(&c, base_oid, "draft", Vec::new()));
+                } else if !c.train_evicted_head_oid.is_empty()
+                    && c.train_evicted_head_oid == c.head_oid
+                {
+                    excluded.push(skipped_train_entry(
+                        &c,
+                        base_oid,
+                        "evicted head waiting for new push",
+                        Vec::new(),
+                    ));
                 } else {
                     selected.push(c);
                 }
@@ -2429,7 +2546,7 @@ impl ControlPlane {
             return Ok((selected, excluded));
         }
         let mut seen = HashSet::new();
-        for &num in requested.iter().take(64) {
+        for &num in requested {
             if !seen.insert(num) {
                 continue;
             }
@@ -2482,18 +2599,24 @@ impl ControlPlane {
         previous_base_oid: &str,
         base_oid: &str,
         touched_set: &std::collections::BTreeSet<String>,
+        touched_incomplete: Option<&str>,
     ) -> Option<graft_core::model::MainDriftVerdict> {
         use graft_core::model::MainDriftVerdict;
         let prev = previous_base_oid.trim();
         if prev.is_empty() {
             return None;
         }
+        if prev.len() != 40 || prev == ZERO_OID || !prev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(MainDriftVerdict::Unverifiable {
+                reason: "previous_base_oid must be a non-zero 40-hex commit OID".to_string(),
+            });
+        }
         if prev == base_oid {
             return Some(MainDriftVerdict::Unchanged {});
         }
-        if prev.len() != 40 || !prev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Some(reason) = touched_incomplete {
             return Some(MainDriftVerdict::Unverifiable {
-                reason: "previous_base_oid must be a 40-hex commit OID".to_string(),
+                reason: format!("incomplete touched paths for batch: {reason}"),
             });
         }
         match self.dp.diff(DiffRequest {
@@ -2504,7 +2627,7 @@ impl ControlPlane {
             git_env: Vec::new(),
             mode: graft_core::wire::DiffMode::RequireMergeBase {},
         }) {
-            Ok(diff) if diff.has_merge_base => {
+            Ok(diff) if diff.has_merge_base && diff.merge_base == prev => {
                 let overlap: Vec<String> = diff
                     .all
                     .into_iter()
@@ -2518,6 +2641,10 @@ impl ControlPlane {
                     })
                 }
             }
+            Ok(diff) if diff.has_merge_base => Some(MainDriftVerdict::Unverifiable {
+                reason: "previous_base_oid is not an ancestor of current base (non-fast-forward or rewound main)"
+                    .to_string(),
+            }),
             Ok(_) => Some(MainDriftVerdict::Unverifiable {
                 reason: "previous_base_oid has no common merge-base with current base".to_string(),
             }),
@@ -2527,11 +2654,384 @@ impl ControlPlane {
         }
     }
 
+    fn train_plan_input_fingerprint(
+        default_branch: &str,
+        selected: &[Change],
+        excluded: &[TrainEntry],
+    ) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut h = Sha256::new();
+        let feed = |h: &mut Sha256, s: &str| {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        let feed_all = |h: &mut Sha256, xs: &[String]| {
+            h.update((xs.len() as u64).to_le_bytes());
+            for s in xs {
+                feed(h, s);
+            }
+        };
+        feed(&mut h, default_branch);
+        h.update((selected.len() as u64).to_le_bytes());
+        for c in selected {
+            h.update(c.number.to_le_bytes());
+            feed(&mut h, &c.change_id);
+            feed(&mut h, &c.head_oid);
+            feed(&mut h, &c.title);
+            feed_all(&mut h, &c.touched_paths);
+            feed_all(&mut h, &c.hotspot_hits);
+        }
+        h.update((excluded.len() as u64).to_le_bytes());
+        for e in excluded {
+            h.update(e.change_number.to_le_bytes());
+            feed(&mut h, &e.change_id);
+            feed(&mut h, &e.head_oid);
+            feed(&mut h, &e.title);
+            feed(&mut h, &e.reason);
+            feed_all(&mut h, &e.hotspot_hits);
+        }
+        h.finalize().into()
+    }
+
+    fn materialize_batch_plan(
+        &self,
+        owner: &str,
+        name: &str,
+        plan: &mut graft_core::model::TrainBatchPlan,
+        author: &str,
+    ) -> CpResult<()> {
+        if plan.included.is_empty() || plan.batch_digest.is_empty() {
+            return Ok(());
+        }
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let speculative_ref = format!("refs/graft/train/batch/{}", &plan.batch_digest[..12]);
+        let existing_oid = self
+            .dp
+            .resolve_ref(ResolveRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: speculative_ref.clone(),
+                git_env: Vec::new(),
+            })
+            .ok()
+            .filter(|r| r.found && !r.oid.is_empty())
+            .map(|r| r.oid);
+        if let Some(ref cur_oid) = existing_oid
+            && let Ok(ci) = self.dp.commit_info(CommitInfoRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                rev: cur_oid.clone(),
+                git_env: Vec::new(),
+            })
+            && ci.parents.len() == 1
+            && ci.parents[0] == plan.base_oid
+            && ci.author_name == author
+            && ci.body.contains(&plan.batch_digest)
+            && self
+                .resolve_train_base_tree(owner, name, cur_oid)
+                .ok()
+                .as_deref()
+                == Some(plan.final_tree_oid.as_str())
+        {
+            plan.speculative_commit_oid = cur_oid.clone();
+            plan.speculative_ref = speculative_ref;
+            return Ok(());
+        }
+        let nums: Vec<String> = plan
+            .included
+            .iter()
+            .map(|e| {
+                format!(
+                    "#{} ({})",
+                    e.change_number,
+                    &e.head_oid[..e.head_oid.len().min(12)]
+                )
+            })
+            .collect();
+        let message = format!(
+            "graft speculative train batch ({} changes)\n\nChanges: {}\nGraft-Batch-Digest: {}\n",
+            plan.included.len(),
+            nums.join(", "),
+            plan.batch_digest
+        );
+        let committed = self.dp.commit_tree(CommitTreeRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            tree_oid: plan.final_tree_oid.clone(),
+            parent_oid: plan.base_oid.clone(),
+            author_name: author.to_string(),
+            author_email: format!("{author}@nwverse.local"),
+            message,
+            git_env: Vec::new(),
+        })?;
+        let old = existing_oid.unwrap_or_else(|| ZERO_OID.to_string());
+        self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: speculative_ref.clone(),
+                new_oid: committed.commit_oid.clone(),
+                expected_old_oid: old.clone(),
+                fencing_epoch: epoch,
+            })
+        })?;
+        plan.speculative_commit_oid = committed.commit_oid;
+        plan.speculative_ref = speculative_ref;
+        Ok(())
+    }
+
+    fn plan_train_batch_from_snapshot(
+        &self,
+        snap: &TrainBatchSnapshot<'_>,
+        selected: &[Change],
+        mut excluded: Vec<TrainEntry>,
+        max_batch: usize,
+        previous_base_oid: &str,
+    ) -> CpResult<graft_core::model::TrainBatchPlan> {
+        use graft_core::model::TrainBatchPlan;
+        use sha2::{Digest as _, Sha256};
+
+        let cfg = snap.cfg;
+        let base_oid = snap.base_oid;
+        let tp = snap.tp;
+        let shared_mb = snap.shared_mb;
+        let owner = cfg.owner.as_str();
+        let name = cfg.name.as_str();
+        let cache_key = TrainPlanCacheKey {
+            repo: cfg.full_name(),
+            base_oid: base_oid.to_string(),
+            policy_hash: tp.policy_hash.clone(),
+            max_batch,
+            previous_base_oid: previous_base_oid.trim().to_string(),
+            input_fingerprint: Self::train_plan_input_fingerprint(
+                &cfg.default_branch,
+                selected,
+                &excluded,
+            ),
+        };
+        if let Some(cached) = self
+            .train_plan_cache
+            .read()
+            .expect("train plan cache poisoned")
+            .get(&cache_key)
+        {
+            let mut hit = (**cached).clone();
+            hit.generated_at = timex::now();
+            return Ok(hit);
+        }
+
+        let _permit = self.analysis_gate.acquire();
+        let mut cur_tree = self.resolve_train_base_tree(owner, name, base_oid)?;
+        let mb_map: HashMap<usize, String> = if let Some(prefetched) = shared_mb {
+            selected
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| prefetched.get(&c.number).map(|m| (i, m.clone())))
+                .collect()
+        } else {
+            let all_idx: Vec<usize> = (0..selected.len()).collect();
+            self.prefetch_merge_bases(owner, name, base_oid, selected, &all_idx)
+                .into_iter()
+                .filter_map(|(i, mb)| mb.map(|m| (i, m)))
+                .collect()
+        };
+        let mut chain_slots: Vec<(usize, String)> = (0..selected.len())
+            .filter_map(|i| mb_map.get(&i).map(|mb| (i, mb.clone())))
+            .collect();
+        let run_chain = |base_tree: &str, slots: &[(usize, String)]| -> Vec<MergeTreeResult> {
+            if slots.is_empty() {
+                return Vec::new();
+            }
+            let steps = slots
+                .iter()
+                .map(|(i, mb)| ChainMergeTreeStep {
+                    merge_base: mb.clone(),
+                    head: selected[*i].head_oid.clone(),
+                })
+                .collect();
+            match self.dp.chain_merge_tree(ChainMergeTreeRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                git_env: Vec::new(),
+                base_tree: base_tree.to_string(),
+                steps,
+            }) {
+                Ok(resp) if resp.results.len() == slots.len() => resp.results,
+                Ok(_) => {
+                    vec![MergeTreeResult::error("chain_merge_tree count mismatch"); slots.len()]
+                }
+                Err(e) => vec![MergeTreeResult::error(e.to_string()); slots.len()],
+            }
+        };
+        let mut chain_results = run_chain(&cur_tree, &chain_slots);
+        let mut chain_pos = 0usize;
+        let mut included = Vec::new();
+        let mut touched_set = std::collections::BTreeSet::new();
+        let mut need_touched: Vec<(i64, String, String)> = Vec::new();
+
+        for (i, c) in selected.iter().enumerate() {
+            if included.len() >= max_batch {
+                excluded.push(skipped_train_entry(
+                    c,
+                    base_oid,
+                    "batch limit reached",
+                    c.hotspot_hits.clone(),
+                ));
+                continue;
+            }
+            let Some(mb) = mb_map.get(&i) else {
+                excluded.push(blocked_entry(
+                    c,
+                    base_oid,
+                    "no common merge-base with ".to_string() + &cfg.default_branch,
+                ));
+                continue;
+            };
+            let mut mr = chain_results[chain_pos].clone();
+            chain_pos += 1;
+            if !mr.error.is_empty() {
+                excluded.push(blocked_entry(c, base_oid, mr.error));
+                continue;
+            }
+            if !mr.clean {
+                let job = MergeTreeJob {
+                    merge_base: mb.clone(),
+                    tree_a: cur_tree.clone(),
+                    tree_b: c.head_oid.clone(),
+                    resolutions: Vec::new(),
+                };
+                mr = self.resolve_if_mechanical(&cfg.owner, &cfg.name, &[], &job, mr, tp)?;
+                if !mr.clean {
+                    excluded.push(conflict_entry(c, base_oid, &mr));
+                    continue;
+                }
+                cur_tree = mr.tree_oid.clone();
+                chain_slots = chain_slots.split_off(chain_pos);
+                chain_results = run_chain(&cur_tree, &chain_slots);
+                chain_pos = 0;
+            } else {
+                cur_tree = mr.tree_oid.clone();
+            }
+            if !c.touched_paths.is_empty() {
+                touched_set.extend(c.touched_paths.iter().cloned());
+            } else {
+                need_touched.push((c.number, mb.clone(), c.head_oid.clone()));
+            }
+            touched_set.extend(mr.auto_resolved_paths.iter().cloned());
+            let auto_resolved = !mr.auto_resolved_paths.is_empty();
+            included.push(TrainEntry {
+                position: (included.len() + 1) as i64,
+                change_number: c.number,
+                change_id: c.change_id.clone(),
+                title: c.title.clone(),
+                base_oid: base_oid.to_string(),
+                head_oid: c.head_oid.clone(),
+                status: TrainEntryStatus::Clean,
+                cumulative_tree_oid: cur_tree.clone(),
+                speculative_commit_oid: String::new(),
+                conflict_paths: Vec::new(),
+                mechanical_only: auto_resolved,
+                auto_resolved_paths: mr.auto_resolved_paths,
+                hotspot_hits: c.hotspot_hits.clone(),
+                reason: String::new(),
+            });
+        }
+
+        let mut touched_incomplete: Option<String> = None;
+        if !need_touched.is_empty() {
+            let diffs = parallel_map_opt(&need_touched, 8, |(_, mb, head)| {
+                self.dp
+                    .diff(DiffRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        base: mb.clone(),
+                        head: head.clone(),
+                        git_env: Vec::new(),
+                        mode: graft_core::wire::DiffMode::FallbackTwoDot {},
+                    })
+                    .ok()
+                    .filter(|d| d.has_merge_base && d.merge_base == *mb)
+                    .map(|d| d.all)
+            });
+            for ((num, _, _), paths) in need_touched.into_iter().zip(diffs) {
+                match paths {
+                    Some(ps) => touched_set.extend(ps),
+                    None => {
+                        if touched_incomplete.is_none() {
+                            touched_incomplete = Some(format!("diff unavailable for #{num}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        let batch_digest = if included.is_empty() {
+            String::new()
+        } else {
+            let mut h = Sha256::new();
+            h.update(b"graft-train-batch-v2\n");
+            h.update(cfg.full_name().as_bytes());
+            h.update(b"\n");
+            h.update(cfg.default_branch.as_bytes());
+            h.update(b"\n");
+            h.update(base_oid.as_bytes());
+            h.update(b"\n");
+            h.update(tp.policy_hash.as_bytes());
+            h.update(b"\n");
+            h.update(cur_tree.as_bytes());
+            h.update(b"\n");
+            for e in &included {
+                h.update(format!("{}:{}\n", e.change_number, e.head_oid).as_bytes());
+            }
+            graft_core::text::hex_encode(&h.finalize())
+        };
+
+        let drift_verdict = self.evaluate_main_drift(
+            owner,
+            name,
+            previous_base_oid,
+            base_oid,
+            &touched_set,
+            touched_incomplete.as_deref(),
+        );
+        let plan = TrainBatchPlan {
+            repo: cfg.full_name(),
+            base_branch: cfg.default_branch.clone(),
+            base_oid: base_oid.to_string(),
+            policy_hash: tp.policy_hash.clone(),
+            final_tree_oid: cur_tree,
+            batch_digest,
+            speculative_commit_oid: String::new(),
+            speculative_ref: String::new(),
+            included,
+            excluded,
+            touched_paths: touched_set.into_iter().collect(),
+            drift_verdict,
+            generated_at: timex::now(),
+        };
+        let cacheable_drift = !matches!(
+            plan.drift_verdict,
+            Some(graft_core::model::MainDriftVerdict::Unverifiable { .. })
+        );
+        if touched_incomplete.is_none() && cacheable_drift {
+            let mut cache = self
+                .train_plan_cache
+                .write()
+                .expect("train plan cache poisoned");
+            if cache.len() >= TRAIN_PLAN_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(cache_key, Arc::new(plan.clone()));
+        }
+        Ok(plan)
+    }
+
     /// Compute a targeted speculative batch plan over caller-selected eligible
     /// changes (e.g. `ma-review`-approved PRs), with deterministic `batch_digest`
     /// provenance binding, optional combined commit materialization under
-    /// `refs/graft/train/batch/<digest12>`, and optional disjoint-`main` drift
-    /// verification.
+    /// `refs/graft/train/batch/<digest12>`, and optional advisory path-disjoint
+    /// `main` drift inspection.
     pub fn plan_train_batch(
         &self,
         owner: &str,
@@ -2540,7 +3040,6 @@ impl ControlPlane {
         author: &str,
     ) -> CpResult<graft_core::model::TrainBatchPlan> {
         use graft_core::model::TrainBatchPlan;
-        use sha2::{Digest as _, Sha256};
 
         let cfg = self.store.get_repo(owner, name)?;
         let base_res = self.dp.resolve_ref(ResolveRefRequest {
@@ -2577,211 +3076,30 @@ impl ControlPlane {
                 generated_at: timex::now(),
             });
         }
-
-        let _permit = self.analysis_gate.acquire();
-        let mut cur_tree = self.resolve_train_base_tree(owner, name, &base_oid)?;
-        let (selected, mut excluded) =
+        let (selected, excluded) =
             self.select_batch_candidates(owner, name, &cfg, &base_oid, &req.changes)?;
-        let all_idx: Vec<usize> = (0..selected.len()).collect();
-        let mb_map: HashMap<usize, String> = self
-            .prefetch_merge_bases(owner, name, &base_oid, &selected, &all_idx)
-            .into_iter()
-            .filter_map(|(i, mb)| mb.map(|m| (i, m)))
-            .collect();
-        let mut chain_slots: Vec<(usize, String)> = all_idx
-            .into_iter()
-            .filter_map(|i| mb_map.get(&i).map(|mb| (i, mb.clone())))
-            .collect();
-        let run_chain = |base_tree: &str, slots: &[(usize, String)]| -> Vec<MergeTreeResult> {
-            if slots.is_empty() {
-                return Vec::new();
-            }
-            let steps = slots
-                .iter()
-                .map(|(i, mb)| ChainMergeTreeStep {
-                    merge_base: mb.clone(),
-                    head: selected[*i].head_oid.clone(),
-                })
-                .collect();
-            match self.dp.chain_merge_tree(ChainMergeTreeRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                git_env: Vec::new(),
-                base_tree: base_tree.to_string(),
-                steps,
-            }) {
-                Ok(resp) if resp.results.len() == slots.len() => resp.results,
-                Ok(_) => {
-                    vec![MergeTreeResult::error("chain_merge_tree count mismatch"); slots.len()]
-                }
-                Err(e) => vec![MergeTreeResult::error(e.to_string()); slots.len()],
-            }
+        let snap = TrainBatchSnapshot {
+            cfg: &cfg,
+            base_oid: &base_oid,
+            tp: &tp,
+            shared_mb: None,
         };
-        let mut chain_results = run_chain(&cur_tree, &chain_slots);
-        let mut chain_pos = 0usize;
-        let mut included = Vec::new();
-        let mut touched_set = std::collections::BTreeSet::new();
-
-        for (i, c) in selected.iter().enumerate() {
-            if included.len() >= max_batch {
-                excluded.push(skipped_train_entry(
-                    c,
-                    &base_oid,
-                    "batch limit reached",
-                    c.hotspot_hits.clone(),
-                ));
-                continue;
-            }
-            let Some(mb) = mb_map.get(&i) else {
-                excluded.push(blocked_entry(
-                    c,
-                    &base_oid,
-                    "no common merge-base with ".to_string() + &cfg.default_branch,
-                ));
-                continue;
-            };
-            let mut mr = chain_results[chain_pos].clone();
-            chain_pos += 1;
-            if !mr.error.is_empty() {
-                excluded.push(blocked_entry(c, &base_oid, mr.error));
-                continue;
-            }
-            if !mr.clean {
-                let job = MergeTreeJob {
-                    merge_base: mb.clone(),
-                    tree_a: cur_tree.clone(),
-                    tree_b: c.head_oid.clone(),
-                    resolutions: Vec::new(),
-                };
-                mr = self.resolve_if_mechanical(&cfg.owner, &cfg.name, &[], &job, mr, &tp)?;
-                if !mr.clean {
-                    excluded.push(conflict_entry(c, &base_oid, &mr));
-                    continue;
-                }
-                cur_tree = mr.tree_oid.clone();
-                chain_slots = chain_slots.split_off(chain_pos);
-                chain_results = run_chain(&cur_tree, &chain_slots);
-                chain_pos = 0;
-            } else {
-                cur_tree = mr.tree_oid.clone();
-            }
-            if !c.touched_paths.is_empty() {
-                touched_set.extend(c.touched_paths.iter().cloned());
-            } else if let Ok(diff) = self.dp.diff(DiffRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                base: mb.clone(),
-                head: c.head_oid.clone(),
-                git_env: Vec::new(),
-                mode: graft_core::wire::DiffMode::FallbackTwoDot {},
-            }) {
-                touched_set.extend(diff.all);
-            }
-            let auto_resolved = !mr.auto_resolved_paths.is_empty();
-            included.push(TrainEntry {
-                position: (included.len() + 1) as i64,
-                change_number: c.number,
-                change_id: c.change_id.clone(),
-                title: c.title.clone(),
-                base_oid: base_oid.clone(),
-                head_oid: c.head_oid.clone(),
-                status: TrainEntryStatus::Clean,
-                cumulative_tree_oid: cur_tree.clone(),
-                speculative_commit_oid: String::new(),
-                conflict_paths: Vec::new(),
-                mechanical_only: auto_resolved,
-                auto_resolved_paths: mr.auto_resolved_paths,
-                hotspot_hits: c.hotspot_hits.clone(),
-                reason: String::new(),
-            });
-        }
-
-        let mut h = Sha256::new();
-        h.update(b"graft-train-batch-v1\n");
-        h.update(base_oid.as_bytes());
-        h.update(b"\n");
-        h.update(tp.policy_hash.as_bytes());
-        h.update(b"\n");
-        h.update(cur_tree.as_bytes());
-        h.update(b"\n");
-        for e in &included {
-            h.update(format!("{}:{}\n", e.change_number, e.head_oid).as_bytes());
-        }
-        let batch_digest = graft_core::text::hex_encode(&h.finalize());
-
-        let (mut speculative_commit_oid, mut speculative_ref) = (String::new(), String::new());
-        if req.materialize && !included.is_empty() {
-            let nums: Vec<String> = included
-                .iter()
-                .map(|e| {
-                    format!(
-                        "#{} ({})",
-                        e.change_number,
-                        &e.head_oid[..e.head_oid.len().min(12)]
-                    )
-                })
-                .collect();
-            let message = format!(
-                "graft speculative train batch ({} changes)\n\nChanges: {}\nGraft-Batch-Digest: {batch_digest}\n",
-                included.len(),
-                nums.join(", ")
-            );
-            let committed = self.dp.commit_tree(CommitTreeRequest {
-                owner: owner.to_string(),
-                name: name.to_string(),
-                tree_oid: cur_tree.clone(),
-                parent_oid: base_oid.clone(),
-                author_name: author.to_string(),
-                author_email: format!("{author}@nwverse.local"),
-                message,
-                git_env: Vec::new(),
-            })?;
-            speculative_commit_oid = committed.commit_oid;
-            speculative_ref = format!("refs/graft/train/batch/{}", &batch_digest[..12]);
-            let old = self
-                .dp
-                .resolve_ref(ResolveRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    rev: speculative_ref.clone(),
-                    git_env: Vec::new(),
-                })
-                .ok()
-                .filter(|r| r.found && !r.oid.is_empty())
-                .map_or_else(|| ZERO_OID.to_string(), |r| r.oid);
-            self.run_fenced_epoch(owner, name, |epoch| {
-                self.dp.update_ref(UpdateRefRequest {
-                    owner: owner.to_string(),
-                    name: name.to_string(),
-                    r#ref: speculative_ref.clone(),
-                    new_oid: speculative_commit_oid.clone(),
-                    expected_old_oid: old.clone(),
-                    fencing_epoch: epoch,
-                })
-            })?;
-        }
-
-        let drift_verdict =
-            self.evaluate_main_drift(owner, name, &req.previous_base_oid, &base_oid, &touched_set);
-        Ok(TrainBatchPlan {
-            repo: cfg.full_name(),
-            base_branch: cfg.default_branch,
-            base_oid,
-            policy_hash: tp.policy_hash,
-            final_tree_oid: cur_tree,
-            batch_digest,
-            speculative_commit_oid,
-            speculative_ref,
-            included,
+        let mut plan = self.plan_train_batch_from_snapshot(
+            &snap,
+            &selected,
             excluded,
-            touched_paths: touched_set.into_iter().collect(),
-            drift_verdict,
-            generated_at: timex::now(),
-        })
+            max_batch,
+            &req.previous_base_oid,
+        )?;
+        if req.materialize {
+            self.materialize_batch_plan(owner, name, &mut plan, author)?;
+        }
+        Ok(plan)
     }
 
     /// Split a semantically failing speculative batch (`len >= 2`) into two
-    /// ready-to-verify halves (`O(log2 N)` culprit isolation).
+    /// ready-to-verify halves (`O(log2 N)` culprit isolation) evaluated against
+    /// a single atomic `base_oid` + change snapshot.
     pub fn bisect_train_batch(
         &self,
         owner: &str,
@@ -2790,9 +3108,14 @@ impl ControlPlane {
         materialize: bool,
         author: &str,
     ) -> CpResult<graft_core::model::TrainBisectPlan> {
-        let mut dedup = Vec::with_capacity(changes.len().min(64));
+        if changes.len() > 64 {
+            return Err(CpError::invalid(
+                "train bisect accepts at most 64 change numbers",
+            ));
+        }
+        let mut dedup = Vec::with_capacity(changes.len());
         let mut seen = HashSet::new();
-        for &n in changes.iter().take(64) {
+        for &n in changes {
             if seen.insert(n) {
                 dedup.push(n);
             }
@@ -2802,32 +3125,53 @@ impl ControlPlane {
                 "train bisect requires at least 2 distinct change numbers",
             ));
         }
+        let cfg = self.store.get_repo(owner, name)?;
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        let base_oid = if base_res.found {
+            base_res.oid
+        } else {
+            return Err(CpError::invalid("default branch ref not found"));
+        };
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
         let split_index = dedup.len() / 2;
-        let left = self.plan_train_batch(
-            owner,
-            name,
-            &graft_core::model::TrainBatchRequest {
-                changes: dedup[..split_index].to_vec(),
-                max_batch: split_index,
-                materialize,
-                previous_base_oid: String::new(),
-            },
-            author,
+        let (left_sel, left_exc) =
+            self.select_batch_candidates(owner, name, &cfg, &base_oid, &dedup[..split_index])?;
+        let (right_sel, right_exc) =
+            self.select_batch_candidates(owner, name, &cfg, &base_oid, &dedup[split_index..])?;
+        let combined: Vec<Change> = left_sel.iter().chain(right_sel.iter()).cloned().collect();
+        let all_idx: Vec<usize> = (0..combined.len()).collect();
+        let shared_mb: HashMap<i64, String> = self
+            .prefetch_merge_bases(owner, name, &base_oid, &combined, &all_idx)
+            .into_iter()
+            .filter_map(|(i, mb)| mb.map(|m| (combined[i].number, m)))
+            .collect();
+        let snap = TrainBatchSnapshot {
+            cfg: &cfg,
+            base_oid: &base_oid,
+            tp: &tp,
+            shared_mb: Some(&shared_mb),
+        };
+        let mut left =
+            self.plan_train_batch_from_snapshot(&snap, &left_sel, left_exc, split_index, "")?;
+        let mut right = self.plan_train_batch_from_snapshot(
+            &snap,
+            &right_sel,
+            right_exc,
+            dedup.len() - split_index,
+            "",
         )?;
-        let right = self.plan_train_batch(
-            owner,
-            name,
-            &graft_core::model::TrainBatchRequest {
-                changes: dedup[split_index..].to_vec(),
-                max_batch: dedup.len() - split_index,
-                materialize,
-                previous_base_oid: String::new(),
-            },
-            author,
-        )?;
+        if materialize {
+            self.materialize_batch_plan(owner, name, &mut left, author)?;
+            self.materialize_batch_plan(owner, name, &mut right, author)?;
+        }
         Ok(graft_core::model::TrainBisectPlan {
             repo: left.repo.clone(),
-            base_oid: left.base_oid.clone(),
+            base_oid,
             input_changes: dedup,
             split_index,
             left,
@@ -2938,7 +3282,13 @@ impl ControlPlane {
                 base_oids.push(base.clone());
             }
         }
-        let mut policies: HashMap<String, TrustedPolicy> = HashMap::new();
+        let distinct_bases: Vec<&str> = base_oids
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !hidden[*i])
+            .map(|(_, b)| b.as_str())
+            .collect();
+        let policies = self.load_trusted_policies_batch(&cfg, &distinct_bases, &[]);
         let mut query_idx: Vec<Option<usize>> = vec![None; changes.len()];
         let mut queries: Vec<(String, String, String)> = Vec::new();
         for (i, c) in changes.iter().enumerate() {
@@ -2946,14 +3296,12 @@ impl ControlPlane {
                 continue;
             }
             let base = &base_oids[i];
-            if !policies.contains_key(base) {
-                let tp = self.load_trusted_policy(&cfg, base, &[]);
-                policies.insert(base.clone(), tp);
-            }
             if base.is_empty() {
                 continue;
             }
-            let tp = &policies[base];
+            let Some(tp) = policies.get(base.as_str()) else {
+                continue;
+            };
             query_idx[i] = Some(queries.len());
             queries.push((c.head_oid.clone(), base.clone(), tp.policy_hash.clone()));
         }
@@ -6586,6 +6934,11 @@ impl ControlPlane {
             artifact_max_age_seconds: artifact_max_age_sec,
             refresh_bundle,
         })?;
+        let repo_key = format!("{owner}/{name}");
+        self.train_plan_cache
+            .write()
+            .expect("train plan cache poisoned")
+            .retain(|k, _| k.repo != repo_key);
         let pruned =
             self.store
                 .compact_closed_changes(owner, name, closed_change_retention_seconds)?;

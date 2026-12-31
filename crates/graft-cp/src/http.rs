@@ -3694,46 +3694,59 @@ fn handle_persona_list_pulls(
             }
         }
     };
-    let explicit_limit = q
+    let explicit_limit = match q
         .get("limit")
         .or_else(|| q.get("per_page"))
+        .map(|s| s.trim())
+    {
+        Some(raw) if !raw.is_empty() => match raw.parse::<usize>() {
+            Ok(0) => {
+                send_error(stream, 400, "limit must be a positive integer");
+                return;
+            }
+            Ok(n) => Some(n.min(200)),
+            Err(_) => {
+                send_error(stream, 400, "invalid limit query parameter");
+                return;
+            }
+        },
+        _ => None,
+    };
+    let page_param = q
+        .get("page")
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .map(|n| n.min(200));
-    let limit = match (explicit_limit, state_filter) {
-        (Some(n), _) => Some(n),
-        (None, None) => Some(100),
-        (None, Some(_)) => None,
+        .filter(|&p| p >= 1);
+    let limit = match (explicit_limit, page_param, state_filter) {
+        (Some(n), _, _) => Some(n),
+        (None, Some(_), _) => Some(30),
+        (None, None, None) => Some(100),
+        (None, None, Some(_)) => None,
     };
     let offset = if let Some(off) = q.get("offset").and_then(|s| s.trim().parse::<usize>().ok()) {
         off
-    } else if let Some(page) = q
-        .get("page")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&p| p >= 1)
-    {
+    } else if let Some(page) = page_param {
         page.saturating_sub(1).saturating_mul(limit.unwrap_or(30))
     } else {
         0
     };
     let (scheme, host) = request_origin(cp, req);
     let changes = match state_filter {
-        Some(ChangeStateKind::Open) => cp.store.list_active_changes(owner, repo),
-        Some(want) => cp.store.list_changes(owner, repo, Some(want)),
-        None => cp.store.list_changes(owner, repo, None),
+        Some(ChangeStateKind::Open) => cp
+            .store
+            .list_active_changes_paged(owner, repo, offset, limit),
+        other => cp.store.list_changes_paged(
+            owner,
+            repo,
+            crate::store::ChangeListQuery {
+                state: other,
+                offset,
+                limit,
+                detail: crate::store::ChangeDetailLevel::Full {},
+            },
+        ),
     };
     match changes {
-        Ok(mut changes) => {
-            if offset > 0 {
-                if offset >= changes.len() {
-                    changes.clear();
-                } else {
-                    changes.drain(..offset);
-                }
-            }
-            if let Some(lim) = limit {
-                changes.truncate(lim);
-            }
+        Ok(changes) => {
             let gates = cp.persona_gates_for_changes(owner, repo, &changes);
             let statuses: Vec<PersonaPRStatus> = changes
                 .iter()
@@ -7320,6 +7333,15 @@ fn handle_shadow_github_webhook(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let delivery_id = header(req, "X-GitHub-Delivery").unwrap_or("").trim();
+    if !delivery_id.is_empty() && cp.has_webhook_delivery(&cfg.full_name(), delivery_id) {
+        send_json_value(
+            stream,
+            200,
+            serde_json::json!({"ok": true, "event": event, "action": "duplicate_delivery_ignored"}),
+        );
+        return;
+    }
     if event == "ping" {
         send_json_value(
             stream,
@@ -7412,18 +7434,23 @@ fn handle_shadow_github_webhook(
     };
 
     match cp.shadow_webhook_sync(owner, repo, refspecs.clone()) {
-        Ok(fetched) => send_json_value(
-            stream,
-            200,
-            serde_json::json!({
-                "ok": true,
-                "event": event,
-                "synced_refspecs": refspecs,
-                "base_oid": fetched.base_oid,
-                "pr_heads": fetched.pr_heads,
-                "warnings": fetched.pr_fetch_warnings,
-            }),
-        ),
+        Ok(fetched) => {
+            if !delivery_id.is_empty() {
+                cp.record_webhook_delivery(&cfg.full_name(), delivery_id);
+            }
+            send_json_value(
+                stream,
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "event": event,
+                    "synced_refspecs": refspecs,
+                    "base_oid": fetched.base_oid,
+                    "pr_heads": fetched.pr_heads,
+                    "warnings": fetched.pr_fetch_warnings,
+                }),
+            )
+        }
         Err(e) => send_cp_error(stream, &e),
     }
 }
@@ -7771,6 +7798,19 @@ fn safe_attachment_filename(raw: &str) -> String {
     }
 }
 
+fn mergeability_matches_proof(c: &graft_core::model::Change, proof_base_oid: &str) -> bool {
+    if c.mergeability.kind == MergeabilityKind::Unchecked
+        || proof_base_oid.is_empty()
+        || c.mergeability.base_oid.is_empty()
+        || c.mergeability.head_oid.is_empty()
+        || c.mergeability.base_oid != proof_base_oid
+        || c.mergeability.head_oid != c.head_oid
+    {
+        return false;
+    }
+    c.mergeability.kind != MergeabilityKind::Clean || !c.mergeability.result_tree_oid.is_empty()
+}
+
 fn persona_delivery_gate(c: &graft_core::model::Change, gate: &PersonaGate) -> DeliveryGateState {
     match c.state {
         ChangeStateKind::Merged => DeliveryGateState::Merged {},
@@ -7786,7 +7826,8 @@ fn persona_delivery_gate(c: &graft_core::model::Change, gate: &PersonaGate) -> D
                     reason: "draft PR".to_string(),
                 };
             }
-            if c.mergeability.kind == MergeabilityKind::Conflict {
+            let fresh = mergeability_matches_proof(c, &gate.base_oid);
+            if fresh && c.mergeability.kind == MergeabilityKind::Conflict {
                 let reason = if c.mergeability.conflict_paths.is_empty() {
                     "merge conflict".to_string()
                 } else {
@@ -7811,6 +7852,11 @@ fn persona_delivery_gate(c: &graft_core::model::Change, gate: &PersonaGate) -> D
                     },
                 };
             }
+            if !fresh {
+                return DeliveryGateState::Pending {
+                    reason: "mergeability stale for current base".to_string(),
+                };
+            }
             if gate.ci_state == "pending" {
                 return DeliveryGateState::Pending {
                     reason: gate.gate_reason.clone(),
@@ -7829,6 +7875,7 @@ fn persona_merge_proof(c: &graft_core::model::Change, gate: &PersonaGate) -> Mer
     } else {
         c.base_oid.clone()
     };
+    let fresh = mergeability_matches_proof(c, &base_oid);
     let exact_attestations = gate
         .exact_attestations
         .iter()
@@ -7846,7 +7893,11 @@ fn persona_merge_proof(c: &graft_core::model::Change, gate: &PersonaGate) -> Mer
     MergeProof {
         base_oid,
         head_oid: c.head_oid.clone(),
-        merge_tree_oid: c.mergeability.result_tree_oid.clone(),
+        merge_tree_oid: if fresh {
+            c.mergeability.result_tree_oid.clone()
+        } else {
+            String::new()
+        },
         speculative_tree_oid: c.speculative_tree_oid.clone(),
         policy_hash: gate.policy_hash.clone(),
         exact_attestations,

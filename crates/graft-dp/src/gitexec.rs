@@ -4031,6 +4031,7 @@ pub fn prune_ephemeral_read_through_refs(
     }
     let mut to_delete: Vec<String> = Vec::new();
     let mut pull_refs: Vec<(u64, String)> = Vec::new();
+    let mut train_batch_refs: Vec<(u64, String)> = Vec::new();
     let mut ondemand_refs: Vec<(u64, String)> = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Some((name, ts_raw)) = line.split_once('\t') else {
@@ -4047,7 +4048,13 @@ pub fn prune_ephemeral_read_through_refs(
             } else {
                 ondemand_refs.push((ref_ts, name.to_string()));
             }
-        } else if name.starts_with("refs/pull/") || name.starts_with("refs/graft/train/batch/") {
+        } else if name.starts_with("refs/graft/train/batch/") {
+            if now.saturating_sub(commit_ts) > max_age_secs {
+                to_delete.push(name.to_string());
+            } else {
+                train_batch_refs.push((commit_ts, name.to_string()));
+            }
+        } else if name.starts_with("refs/pull/") {
             if now.saturating_sub(commit_ts) > max_age_secs {
                 to_delete.push(name.to_string());
             } else {
@@ -4058,6 +4065,13 @@ pub fn prune_ephemeral_read_through_refs(
     if pull_refs.len() > max_pull_refs {
         pull_refs.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         for (_, name) in pull_refs.into_iter().skip(max_pull_refs) {
+            to_delete.push(name);
+        }
+    }
+    const MAX_TRAIN_BATCH_REFS: usize = 64;
+    if train_batch_refs.len() > MAX_TRAIN_BATCH_REFS {
+        train_batch_refs.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
+        for (_, name) in train_batch_refs.into_iter().skip(MAX_TRAIN_BATCH_REFS) {
             to_delete.push(name);
         }
     }
@@ -4097,14 +4111,92 @@ pub fn prune_ephemeral_read_through_refs(
     }
 }
 
+const MAINTAIN_IDLE_STAMP: &str = "graft-maintain-idle.stamp";
+
+fn has_loose_objects(git_dir: &str) -> bool {
+    let Ok(rd) = fs::read_dir(Path::new(git_dir).join("objects")) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && fs::read_dir(e.path())
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+    })
+}
+
+fn has_commit_graph(git_dir: &str) -> bool {
+    let info = Path::new(git_dir).join("objects").join("info");
+    info.join("commit-graph").is_file()
+        || info
+            .join("commit-graphs")
+            .join("commit-graph-chain")
+            .is_file()
+}
+
+fn maintain_state_fingerprint(git_dir: &str) -> Option<String> {
+    use crate::read_cache::{file_stamp, pack_dir_stamp, reftable_stamp, shallow_stamp};
+    let root = Path::new(git_dir);
+    let pack = pack_dir_stamp(root);
+    let shallow = shallow_stamp(root);
+    let refs = if root.join("reftable").is_dir() {
+        reftable_stamp(root).map(|(m, b)| format!("rt:{m:?}:{}", String::from_utf8_lossy(&b)))
+    } else {
+        file_stamp(&root.join("packed-refs")).map(|m| format!("pr:{m:?}"))
+    };
+    let cg_mono = file_stamp(&root.join("objects/info/commit-graph"));
+    let cg_chain = file_stamp(&root.join("objects/info/commit-graphs/commit-graph-chain"));
+    Some(format!(
+        "{pack:?}|{shallow:?}|{refs:?}|{cg_mono:?}|{cg_chain:?}"
+    ))
+}
+
+/// Soundness-preserving idle guard: returns true only when no packs, loose
+/// objects, ref fragments, shallow boundary, or commit-graph changed since
+/// the last completed [`maintain_odb`] pass and no cruft repack is due.
+#[must_use]
+pub fn maintain_odb_is_idle(git_dir: &str) -> bool {
+    let packs = count_pack_files(git_dir);
+    if cruft_repack_due(git_dir, packs) || has_loose_objects(git_dir) {
+        return false;
+    }
+    let uses_reftable = Path::new(git_dir).join("reftable").is_dir();
+    let ref_frags = count_ref_fragments(git_dir);
+    if (uses_reftable && ref_frags > 1) || (!uses_reftable && ref_frags > 0) {
+        return false;
+    }
+    let is_shallow = Path::new(git_dir).join("shallow").exists();
+    if !is_shallow && !has_commit_graph(git_dir) {
+        return false;
+    }
+    let Some(fp) = maintain_state_fingerprint(git_dir) else {
+        return false;
+    };
+    fs::read_to_string(Path::new(git_dir).join(MAINTAIN_IDLE_STAMP))
+        .ok()
+        .is_some_and(|saved| saved == fp)
+}
+
 /// stay consistent.
 pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     let _ = clean_stale_tmp_packs(git_dir, std::time::Duration::from_secs(3600));
-    let _ = prune_ephemeral_read_through_refs(git_dir, 24 * 3600, 64);
+    let pruned_ephemeral = prune_ephemeral_read_through_refs(git_dir, 24 * 3600, 64);
     let packs_before = count_pack_files(git_dir);
     let ref_tables_before = count_ref_fragments(git_dir);
     let is_shallow = Path::new(git_dir).join("shallow").exists();
     let uses_reftable = Path::new(git_dir).join("reftable").is_dir();
+    if pruned_ephemeral == 0 && maintain_odb_is_idle(git_dir) {
+        return Ok(OdbMaintenanceStats {
+            packs_before,
+            packs_after: packs_before,
+            ref_tables_before,
+            ref_tables_after: ref_tables_before,
+            commit_graph_written: !is_shallow,
+        });
+    }
 
     let mut geometric = vec![
         "repack".to_string(),
@@ -4115,6 +4207,7 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     if !is_shallow {
         geometric.push("--write-bitmap-index".to_string());
     }
+    let mut cruft_ran = false;
     let repacked = if cruft_repack_due(git_dir, packs_before) {
         let mut cruft = vec![
             "repack".to_string(),
@@ -4129,6 +4222,7 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
         }
         if must_run(git_dir, &[], &cruft).is_ok() {
             let _ = fs::write(Path::new(git_dir).join(CRUFT_REPACK_STAMP), b"");
+            cruft_ran = true;
             true
         } else {
             must_run(git_dir, &[], &geometric).is_ok()
@@ -4152,7 +4246,16 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     if (uses_reftable && after_auto > 1) || (!uses_reftable && after_auto > 0) {
         let _ = run(git_dir, &[], &["pack-refs".into(), "--all".into()]);
     }
-    let cg_ok = write_commit_graph(git_dir);
+    let cg_ok = if !cruft_ran && !is_shallow && has_commit_graph(git_dir) {
+        write_commit_graph_incremental(git_dir) || write_commit_graph(git_dir)
+    } else {
+        write_commit_graph(git_dir)
+    };
+    if (is_shallow || cg_ok)
+        && let Some(fp) = maintain_state_fingerprint(git_dir)
+    {
+        let _ = fs::write(Path::new(git_dir).join(MAINTAIN_IDLE_STAMP), fp);
+    }
     let packs_after = count_pack_files(git_dir);
     let ref_tables_after = count_ref_fragments(git_dir);
     Ok(OdbMaintenanceStats {
@@ -8280,15 +8383,34 @@ mod tests {
         git(&bare, &["update-ref", &fresh_pin, &c1]);
         git(&bare, &["update-ref", "refs/pull/1/merge", &c1]);
         git(&bare, &["update-ref", "refs/pull/2/merge", &c1]);
+        git(
+            &bare,
+            &["update-ref", "refs/graft/train/batch/abc123def456", &c1],
+        );
 
         let pruned = prune_ephemeral_read_through_refs(bare_str, 3600, 1);
         assert_eq!(
             pruned, 2,
-            "must prune 1 expired ondemand pin + 1 overflow pull ref"
+            "must prune 1 expired ondemand pin + 1 overflow pull ref without evicting train batch"
         );
         assert!(batch_missing_refs(bare_str, &[old_pin]).len() == 1);
         assert!(batch_missing_refs(bare_str, &[fresh_pin]).is_empty());
+        assert!(
+            batch_missing_refs(
+                bare_str,
+                &["refs/graft/train/batch/abc123def456".to_string()]
+            )
+            .is_empty(),
+            "train batch refs must have an independent cap from refs/pull/*"
+        );
         assert!(batch_missing_refs(bare_str, &["refs/heads/main".to_string()]).is_empty());
+
+        // Idle maintain guard: false before maintain -> true immediately after -> false on new write.
+        assert!(!maintain_odb_is_idle(bare_str));
+        let _ = maintain_odb(bare_str).unwrap();
+        assert!(maintain_odb_is_idle(bare_str));
+        git(&bare, &["update-ref", "refs/heads/extra", &c1]);
+        assert!(!maintain_odb_is_idle(bare_str));
         let _ = fs::remove_dir_all(&dir);
     }
 }

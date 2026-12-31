@@ -1366,28 +1366,29 @@ pub fn serve_rpc_stream_read_through<S: Read + Write>(
             return;
         }
         if raw.len() <= cap {
-            let decoded = if is_gzip {
+            if is_gzip {
                 let mut dec = flate2::read::GzDecoder::new(&raw[..]);
                 let mut out = Vec::new();
                 if dec
                     .by_ref()
-                    .take(MAX_BUFFERED_GZIP_BYTES + 1)
+                    .take((cap + 1) as u64)
                     .read_to_end(&mut out)
                     .is_err()
                 {
                     write_stream_error(reader.get_mut(), 400, "invalid gzip body\n");
                     return;
                 }
-                if out.len() as u64 > MAX_BUFFERED_GZIP_BYTES {
-                    write_stream_error(reader.get_mut(), 413, "request body too large\n");
-                    return;
+                if out.len() <= cap {
+                    ensure_read_through_objects(git_dir, read_through_upstream, opts, &out);
+                    buffered_body = Some(out);
+                } else {
+                    overflow_prefix = Some(raw);
+                    stream_reader = Some(body_reader);
                 }
-                out
             } else {
-                raw
-            };
-            ensure_read_through_objects(git_dir, read_through_upstream, opts, &decoded);
-            buffered_body = Some(decoded);
+                ensure_read_through_objects(git_dir, read_through_upstream, opts, &raw);
+                buffered_body = Some(raw);
+            }
         } else {
             overflow_prefix = Some(raw);
             stream_reader = Some(body_reader);
@@ -1457,8 +1458,13 @@ pub fn serve_rpc_stream_read_through<S: Read + Write>(
             let res = if let Some(prefix) = overflow_prefix.take() {
                 let mut chained = std::io::Cursor::new(prefix).chain(&mut body_reader);
                 if is_gzip {
+                    let gz_limit = if service == "git-upload-pack" {
+                        max_bytes.min(MAX_BUFFERED_GZIP_BYTES)
+                    } else {
+                        max_bytes
+                    };
                     let mut dec = flate2::read::GzDecoder::new(&mut chained);
-                    pump_request_body(&mut dec, &mut sin, max_bytes, true)
+                    pump_request_body(&mut dec, &mut sin, gz_limit, true)
                 } else {
                     pump_request_body(&mut chained, &mut sin, max_bytes, false)
                 }
