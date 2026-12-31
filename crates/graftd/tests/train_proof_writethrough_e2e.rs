@@ -7774,4 +7774,308 @@ fn test_merkle_scan_incremental_parity_and_tight_blob_limit() {
     assert_eq!(sm2, 200, "{rm2}");
     assert_eq!(rm2["outcome"]["kind"], "truncated", "{rm2}");
     assert_eq!(rm2["findings"].as_array().unwrap().len(), 1, "{rm2}");
+
+    // Red-team regression 1 (P1): non-UTF-8 paths colliding under lossy UTF-8 (`0xfe.txt` vs `0xff.txt`)
+    // must NOT clobber each other in TreeScanSnapshot (neither on add nor on delete).
+    let hash_blob = |data: &[u8]| -> String {
+        let mut child = Command::new("git")
+            .current_dir(&bare)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), data).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let mk_tree = |entries: &[(&[u8], &str)]| -> String {
+        let mut payload = Vec::new();
+        for (name, oid) in entries {
+            payload.extend_from_slice(b"100644 blob ");
+            payload.extend_from_slice(oid.as_bytes());
+            payload.push(b'\t');
+            payload.extend_from_slice(name);
+            payload.push(0);
+        }
+        let mut child = Command::new("git")
+            .current_dir(&bare)
+            .args(["mktree", "-z"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), &payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let mk_commit = |tree: &str, parents: &[&str], msg: &str| -> String {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&bare)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .args(["commit-tree", tree]);
+        for p in parents {
+            cmd.args(["-p", p]);
+        }
+        cmd.args(["-m", msg]);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let s_blob1 = hash_blob(format!("secret1={pat}\n").as_bytes());
+    let s_blob2 = hash_blob(format!("secret2={pat}\n").as_bytes());
+    let c_blob = hash_blob(b"totally clean\n");
+    let t_both_sec = mk_tree(&[(b"\xfe.txt", &s_blob1), (b"\xff.txt", &s_blob2)]);
+    let t_both_sec_plus = mk_tree(&[
+        (b"z.txt", &c_blob),
+        (b"\xfe.txt", &s_blob1),
+        (b"\xff.txt", &s_blob2),
+    ]);
+    let t_sec_and_clean = mk_tree(&[(b"\xfe.txt", &s_blob1), (b"\xff.txt", &c_blob)]);
+    let t_sec_only = mk_tree(&[(b"\xfe.txt", &s_blob1)]);
+    let u_both_1 = mk_commit(&t_both_sec, &[], "two colliding secrets");
+    let u_both_2 = mk_commit(&t_both_sec_plus, &[&u_both_1], "add clean file");
+    let u_del_1 = mk_commit(&t_sec_and_clean, &[], "secret + colliding clean");
+    let u_del_2 = mk_commit(&t_sec_only, &[&u_del_1], "delete colliding clean");
+    for (rname, oid) in [
+        ("refs/heads/feat/nu-b1", &u_both_1),
+        ("refs/heads/feat/nu-b2", &u_both_2),
+        ("refs/heads/feat/nu-d1", &u_del_1),
+        ("refs/heads/feat/nu-d2", &u_del_2),
+    ] {
+        git_ok(&bare, &["update-ref", rname, oid]);
+    }
+    let (sb1, rb1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": u_both_1}, "max_findings": 197})),
+    );
+    assert_eq!(sb1, 200, "{rb1}");
+    assert_eq!(rb1["findings"].as_array().unwrap().len(), 2, "{rb1}");
+    let (sb2, rb2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": u_both_2}, "max_findings": 197})),
+    );
+    assert_eq!(sb2, 200, "{rb2}");
+    assert_eq!(
+        rb2["findings"].as_array().unwrap().len(),
+        2,
+        "incremental scan must retain both colliding non-UTF8 findings: {rb2}"
+    );
+    let (sd1, rd1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": u_del_1}, "max_findings": 196})),
+    );
+    assert_eq!(sd1, 200, "{rd1}");
+    assert_eq!(rd1["findings"].as_array().unwrap().len(), 1, "{rd1}");
+    let (sd2, rd2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": u_del_2}, "max_findings": 196})),
+    );
+    assert_eq!(sd2, 200, "{rd2}");
+    assert_eq!(
+        rd2["outcome"]["kind"], "findings",
+        "deleting colliding clean 0xff.txt must not drop 0xfe.txt secret finding: {rd2}"
+    );
+    assert_eq!(rd2["findings"].as_array().unwrap().len(), 1, "{rd2}");
+
+    // Red-team regression 2 (P2): browse priming `<tree_oid>^{tree}` must NOT allow tree OIDs
+    // to bypass commit validation in `/scan`.
+    let c2_tree = git_ok(&bare, &["rev-parse", &format!("{c2}^{{tree}}")]);
+    let (bt_code, _) = api_json(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/acme/merkle/tree?ref={c2_tree}%5E%7Btree%7D"),
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(bt_code, 200);
+    let (ts_code, ts_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": c2_tree}})),
+    );
+    assert!(
+        ts_code == 400 || ts_code == 404,
+        "raw tree OID must be rejected by /scan even after browse tree peel: {ts_code} {ts_body}"
+    );
+
+    // Red-team regression 3 (P2): criss-cross DAG merge-base cache must preserve `(base, head)` order.
+    let fa1 = hash_blob(b"a1\n");
+    let fb1 = hash_blob(b"b1\n");
+    let t_root = mk_tree(&[(b"a.txt", &c_blob)]);
+    let t_m1 = mk_tree(&[(b"a.txt", &fa1)]);
+    let t_m2 = mk_tree(&[(b"b.txt", &fb1)]);
+    let cc_root = mk_commit(&t_root, &[], "cc root");
+    let cc_m1 = mk_commit(&t_m1, &[&cc_root], "cc m1");
+    let cc_m2 = mk_commit(&t_m2, &[&cc_root], "cc m2");
+    let cc_n1 = mk_commit(&t_m1, &[&cc_m1, &cc_m2], "cc n1");
+    let cc_n2 = mk_commit(&t_m2, &[&cc_m2, &cc_m1], "cc n2");
+    git_ok(&bare, &["update-ref", "refs/heads/feat/cc-n1", &cc_n1]);
+    git_ok(&bare, &["update-ref", "refs/heads/feat/cc-n2", &cc_n2]);
+    let exp_mb_12 = git_ok(&bare, &["merge-base", &cc_n1, &cc_n2]);
+    let exp_mb_21 = git_ok(&bare, &["merge-base", &cc_n2, &cc_n1]);
+    assert_ne!(
+        exp_mb_12, exp_mb_21,
+        "criss-cross fixture must be order-sensitive"
+    );
+    let (scc1, rcc1) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "delta", "base": cc_n1, "head": cc_n2}})),
+    );
+    let (scc2, rcc2) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "delta", "base": cc_n2, "head": cc_n1}})),
+    );
+    assert_eq!(scc1, 200, "{rcc1}");
+    assert_eq!(scc2, 200, "{rcc2}");
+    assert_eq!(rcc1["merge_base_oid"], exp_mb_12, "{rcc1}");
+    assert_eq!(rcc2["merge_base_oid"], exp_mb_21, "{rcc2}");
+
+    // Red-team regression 4 (P2): empty `""`, directory `.graft/policy.json/`, and >4 MiB
+    // `.graft/policy.json` on default branch (e.g. mirrored from upstream) must all fail-closed
+    // even after `/pulls` warms the non-strict policy cache.
+    git_ok(&work, &["checkout", "-B", "pol-clean", "HEAD~3"]);
+    fs::write(work.join(".graft/policy.json"), "").unwrap();
+    git_ok(&work, &["add", ".graft/policy.json"]);
+    git_ok(&work, &["commit", "-m", "empty policy.json"]);
+    git_ok(
+        &bare,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "+refs/heads/pol-clean:refs/heads/main",
+        ],
+    );
+    let (lp1, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/merkle/pulls?limit=5",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lp1, 200);
+    let (ep_code, ep_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": c1}})),
+    );
+    assert_eq!(
+        ep_code, 400,
+        "empty .graft/policy.json must fail-closed with 400: {ep_body}"
+    );
+
+    fs::remove_file(work.join(".graft/policy.json")).unwrap();
+    fs::create_dir_all(work.join(".graft/policy.json")).unwrap();
+    fs::write(work.join(".graft/policy.json/sub.txt"), "not a blob\n").unwrap();
+    git_ok(&work, &["add", "-A"]);
+    git_ok(&work, &["commit", "-m", "dir policy.json"]);
+    git_ok(
+        &bare,
+        &[
+            "fetch",
+            work.to_str().unwrap(),
+            "+refs/heads/pol-clean:refs/heads/main",
+        ],
+    );
+    let (lp2, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/merkle/pulls?limit=5",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lp2, 200);
+    let (dp_code, dp_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": c1}})),
+    );
+    assert_eq!(
+        dp_code, 400,
+        "directory .graft/policy.json must fail-closed with 400: {dp_body}"
+    );
+
+    // >4 MiB valid JSON .graft/policy.json (exceeds MAX_READ_BLOB_BYTES=4 MiB) must fail-closed.
+    let mut big_pol = Vec::with_capacity(4 * 1024 * 1024 + 128);
+    big_pol.extend_from_slice(b"{\"scan_exclude_globs\":[\"vendor/**\"]");
+    big_pol.resize(4 * 1024 * 1024 + 64, b' ');
+    big_pol.push(b'}');
+    let big_pol_oid = hash_blob(&big_pol);
+    let g_tree = mk_tree(&[(b"policy.json", &big_pol_oid)]);
+    let mut root_payload = Vec::new();
+    root_payload.extend_from_slice(b"040000 tree ");
+    root_payload.extend_from_slice(g_tree.as_bytes());
+    root_payload.extend_from_slice(b"\t.graft\0");
+    let mut mkt = Command::new("git")
+        .current_dir(&bare)
+        .args(["mktree", "-z"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(mkt.stdin.as_mut().unwrap(), &root_payload).unwrap();
+    let root_tree = String::from_utf8(mkt.wait_with_output().unwrap().stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let big_pol_commit = mk_commit(&root_tree, &[], "oversized >4MiB policy.json");
+    git_ok(&bare, &["update-ref", "refs/heads/main", &big_pol_commit]);
+    let (lp3, _) = api_json(
+        addr,
+        "GET",
+        "/api/v1/repos/acme/merkle/pulls?limit=5",
+        Some(&tokens.reader),
+        None,
+    );
+    assert_eq!(lp3, 200);
+    let (bp_code, bp_body) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/acme/merkle/scan",
+        Some(&tokens.reader),
+        Some(&json!({"scope": {"kind": "full_tree", "rev": c1}})),
+    );
+    assert!(
+        bp_code >= 400,
+        ">4 MiB .graft/policy.json must fail-closed (not silently fall back to defaults): {bp_code} {bp_body}"
+    );
 }

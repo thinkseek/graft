@@ -546,7 +546,7 @@ const POLICY_CACHE_MAX_ENTRIES: usize = 1_024;
 
 #[derive(Default)]
 struct PolicyCache {
-    entries: HashMap<PolicyCacheKey, (u64, Arc<TrustedPolicy>, Option<String>)>,
+    entries: HashMap<PolicyCacheKey, (u64, Arc<TrustedPolicy>, bool)>,
     tick: u64,
 }
 
@@ -561,24 +561,19 @@ impl PolicyCache {
         self.entries.is_empty()
     }
 
-    fn get(&mut self, key: &PolicyCacheKey) -> Option<(Arc<TrustedPolicy>, Option<String>)> {
+    fn get(&mut self, key: &PolicyCacheKey) -> Option<(Arc<TrustedPolicy>, bool)> {
         let entry = self.entries.get_mut(key)?;
         self.tick = self.tick.wrapping_add(1);
         entry.0 = self.tick;
-        Some((Arc::clone(&entry.1), entry.2.clone()))
+        Some((Arc::clone(&entry.1), entry.2))
     }
 
-    fn insert(
-        &mut self,
-        key: PolicyCacheKey,
-        value: Arc<TrustedPolicy>,
-        strict_err: Option<String>,
-    ) {
+    fn insert(&mut self, key: PolicyCacheKey, value: Arc<TrustedPolicy>, strict_ok: bool) {
         self.tick = self.tick.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.0 = self.tick;
             entry.1 = value;
-            entry.2 = strict_err;
+            entry.2 |= strict_ok;
             return;
         }
         if self.entries.len() >= POLICY_CACHE_MAX_ENTRIES
@@ -590,7 +585,7 @@ impl PolicyCache {
         {
             self.entries.remove(&oldest_key);
         }
-        self.entries.insert(key, (self.tick, value, strict_err));
+        self.entries.insert(key, (self.tick, value, strict_ok));
     }
 
     fn remove_repo(&mut self, repo: &str) {
@@ -1154,8 +1149,9 @@ impl ControlPlane {
     }
 
     /// Strict fail-closed policy loader for `/scan`: reuses `policy_cache` on
-    /// warm `(repo, base_oid, config_digest)` with zero extra DP RPCs, rejects
-    /// malformed `.graft/policy.json` with `400`, and propagates DP errors.
+    /// warm `(repo, base_oid, config_digest)` with zero extra DP RPCs, validates
+    /// `.graft/policy.json` via `read_blob` on first strict access (rejecting
+    /// empty, malformed, non-blob, and >4 MiB overlays), and propagates DP errors.
     pub(crate) fn load_trusted_policy_strict(
         &self,
         cfg: &RepoConfig,
@@ -1169,50 +1165,48 @@ impl ControlPlane {
             base_oid: base_oid.to_string(),
             config_digest: policy_config_digest(cfg),
         };
-        if let Some((tp, err)) = self.policy_cache.lock().expect("policy cache").get(&key) {
-            return match err {
-                Some(e) => Err(CpError::invalid(e)),
-                None => Ok((*tp).clone()),
-            };
+        let cached = self.policy_cache.lock().expect("policy cache").get(&key);
+        if let Some((tp, true)) = cached {
+            return Ok((*tp).clone());
         }
-        let items = [
-            "schema/core-paths.txt",
-            ".gitattributes",
-            ".graft/policy.json",
-        ]
-        .map(|p| BlobRef {
+        let pb = self.dp.read_blob(ReadBlobRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
             rev: base_oid.into(),
-            path: p.into(),
-        })
-        .into();
-        let blobs = self
-            .dp
-            .batch_read_blobs(BatchReadBlobsRequest {
-                owner: cfg.owner.clone(),
-                name: cfg.name.clone(),
-                git_env: Vec::new(),
-                items,
-                max_bytes: 0,
-            })?
-            .blobs;
-        let get = |i: usize| blobs.get(i).filter(|b| b.found).map_or("", |b| &b.content);
-        let (core, attrs, raw_policy) = (get(0), get(1), get(2));
-        let err = (!raw_policy.is_empty())
-            .then(|| {
-                parse_policy_file_strict(raw_policy)
-                    .err()
-                    .map(|e| e.to_string())
-            })
-            .flatten();
-        let tp = Arc::new(build_trusted_policy(cfg, core, attrs, raw_policy));
+            path: ".graft/policy.json".into(),
+            git_env: Vec::new(),
+        })?;
+        if pb.found {
+            parse_policy_file_strict(&pb.content).map_err(|e| CpError::invalid(e.to_string()))?;
+        }
+        let tp = if let Some((tp, _)) = cached {
+            tp
+        } else {
+            let items = ["schema/core-paths.txt", ".gitattributes"]
+                .map(|p| BlobRef {
+                    rev: base_oid.into(),
+                    path: p.into(),
+                })
+                .into();
+            let blobs = self
+                .dp
+                .batch_read_blobs(BatchReadBlobsRequest {
+                    owner: cfg.owner.clone(),
+                    name: cfg.name.clone(),
+                    git_env: Vec::new(),
+                    items,
+                    max_bytes: 0,
+                })?
+                .blobs;
+            let get = |i: usize| blobs.get(i).filter(|b| b.found).map_or("", |b| &b.content);
+            let raw_policy = if pb.found { pb.content.as_str() } else { "" };
+            Arc::new(build_trusted_policy(cfg, get(0), get(1), raw_policy))
+        };
         self.policy_cache
             .lock()
             .expect("policy cache")
-            .insert(key, Arc::clone(&tp), err.clone());
-        match err {
-            Some(e) => Err(CpError::invalid(e)),
-            None => Ok((*tp).clone()),
-        }
+            .insert(key, Arc::clone(&tp), true);
+        Ok((*tp).clone())
     }
 
     /// Batch-load [`TrustedPolicy`] for many distinct `base_oid`s in a single
@@ -1292,16 +1286,9 @@ impl ControlPlane {
                     *slot = b.content.as_str();
                 }
             }
-            let strict_err = (!raw[2].is_empty())
-                .then(|| {
-                    parse_policy_file_strict(raw[2])
-                        .err()
-                        .map(|e| e.to_string())
-                })
-                .flatten();
             let tp = Arc::new(build_trusted_policy(cfg, raw[0], raw[1], raw[2]));
             if blobs_ok {
-                cache.insert(key, Arc::clone(&tp), strict_err);
+                cache.insert(key, Arc::clone(&tp), false);
             }
             out.insert(base, tp);
         }

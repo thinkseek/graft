@@ -2399,7 +2399,7 @@ fn scan_blob_contents(
 /// One regular tracked blob entry returned for zero-checkout ODB scanning.
 #[derive(Debug, Clone)]
 pub struct TreeBlobEntry {
-    pub path: String,
+    pub path: Vec<u8>,
     pub oid: String,
     pub size: Option<u64>,
 }
@@ -2417,7 +2417,7 @@ pub enum BlobScanVerdict {
 /// updates (`old_oid` / `new_oid` are `Some` strictly for regular `100644`/`100755` blobs).
 #[derive(Debug, Clone)]
 pub struct TreeDiffBlobChange {
-    pub path: String,
+    pub path: Vec<u8>,
     pub old_oid: Option<String>,
     pub new_oid: Option<String>,
 }
@@ -2481,7 +2481,7 @@ pub fn diff_tree_scan_changes(
             return Ok(None);
         }
         changes.push(TreeDiffBlobChange {
-            path: String::from_utf8_lossy(path).into_owned(),
+            path: path.to_vec(),
             old_oid,
             new_oid,
         });
@@ -2531,7 +2531,7 @@ pub fn list_scan_blobs(
         if matches!(m, "100644" | "100755") && k == "blob" {
             let size = sz.parse().map_err(|_| format!("bad blob size {sz:?}"))?;
             entries.push(TreeBlobEntry {
-                path: String::from_utf8_lossy(&rec[tab + 1..]).into_owned(),
+                path: rec[tab + 1..].to_vec(),
                 oid: oid.into(),
                 size: Some(size),
             });

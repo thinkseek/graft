@@ -313,6 +313,7 @@ pub(crate) enum OdbOp {
     ListCommits(String, String, String, usize, usize, Option<FileStamp>),
     CommitInfo(String),
     CommitTree(String),
+    PeelTree(String),
     MergeBase(String, String),
     ReadBlob(String, String),
     DiffStat(String, String, u8),
