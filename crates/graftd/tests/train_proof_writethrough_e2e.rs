@@ -6682,27 +6682,30 @@ fn test_inbound_github_webhook_drives_subsecond_branch_and_pr_refresh() {
         String::from_utf8_lossy(&dup_resp)
     );
 
-    // 6. All-failed targeted pull_request fetch (non-existent PR) must NOT return fake 200.
+    // 6. All-failed targeted pull_request fetch (non-existent PR) must NOT return fake 200,
+    // and retrying the same failed X-GitHub-Delivery must NOT be swallowed as a duplicate!
     let bad_pr_body =
         serde_json::to_vec(&json!({"action": "synchronize", "number": 999999})).unwrap();
     let bad_pr_sig = sign(&bad_pr_body);
-    let (c_bad_pr, _, _) = http_call(
-        addr,
-        "POST",
-        "/api/v1/repos/acme/wh/shadow/webhook/github",
-        &[
-            ("X-GitHub-Event", "pull_request"),
-            ("X-GitHub-Delivery", "deliv-pr999999-missing"),
-            ("X-Hub-Signature-256", bad_pr_sig.as_str()),
-        ],
-        None,
-        &bad_pr_body,
-    )
-    .unwrap();
-    assert!(
-        c_bad_pr >= 500,
-        "all-failed targeted webhook must not report 200 ok: got {c_bad_pr}"
-    );
+    for attempt in 0..2 {
+        let (c_bad_pr, _, _) = http_call(
+            addr,
+            "POST",
+            "/api/v1/repos/acme/wh/shadow/webhook/github",
+            &[
+                ("X-GitHub-Event", "pull_request"),
+                ("X-GitHub-Delivery", "deliv-pr999999-missing"),
+                ("X-Hub-Signature-256", bad_pr_sig.as_str()),
+            ],
+            None,
+            &bad_pr_body,
+        )
+        .unwrap();
+        assert!(
+            c_bad_pr >= 500,
+            "attempt {attempt}: all-failed targeted webhook must not report 200 ok: got {c_bad_pr}"
+        );
+    }
 }
 
 #[test]

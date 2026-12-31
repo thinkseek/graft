@@ -7334,8 +7334,7 @@ fn handle_shadow_github_webhook(
         .trim()
         .to_ascii_lowercase();
     let delivery_id = header(req, "X-GitHub-Delivery").unwrap_or("").trim();
-    if !delivery_id.is_empty() && !cp.record_webhook_delivery_if_new(&cfg.full_name(), delivery_id)
-    {
+    if !delivery_id.is_empty() && cp.has_webhook_delivery(&cfg.full_name(), delivery_id) {
         send_json_value(
             stream,
             200,
@@ -7435,18 +7434,23 @@ fn handle_shadow_github_webhook(
     };
 
     match cp.shadow_webhook_sync(owner, repo, refspecs.clone()) {
-        Ok(fetched) => send_json_value(
-            stream,
-            200,
-            serde_json::json!({
-                "ok": true,
-                "event": event,
-                "synced_refspecs": refspecs,
-                "base_oid": fetched.base_oid,
-                "pr_heads": fetched.pr_heads,
-                "warnings": fetched.pr_fetch_warnings,
-            }),
-        ),
+        Ok(fetched) => {
+            if !delivery_id.is_empty() {
+                cp.record_webhook_delivery(&cfg.full_name(), delivery_id);
+            }
+            send_json_value(
+                stream,
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "event": event,
+                    "synced_refspecs": refspecs,
+                    "base_oid": fetched.base_oid,
+                    "pr_heads": fetched.pr_heads,
+                    "warnings": fetched.pr_fetch_warnings,
+                }),
+            )
+        }
         Err(e) => send_cp_error(stream, &e),
     }
 }
@@ -7795,14 +7799,16 @@ fn safe_attachment_filename(raw: &str) -> String {
 }
 
 fn mergeability_matches_proof(c: &graft_core::model::Change, proof_base_oid: &str) -> bool {
-    if c.mergeability.kind == MergeabilityKind::Unchecked {
+    if c.mergeability.kind == MergeabilityKind::Unchecked
+        || proof_base_oid.is_empty()
+        || c.mergeability.base_oid.is_empty()
+        || c.mergeability.head_oid.is_empty()
+        || c.mergeability.base_oid != proof_base_oid
+        || c.mergeability.head_oid != c.head_oid
+    {
         return false;
     }
-    let head_ok = c.mergeability.head_oid.is_empty() || c.mergeability.head_oid == c.head_oid;
-    let base_ok = proof_base_oid.is_empty()
-        || c.mergeability.base_oid.is_empty()
-        || c.mergeability.base_oid == proof_base_oid;
-    head_ok && base_ok
+    c.mergeability.kind != MergeabilityKind::Clean || !c.mergeability.result_tree_oid.is_empty()
 }
 
 fn persona_delivery_gate(c: &graft_core::model::Change, gate: &PersonaGate) -> DeliveryGateState {
@@ -7869,10 +7875,7 @@ fn persona_merge_proof(c: &graft_core::model::Change, gate: &PersonaGate) -> Mer
     } else {
         c.base_oid.clone()
     };
-    let fresh = !c.mergeability.base_oid.is_empty()
-        && !c.mergeability.head_oid.is_empty()
-        && c.mergeability.base_oid == base_oid
-        && c.mergeability.head_oid == c.head_oid;
+    let fresh = mergeability_matches_proof(c, &base_oid);
     let exact_attestations = gate
         .exact_attestations
         .iter()

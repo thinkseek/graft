@@ -334,7 +334,10 @@ impl DataPlane {
                 for spec in &validated {
                     let src_dst = spec.strip_prefix('+').and_then(|s| s.split_once(':'));
                     if let Some((src, dst)) = src_dst
-                        && batch_err.contains(&format!("couldn't find remote ref {src}"))
+                        && batch_err.lines().any(|l| {
+                            l.trim()
+                                .ends_with(&format!("couldn't find remote ref {src}"))
+                        })
                     {
                         let _ = gitexec::run(
                             git_dir,
@@ -347,14 +350,15 @@ impl DataPlane {
                     remaining.push(spec.clone());
                 }
                 if !remaining.is_empty() {
-                    match run_one(&remaining) {
-                        Ok(()) => fetched_any = true,
-                        Err(_) => {
-                            for spec in &remaining {
-                                match run_one(std::slice::from_ref(spec)) {
-                                    Ok(()) => fetched_any = true,
-                                    Err(e) => warnings.push(format!("{spec}: {e}")),
-                                }
+                    let retry_batch =
+                        remaining.len() < validated.len() && run_one(&remaining).is_ok();
+                    if retry_batch {
+                        fetched_any = true;
+                    } else {
+                        for spec in &remaining {
+                            match run_one(std::slice::from_ref(spec)) {
+                                Ok(()) => fetched_any = true,
+                                Err(e) => warnings.push(format!("{spec}: {e}")),
                             }
                         }
                     }
@@ -2266,6 +2270,7 @@ impl DataPlaneClient for DataPlane {
                 req.owner, req.name
             )));
         }
+        let _ = gitexec::clean_stale_tmp_packs(&git_dir, Duration::from_secs(3600));
         let pruned_ephemeral = gitexec::prune_ephemeral_read_through_refs(&git_dir, 24 * 3600, 64);
         let (stats, before, after) = if pruned_shallow == 0
             && pruned_ephemeral == 0

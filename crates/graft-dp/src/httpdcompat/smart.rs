@@ -1458,8 +1458,13 @@ pub fn serve_rpc_stream_read_through<S: Read + Write>(
             let res = if let Some(prefix) = overflow_prefix.take() {
                 let mut chained = std::io::Cursor::new(prefix).chain(&mut body_reader);
                 if is_gzip {
+                    let gz_limit = if service == "git-upload-pack" {
+                        max_bytes.min(MAX_BUFFERED_GZIP_BYTES)
+                    } else {
+                        max_bytes
+                    };
                     let mut dec = flate2::read::GzDecoder::new(&mut chained);
-                    pump_request_body(&mut dec, &mut sin, max_bytes, true)
+                    pump_request_body(&mut dec, &mut sin, gz_limit, true)
                 } else {
                     pump_request_body(&mut chained, &mut sin, max_bytes, false)
                 }

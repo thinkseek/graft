@@ -4114,26 +4114,18 @@ pub fn prune_ephemeral_read_through_refs(
 const MAINTAIN_IDLE_STAMP: &str = "graft-maintain-idle.stamp";
 
 fn has_loose_objects(git_dir: &str) -> bool {
-    let objs = Path::new(git_dir).join("objects");
-    let Ok(rd) = fs::read_dir(&objs) else {
+    let Ok(rd) = fs::read_dir(Path::new(git_dir).join("objects")) else {
         return false;
     };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else {
-            continue;
-        };
-        if s.len() == 2
-            && s.bytes().all(|b| b.is_ascii_hexdigit())
-            && fs::read_dir(entry.path())
+    rd.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && fs::read_dir(e.path())
                 .ok()
                 .and_then(|mut it| it.next())
                 .is_some()
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 fn has_commit_graph(git_dir: &str) -> bool {
@@ -4155,9 +4147,11 @@ fn maintain_state_fingerprint(git_dir: &str) -> Option<String> {
     } else {
         file_stamp(&root.join("packed-refs")).map(|m| format!("pr:{m:?}"))
     };
-    let cg = file_stamp(&root.join("objects/info/commit-graph"))
-        .or_else(|| file_stamp(&root.join("objects/info/commit-graphs/commit-graph-chain")));
-    Some(format!("{pack:?}|{shallow:?}|{refs:?}|{cg:?}"))
+    let cg_mono = file_stamp(&root.join("objects/info/commit-graph"));
+    let cg_chain = file_stamp(&root.join("objects/info/commit-graphs/commit-graph-chain"));
+    Some(format!(
+        "{pack:?}|{shallow:?}|{refs:?}|{cg_mono:?}|{cg_chain:?}"
+    ))
 }
 
 /// Soundness-preserving idle guard: returns true only when no packs, loose
@@ -4166,7 +4160,7 @@ fn maintain_state_fingerprint(git_dir: &str) -> Option<String> {
 #[must_use]
 pub fn maintain_odb_is_idle(git_dir: &str) -> bool {
     let packs = count_pack_files(git_dir);
-    if packs > 1 || cruft_repack_due(git_dir, packs) || has_loose_objects(git_dir) {
+    if cruft_repack_due(git_dir, packs) || has_loose_objects(git_dir) {
         return false;
     }
     let uses_reftable = Path::new(git_dir).join("reftable").is_dir();
@@ -4257,7 +4251,9 @@ pub fn maintain_odb(git_dir: &str) -> Result<OdbMaintenanceStats, String> {
     } else {
         write_commit_graph(git_dir)
     };
-    if let Some(fp) = maintain_state_fingerprint(git_dir) {
+    if (is_shallow || cg_ok)
+        && let Some(fp) = maintain_state_fingerprint(git_dir)
+    {
         let _ = fs::write(Path::new(git_dir).join(MAINTAIN_IDLE_STAMP), fp);
     }
     let packs_after = count_pack_files(git_dir);

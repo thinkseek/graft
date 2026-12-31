@@ -1191,18 +1191,17 @@ impl ControlPlane {
                 });
             }
         }
-        let blobs = self
-            .dp
-            .batch_read_blobs(BatchReadBlobsRequest {
-                owner: cfg.owner.clone(),
-                name: cfg.name.clone(),
-                git_env: git_env.to_vec(),
-                items,
-                max_bytes: 0,
-            })
-            .ok()
-            .map(|r| r.blobs)
-            .unwrap_or_default();
+        let blobs_res = self.dp.batch_read_blobs(BatchReadBlobsRequest {
+            owner: cfg.owner.clone(),
+            name: cfg.name.clone(),
+            git_env: git_env.to_vec(),
+            items,
+            max_bytes: 0,
+        });
+        let (blobs_ok, blobs) = match blobs_res {
+            Ok(r) => (true, r.blobs),
+            Err(_) => (false, Vec::new()),
+        };
         let mut cache = self.policy_cache.lock().expect("policy cache poisoned");
         for (idx, (base, key)) in missed.into_iter().enumerate() {
             let mut raw = ["", "", ""];
@@ -1215,35 +1214,47 @@ impl ControlPlane {
                 }
             }
             let tp = Arc::new(build_trusted_policy(cfg, raw[0], raw[1], raw[2]));
-            cache.insert(key, Arc::clone(&tp));
+            if blobs_ok {
+                cache.insert(key, Arc::clone(&tp));
+            }
             out.insert(base, tp);
         }
         out
     }
 
-    /// Record an authenticated GitHub webhook delivery id; returns `false` if
-    /// already processed recently (replay/duplicate protection).
-    pub fn record_webhook_delivery_if_new(&self, repo_key: &str, delivery_id: &str) -> bool {
+    /// Check whether an authenticated GitHub webhook delivery id was already
+    /// successfully processed recently.
+    pub fn has_webhook_delivery(&self, repo_key: &str, delivery_id: &str) -> bool {
+        let id = delivery_id.trim();
+        !id.is_empty()
+            && self
+                .webhook_deliveries
+                .lock()
+                .expect("webhook delivery dedup poisoned")
+                .1
+                .contains(&format!("{repo_key}:{id}"))
+    }
+
+    /// Record an authenticated GitHub webhook delivery id after successful
+    /// handling so transient 5xx failures remain retryable.
+    pub fn record_webhook_delivery(&self, repo_key: &str, delivery_id: &str) {
         let id = delivery_id.trim();
         if id.is_empty() {
-            return true;
+            return;
         }
         let key = format!("{repo_key}:{id}");
-        let mut guard = self
+        let mut g = self
             .webhook_deliveries
             .lock()
             .expect("webhook delivery dedup poisoned");
-        if guard.1.contains(&key) {
-            return false;
+        if g.1.insert(key.clone()) {
+            if g.0.len() >= WEBHOOK_DELIVERY_DEDUP_MAX
+                && let Some(old) = g.0.pop_front()
+            {
+                g.1.remove(&old);
+            }
+            g.0.push_back(key);
         }
-        if guard.0.len() >= WEBHOOK_DELIVERY_DEDUP_MAX
-            && let Some(oldest) = guard.0.pop_front()
-        {
-            guard.1.remove(&oldest);
-        }
-        guard.0.push_back(key.clone());
-        guard.1.insert(key);
-        true
     }
 
     /// Authorize a Data Plane Git operation and build the virtual-ref view.
@@ -2595,13 +2606,13 @@ impl ControlPlane {
         if prev.is_empty() {
             return None;
         }
-        if prev == base_oid {
-            return Some(MainDriftVerdict::Unchanged {});
-        }
         if prev.len() != 40 || prev == ZERO_OID || !prev.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(MainDriftVerdict::Unverifiable {
                 reason: "previous_base_oid must be a non-zero 40-hex commit OID".to_string(),
             });
+        }
+        if prev == base_oid {
+            return Some(MainDriftVerdict::Unchanged {});
         }
         if let Some(reason) = touched_incomplete {
             return Some(MainDriftVerdict::Unverifiable {
@@ -2643,34 +2654,41 @@ impl ControlPlane {
         }
     }
 
-    fn train_plan_input_fingerprint(selected: &[Change], excluded: &[TrainEntry]) -> [u8; 32] {
+    fn train_plan_input_fingerprint(
+        default_branch: &str,
+        selected: &[Change],
+        excluded: &[TrainEntry],
+    ) -> [u8; 32] {
         use sha2::{Digest as _, Sha256};
         let mut h = Sha256::new();
+        let feed = |h: &mut Sha256, s: &str| {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        let feed_all = |h: &mut Sha256, xs: &[String]| {
+            h.update((xs.len() as u64).to_le_bytes());
+            for s in xs {
+                feed(h, s);
+            }
+        };
+        feed(&mut h, default_branch);
         h.update((selected.len() as u64).to_le_bytes());
         for c in selected {
             h.update(c.number.to_le_bytes());
-            h.update(c.head_oid.as_bytes());
-            h.update([0]);
-            h.update(c.title.as_bytes());
-            h.update([0]);
-            h.update((c.touched_paths.len() as u64).to_le_bytes());
-            for p in &c.touched_paths {
-                h.update(p.as_bytes());
-                h.update([0]);
-            }
-            h.update((c.hotspot_hits.len() as u64).to_le_bytes());
-            for p in &c.hotspot_hits {
-                h.update(p.as_bytes());
-                h.update([0]);
-            }
+            feed(&mut h, &c.change_id);
+            feed(&mut h, &c.head_oid);
+            feed(&mut h, &c.title);
+            feed_all(&mut h, &c.touched_paths);
+            feed_all(&mut h, &c.hotspot_hits);
         }
         h.update((excluded.len() as u64).to_le_bytes());
         for e in excluded {
             h.update(e.change_number.to_le_bytes());
-            h.update(e.head_oid.as_bytes());
-            h.update([0]);
-            h.update(e.reason.as_bytes());
-            h.update([0]);
+            feed(&mut h, &e.change_id);
+            feed(&mut h, &e.head_oid);
+            feed(&mut h, &e.title);
+            feed(&mut h, &e.reason);
+            feed_all(&mut h, &e.hotspot_hits);
         }
         h.finalize().into()
     }
@@ -2708,6 +2726,8 @@ impl ControlPlane {
             })
             && ci.parents.len() == 1
             && ci.parents[0] == plan.base_oid
+            && ci.author_name == author
+            && ci.body.contains(&plan.batch_digest)
             && self
                 .resolve_train_base_tree(owner, name, cur_oid)
                 .ok()
@@ -2784,7 +2804,11 @@ impl ControlPlane {
             policy_hash: tp.policy_hash.clone(),
             max_batch,
             previous_base_oid: previous_base_oid.trim().to_string(),
-            input_fingerprint: Self::train_plan_input_fingerprint(selected, &excluded),
+            input_fingerprint: Self::train_plan_input_fingerprint(
+                &cfg.default_branch,
+                selected,
+                &excluded,
+            ),
         };
         if let Some(cached) = self
             .train_plan_cache
@@ -2792,7 +2816,9 @@ impl ControlPlane {
             .expect("train plan cache poisoned")
             .get(&cache_key)
         {
-            return Ok((**cached).clone());
+            let mut hit = (**cached).clone();
+            hit.generated_at = timex::now();
+            return Ok(hit);
         }
 
         let _permit = self.analysis_gate.acquire();
@@ -2922,10 +2948,10 @@ impl ControlPlane {
                         base: mb.clone(),
                         head: head.clone(),
                         git_env: Vec::new(),
-                        mode: graft_core::wire::DiffMode::RequireMergeBase {},
+                        mode: graft_core::wire::DiffMode::FallbackTwoDot {},
                     })
                     .ok()
-                    .filter(|d| d.has_merge_base)
+                    .filter(|d| d.has_merge_base && d.merge_base == *mb)
                     .map(|d| d.all)
             });
             for ((num, _, _), paths) in need_touched.into_iter().zip(diffs) {
@@ -2984,7 +3010,11 @@ impl ControlPlane {
             drift_verdict,
             generated_at: timex::now(),
         };
-        if touched_incomplete.is_none() {
+        let cacheable_drift = !matches!(
+            plan.drift_verdict,
+            Some(graft_core::model::MainDriftVerdict::Unverifiable { .. })
+        );
+        if touched_incomplete.is_none() && cacheable_drift {
             let mut cache = self
                 .train_plan_cache
                 .write()
@@ -6904,6 +6934,11 @@ impl ControlPlane {
             artifact_max_age_seconds: artifact_max_age_sec,
             refresh_bundle,
         })?;
+        let repo_key = format!("{owner}/{name}");
+        self.train_plan_cache
+            .write()
+            .expect("train plan cache poisoned")
+            .retain(|k, _| k.repo != repo_key);
         let pruned =
             self.store
                 .compact_closed_changes(owner, name, closed_change_retention_seconds)?;
