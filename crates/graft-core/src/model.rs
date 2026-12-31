@@ -2676,8 +2676,13 @@ pub struct TrainExecutionReport {
     pub entries: Vec<TrainEntry>,
 }
 
-/// Closed verdict for whether `main` movement since a prior verification base
-/// is disjoint from a speculative batch's touched paths.
+/// Advisory path-level verdict for whether fast-forward `main` movement since a
+/// prior verification base touched any path overlapping a speculative batch.
+///
+/// `DisjointClean` is strictly a **path-disjoint scheduling signal** — it does
+/// not prove cross-file semantic compatibility (e.g. Go/Rust signature changes
+/// or global repo invariants) and MUST NOT be used alone to bypass required CI
+/// or exact-base verification gates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MainDriftVerdict {

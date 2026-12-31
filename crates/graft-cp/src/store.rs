@@ -635,9 +635,15 @@ impl Store {
             &mut inner,
             &key,
             "repo.created",
-            serde_json::to_value(&cfg)?,
+            Self::redact_repo_config_event_payload(&cfg)?,
         );
         Ok(cfg)
+    }
+
+    fn redact_repo_config_event_payload(cfg: &RepoConfig) -> CpResult<serde_json::Value> {
+        let mut safe = cfg.clone();
+        safe.github_webhook_secret.clear();
+        Ok(serde_json::to_value(&safe)?)
     }
 
     /// Fetch a repository config.
@@ -901,7 +907,7 @@ impl Store {
             if candidate.mode == RepoModeKind::Primary {
                 st.shadow = None;
             }
-            let payload = serde_json::to_value(&candidate)?;
+            let payload = Self::redact_repo_config_event_payload(&candidate)?;
             Ok((candidate, true, vec![("repo.updated", payload)]))
         })
     }
@@ -918,7 +924,7 @@ impl Store {
         self.commit_repo_mutation(&key, |st| {
             st.config = cfg.clone();
             st.shadow = shadow.cloned();
-            let payload = serde_json::to_value(cfg)?;
+            let payload = Self::redact_repo_config_event_payload(cfg)?;
             Ok(((), true, vec![("repo.updated", payload)]))
         })
     }
@@ -1768,19 +1774,35 @@ impl Store {
     /// List only active (`Open` | `Queued`) changes sorted by number without
     /// cloning historical `Closed` / `Merged` records.
     pub fn list_active_changes(&self, owner: &str, name: &str) -> CpResult<Vec<Change>> {
+        self.list_active_changes_paged(owner, name, 0, None)
+    }
+
+    /// Paginated active (`Open` | `Queued`) change listing that slices before
+    /// cloning so large active queues avoid unnecessary allocations.
+    pub fn list_active_changes_paged(
+        &self,
+        owner: &str,
+        name: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> CpResult<Vec<Change>> {
         let key = repo_key(owner, name);
         let inner = self.inner.read().expect("store lock poisoned");
         let st = inner
             .repos
             .get(&key)
             .ok_or_else(|| CpError::NotFound(key.clone()))?;
-        let mut out: Vec<Change> = st
+        let mut refs: Vec<&Change> = st
             .changes
             .iter()
             .filter(|c| matches!(c.state, ChangeStateKind::Open | ChangeStateKind::Queued))
-            .cloned()
             .collect();
-        out.sort_by_key(|c| c.number);
+        refs.sort_by_key(|c| c.number);
+        let iter = refs.into_iter().skip(offset);
+        let out: Vec<Change> = match limit {
+            Some(lim) => iter.take(lim).cloned().collect(),
+            None => iter.cloned().collect(),
+        };
         Ok(out)
     }
 
@@ -2370,6 +2392,9 @@ impl Store {
             .ok_or_else(|| CpError::NotFound(key.clone()))?;
         if queries.is_empty() {
             return Ok(Vec::new());
+        }
+        if st.attestations.is_empty() {
+            return Ok(vec![Vec::new(); queries.len()]);
         }
         let mut index: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
         for (i, (head, base, hash)) in queries.iter().enumerate() {

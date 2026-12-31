@@ -326,12 +326,45 @@ impl DataPlane {
         match run_one(&validated) {
             Ok(()) => fetched_any = true,
             Err(e) if validated.len() == 1 => return Err(internal_err(e)),
-            Err(_) => {
+            Err(batch_err) => {
+                // Avoid re-fetching remote refs upstream already reported missing
+                // (e.g. conflicted PRs without `refs/pull/N/merge`), and delete any
+                // stale local mirror of that missing ref so read-through stays fresh.
+                let mut remaining = Vec::with_capacity(validated.len());
                 for spec in &validated {
-                    match run_one(std::slice::from_ref(spec)) {
-                        Ok(()) => fetched_any = true,
-                        Err(e) => warnings.push(format!("{spec}: {e}")),
+                    let src_dst = spec.strip_prefix('+').and_then(|s| s.split_once(':'));
+                    if let Some((src, dst)) = src_dst
+                        && batch_err.contains(&format!("couldn't find remote ref {src}"))
+                    {
+                        let _ = gitexec::run(
+                            git_dir,
+                            &[],
+                            &["update-ref".into(), "-d".into(), dst.into()],
+                        );
+                        warnings.push(format!("{spec}: remote ref missing"));
+                        continue;
                     }
+                    remaining.push(spec.clone());
+                }
+                if !remaining.is_empty() {
+                    match run_one(&remaining) {
+                        Ok(()) => fetched_any = true,
+                        Err(_) => {
+                            for spec in &remaining {
+                                match run_one(std::slice::from_ref(spec)) {
+                                    Ok(()) => fetched_any = true,
+                                    Err(e) => warnings.push(format!("{spec}: {e}")),
+                                }
+                            }
+                        }
+                    }
+                }
+                if !fetched_any {
+                    return Err(internal_err(if warnings.is_empty() {
+                        batch_err
+                    } else {
+                        warnings.join("; ")
+                    }));
                 }
             }
         }
@@ -354,7 +387,6 @@ impl DataPlane {
                 pr_heads.insert(n, oid);
             }
         }
-        let repo_disk_bytes = gitexec::dir_disk_bytes(git_dir);
         Ok(ShadowFetchResponse {
             base_oid,
             upstream_ref_count: 0,
@@ -365,7 +397,7 @@ impl DataPlane {
             pr_heads,
             pruned_pr_refs: 0,
             pr_fetch_warnings: warnings,
-            repo_disk_bytes,
+            repo_disk_bytes: 0,
         })
     }
 
@@ -1009,7 +1041,6 @@ fn classify_peer_relation(
 impl DataPlane {
     fn merge_tree_cache_key(
         env: Option<&read_cache::RepoEnvStamp>,
-        pack: Option<read_cache::FileStamp>,
         merge_base: &str,
         tree_a: &str,
         tree_b: &str,
@@ -1025,7 +1056,6 @@ impl DataPlane {
                     merge_base.to_string(),
                     tree_a.to_string(),
                     tree_b.to_string(),
-                    pack,
                 ),
             )
         })
@@ -1046,16 +1076,12 @@ impl DataPlane {
         path: &Path,
         dir: &str,
         env: Option<&read_cache::RepoEnvStamp>,
-        pack: Option<read_cache::FileStamp>,
         key: Option<OdbKey>,
         res: &graft_core::wire::MergeTreeResult,
     ) {
         let Some(key) = key else { return };
         if !res.error.is_empty()
-            || !env.is_some_and(|e| {
-                read_cache::repo_env_stamp(path).as_ref() == Some(e)
-                    && read_cache::pack_dir_stamp(path) == pack
-            })
+            || !env.is_some_and(|e| read_cache::repo_env_stamp(path).as_ref() == Some(e))
         {
             return;
         }
@@ -1136,12 +1162,30 @@ impl DataPlaneClient for DataPlane {
 
     fn resolve_ref(&self, req: ResolveRefRequest) -> Result<ResolveRefResponse, RpcError> {
         gitexec::validate_rev(&req.rev).map_err(browse_err)?;
-        let (oid, found) = gitexec::resolve_ref(
-            &self.git_dir(&req.owner, &req.name).display().to_string(),
-            &req.git_env,
-            &req.rev,
-        )
-        .map_err(internal_err)?;
+        let path = self.git_dir(&req.owner, &req.name);
+        let dir = path.display().to_string();
+        if req.git_env.is_empty()
+            && let Some(commit_oid) = req.rev.strip_suffix("^{tree}")
+            && gitexec::is_hex_oid(commit_oid)
+            && let Some(env) = read_cache::repo_env_stamp(&path)
+        {
+            let key = OdbKey(env, OdbOp::CommitTree(commit_oid.to_string()));
+            if let Some(oid) = self.get_odb::<String>(&key) {
+                return Ok(ResolveRefResponse { oid, found: true });
+            }
+            let (oid, found) =
+                gitexec::resolve_ref(&dir, &req.git_env, &req.rev).map_err(internal_err)?;
+            if found
+                && !oid.is_empty()
+                && read_cache::repo_env_stamp(&path).as_ref() == Some(&key.0)
+            {
+                let bytes = oid.len() + 128;
+                self.read_cache.put(key, Arc::new(oid.clone()), bytes);
+            }
+            return Ok(ResolveRefResponse { oid, found });
+        }
+        let (oid, found) =
+            gitexec::resolve_ref(&dir, &req.git_env, &req.rev).map_err(internal_err)?;
         Ok(ResolveRefResponse { oid, found })
     }
 
@@ -1597,7 +1641,6 @@ impl DataPlaneClient for DataPlane {
             return Ok(BatchMergeTreeResponse { results });
         }
         let env = read_cache::repo_env_stamp(&path);
-        let pack = read_cache::pack_dir_stamp(&path);
         let mut results: Vec<Option<graft_core::wire::MergeTreeResult>> =
             vec![None; req.jobs.len()];
         let mut miss_idx: Vec<usize> = Vec::new();
@@ -1611,7 +1654,6 @@ impl DataPlaneClient for DataPlane {
                 .then(|| {
                     Self::merge_tree_cache_key(
                         env.as_ref(),
-                        pack,
                         &job.merge_base,
                         &job.tree_a,
                         &job.tree_b,
@@ -1633,7 +1675,7 @@ impl DataPlaneClient for DataPlane {
             let computed =
                 gitexec::batch_merge_tree(&dir, &[], &miss_jobs).map_err(internal_err)?;
             for ((idx, key), res) in miss_idx.into_iter().zip(miss_keys).zip(computed) {
-                self.store_merge_tree_cached(&path, &dir, env.as_ref(), pack, key, &res);
+                self.store_merge_tree_cached(&path, &dir, env.as_ref(), key, &res);
                 results[idx] = Some(res);
             }
         }
@@ -1661,7 +1703,6 @@ impl DataPlaneClient for DataPlane {
         let env = use_cache
             .then(|| read_cache::repo_env_stamp(&path))
             .flatten();
-        let pack = read_cache::pack_dir_stamp(&path);
         let base_kind = if req.steps.first().is_some_and(|s| s.merge_base.is_empty()) {
             RefKind::Commit {}
         } else {
@@ -1676,13 +1717,8 @@ impl DataPlaneClient for DataPlane {
         let mut results = Vec::with_capacity(req.steps.len());
 
         for step in req.steps {
-            let key = Self::merge_tree_cache_key(
-                env.as_ref(),
-                pack,
-                &step.merge_base,
-                &cur_tree,
-                &step.head,
-            );
+            let key =
+                Self::merge_tree_cache_key(env.as_ref(), &step.merge_base, &cur_tree, &step.head);
             if let Some(ref k) = key
                 && let Some(hit) = self.lookup_merge_tree_cached(k)
             {
@@ -1712,7 +1748,7 @@ impl DataPlaneClient for DataPlane {
                         .unwrap_or_else(graft_core::wire::MergeTreeResult::error)
                 }
             };
-            self.store_merge_tree_cached(&path, &dir, env.as_ref(), pack, key, &computed);
+            self.store_merge_tree_cached(&path, &dir, env.as_ref(), key, &computed);
             if computed.clean && computed.error.is_empty() && !computed.tree_oid.is_empty() {
                 cur_tree = computed.tree_oid.clone();
             }
@@ -2206,9 +2242,6 @@ impl DataPlaneClient for DataPlane {
         let start = Instant::now();
         let git_dir_path = self.git_dir(&req.owner, &req.name);
         let git_dir = git_dir_path.display().to_string();
-        read_cache::bump_maintain_gen();
-        self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
-        read_cache::invalidate_repo_refs(&git_dir_path);
         let repo_lock = gitexec::repo_op_lock(&git_dir_path);
         let _guard = repo_lock
             .lock()
@@ -2233,13 +2266,39 @@ impl DataPlaneClient for DataPlane {
                 req.owner, req.name
             )));
         }
-        let before = gitexec::dir_disk_bytes(&git_dir);
-        let maintain_res = gitexec::maintain_odb(&git_dir);
-        read_cache::bump_maintain_gen();
-        self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
-        read_cache::invalidate_repo_refs(&git_dir_path);
-        let stats = maintain_res.map_err(internal_err)?;
-        let after = gitexec::dir_disk_bytes(&git_dir);
+        let pruned_ephemeral = gitexec::prune_ephemeral_read_through_refs(&git_dir, 24 * 3600, 64);
+        let (stats, before, after) = if pruned_shallow == 0
+            && pruned_ephemeral == 0
+            && gitexec::maintain_odb_is_idle(&git_dir)
+        {
+            let packs = gitexec::count_pack_files(&git_dir);
+            let refs = gitexec::count_ref_fragments(&git_dir);
+            let is_shallow = git_dir_path.join("shallow").exists();
+            let disk = gitexec::dir_disk_bytes(&git_dir);
+            (
+                gitexec::OdbMaintenanceStats {
+                    packs_before: packs,
+                    packs_after: packs,
+                    ref_tables_before: refs,
+                    ref_tables_after: refs,
+                    commit_graph_written: !is_shallow,
+                },
+                disk,
+                disk,
+            )
+        } else {
+            read_cache::bump_maintain_gen(&git_dir_path);
+            self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
+            read_cache::invalidate_repo_refs(&git_dir_path);
+            let before = gitexec::dir_disk_bytes(&git_dir);
+            let maintain_res = gitexec::maintain_odb(&git_dir);
+            read_cache::bump_maintain_gen(&git_dir_path);
+            self.read_cache.retain(|k| k.0.git_dir != git_dir_path);
+            read_cache::invalidate_repo_refs(&git_dir_path);
+            let stats = maintain_res.map_err(internal_err)?;
+            let after = gitexec::dir_disk_bytes(&git_dir);
+            (stats, before, after)
+        };
 
         let mut bundle_bytes = 0i64;
         let mut bundle_uri = String::new();

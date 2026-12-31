@@ -14,10 +14,24 @@ use sha2::{Digest, Sha256};
 pub(crate) type FileStamp = (u64, u64, u64, i64, i64);
 pub(crate) type RefTableStamp = (FileStamp, Vec<u8>);
 
-static MAINTAIN_GEN: AtomicU64 = AtomicU64::new(1);
+fn maintain_gens() -> &'static RwLock<HashMap<PathBuf, u64>> {
+    static G: OnceLock<RwLock<HashMap<PathBuf, u64>>> = OnceLock::new();
+    G.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
-pub(crate) fn bump_maintain_gen() {
-    MAINTAIN_GEN.fetch_add(1, Ordering::AcqRel);
+pub(crate) fn maintain_gen_for(git_dir: &Path) -> u64 {
+    maintain_gens()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(git_dir)
+        .copied()
+        .unwrap_or(1)
+}
+
+pub(crate) fn bump_maintain_gen(git_dir: &Path) {
+    let mut map = maintain_gens().write().unwrap_or_else(|e| e.into_inner());
+    let entry = map.entry(git_dir.to_path_buf()).or_insert(1);
+    *entry = entry.saturating_add(1);
 }
 
 /// Digest of `refs/replace/*` (closed sum type; zero booleans). Cached by
@@ -145,7 +159,7 @@ pub(crate) fn repo_env_stamp(git_dir: &Path) -> Option<RepoEnvStamp> {
             return None;
         }
     }
-    let maintain_gen = MAINTAIN_GEN.load(Ordering::Acquire);
+    let maintain_gen = maintain_gen_for(git_dir);
     let replace = replace_refs_stamp(git_dir)?;
     Some(RepoEnvStamp {
         git_dir: git_dir.to_path_buf(),
@@ -298,17 +312,18 @@ pub(crate) enum OdbOp {
     BlobPreview(String, String, usize),
     ListCommits(String, String, String, usize, usize, Option<FileStamp>),
     CommitInfo(String),
+    CommitTree(String),
     ReadBlob(String, String),
     DiffStat(String, String, u8),
-    MergeTree(String, String, String, Option<FileStamp>),
+    MergeTree(String, String, String),
 }
 
 impl OdbOp {
     pub(crate) fn pack_stamp_fresh(&self, git_dir: &Path) -> bool {
         match self {
-            Self::PatchDiff(_, _, _, s)
-            | Self::ListCommits(_, _, _, _, _, s)
-            | Self::MergeTree(_, _, _, s) => pack_dir_stamp(git_dir) == *s,
+            Self::PatchDiff(_, _, _, s) | Self::ListCommits(_, _, _, _, _, s) => {
+                pack_dir_stamp(git_dir) == *s
+            }
             _ => true,
         }
     }
