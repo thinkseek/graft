@@ -132,7 +132,7 @@ struct Inner {
     epochs: BTreeMap<String, PersistedEpoch>,
 }
 
-const BLOB_SCAN_CACHE_MAX_ENTRIES: usize = 131_072;
+const BLOB_SCAN_CACHE_MAX_ENTRIES: usize = 262_144;
 type BlobScanKey = ([u8; 20], [u8; 32]);
 
 fn decode_sha1_oid(hex: &str) -> Option<[u8; 20]> {

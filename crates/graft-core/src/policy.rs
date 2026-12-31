@@ -66,7 +66,7 @@ fn default_secret_rule_id(text: &str) -> Option<&'static str> {
         return Some(SECRET_RULE_IDS[2]);
     }
     // aws-access-key: AKIA<16 upper/digit>
-    if has_aws_key(text.as_bytes()) {
+    if has_aws_key(text) {
         return Some(SECRET_RULE_IDS[3]);
     }
     // private-key-pem
@@ -88,51 +88,42 @@ where
 {
     let bytes = text.as_bytes();
     for prefix in prefixes {
-        let pb = prefix.as_bytes();
         let mut start = 0;
-        while start + pb.len() <= bytes.len() {
-            if &bytes[start..start + pb.len()] == pb {
-                let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-                let mut i = start + pb.len();
-                let token_start = i;
-                while i < bytes.len() && token_char(bytes[i]) {
-                    i += 1;
-                }
-                let run_len = i - token_start;
-                let after_ok = i == bytes.len() || !is_word_byte(bytes[i]);
-                if before_ok && run_len >= min_len && after_ok {
-                    return true;
-                }
-                start += 1;
-            } else {
-                start += 1;
+        while let Some(rel) = text[start..].find(prefix) {
+            let pos = start + rel;
+            let before_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+            let mut i = pos + prefix.len();
+            let token_start = i;
+            while i < bytes.len() && token_char(bytes[i]) {
+                i += 1;
             }
+            let after_ok = i == bytes.len() || !is_word_byte(bytes[i]);
+            if before_ok && (i - token_start) >= min_len && after_ok {
+                return true;
+            }
+            start = pos + 1;
         }
     }
     false
 }
 
-fn has_aws_key(bytes: &[u8]) -> bool {
-    let needle = b"AKIA";
+fn has_aws_key(text: &str) -> bool {
+    let bytes = text.as_bytes();
     let mut start = 0;
-    while start + needle.len() <= bytes.len() {
-        if &bytes[start..start + 4] == needle {
-            let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-            let mut i = start + 4;
-            let token_start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_uppercase() || bytes[i].is_ascii_digit()) {
-                i += 1;
-            }
-            let run = i - token_start;
-            let after_ok = i == bytes.len() || !is_word_byte(bytes[i]);
-            // Pattern is exactly 16 then a word boundary.
-            if before_ok && run == 16 && after_ok {
-                return true;
-            }
-            start += 1;
-        } else {
-            start += 1;
+    while let Some(rel) = text[start..].find("AKIA") {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !is_word_byte(bytes[pos - 1]);
+        let mut i = pos + 4;
+        let token_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_uppercase() || bytes[i].is_ascii_digit()) {
+            i += 1;
         }
+        let after_ok = i == bytes.len() || !is_word_byte(bytes[i]);
+        // Pattern is exactly 16 then a word boundary.
+        if before_ok && (i - token_start) == 16 && after_ok {
+            return true;
+        }
+        start = pos + 1;
     }
     false
 }
