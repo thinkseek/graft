@@ -436,6 +436,44 @@ fn web_ui_shell_and_browse_e2e() {
         );
     }
 
+    // Track B (CAP-16) AI-native intelligence UI guards: speculative batch
+    // planner, zero-checkout ODB scan, and bundle/shadow readiness surface.
+    for needle in [
+        "plan-batch",
+        "bisect-batch",
+        "run-scan",
+        "scan-delta",
+        "renderScanReport",
+        "loadPlanner",
+        "renderReadiness",
+        "train/plan",
+        "train/bisect",
+        "/scan",
+        "full_tree",
+        "skip_binary",
+        "scan_raw",
+        "batch_digest",
+        "drift_verdict",
+        "final_tree_oid",
+        "split_index",
+        "duration_ms",
+        "bundle_access",
+        "AuthenticatedOnly",
+        "PublicRead",
+        "esc(f.path",
+        "esc(f.rule_id",
+        "esc(snippet)",
+    ] {
+        assert!(
+            html.contains(needle),
+            "web_ui.html must include Track B symbol {needle:?}"
+        );
+    }
+    assert!(
+        !html.contains("github_webhook_secret"),
+        "web_ui.html must never reference github_webhook_secret"
+    );
+
     // /index.html is the same shell.
     let (sc2, _, body2) = http_call(addr, "GET", "/index.html", &[], None, &[]).unwrap();
     assert_eq!(sc2, 200);
@@ -1069,6 +1107,384 @@ fn web_ui_shell_and_browse_e2e() {
     );
     assert_eq!(code, 200, "train: {train}");
     assert!(train["entries"].is_array());
+
+    // =====================================================================
+    // 7d. CAP-12/13/14 contracts exposed by the Web UI: batch plan + bisect,
+    //     main drift verdict, zero-checkout ODB scan, bundle/shadow readiness.
+    // =====================================================================
+    // Second clean open change on a disjoint path so batch planning includes 2.
+    git_ok(
+        &seed,
+        &["checkout", "-b", "feature-second", child_oid.as_str()],
+    );
+    fs::write(seed.join("src/second.rs"), "pub fn second() -> u32 { 7 }\n").unwrap();
+    git_ok(&seed, &["add", "src/second.rs"]);
+    git_ok(&seed, &["commit", "-m", "add second module"]);
+    let second_oid = git_ok(&seed, &["rev-parse", "HEAD"]);
+    let push_second = git_cmd(
+        &seed,
+        &["push", push_url.as_str(), "HEAD:refs/heads/feature-second"],
+    );
+    assert!(
+        push_second.status.success(),
+        "push second ref: {}",
+        String::from_utf8_lossy(&push_second.stderr)
+    );
+    let (code, second_change) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes"),
+        Some(TOKEN),
+        Some(&json!({
+            "title": "Add second module",
+            "target_branch": "main",
+            "base_oid": child_oid,
+            "head_oid": second_oid,
+            "state": "open",
+        })),
+    );
+    assert_eq!(code, 201, "create second change: {second_change}");
+    let num2 = second_change["number"]
+        .as_i64()
+        .expect("second change number");
+    assert_ne!(num, num2);
+
+    // POST /train/plan: deterministic digest, both clean changes included,
+    // unchanged drift verdict when previous_base_oid equals the current base.
+    let (code, plan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train/plan"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "changes": [num, num2],
+            "materialize": false,
+            "previous_base_oid": child_oid,
+        })),
+    );
+    assert_eq!(code, 200, "train plan: {plan}");
+    assert_eq!(plan["base_oid"], child_oid);
+    assert_eq!(
+        plan["included"].as_array().map_or(0, Vec::len),
+        2,
+        "plan included: {plan}"
+    );
+    assert_eq!(plan["excluded"].as_array().map_or(0, Vec::len), 0);
+    assert_eq!(
+        plan["batch_digest"].as_str().map_or(0, str::len),
+        64,
+        "batch_digest: {plan}"
+    );
+    assert!(
+        plan["final_tree_oid"]
+            .as_str()
+            .is_some_and(|s| s.len() == 40),
+        "final_tree_oid: {plan}"
+    );
+    assert!(
+        plan["speculative_commit_oid"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "materialize=false must not mint a speculative commit: {plan}"
+    );
+    assert_eq!(plan["drift_verdict"]["kind"], "unchanged", "drift: {plan}");
+
+    // Drift from an older main tip touching only src/lib.rs is disjoint_clean.
+    let (code, drift_plan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train/plan"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "changes": [num, num2],
+            "materialize": false,
+            "previous_base_oid": root_oid,
+        })),
+    );
+    assert_eq!(code, 200, "drift plan: {drift_plan}");
+    assert_eq!(
+        drift_plan["drift_verdict"]["kind"], "disjoint_clean",
+        "drift: {drift_plan}"
+    );
+    // Malformed previous_base_oid is fail-closed unverifiable.
+    let (code, bad_drift) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train/plan"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "changes": [num],
+            "materialize": false,
+            "previous_base_oid": "not-a-commit",
+        })),
+    );
+    assert_eq!(code, 200, "unverifiable drift plan: {bad_drift}");
+    assert_eq!(
+        bad_drift["drift_verdict"]["kind"], "unverifiable",
+        "drift: {bad_drift}"
+    );
+    assert!(
+        bad_drift["drift_verdict"]["reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    // Draft candidates are excluded with an exact reason.
+    let (code, drafted) = api(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num2}"),
+        Some(TOKEN),
+        Some(&json!({"draft": true})),
+    );
+    assert_eq!(code, 200, "draft second change: {drafted}");
+    let (code, draft_plan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train/plan"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "changes": [num, num2],
+            "materialize": false,
+        })),
+    );
+    assert_eq!(code, 200, "draft plan: {draft_plan}");
+    assert_eq!(
+        draft_plan["included"].as_array().map_or(0, Vec::len),
+        1,
+        "draft plan: {draft_plan}"
+    );
+    let excluded = draft_plan["excluded"].as_array().expect("excluded");
+    assert_eq!(excluded.len(), 1);
+    assert_eq!(excluded[0]["change_number"], num2);
+    assert_eq!(excluded[0]["reason"], "draft");
+    let (code, undrafted) = api(
+        addr,
+        "PATCH",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/changes/{num2}"),
+        Some(TOKEN),
+        Some(&json!({"draft": false})),
+    );
+    assert_eq!(code, 200, "undraft second change: {undrafted}");
+
+    // POST /train/bisect: splits >=2 changes into Left/Right half plans.
+    let (code, bisect) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train/bisect"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "changes": [num, num2],
+            "materialize": false,
+        })),
+    );
+    assert_eq!(code, 200, "train bisect: {bisect}");
+    assert_eq!(bisect["split_index"], 1, "bisect: {bisect}");
+    assert_eq!(bisect["input_changes"], json!([num, num2]));
+    assert_eq!(bisect["left"]["included"].as_array().map_or(0, Vec::len), 1);
+    assert_eq!(
+        bisect["right"]["included"].as_array().map_or(0, Vec::len),
+        1
+    );
+    for side in ["left", "right"] {
+        assert!(
+            bisect[side]["final_tree_oid"]
+                .as_str()
+                .is_some_and(|s| s.len() == 40),
+            "bisect {side} tree: {bisect}"
+        );
+        assert!(
+            bisect[side]["batch_digest"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64),
+            "bisect {side} digest: {bisect}"
+        );
+    }
+    let (code, _) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/train/bisect"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"changes": [num], "materialize": false})),
+    );
+    assert_eq!(code, 400, "bisect requires >=2 distinct changes");
+
+    // POST /scan: zero-checkout bare-ODB full-tree + delta scans (Read role).
+    let (code, full_scan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/scan"),
+        Some(READ_TOKEN),
+        Some(&json!({
+            "scope": {"kind": "full_tree", "rev": "HEAD"},
+            "binary_mode": {"kind": "scan_raw"},
+        })),
+    );
+    assert_eq!(code, 200, "full scan: {full_scan}");
+    assert_eq!(
+        full_scan["outcome"]["kind"], "clean",
+        "full scan outcome: {full_scan}"
+    );
+    assert_eq!(full_scan["repo"], format!("{OWNER}/{REPO}"));
+    assert!(full_scan["rev_oid"].as_str().is_some_and(|s| s.len() == 40));
+    assert!(
+        full_scan["total_entries"].as_u64().unwrap_or(0) >= 5,
+        "entries: {full_scan}"
+    );
+    assert!(
+        full_scan["unique_blobs"].as_u64().unwrap_or(0) >= 4,
+        "blobs: {full_scan}"
+    );
+    assert!(
+        full_scan["duration_ms"].is_u64(),
+        "duration_ms: {full_scan}"
+    );
+    assert!(
+        full_scan["findings"].as_array().is_none_or(Vec::is_empty),
+        "clean scan must have no findings: {full_scan}"
+    );
+
+    let (code, skip_scan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/scan"),
+        Some(READ_TOKEN),
+        Some(&json!({
+            "scope": {"kind": "full_tree", "rev": "main"},
+            "binary_mode": {"kind": "skip_binary"},
+        })),
+    );
+    assert_eq!(code, 200, "skip-binary scan: {skip_scan}");
+    assert_eq!(skip_scan["outcome"]["kind"], "clean");
+    assert!(
+        skip_scan["binary_blobs"].as_u64().unwrap_or(0) >= 1,
+        "binary_blobs: {skip_scan}"
+    );
+
+    let (code, delta_scan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{REPO}/scan"),
+        Some(READ_TOKEN),
+        Some(&json!({
+            "scope": {"kind": "delta", "base": child_oid, "head": feature_oid},
+        })),
+    );
+    assert_eq!(code, 200, "delta scan: {delta_scan}");
+    assert_eq!(delta_scan["outcome"]["kind"], "clean");
+    assert_eq!(delta_scan["merge_base_oid"], child_oid);
+    assert!(delta_scan["total_entries"].as_u64().unwrap_or(0) >= 1);
+
+    // Findings scan on an isolated repo whose policy overlay adds a custom rule.
+    let (code, scan_repo) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": "scan-demo",
+            "default_branch": "main",
+            "mode": "primary",
+        })),
+    );
+    assert_eq!(code, 201, "create scan-demo: {scan_repo}");
+    let scan_seed = scratch.path().join("scan-seed");
+    fs::create_dir_all(scan_seed.join(".graft")).unwrap();
+    fs::create_dir_all(scan_seed.join("notes")).unwrap();
+    fs::write(
+        scan_seed.join(".graft/policy.json"),
+        r#"{"custom_rules":[{"id":"e2e-demo-rule","pattern":"GRAFT-SECRET-[0-9]+","description":"e2e scan rule"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        scan_seed.join("notes/secret.txt"),
+        "token GRAFT-SECRET-9001\n",
+    )
+    .unwrap();
+    fs::write(
+        scan_seed.join("asset.bin"),
+        [0x89u8, b'P', b'N', b'G', 0x00, 0x01, 0xff],
+    )
+    .unwrap();
+    git_ok(&scan_seed, &["init", "-b", "main"]);
+    git_ok(&scan_seed, &["config", "user.name", "WebUI E2E"]);
+    git_ok(&scan_seed, &["config", "user.email", "webui@localhost"]);
+    git_ok(&scan_seed, &["add", "."]);
+    git_ok(&scan_seed, &["commit", "-m", "seed scan fixtures"]);
+    let scan_push_url = format!(
+        "http://{TOKEN}@127.0.0.1:{}/{OWNER}/scan-demo.git",
+        addr.port()
+    );
+    let push_scan = git_cmd(&scan_seed, &["push", scan_push_url.as_str(), "main"]);
+    assert!(
+        push_scan.status.success(),
+        "push scan-demo: {}",
+        String::from_utf8_lossy(&push_scan.stderr)
+    );
+    let (code, findings_scan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/scan-demo/scan"),
+        Some(READ_TOKEN),
+        Some(&json!({
+            "scope": {"kind": "full_tree", "rev": "HEAD"},
+            "binary_mode": {"kind": "scan_raw"},
+        })),
+    );
+    assert_eq!(code, 200, "findings scan: {findings_scan}");
+    assert_eq!(
+        findings_scan["outcome"]["kind"], "findings",
+        "findings scan: {findings_scan}"
+    );
+    let findings = findings_scan["findings"]
+        .as_array()
+        .expect("findings array");
+    assert!(
+        findings.iter().any(|f| {
+            f["path"] == "notes/secret.txt"
+                && f["rule_id"] == "e2e-demo-rule"
+                && f["code"] == "custom_rule"
+                && f["blob_oid"].as_str().is_some_and(|s| s.len() == 40)
+        }),
+        "findings: {findings_scan}"
+    );
+
+    // Bundle-URI & shadow readiness config: public access round-trips and the
+    // inbound webhook secret is always redacted from API responses.
+    let shadow_cfg_path = format!("/api/v1/repos/{OWNER}/shadow-demo");
+    let (code, patched_cfg) = api(
+        addr,
+        "PATCH",
+        &shadow_cfg_path,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "bundle_uri": "https://cdn.example.com/bundles/shadow-demo",
+            "bundle_access": {"kind": "public_read"},
+            "github_webhook_secret": "e2e-webhook-secret-value",
+        })),
+    );
+    assert_eq!(code, 200, "patch shadow config: {patched_cfg}");
+    assert_eq!(patched_cfg["bundle_access"]["kind"], "public_read");
+    assert_eq!(
+        patched_cfg["bundle_uri"],
+        "https://cdn.example.com/bundles/shadow-demo"
+    );
+    assert_eq!(patched_cfg["mode"], "shadow_read_only");
+    assert!(
+        patched_cfg.get("github_webhook_secret").is_none(),
+        "webhook secret must be redacted: {patched_cfg}"
+    );
+    assert!(!patched_cfg.to_string().contains("e2e-webhook-secret-value"));
+    let (code, fetched_cfg) = api(addr, "GET", &shadow_cfg_path, Some(MAINTAINER_TOKEN), None);
+    assert_eq!(code, 200, "get shadow config: {fetched_cfg}");
+    assert_eq!(fetched_cfg["bundle_access"]["kind"], "public_read");
+    assert!(
+        fetched_cfg.get("github_webhook_secret").is_none(),
+        "webhook secret must be redacted: {fetched_cfg}"
+    );
+    assert!(!fetched_cfg.to_string().contains("e2e-webhook-secret-value"));
 
     // Land with explicit LandMode (`merge`).
     let (code, landed) = api(

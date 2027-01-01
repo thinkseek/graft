@@ -519,6 +519,37 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .appr-status{font-weight:700; text-transform:uppercase; font-size:11px; letter-spacing:.05em}
 .appr-status.live{color:var(--accent)} .appr-status.consumed{color:var(--muted)} .appr-status.expired{color:var(--amber)}
 
+/* speculative batch planner + zero-checkout ODB scan + readiness */
+.num{font-variant-numeric:tabular-nums}
+.plan-candidates{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+.plan-candidate{display:flex;align-items:center;gap:9px;padding:7px 10px;border:1px solid var(--border);border-radius:10px;font-size:13px;min-width:0;cursor:pointer}
+.plan-candidate input[type="checkbox"],.scan-check input[type="checkbox"]{width:16px;height:16px;accent-color:var(--accent);flex:none;margin:0}
+.plan-candidate .pc-title{flex:1;min-width:0;overflow-wrap:anywhere}
+.planner-toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.plan-result{border-top:1px solid var(--border);margin-top:10px;padding-top:10px}
+.plan-meta{display:flex;flex-direction:column;gap:7px;margin-bottom:4px}
+.plan-meta-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;font-size:12.5px}
+.plan-meta-row .k{color:var(--faint);font-weight:600;min-width:78px}
+.plan-digest{display:inline-flex;align-items:center;font-family:var(--mono);font-size:12px;padding:3px 9px;border-radius:7px;
+  background:var(--surface-2);border:1px solid var(--border);color:var(--ink);cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left}
+.plan-digest:hover,.plan-digest:focus-visible{border-color:var(--accent);color:var(--accent)}
+.plan-excluded{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;min-width:0;font-size:12.5px}
+.plan-excluded-title{min-width:0;overflow-wrap:anywhere}
+.bisect-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}
+.bisect-half{border:1px solid var(--border);border-radius:10px;padding:10px 12px;min-width:0}
+.bisect-half h4{margin:0 0 7px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.scan-form{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.scan-form .input{flex:1 1 160px;min-width:0;width:auto}
+.scan-check{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.scan-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.scan-elapsed{font-size:12.5px;color:var(--muted)}
+.scan-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:10px}
+.scan-metric{border:1px solid var(--border);border-radius:10px;padding:8px 10px;min-width:0}
+.scan-metric .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--faint);font-weight:700}
+.scan-metric .v{font-size:16px;font-weight:720;margin-top:2px;overflow-wrap:anywhere}
+.findings-table td{overflow-wrap:anywhere}
+.readiness-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+
 footer.site{border-top:1px solid var(--border); padding:22px 0 calc(22px + env(safe-area-inset-bottom)); color:var(--faint); font-size:12.5px}
 footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
 
@@ -541,6 +572,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .tree-row{min-height:44px}
   .tree-name a{display:block; flex:1; min-width:0; line-height:44px; min-height:44px; max-width:100%}
   .clone-box{min-height:48px; padding:2px 2px 2px 12px; gap:8px}
+  .plan-candidate,.scan-check,.plan-digest{min-height:44px}
 }
 @media (max-width:720px){
   .wrap{padding:0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left))}
@@ -576,6 +608,9 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .clone-box{flex:1 1 0; min-width:0; min-height:44px; padding:2px 2px 2px 10px; gap:6px}
   .clone-box .btn-sm{min-width:44px; min-height:44px; padding:0 10px}
   .clone-box code{font-size:12px}
+  .bisect-grid{grid-template-columns:minmax(0,1fr)}
+  .scan-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .plan-meta-row .k{min-width:0}
 }
 @media (max-width:640px){
   .repo-card{padding:16px}
@@ -1028,6 +1063,7 @@ var state = {
   commitPage: null,
   changesPage: null,
   changeCtx: null,
+  planners: {},
   blobRawText: "",
   blobMdRaw: false,
   routeGen: 0,
@@ -2549,6 +2585,17 @@ async function renderChangeDetail(view,o,r,cfg,n,gen){
       : (modeKind==="shadow_write_through" && actionable && canMaintain
         ? '<div class="banner warn" style="margin-top:14px;border-radius:10px">Local landing is disabled in shadow_write_through mode because upstream owns the default branch.</div>'
         : "");
+    var canScanDelta=Boolean(c.base_oid && c.head_oid);
+    var deltaScanCard='<section class="card card-pad" id="deltaScanCard">'+
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px">'+
+        '<div class="section-title" style="margin:0;flex:1">Zero-Checkout Delta Scan</div>'+
+        '<button class="btn btn-sm" type="button" data-act="scan-delta" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-base="'+esc(c.base_oid||"")+'" data-head="'+esc(c.head_oid||"")+'"'+(canScanDelta?"":" disabled")+'>Scan Delta</button>'+
+      "</div>"+
+      '<div class="muted" style="font-size:12.5px;margin-bottom:10px">Scans merge-base(base, head)..head directly from the bare ODB (no checkout).'+
+        (canScanDelta?"":' <span class="faint">Base or head OID unavailable.</span>')+
+      "</div>"+
+      '<div id="deltaScanResult"></div>'+
+    "</section>";
     var mk=c.mergeability&&kindOf(c.mergeability.kind);
     var mergeBannerCls = mk==="clean"?"ok":mk==="conflict"?"bad":"warn";
     var mergeExtra = (c.mergeability&&c.mergeability.conflict_paths&&c.mergeability.conflict_paths.length)
@@ -2587,7 +2634,7 @@ async function renderChangeDetail(view,o,r,cfg,n,gen){
       '<div class="grid" style="grid-template-columns:1fr;gap:16px">'+
         '<section class="card card-pad" id="reviewsCard">'+renderReviewsCard(ctx)+"</section>"+
         '<section class="card card-pad" id="commentsCard"></section>'+
-        checksHtml+approvalsHtml+
+        checksHtml+approvalsHtml+deltaScanCard+
       "</div>"+
       '<div style="height:18px"></div>'+
       '<div class="section-title">Diff · '+diff.files_changed+" file"+(diff.files_changed===1?"":"s")+diffHint+"</div>"+
@@ -2661,13 +2708,24 @@ async function renderRadarTrain(view,o,r,cfg,gen){
   var head=repoHeader(o,r,cfg,"radar",cfg.default_branch);
   var roBanner=isShadowReadOnly(cfg)
     ? '<div class="banner info" style="border-radius:12px;margin-bottom:16px">Read-only mirror (shadow_read_only): merge train execution is disabled because upstream owns the default branch.</div>' : "";
+  var defaultRef=cfg&&cfg.default_branch?cfg.default_branch:"HEAD";
   view.innerHTML=head+roBanner+
     '<div class="ops-grid">'+
       '<section class="card card-pad"><div class="section-title">Conflict Radar</div><div id="radarBody"><div class="spinner"></div></div></section>'+
       '<section class="card card-pad"><div class="section-title">Merge Train</div><div id="trainBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad" id="plannerCard"><div class="section-title">Speculative Batch Planner</div><div id="plannerBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad" id="odbScanCard"><div class="section-title">Zero-Checkout ODB Scan</div>'+
+        '<div class="scan-form">'+
+          '<input class="input" id="scanRefInput" type="text" value="'+esc(defaultRef)+'" placeholder="HEAD or branch" aria-label="Scan revision" spellcheck="false" autocapitalize="off">'+
+          '<label class="scan-check"><input type="checkbox" id="scanSkipBinary"> Skip binary</label>'+
+          '<button class="btn btn-sm btn-primary" type="button" data-act="run-scan" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Scan</button>'+
+        "</div>"+
+        '<div id="odbScanBody"><div class="muted" style="font-size:13px">Scan a tree or delta directly from the bare ODB — no worktree checkout.</div></div>'+
+      "</section>"+
     "</div>";
   loadRadar(o,r,gen);
   loadTrain(o,r,gen);
+  loadPlanner(o,r,gen);
   connectEvents(o,r,gen,{types:"change.*,train.*,attestation.*,repo.*,post-receive"});
 }
 
@@ -2683,12 +2741,15 @@ async function renderOps(view,o,r,cfg,gen){
       '<section class="card card-pad"><div class="section-title">Active Leases</div><div id="leasesBody"><div class="spinner"></div></div></section>'+
     "</div>"+
     '<div style="height:16px"></div>'+
+    '<section class="card card-pad" id="readinessCard"><div class="section-title">Bundle-URI &amp; Shadow Readiness</div><div id="readinessBody">'+renderReadiness(o,r,cfg)+"</div></section>"+
+    '<div style="height:16px"></div>'+
     '<section class="card card-pad"><div class="section-title">Live Event Log</div>'+
       '<div class="log-box" id="eventLog" aria-live="polite"></div>'+
     "</section>";
 
   loadPeer(o,r,gen);
   loadLeases(o,r,gen);
+  if(isShadowMode(cfg)) loadShadowReadiness(o,r,gen);
   connectEvents(o,r,gen);
 }
 
@@ -2910,15 +2971,274 @@ async function loadTrain(o,r,gen){
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 
+/* ---------- Speculative batch planner (CAP-13) ---------- */
+function plannerState(o,r){
+  var key=o+"/"+r;
+  if(!state.planners[key]){
+    state.planners[key]={changes:[],statuses:{},selected:{},trainBase:"",loaded:false,plan:null,bisect:null,busy:false,error:""};
+  }
+  return state.planners[key];
+}
+async function loadPlanner(o,r,gen){
+  var host=$("#plannerBody"); if(!host) return;
+  var ps=plannerState(o,r);
+  try{
+    var res=await Promise.allSettled([
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/changes?state=open&compact=1&limit=100"),
+      api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/train")
+    ]);
+    if(gen!==undefined && gen!==state.routeGen) return;
+    host=$("#plannerBody"); if(!host) return;
+    var changes=res[0].status==="fulfilled" && Array.isArray(res[0].value)?res[0].value:[];
+    var train=res[1].status==="fulfilled"?res[1].value:null;
+    var statuses={};
+    if(train && Array.isArray(train.entries)){
+      train.entries.forEach(function(e){ statuses[e.change_number]=kindOf(e.status)||e.status||""; });
+    }
+    ps.trainBase=(train && train.base_oid)||"";
+    ps.changes=changes.filter(function(c){ return !c.draft; });
+    ps.statuses=statuses;
+    var nextSelected={};
+    ps.changes.forEach(function(c){
+      var num=String(c.number);
+      if(Object.prototype.hasOwnProperty.call(ps.selected,num)){
+        if(ps.selected[num]) nextSelected[num]=true;
+      }else if(!train || statuses[c.number]==="clean"){
+        nextSelected[num]=true;
+      }
+    });
+    ps.selected=nextSelected;
+    ps.loaded=true;
+    paintPlanner(o,r);
+  }catch(e){
+    if(gen!==undefined && gen!==state.routeGen) return;
+    host=$("#plannerBody"); if(host) host.innerHTML='<div class="empty" style="padding:18px">'+esc(e.message)+"</div>";
+  }
+}
+function selectedPlannerNums(ps){
+  return ps.changes.map(function(c){ return c.number; }).filter(function(n){ return ps.selected[String(n)]; });
+}
+function paintPlanner(o,r){
+  var host=$("#plannerBody"); if(!host) return;
+  var ps=plannerState(o,r);
+  if(!ps.loaded) return;
+  var html="";
+  if(!ps.changes.length){
+    html+='<div class="empty" style="padding:18px">No open changes available to plan.</div>';
+  }else{
+    html+='<div class="muted" style="font-size:12.5px;margin-bottom:8px">Select open changes (clean train candidates preselected):</div>';
+    html+='<div class="plan-candidates">'+ps.changes.map(function(c){
+      var num=String(c.number);
+      var checked=Boolean(ps.selected[num]);
+      var st=ps.statuses[c.number]||"";
+      var stCls=st==="clean"?"ok":st==="blocked"?"bad":"";
+      return '<label class="plan-candidate">'+
+        '<input type="checkbox" data-act="plan-toggle" data-num="'+esc(num)+'"'+(checked?" checked":"")+(ps.busy?" disabled":"")+'>'+
+        '<span class="pc-title"><span class="mono faint">#'+esc(num)+'</span> '+esc(c.title||"(untitled)")+'</span>'+
+        (st?'<span class="pill '+stCls+'" style="font-size:10.5px;padding:1px 7px">'+esc(st)+"</span>":"")+
+      "</label>";
+    }).join("")+"</div>";
+    var count=selectedPlannerNums(ps).length;
+    html+='<div class="planner-toolbar">'+
+      '<button class="btn btn-sm btn-primary" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
+      '<span class="muted" id="planSelectedCount" style="font-size:12px">'+count+' selected</span>'+
+    "</div>";
+  }
+  html+='<div id="plannerResult">'+renderPlanResult(o,r,ps)+"</div>";
+  host.innerHTML=html;
+}
+function planDigestHtml(digest){
+  if(!digest) return '<span class="muted" style="font-size:12px">no digest</span>';
+  var shown=String(digest).length>16?String(digest).slice(0,16):String(digest);
+  return '<button class="plan-digest" type="button" data-act="copy" data-copy="'+esc(digest)+'" title="Copy batch digest: '+esc(digest)+'">'+esc(shown)+"</button>";
+}
+function planTreeHtml(oid){
+  if(!oid) return '<span class="faint">—</span>';
+  return '<span class="mono" title="'+esc(oid)+'">'+esc(shortOid(oid))+"</span>";
+}
+function driftVerdictHtml(v){
+  if(!v) return '<span class="pill">not checked</span>';
+  var k=kindOf(v);
+  if(k==="unchanged") return '<span class="pill ok"><span class="dot"></span>unchanged</span>';
+  if(k==="disjoint_clean") return '<span class="pill ok"><span class="dot"></span>disjoint_clean</span>';
+  if(k==="overlapping"){
+    var paths=Array.isArray(v.overlapping_paths)?v.overlapping_paths.slice(0,4).join(", "):"";
+    return '<span class="pill bad"><span class="dot"></span>overlapping</span>'+(paths?' <span class="mono faint" style="font-size:11.5px">'+esc(paths)+"</span>":"");
+  }
+  if(k==="unverifiable"){
+    return '<span class="pill warn"><span class="dot"></span>unverifiable</span>'+(v.reason?' <span class="muted" style="font-size:11.5px">'+esc(v.reason)+"</span>":"");
+  }
+  return '<span class="pill warn"><span class="dot"></span>'+esc(k||"unknown")+"</span>";
+}
+function planChangeLinks(o,r,entries,cls){
+  if(!entries||!entries.length) return '<span class="faint" style="font-size:12px">none</span>';
+  return entries.map(function(e){
+    return '<a class="path-chip '+(cls||"")+'" href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+esc(e.change_number)+" "+esc(e.title||"")+"</a>";
+  }).join("");
+}
+function planExcludedHtml(o,r,entries){
+  if(!entries||!entries.length) return "";
+  return '<div class="radar-subhead">Excluded ('+entries.length+")</div>"+entries.map(function(e){
+    return '<div class="plan-excluded">'+
+      '<a class="path-chip bad" href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+esc(e.change_number)+"</a>"+
+      '<span class="plan-excluded-title">'+esc(e.title||"(untitled)")+"</span>"+
+      '<span class="muted">'+esc(e.reason||"excluded")+"</span>"+
+    "</div>";
+  }).join("");
+}
+function renderBatchPlanBody(o,r,plan){
+  plan=plan||{};
+  var included=Array.isArray(plan.included)?plan.included:[];
+  var excluded=Array.isArray(plan.excluded)?plan.excluded:[];
+  return '<div class="plan-meta">'+
+    '<div class="plan-meta-row"><span class="k">Batch digest</span>'+planDigestHtml(plan.batch_digest)+"</div>"+
+    '<div class="plan-meta-row"><span class="k">Drift</span>'+driftVerdictHtml(plan.drift_verdict)+"</div>"+
+    '<div class="plan-meta-row"><span class="k">Final tree</span>'+planTreeHtml(plan.final_tree_oid)+"</div>"+
+    (plan.speculative_ref?'<div class="plan-meta-row"><span class="k">Spec ref</span><span class="mono" style="font-size:12px">'+esc(plan.speculative_ref)+"</span></div>":"")+
+  "</div>"+
+  '<div class="radar-subhead">Included ('+included.length+")</div>"+
+  '<div class="pill-row" style="margin-top:0">'+planChangeLinks(o,r,included,"ok")+"</div>"+
+  planExcludedHtml(o,r,excluded);
+}
+function renderPlanResult(o,r,ps){
+  var html="";
+  if(ps.error) html+='<div class="field-err" role="alert" style="margin-top:10px">'+esc(ps.error)+"</div>";
+  if(!ps.plan) return html;
+  var included=Array.isArray(ps.plan.included)?ps.plan.included:[];
+  html+='<div class="plan-result" id="planResult">'+renderBatchPlanBody(o,r,ps.plan);
+  if(included.length>=2){
+    html+='<div style="margin-top:12px"><button class="btn btn-sm" id="bisectBtn" type="button" data-act="bisect-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy?" disabled":"")+'>Bisect Split</button></div>';
+  }
+  html+="</div>";
+  if(ps.bisect){
+    var b=ps.bisect, left=b.left||{}, right=b.right||{};
+    var inputs=Array.isArray(b.input_changes)?b.input_changes.map(function(n){ return "#"+n; }).join(", "):"";
+    var halfHtml=function(label,half){
+      var excluded=Array.isArray(half.excluded)?half.excluded:[];
+      return '<div class="bisect-half"><h4>'+label+' · tree '+planTreeHtml(half.final_tree_oid)+"</h4>"+
+        '<div class="plan-meta"><div class="plan-meta-row"><span class="k">Digest</span>'+planDigestHtml(half.batch_digest)+"</div></div>"+
+        '<div class="pill-row" style="margin-top:0">'+planChangeLinks(o,r,half.included,"ok")+"</div>"+
+        (excluded.length?'<div class="muted" style="font-size:12px;margin-top:6px">Excluded: '+excluded.map(function(e){ return "#"+esc(e.change_number)+" ("+esc(e.reason||"excluded")+")"; }).join(", ")+"</div>":"")+
+      "</div>";
+    };
+    html+='<div class="radar-subhead">Bisect Split</div>'+
+      '<div class="muted" style="font-size:12px;margin-bottom:4px">Split index <span class="num">'+esc(String(b.split_index))+'</span> · input changes '+esc(inputs)+"</div>"+
+      '<div class="bisect-grid" id="bisectResult">'+halfHtml("Left",left)+halfHtml("Right",right)+"</div>";
+  }
+  return html;
+}
+
+/* ---------- Zero-checkout ODB scan (CAP-14) ---------- */
+function scanOutcomeKind(rep){ return kindOf(rep && rep.outcome)||"unknown"; }
+function scanOutcomeLabel(rep){
+  var k=scanOutcomeKind(rep);
+  return k==="clean"?"Clean":k==="findings"?"Findings":k==="truncated"?"Truncated":k;
+}
+function scanMetricHtml(label,value){
+  return '<div class="scan-metric"><div class="k">'+esc(label)+'</div><div class="v num">'+esc(String(value===null||value===undefined?0:value))+"</div></div>";
+}
+function renderScanReport(rep, scopeLabel){
+  rep=rep||{};
+  var kind=scanOutcomeKind(rep);
+  var cls=kind==="clean"?"ok":kind==="findings"?"bad":kind==="truncated"?"warn":"";
+  var reason=(rep.outcome&&rep.outcome.reason)||"";
+  var findings=Array.isArray(rep.findings)?rep.findings:[];
+  var html='<div class="scan-report" data-outcome="'+esc(kind)+'">'+
+    '<div class="scan-head">'+
+      '<span class="pill '+cls+'"><span class="dot"></span>'+esc(scanOutcomeLabel(rep))+"</span>"+
+      '<span class="pill">'+esc(scopeLabel||"Scan")+"</span>"+
+      '<span class="scan-elapsed num">'+esc(String(rep.duration_ms===null||rep.duration_ms===undefined?0:rep.duration_ms))+" ms</span>"+
+      (reason?'<span class="muted" style="font-size:12px">'+esc(reason)+"</span>":"")+
+    "</div>"+
+    '<div class="scan-metrics">'+
+      scanMetricHtml("Total entries",rep.total_entries)+
+      scanMetricHtml("Unique blobs",rep.unique_blobs)+
+      scanMetricHtml("Cache hits",rep.cached_blobs)+
+      scanMetricHtml("Oversized",rep.oversized_blobs)+
+      scanMetricHtml("Binary",rep.binary_blobs)+
+      scanMetricHtml("Scanned bytes",fmtBytes(rep.scanned_bytes))+
+    "</div>";
+  if(findings.length){
+    html+='<div class="table-wrap"><table class="data-table findings-table"><thead><tr><th>Path</th><th>Rule</th><th>Line</th><th>Snippet</th></tr></thead><tbody>'+
+      findings.map(function(f){
+        var snippet=f.snippet?String(f.snippet):((f.code?String(f.code)+" · ":"")+"blob "+shortOid(f.blob_oid));
+        var line=(f.line!==null&&f.line!==undefined&&f.line!=="")?String(f.line):"—";
+        return "<tr>"+
+          '<td class="mono" title="'+esc(f.blob_oid||"")+'">'+esc(f.path||"")+"</td>"+
+          '<td class="mono">'+esc(f.rule_id||"")+"</td>"+
+          '<td class="num">'+esc(line)+"</td>"+
+          '<td class="mono">'+esc(snippet)+"</td>"+
+        "</tr>";
+      }).join("")+"</tbody></table></div>";
+  }else if(kind==="clean"){
+    html+='<div class="muted" style="font-size:13px">No secret, privacy, or custom-rule findings.</div>';
+  }
+  html+="</div>";
+  return html;
+}
+
+/* ---------- Bundle-URI & shadow readiness (CAP-12) ---------- */
+function isShadowMode(cfg){
+  var k=kindOf(cfg&&cfg.mode)||(cfg&&cfg.mode)||"";
+  return k==="shadow_read_only"||k==="shadow_write_through";
+}
+function bundleAccessLabel(cfg){
+  var k=kindOf(cfg&&cfg.bundle_access);
+  return k==="public_read"?"PublicRead":"AuthenticatedOnly";
+}
+function renderReadiness(o,r,cfg){
+  cfg=cfg||{};
+  var access=bundleAccessLabel(cfg);
+  var accessCls=access==="PublicRead"?"warn":"ok";
+  var modeKind=kindOf(cfg.mode)||cfg.mode||"primary";
+  var shadow=isShadowMode(cfg);
+  var hidden=Array.isArray(cfg.hide_ref_prefixes)?cfg.hide_ref_prefixes:[];
+  return '<div class="readiness-head">'+
+      '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+
+      '<span class="pill '+(shadow?"info":"")+'">'+esc(modeKind)+"</span>"+
+      '<span class="pill '+(shadow?"ok":"")+'">read-through '+(shadow?"enabled":"off")+"</span>"+
+    "</div>"+
+    '<div class="kv">'+
+      kv("Bundle access", esc(access))+
+      kv("Bundle URI", cfg.bundle_uri?'<span class="mono">'+esc(cfg.bundle_uri)+"</span>":'<span class="faint">not configured</span>')+
+      kv("Mode", esc(modeKind))+
+      kv("Read-through", shadow?"pull-on-miss (shadow)":"disabled (primary)")+
+      kv("Upstream", cfg.upstream_url?'<span class="mono">'+esc(cfg.upstream_url)+"</span>":'<span class="faint">none</span>')+
+      kv("Mirror", cfg.mirror_url?'<span class="mono">'+esc(cfg.mirror_url)+"</span>":'<span class="faint">none</span>')+
+      kv("Hidden ref prefixes", hidden.length?'<span class="mono">'+esc(hidden.join(", "))+"</span>":'<span class="faint">none</span>')+
+    "</div>"+
+    '<div id="shadowReadiness"></div>';
+}
+async function loadShadowReadiness(o,r,gen){
+  var host=$("#shadowReadiness"); if(!host) return;
+  try{
+    var s=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/shadow/status");
+    if(gen!==undefined && gen!==state.routeGen) return;
+    host=$("#shadowReadiness"); if(!host) return;
+    host.innerHTML='<div class="radar-subhead">Shadow Sync Status</div><div class="kv">'+
+      kv("Last sync", esc(fmtTime(s.last_sync_at)))+
+      kv("Base OID", s.base_oid?'<span class="mono">'+esc(s.base_oid)+"</span>":"—")+
+      kv("Upstream refs", String(s.upstream_ref_count||0))+
+      kv("Kept refs", String(s.kept_ref_count||0))+
+      kv("Hidden refs", String(s.hidden_ref_count||0))+
+      (s.last_error?kv("Last error", esc(s.last_error)):"")+
+    "</div>";
+  }catch(e){
+    if(gen!==undefined && gen!==state.routeGen) return;
+    host=$("#shadowReadiness"); if(!host) return;
+    host.innerHTML='<div class="radar-subhead">Shadow Sync Status</div><div class="muted" style="font-size:12.5px">'+esc(e.message||"shadow status unavailable")+"</div>";
+  }
+}
+
 function classifyEventTargets(evType){
   var t=String(evType||"").toLowerCase();
   if(!t) return [];
   if(t.indexOf("peer.")===0 || t.indexOf("shadow.")===0) return ["peer"];
   if(t.indexOf("lease.")===0) return ["leases"];
-  if(t.indexOf("train.")===0) return ["train","radar"];
-  if(t==="change.closed" || t==="change.deleted") return ["radar","train","leases"];
-  if(t.indexOf("change.")===0 || t.indexOf("attestation.")===0 || t.indexOf("check.")===0) return ["radar","train"];
-  if(t==="post-receive" || t.indexOf("repo.")===0) return ["peer","radar","train"];
+  if(t.indexOf("train.")===0) return ["train","radar","planner"];
+  if(t==="change.closed" || t==="change.deleted") return ["radar","train","leases","planner"];
+  if(t.indexOf("change.")===0 || t.indexOf("attestation.")===0 || t.indexOf("check.")===0) return ["radar","train","planner"];
+  if(t==="post-receive" || t.indexOf("repo.")===0) return ["peer","radar","train","planner"];
   return [];
 }
 
@@ -2926,7 +3246,7 @@ function connectEvents(o,r,gen,opts){
   opts=opts||{};
   var lastSeq=0;
   var refreshTimer=null;
-  var dirty={peer:false, leases:false, radar:false, train:false};
+  var dirty={peer:false, leases:false, radar:false, train:false, planner:false};
   function scheduleFilteredRefresh(evType){
     var targets=classifyEventTargets(evType);
     var any=false;
@@ -2935,6 +3255,7 @@ function connectEvents(o,r,gen,opts){
       else if(k==="leases" && $("#leasesBody")){ dirty.leases=true; any=true; }
       else if(k==="radar" && $("#radarBody")){ dirty.radar=true; any=true; }
       else if(k==="train" && $("#trainBody")){ dirty.train=true; any=true; }
+      else if(k==="planner" && $("#plannerBody")){ dirty.planner=true; any=true; }
     });
     if(!any) return;
     if(refreshTimer) clearTimeout(refreshTimer);
@@ -2945,6 +3266,7 @@ function connectEvents(o,r,gen,opts){
       if(dirty.leases){ dirty.leases=false; loadLeases(o,r,gen); }
       if(dirty.radar){ dirty.radar=false; loadRadar(o,r,gen); }
       if(dirty.train){ dirty.train=false; loadTrain(o,r,gen); }
+      if(dirty.planner){ dirty.planner=false; loadPlanner(o,r,gen); }
     }, 250);
   }
   function openStream(){
@@ -3104,6 +3426,76 @@ document.addEventListener("click", async function(e){
       invalidateRefs(eo,er);
       await loadTrain(eo,er);
     }catch(err){ toast("Execute failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Execute Train"; }
+  }
+  else if(act==="plan-batch"){
+    var po=actEl.dataset.o, pr=actEl.dataset.r;
+    var ps=plannerState(po,pr);
+    var nums=selectedPlannerNums(ps);
+    if(!nums.length){ toast("Select at least one change to plan","warn"); return; }
+    ps.busy=true; ps.error="";
+    paintPlanner(po,pr);
+    try{
+      var pbody={changes:nums, materialize:false};
+      if(ps.trainBase && /^[0-9a-fA-F]{40}$/.test(ps.trainBase)) pbody.previous_base_oid=ps.trainBase;
+      ps.plan=await api("/api/v1/repos/"+enc(po)+"/"+enc(pr)+"/train/plan",{method:"POST", json:pbody});
+      ps.bisect=null;
+      toast("Batch plan ready");
+    }catch(err){ ps.error=err.message||"Plan failed"; toast("Plan failed: "+err.message,"error"); }
+    ps.busy=false;
+    if($("#plannerBody")) paintPlanner(po,pr);
+  }
+  else if(act==="bisect-batch"){
+    var bo=actEl.dataset.o, br=actEl.dataset.r;
+    var bps=plannerState(bo,br);
+    var inc=(bps.plan&&Array.isArray(bps.plan.included)?bps.plan.included:[]).map(function(e){ return e.change_number; });
+    if(inc.length<2) return;
+    bps.busy=true; bps.error="";
+    paintPlanner(bo,br);
+    try{
+      bps.bisect=await api("/api/v1/repos/"+enc(bo)+"/"+enc(br)+"/train/bisect",{method:"POST", json:{changes:inc, materialize:false}});
+      toast("Bisect split ready");
+    }catch(err){ bps.error=err.message||"Bisect failed"; toast("Bisect failed: "+err.message,"error"); }
+    bps.busy=false;
+    if($("#plannerBody")) paintPlanner(bo,br);
+  }
+  else if(act==="run-scan"){
+    var so=actEl.dataset.o, sr=actEl.dataset.r;
+    var refInput=$("#scanRefInput");
+    var refVal=(refInput && refInput.value.trim())||"HEAD";
+    var skipBin=Boolean($("#scanSkipBinary") && $("#scanSkipBinary").checked);
+    var scanHost=$("#odbScanBody");
+    actEl.disabled=true;
+    if(scanHost) scanHost.innerHTML='<div class="loading" style="padding:18px"><div class="spinner"></div></div>';
+    try{
+      var rep=await api("/api/v1/repos/"+enc(so)+"/"+enc(sr)+"/scan",{method:"POST", json:{
+        scope:{kind:"full_tree", rev:refVal},
+        binary_mode: skipBin?{kind:"skip_binary"}:{kind:"scan_raw"}
+      }});
+      if(scanHost && scanHost.isConnected) scanHost.innerHTML=renderScanReport(rep,"Full tree");
+      toast("ODB scan complete: "+scanOutcomeLabel(rep));
+    }catch(err){
+      if(scanHost && scanHost.isConnected) scanHost.innerHTML='<div class="field-err" role="alert">'+esc(err.message||"Scan failed")+"</div>";
+      toast("Scan failed: "+err.message,"error");
+    }finally{ if(actEl.isConnected) actEl.disabled=false; }
+  }
+  else if(act==="scan-delta"){
+    var dso=actEl.dataset.o, dsr=actEl.dataset.r;
+    var dsbase=actEl.dataset.base||"", dhead=actEl.dataset.head||"";
+    if(!dsbase || !dhead){ toast("Change is missing base or head OID","warn"); return; }
+    var dhost=$("#deltaScanResult");
+    actEl.disabled=true; actEl.textContent="Scanning…";
+    if(dhost) dhost.innerHTML='<div class="loading" style="padding:14px"><div class="spinner"></div></div>';
+    try{
+      var drep=await api("/api/v1/repos/"+enc(dso)+"/"+enc(dsr)+"/scan",{method:"POST", json:{
+        scope:{kind:"delta", base:dsbase, head:dhead},
+        binary_mode:{kind:"scan_raw"}
+      }});
+      if(dhost && dhost.isConnected) dhost.innerHTML=renderScanReport(drep,"Delta");
+      toast("Delta scan complete: "+scanOutcomeLabel(drep));
+    }catch(err){
+      if(dhost && dhost.isConnected) dhost.innerHTML='<div class="field-err" role="alert">'+esc(err.message||"Scan failed")+"</div>";
+      toast("Scan failed: "+err.message,"error");
+    }finally{ if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Scan Delta"; } }
   }
   else if(act==="sync-peer"){
     var o=actEl.dataset.o, rr=actEl.dataset.r;
@@ -3271,6 +3663,17 @@ document.addEventListener("click", async function(e){
 });
 
 document.addEventListener("change", function(e){
+  var planChk=e.target.closest("[data-act='plan-toggle']");
+  if(planChk){
+    var ph=parseHash(), po=ph.parts[1], pr=ph.parts[2];
+    if(!po || !pr) return;
+    var ps=plannerState(po,pr);
+    ps.selected[planChk.dataset.num]=planChk.checked;
+    var count=selectedPlannerNums(ps).length;
+    var cntEl=$("#planSelectedCount"); if(cntEl) cntEl.textContent=count+" selected";
+    var planBtn=$("#planBatchBtn"); if(planBtn) planBtn.disabled=ps.busy||!count;
+    return;
+  }
   var sel=e.target.closest("[data-act='ref-select']"); if(!sel) return;
   var o=sel.dataset.o, r=sel.dataset.r, mode=sel.dataset.mode, ref=sel.value;
   if(mode==="blob"){ /* stay on current blob path if possible */
