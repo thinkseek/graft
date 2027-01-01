@@ -119,6 +119,7 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
             crate::args::TrainAction::Execute => render_train_execute(&value),
             crate::args::TrainAction::Plan { .. } => render_train_plan(&value),
             crate::args::TrainAction::Bisect { .. } => render_train_bisect(&value),
+            crate::args::TrainAction::ExecuteBatch { .. } => render_train_execute_batch(&value),
             _ => render_train(&value),
         },
         Command::Land(_) => render_land(&value),
@@ -643,6 +644,43 @@ fn render_train_execute(value: &Value) -> String {
         let _ = writeln!(out, "  policy: {}", short_oid(policy));
     }
     render_train_entries(as_array(value, "entries"), &mut out);
+    out
+}
+
+fn render_train_execute_batch(value: &Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Train batch execute for {}", as_str(value, "repo"));
+    let _ = writeln!(
+        out,
+        "  base: {} -> {}",
+        short_oid(as_str(value, "base_oid")),
+        short_oid(as_str(value, "new_base_oid"))
+    );
+    let digest = as_str(value, "batch_digest");
+    if !digest.is_empty() {
+        let _ = writeln!(out, "  batch digest: {}", short_oid(digest));
+    }
+    let commit = as_str(value, "speculative_commit_oid");
+    if !commit.is_empty() {
+        let _ = writeln!(out, "  commit: {}", short_oid(commit));
+    }
+    let nums = as_array(value, "landed_changes")
+        .iter()
+        .filter_map(Value::as_i64)
+        .map(|n| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let landed = if nums.is_empty() {
+        "none".to_owned()
+    } else {
+        nums
+    };
+    let _ = writeln!(
+        out,
+        "  landed: {}  leases released: {}",
+        landed,
+        as_i64(value, "released_leases")
+    );
     out
 }
 

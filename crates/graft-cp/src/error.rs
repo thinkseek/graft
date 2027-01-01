@@ -24,6 +24,9 @@ pub enum CpError {
     LeaseConflict(Box<Lease>),
     /// Caller supplied an invalid argument.
     Invalid(String),
+    /// A fail-closed concurrency/provenance conflict (digest, base, or
+    /// attestation state no longer matches the live repository). Maps to 409.
+    Conflict(String),
     /// Caller is authenticated but not allowed to touch this resource
     /// (e.g. renewing another principal's lease). Maps to 403.
     Forbidden(String),
@@ -64,6 +67,12 @@ impl CpError {
         Self::Invalid(msg.into())
     }
 
+    /// Build a fail-closed conflict error (HTTP 409).
+    #[must_use]
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self::Conflict(msg.into())
+    }
+
     /// Build a storage error.
     #[must_use]
     pub fn storage(msg: impl Into<String>) -> Self {
@@ -77,6 +86,7 @@ impl CpError {
             Self::NotFound(_) => 404,
             Self::AlreadyExists(_) | Self::LeaseConflict(_) => 409,
             Self::Invalid(_) | Self::Corrupt(_) => 400,
+            Self::Conflict(_) => 409,
             Self::Forbidden(_) => 403,
             Self::PreconditionFailed(_) => 412,
             Self::Upstream(_) => 502,
@@ -130,6 +140,7 @@ impl CpError {
                 l.holder.login
             )),
             Self::Invalid(m) => RpcError::BadRequest(m.clone()),
+            Self::Conflict(m) => RpcError::Conflict(m.clone()),
             Self::Forbidden(m) => RpcError::Forbidden(m.clone()),
             Self::PreconditionFailed(m) => RpcError::Conflict(m.clone()),
             Self::Corrupt(m) | Self::Storage(m) => RpcError::Internal(m.clone()),
@@ -167,6 +178,7 @@ impl fmt::Display for CpError {
                 l.holder.login
             ),
             Self::Invalid(m) => write!(f, "invalid request: {m}"),
+            Self::Conflict(m) => write!(f, "conflict: {m}"),
             Self::Forbidden(m) => write!(f, "forbidden: {m}"),
             Self::PreconditionFailed(m) => write!(f, "precondition failed: {m}"),
             Self::Storage(m) => write!(f, "storage error: {m}"),

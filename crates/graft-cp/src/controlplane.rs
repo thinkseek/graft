@@ -2814,11 +2814,21 @@ impl ControlPlane {
         plan: &mut graft_core::model::TrainBatchPlan,
         author: &str,
     ) -> CpResult<()> {
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.materialize_batch_plan_locked(owner, name, plan, author)
+    }
+
+    fn materialize_batch_plan_locked(
+        &self,
+        owner: &str,
+        name: &str,
+        plan: &mut graft_core::model::TrainBatchPlan,
+        author: &str,
+    ) -> CpResult<()> {
         if plan.included.is_empty() || plan.batch_digest.is_empty() {
             return Ok(());
         }
-        let mutation_lock = self.repo_mutation_lock(owner, name);
-        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let speculative_ref = format!("refs/graft/train/batch/{}", &plan.batch_digest[..12]);
         let existing_oid = self
             .dp
@@ -3153,8 +3163,6 @@ impl ControlPlane {
         req: &graft_core::model::TrainBatchRequest,
         author: &str,
     ) -> CpResult<graft_core::model::TrainBatchPlan> {
-        use graft_core::model::TrainBatchPlan;
-
         let cfg = self.store.get_repo(owner, name)?;
         let base_res = self.dp.resolve_ref(ResolveRefRequest {
             owner: owner.to_string(),
@@ -3168,6 +3176,22 @@ impl ControlPlane {
             String::new()
         };
         let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+        let mut plan = self.plan_train_batch_core(&cfg, &base_oid, &tp, req)?;
+        if req.materialize {
+            self.materialize_batch_plan(owner, name, &mut plan, author)?;
+        }
+        Ok(plan)
+    }
+
+    fn plan_train_batch_core(
+        &self,
+        cfg: &RepoConfig,
+        base_oid: &str,
+        tp: &TrustedPolicy,
+        req: &graft_core::model::TrainBatchRequest,
+    ) -> CpResult<graft_core::model::TrainBatchPlan> {
+        use graft_core::model::TrainBatchPlan;
+
         let max_batch = if req.max_batch == 0 {
             16
         } else {
@@ -3176,9 +3200,9 @@ impl ControlPlane {
         if base_oid.is_empty() {
             return Ok(TrainBatchPlan {
                 repo: cfg.full_name(),
-                base_branch: cfg.default_branch,
-                base_oid,
-                policy_hash: tp.policy_hash,
+                base_branch: cfg.default_branch.clone(),
+                base_oid: base_oid.to_string(),
+                policy_hash: tp.policy_hash.clone(),
                 final_tree_oid: String::new(),
                 batch_digest: String::new(),
                 speculative_commit_oid: String::new(),
@@ -3191,24 +3215,261 @@ impl ControlPlane {
             });
         }
         let (selected, excluded) =
-            self.select_batch_candidates(owner, name, &cfg, &base_oid, &req.changes)?;
+            self.select_batch_candidates(&cfg.owner, &cfg.name, cfg, base_oid, &req.changes)?;
         let snap = TrainBatchSnapshot {
-            cfg: &cfg,
-            base_oid: &base_oid,
-            tp: &tp,
+            cfg,
+            base_oid,
+            tp,
             shared_mb: None,
         };
-        let mut plan = self.plan_train_batch_from_snapshot(
+        self.plan_train_batch_from_snapshot(
             &snap,
             &selected,
             excluded,
             max_batch,
             &req.previous_base_oid,
-        )?;
-        if req.materialize {
-            self.materialize_batch_plan(owner, name, &mut plan, author)?;
+        )
+    }
+
+    /// Atomically land a verified speculative train batch (`CAP-19`): recompute
+    /// the live batch plan over `req.changes`, fail closed on `batch_digest` or
+    /// exact `(speculative_commit_oid, base_oid, policy_hash)` attestation
+    /// mismatch, then advance the default branch once via `FencingEpoch` CAS.
+    pub fn execute_train_batch(
+        &self,
+        owner: &str,
+        name: &str,
+        req: &graft_core::model::TrainBatchExecuteRequest,
+        actor: &str,
+    ) -> CpResult<graft_core::model::TrainBatchExecuteReport> {
+        let mutation_lock = self.repo_mutation_lock(owner, name);
+        let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.store.get_repo(owner, name)?;
+        if cfg.mode != graft_core::model::RepoModeKind::Primary {
+            return Err(CpError::invalid(format!(
+                "repository {} is in {} mode; batch train execute requires mode=primary",
+                cfg.full_name(),
+                cfg.mode.as_str()
+            )));
         }
-        Ok(plan)
+        let base_res = self.dp.resolve_ref(ResolveRefRequest {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            rev: format!("refs/heads/{}", cfg.default_branch),
+            git_env: Vec::new(),
+        })?;
+        if !base_res.found || base_res.oid.trim().is_empty() {
+            return Err(CpError::invalid(format!(
+                "default branch {} of {}/{} does not resolve",
+                cfg.default_branch, cfg.owner, cfg.name
+            )));
+        }
+        let base_oid = base_res.oid;
+        let pinned_base = req.base_oid.trim();
+        if !pinned_base.is_empty() && pinned_base != base_oid {
+            return Err(CpError::conflict(format!(
+                "base_oid mismatch for {}/{}: supplied {pinned_base} but live {} is {base_oid}",
+                cfg.owner, cfg.name, cfg.default_branch
+            )));
+        }
+        let tp = self.load_trusted_policy(&cfg, &base_oid, &[]);
+        let plan_req = graft_core::model::TrainBatchRequest {
+            changes: req.changes.clone(),
+            max_batch: 0,
+            materialize: false,
+            previous_base_oid: String::new(),
+        };
+        let mut plan = self.plan_train_batch_core(&cfg, &base_oid, &tp, &plan_req)?;
+        let supplied_digest = req.batch_digest.trim();
+        if plan.batch_digest.is_empty() || plan.batch_digest != supplied_digest {
+            return Err(CpError::conflict(format!(
+                "batch_digest mismatch for {}/{}: supplied {supplied_digest:?} but live batch digest is {:?}",
+                cfg.owner, cfg.name, plan.batch_digest
+            )));
+        }
+        self.materialize_batch_plan_locked(owner, name, &mut plan, actor)?;
+        let speculative_commit_oid = plan.speculative_commit_oid.clone();
+        if plan.included.is_empty() || speculative_commit_oid.is_empty() {
+            return Err(CpError::conflict(format!(
+                "batch for {}/{} has no materialized speculative commit",
+                cfg.owner, cfg.name
+            )));
+        }
+        let exact = self.store.latest_attestations_exact(
+            owner,
+            name,
+            &speculative_commit_oid,
+            &base_oid,
+            &plan.policy_hash,
+        )?;
+        if !slot_passes(&tp.required_checks, &exact) {
+            let detail = match evaluate_required_gate(&tp.required_checks, &exact) {
+                RequiredGate::Passed {} => "no passing attestation".to_string(),
+                RequiredGate::Failed { missing, failed } => {
+                    let mut parts = Vec::new();
+                    if !missing.is_empty() {
+                        parts.push(format!("missing=[{}]", missing.join(",")));
+                    }
+                    if !failed.is_empty() {
+                        let names = failed
+                            .iter()
+                            .map(|f| f.check.clone())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        parts.push(format!("failed=[{names}]"));
+                    }
+                    parts.join("; ")
+                }
+            };
+            return Err(CpError::conflict(format!(
+                "batch attestations incomplete for {}/{} speculative commit {}: {detail}; required_checks=[{}] expected=(base_oid={base_oid},head_oid={speculative_commit_oid},policy_hash={})",
+                cfg.owner,
+                cfg.name,
+                speculative_commit_oid,
+                tp.required_checks.join(","),
+                plan.policy_hash
+            )));
+        }
+        let included = plan.included.clone();
+        let mut prev_changes: Vec<Change> = Vec::with_capacity(included.len());
+        for e in &included {
+            let latest = self.store.get_change(owner, name, e.change_number)?;
+            if !matches!(
+                latest.state,
+                ChangeStateKind::Open | ChangeStateKind::Queued
+            ) || latest.head_oid != e.head_oid
+            {
+                return Err(CpError::conflict(format!(
+                    "batch change #{} changed concurrently; re-plan and re-attest",
+                    e.change_number
+                )));
+            }
+            prev_changes.push(latest);
+        }
+        let branch_ref = format!("refs/heads/{}", cfg.default_branch);
+        self.run_fenced_epoch(owner, name, |epoch| {
+            self.dp.update_ref(UpdateRefRequest {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                r#ref: branch_ref.clone(),
+                new_oid: speculative_commit_oid.clone(),
+                expected_old_oid: base_oid.clone(),
+                fencing_epoch: epoch,
+            })
+        })?;
+        let mut saved_changes: Vec<(Change, Change)> = Vec::with_capacity(included.len());
+        let mut guard_missed = false;
+        for (idx, e) in included.iter().enumerate() {
+            let prev = prev_changes[idx].clone();
+            let snapshot_head = e.head_oid.clone();
+            let merged_oid = speculative_commit_oid.clone();
+            let base_for_change = base_oid.clone();
+            match self.store.update_change_if(
+                owner,
+                name,
+                e.change_number,
+                |latest| {
+                    matches!(
+                        latest.state,
+                        ChangeStateKind::Open | ChangeStateKind::Queued
+                    ) && latest.head_oid == snapshot_head
+                },
+                |c| {
+                    c.state = ChangeStateKind::Merged;
+                    c.base_oid = base_for_change.clone();
+                    c.merged_commit_oid = merged_oid.clone();
+                    c.train_position = 0;
+                    c.speculative_tree_oid.clear();
+                    c.speculative_commit_oid.clear();
+                    c.updated_at = timex::now();
+                },
+            ) {
+                Ok(Some(saved)) => saved_changes.push((prev, saved)),
+                _ => {
+                    guard_missed = true;
+                    break;
+                }
+            }
+        }
+        if guard_missed {
+            let revert = self.run_fenced_epoch(owner, name, |epoch| {
+                self.dp.update_ref(UpdateRefRequest {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    r#ref: branch_ref.clone(),
+                    new_oid: base_oid.clone(),
+                    expected_old_oid: speculative_commit_oid.clone(),
+                    fencing_epoch: epoch,
+                })
+            });
+            let branch_at_base = match revert {
+                Ok(()) => true,
+                Err(_) => self
+                    .dp
+                    .resolve_ref(ResolveRefRequest {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        rev: branch_ref.clone(),
+                        git_env: Vec::new(),
+                    })
+                    .map(|r| r.found && r.oid == base_oid)
+                    .unwrap_or(false),
+            };
+            if branch_at_base {
+                for (prev, saved) in saved_changes.iter().rev() {
+                    let _ = self.store.update_change_if(
+                        owner,
+                        name,
+                        saved.number,
+                        |latest| {
+                            latest.state == ChangeStateKind::Merged
+                                && latest.merged_commit_oid == saved.merged_commit_oid
+                        },
+                        |c| *c = prev.clone(),
+                    );
+                }
+            }
+            return Err(CpError::Storage(format!(
+                "batch landing compensation for {owner}/{name}: branch {} reverted={branch_at_base}",
+                cfg.default_branch
+            )));
+        }
+        let mut released_leases = 0usize;
+        let mut landed_changes: Vec<i64> = Vec::with_capacity(saved_changes.len());
+        for (_, saved) in &saved_changes {
+            match self.store.auto_release_for_change(owner, name, saved) {
+                Ok(leases) => released_leases += leases.len(),
+                Err(e) => timex::log_line(format!(
+                    "train batch auto_release {owner}/{name} #{} failed: {e}",
+                    saved.number
+                )),
+            }
+            landed_changes.push(saved.number);
+            self.count_metric(owner, name, |m| m.lands_ok += 1);
+        }
+        let key = format!("{owner}/{name}");
+        self.store.emit(
+            &key,
+            "train.batch_landed",
+            serde_json::json!({
+                "changes": &landed_changes,
+                "commit": &speculative_commit_oid,
+                "base_oid": &base_oid,
+                "batch_digest": &plan.batch_digest,
+                "actor": actor,
+            }),
+        );
+        self.recompute_open_mergeability(&cfg, &cfg.default_branch, &speculative_commit_oid);
+        self.queue_peer_push(&cfg, &speculative_commit_oid);
+        Ok(graft_core::model::TrainBatchExecuteReport {
+            repo: cfg.full_name(),
+            base_oid,
+            new_base_oid: speculative_commit_oid.clone(),
+            batch_digest: plan.batch_digest,
+            speculative_commit_oid,
+            landed_changes,
+            released_leases,
+        })
     }
 
     /// Zero-checkout bare-ODB full-tree or delta content scan backed by the

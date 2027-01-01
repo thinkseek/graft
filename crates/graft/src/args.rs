@@ -170,6 +170,11 @@ pub enum TrainAction {
         changes: Vec<i64>,
         materialize: bool,
     },
+    ExecuteBatch {
+        changes: Vec<i64>,
+        batch_digest: String,
+        base_oid: String,
+    },
 }
 
 /// `graft scan` arguments (zero-checkout bare-ODB content-addressed scanner).
@@ -700,6 +705,8 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("max-batch", ValueKind::Integer),
     ("materialize", ValueKind::Boolean),
     ("prev-base", ValueKind::String),
+    ("batch-digest", ValueKind::String),
+    ("base-oid", ValueKind::String),
 ];
 
 fn spec_for(raw_name: &str) -> Option<(&'static str, ValueKind)> {
@@ -1409,11 +1416,35 @@ fn parse_train(
                 rest,
             )
         }
+        Some((s, rest)) if s == "execute-batch" => {
+            let raw = req_flag(bag, "changes", "train execute-batch")?;
+            let changes = parse_change_list(&raw, "train execute-batch")?;
+            if changes.is_empty() {
+                return Err(ParseError::new(
+                    "train execute-batch --changes requires at least 1 change number",
+                ));
+            }
+            let batch_digest = req_flag(bag, "batch-digest", "train execute-batch")?;
+            let batch_digest = batch_digest.trim().to_owned();
+            if batch_digest.is_empty() {
+                return Err(ParseError::new(
+                    "train execute-batch --batch-digest must not be empty",
+                ));
+            }
+            (
+                TrainAction::ExecuteBatch {
+                    changes,
+                    batch_digest,
+                    base_oid: bag.string("base-oid").unwrap_or_default(),
+                },
+                rest,
+            )
+        }
         None => (TrainAction::Status, positionals),
         Some((p, _)) if p.contains('/') => (TrainAction::Status, positionals),
         Some((other, _)) => {
             return Err(ParseError::new(format!(
-                "unknown train subcommand {other:?} (expected materialize|execute|plan|bisect)"
+                "unknown train subcommand {other:?} (expected materialize|execute|execute-batch|plan|bisect)"
             )));
         }
     };
@@ -1659,6 +1690,7 @@ Commands:
   graft train [materialize|execute] [owner/name]
   graft train plan    [owner/name] [--changes N1,N2,...] [--max-batch N] [--materialize] [--prev-base OID]
   graft train bisect  [owner/name] --changes N1,N2,... [--materialize]
+  graft train execute-batch [owner/name] --changes N1,N2,... --batch-digest SHA256 [--base-oid OID]
   graft land <num>    --server URL --repo owner/name
   graft lease claim   --server URL --repo owner/name --kind issue|path_prefix --value SCOPE --login USER [--agent ID] [--machine ID] [--ttl 7200]
   graft lease list    --server URL --repo owner/name
@@ -2200,6 +2232,16 @@ mod tests {
         assert!(
             matches!(p("train execute --repo o/r"), Ok(Command::Train(a)) if a.action == TrainAction::Execute)
         );
+        assert!(matches!(
+            p("train execute-batch o/r --changes 1,2 --batch-digest abcd --base-oid 1111"),
+            Ok(Command::Train(a))
+                if a.action
+                    == TrainAction::ExecuteBatch {
+                        changes: vec![1, 2],
+                        batch_digest: "abcd".into(),
+                        base_oid: "1111".into(),
+                    }
+        ));
         assert!(
             matches!(p("change create o/r --title A --source refs/heads/f --target main --draft --claim-issue 4"), Ok(Command::ChangeCreate(a)) if a.draft && a.claim_issue == "4")
         );
