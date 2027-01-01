@@ -37,6 +37,11 @@ pub mod process;
 /// (`spec/cairn/push_rbac.ca`, `spec/cairn/push_rbac.proof.json`).
 #[rustfmt::skip]
 pub mod push_rbac_verified;
+/// Cairn-verified zero-unsafe peer reconcile, main-drift, scan-outcome, and
+/// attestation-gate kernels (`spec/cairn/reconcile_and_gates.ca`,
+/// `spec/cairn/reconcile_and_gates.proof.json`).
+#[rustfmt::skip]
+pub mod reconcile_gates_verified;
 pub mod text;
 pub mod tls;
 pub mod traits;
