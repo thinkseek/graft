@@ -1,0 +1,21 @@
+{
+  "id": 3,
+  "title": "Graft Wave 8 003 [graft-cp]: Recover Poisoned RwLock, Use saturating_add & Pin HttpReadCache Tests",
+  "feature": "cap-graft-controlplane",
+  "files": [
+    "crates/graft-cp/src/http_cache.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Harden `HttpReadCache` in `crates/graft-cp/src/http_cache.rs` to recover from poisoned `RwLock` via `unwrap_or_else(|e| e.into_inner())` (matching `graft-dp/src/read_cache.rs`), use `saturating_add` on `total_bytes`, and add focused `#[cfg(test)] mod tests` covering `WireEncoding` isolation, overwrite accounting, oversize rejection, and LRU eviction.",
+    "types": [
+      "HttpCacheHardening = { poison_tolerant: bool, saturating_byte_accounting: bool, encoding_isolated: bool, lru_eviction_verified: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY crates/graft-cp/src/http_cache.rs (zero edits to other crates)",
+      "Zero .expect(...) panics on RwLock read/write inside HttpReadCache",
+      "cargo fmt --all -- --check, cargo clippy --offline -p graft-cp --all-targets -- -D warnings, and cargo test --offline -p graft-cp pass 100%"
+    ]
+  },
+  "prompt": "Wave 8 Objective 003 (`cap-graft-controlplane`) — Harden `HttpReadCache` in `crates/graft-cp/src/http_cache.rs`.\n\n**Strict Scope**: Edit ONLY `crates/graft-cp/src/http_cache.rs`.\n\n**Root Cause**:\n- `HttpReadCache::get` (L146) and `HttpReadCache::insert` (L161) call `.expect(\"http read cache poisoned\")` instead of recovering cleanly with `.unwrap_or_else(|e| e.into_inner())` (unlike `graft-dp/src/read_cache.rs`).\n- `insert()` uses `guard.total_bytes + size` (L166, L179) instead of `saturating_add(size)`.\n- `http_cache.rs` has no local unit tests pinning `WireEncoding` isolation, overwrite accounting, or oversize entry skipping.\n\n**Required Changes**:\n1. Replace both `.expect(\"http read cache poisoned\")` calls with `.unwrap_or_else(std::sync::PoisonError::into_inner)`.\n2. Use `guard.total_bytes.saturating_add(size)` in the eviction check and total update.\n3. Add a concise `#[cfg(test)] mod tests` block verifying Identity vs Gzip isolation on the same `HttpCacheKey`, overwrite byte-accounting, oversize (`> MAX_ENTRY_BYTES`) rejection, and `MAX_ENTRIES` LRU eviction honoring `get()` recency.\n4. Verify with `cargo fmt --all -- --check`, `cargo clippy --offline -p graft-cp --all-targets -- -D warnings`, and `cargo test --offline -p graft-cp`."
+}

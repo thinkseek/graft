@@ -1,0 +1,21 @@
+{
+  "id": 4,
+  "title": "Graft Wave 8 004 [graft-cli]: Eliminate u64->i64 Wraparound in render::as_i64 & Pin Render Edge Tests",
+  "feature": "cap-graft-daemon-and-cli",
+  "files": [
+    "crates/graft/src/render.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Replace unchecked `u as i64` wraparound in `crates/graft/src/render.rs:56` (`as_i64`) with checked `i64::try_from(u).ok()` (falling back to `i64::MAX` on overflow instead of wrapping negative), and add unit tests pinning `as_i64` overflow, `pretty_json` non-JSON/invalid-UTF-8 passthrough, and `render_list` null/empty/object fallback.",
+    "types": [
+      "CheckedAsI64 = v.as_i64().or_else(|| v.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX))).unwrap_or(0)"
+    ],
+    "invariants": [
+      "Edits strictly ONLY crates/graft/src/render.rs (zero edits to other crates)",
+      "as_i64 never wraps u64 > i64::MAX into a negative number",
+      "cargo fmt --all -- --check, cargo clippy --offline -p graft --all-targets -- -D warnings, and cargo test --offline -p graft pass 100%"
+    ]
+  },
+  "prompt": "Wave 8 Objective 004 (`cap-graft-daemon-and-cli`) — Fix `as_i64` wraparound and pin render edge cases in `crates/graft/src/render.rs`.\n\n**Strict Scope**: Edit ONLY `crates/graft/src/render.rs`.\n\n**Root Cause**:\n- At `crates/graft/src/render.rs:56`, `as_i64` converts `u64` via `u as i64`, silently wrapping values `> i64::MAX` into negative integers.\n\n**Required Changes**:\n1. Update `as_i64` to saturate `u64` values above `i64::MAX` via `i64::try_from(u).unwrap_or(i64::MAX)` (zero negative wraparound).\n2. Add concise unit tests in `crates/graft/src/render.rs` pinning:\n   - `as_i64` on negative `i64`, normal `u64`, `u64::MAX` (`i64::MAX`, not `-1`), and missing/string values (`0`).\n   - `pretty_json` on non-JSON plain text (trailing newline preserved) and invalid UTF-8 bytes (lossy passthrough, no panic).\n   - `render_list` on `[]`, `null`, and an unexpected JSON object (pretty JSON fallback).\n3. Verify with `cargo fmt --all -- --check`, `cargo clippy --offline -p graft --all-targets -- -D warnings`, and `cargo test --offline -p graft`."
+}

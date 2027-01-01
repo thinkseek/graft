@@ -1,0 +1,21 @@
+{
+  "id": 2,
+  "title": "Graft Wave 8 002 [graft-dp]: Pin BoundedCache LRU eviction, byte accounting & retain() unit tests",
+  "feature": "cap-graft-dataplane",
+  "files": [
+    "crates/graft-dp/src/read_cache.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Add focused `#[cfg(test)] mod tests` in `crates/graft-dp/src/read_cache.rs` pinning `BoundedCache` invariants: `max_entry_bytes` rejection, overwrite byte-accounting without drift, `max_entries` & `max_bytes` LRU eviction honoring `get()` touch recency, and `retain()` byte-budget reclamation.",
+    "types": [
+      "BoundedCacheInvariants = { oversize_rejected: bool, overwrite_reclaims_bytes: bool, lru_evicts_coldest: bool, retain_updates_total_bytes: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY crates/graft-dp/src/read_cache.rs (zero edits to other crates)",
+      "cargo fmt --all -- --check, cargo clippy --offline -p graft-dp --all-targets -- -D warnings, and cargo test --offline -p graft-dp pass 100%",
+      "Read-lock-only get() path remains lock-free of write guards"
+    ]
+  },
+  "prompt": "Wave 8 Objective 002 (`cap-graft-dataplane`) — Pin `BoundedCache` invariants with unit tests in `crates/graft-dp/src/read_cache.rs`.\n\n**Strict Scope**: Edit ONLY `crates/graft-dp/src/read_cache.rs`.\n\n1. Audit `BoundedCache::get`, `BoundedCache::put`, and `BoundedCache::retain` in `crates/graft-dp/src/read_cache.rs`.\n2. Add a concise `#[cfg(test)] mod tests` block at the bottom of `crates/graft-dp/src/read_cache.rs` covering:\n   - Rejecting an entry larger than `max_entry_bytes` (returns `None` on subsequent `get`).\n   - Overwriting an existing key decrements old byte cost and preserves accurate total byte accounting.\n   - LRU eviction under `max_entries` and `max_bytes`: touching key A via `get()` makes key B the eviction victim.\n   - `retain()` removes non-matching keys and reclaims their byte budget so subsequent `put()` calls do not trigger false evictions.\n3. Verify with `cargo fmt --all -- --check`, `cargo clippy --offline -p graft-dp --all-targets -- -D warnings`, and `cargo test --offline -p graft-dp`."
+}

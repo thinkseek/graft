@@ -1,0 +1,21 @@
+{
+  "id": 1,
+  "title": "Graft Wave 8 001 [graft-core]: Pin text codec edge-case unit tests (base64, percent_decode, UTF-8 short_oid)",
+  "feature": "cap-graft-core-protocol",
+  "files": [
+    "crates/graft-core/src/text.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Add comprehensive `#[cfg(test)] mod tests` in `crates/graft-core/src/text.rs` pinning `hex_encode`, `hex_val`, `base64_decode` (standard + URL-safe + whitespace + invalid), `percent_decode` (valid, truncated `%`, non-hex `%ZZ`, UTF-8 lossy), `find_subslice` (empty needle, boundary), and multi-byte UTF-8 `short_oid`.",
+    "types": [
+      "TextCodecContract = { hex_roundtrip: bool, base64_std_and_urlsafe: bool, percent_decode_safe: bool, short_oid_utf8_safe: bool }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY crates/graft-core/src/text.rs (zero edits to other crates or docs)",
+      "cargo fmt --all -- --check, cargo clippy --offline -p graft-core --all-targets -- -D warnings, and cargo test --offline -p graft-core pass 100%",
+      "Zero unsafe code and zero behavioral regressions on existing callers"
+    ]
+  },
+  "prompt": "Wave 8 Objective 001 (`cap-graft-core-protocol`) — Pin text codec edge cases in `crates/graft-core/src/text.rs`.\n\n**Strict Scope**: Edit ONLY `crates/graft-core/src/text.rs`.\n\n1. Audit every function in `crates/graft-core/src/text.rs` (`hex_encode`, `base64_decode`, `percent_decode`, `hex_val`, `find_subslice`, `short_oid`).\n2. Add a concise `#[cfg(test)] mod tests` block at the bottom of `crates/graft-core/src/text.rs` covering:\n   - `hex_encode` on empty slice, `0x00`, `0x0f`, `0xff`, and lowercase ASCII output.\n   - `hex_val` on `'0'..'9'`, `'a'..'f'`, `'A'..'F'`, and boundary non-hex bytes (`'/'`, `':'`, `'@'`, `'G'`, `` '`' ``, `'g'`).\n   - `base64_decode` on standard alphabet, URL-safe alphabet, embedded newlines/spaces, and invalid input returning `None`.\n   - `percent_decode` on `%2F`/`%20`, trailing truncated `%` and `%2`, non-hex `%ZZ` preserved literally, and multi-byte UTF-8 `%E4%B8%AD`.\n   - `find_subslice` on empty needle (`None`), needle longer than haystack (`None`), start/middle/end matches.\n   - `short_oid` on short string, exact 12-char OID, 40-char SHA, and 15-char multi-byte UTF-8 string without panicking.\n3. Verify with `cargo fmt --all -- --check`, `cargo clippy --offline -p graft-core --all-targets -- -D warnings`, and `cargo test --offline -p graft-core`."
+}
