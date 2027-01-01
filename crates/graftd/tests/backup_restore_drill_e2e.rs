@@ -604,3 +604,78 @@ fn backup_repo_filter_and_empty_repo_e2e() {
         "unknown --repos must fail closed"
     );
 }
+
+#[test]
+fn backup_and_restore_drill_shallow_bare_repo_e2e() {
+    let scratch = Scratch::new();
+    let home = scratch.0.join("home");
+    let data = home.join("data");
+    fs::create_dir_all(data.join("cp-state")).unwrap();
+
+    // Create a 2-commit upstream repo, then shallow-clone (--depth=1) into the
+    // live Graft dp-repos bare location so `repo.git/shallow` exists with a
+    // genuinely truncated parent OID.
+    let upstream = scratch.0.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(&["init", "-q", "-b", "main"], Some(&upstream));
+    git_ok(
+        &["config", "user.email", "cap15@example.com"],
+        Some(&upstream),
+    );
+    git_ok(&["config", "user.name", "CAP15"], Some(&upstream));
+    fs::write(upstream.join("file.txt"), "v1\n").unwrap();
+    git_ok(&["add", "."], Some(&upstream));
+    git_ok(&["commit", "-qm", "c1"], Some(&upstream));
+    fs::write(upstream.join("file.txt"), "v2\n").unwrap();
+    git_ok(&["add", "."], Some(&upstream));
+    git_ok(&["commit", "-qm", "c2"], Some(&upstream));
+
+    let live_bare = data.join("dp-repos/cap15/shallowrepo/repo.git");
+    fs::create_dir_all(live_bare.parent().unwrap()).unwrap();
+    let up_url = format!("file://{}", upstream.display());
+    git_ok(
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--depth=1",
+            &up_url,
+            live_bare.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        live_bare.join("shallow").is_file(),
+        "fixture bare repo must be shallow"
+    );
+
+    let out = scratch.0.join("bundle-shallow");
+    let b = run_graftd_cli(&[
+        "backup",
+        "--home",
+        home.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(b.status.success(), "shallow backup failed: {:?}", b);
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(out.join("backup-manifest.json")).unwrap()).unwrap();
+    assert!(
+        manifest["files"]["dp-repos/cap15/shallowrepo/shallow"].is_string(),
+        "manifest must archive and checksum shallow boundary"
+    );
+
+    let d = run_graftd_cli(&[
+        "restore-drill",
+        "--bundle",
+        out.to_str().unwrap(),
+        "--verify-against-home",
+        home.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(d.status.code(), Some(0), "shallow restore-drill: {:?}", d);
+    let dj: Value = serde_json::from_slice(&d.stdout).unwrap();
+    assert_eq!(dj["ok"], true);
+    assert_eq!(dj["repos_verified"], 1);
+}

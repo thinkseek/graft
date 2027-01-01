@@ -358,14 +358,20 @@ pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
         copy_into(&src, &dst)?;
         files.insert(rel, sha256_file(&dst)?);
     }
-    for full in bare_repos.keys() {
-        let rel = format!("dp-repos/{full}/epoch.meta");
-        let meta = data.join(&rel);
-        if meta.is_file() {
-            let dst = out.join(&rel);
-            copy_into(&meta, &dst)?;
-            let hash = sha256_file(&dst)?;
-            files.insert(rel, hash);
+    for (full, bare) in &bare_repos {
+        for (src, rel) in [
+            (
+                data.join(format!("dp-repos/{full}/epoch.meta")),
+                format!("dp-repos/{full}/epoch.meta"),
+            ),
+            (bare.join("shallow"), format!("dp-repos/{full}/shallow")),
+        ] {
+            if src.is_file() && fs::metadata(&src).is_ok_and(|m| m.len() > 0) {
+                let dst = out.join(&rel);
+                copy_into(&src, &dst)?;
+                let hash = sha256_file(&dst)?;
+                files.insert(rel, hash);
+            }
         }
     }
 
@@ -503,30 +509,26 @@ fn verify_repo_bundle(
     fs::create_dir_all(clone_dir.parent().expect("clone parent")).map_err(|e| e.to_string())?;
     let clone_s = clone_dir.to_string_lossy().into_owned();
     let bundle_s = bundle_abs.to_string_lossy().into_owned();
-    if git(&[
-        "clone",
-        "--bare",
-        "--ref-format=reftable",
-        &bundle_s,
-        &clone_s,
-    ])
-    .is_err()
-    {
+    if git(&["init", "--bare", "--ref-format=reftable", &clone_s]).is_err() {
         let _ = fs::remove_dir_all(&clone_dir);
-        git(&["clone", "--bare", &bundle_s, &clone_s])?;
+        git(&["init", "--bare", &clone_s])?;
+    }
+    let shallow_src = bundle.join(format!("dp-repos/{}/shallow", repo.full_name));
+    if shallow_src.is_file() {
+        copy_into(&shallow_src, &clone_dir.join("shallow"))?;
     }
     git_bare(&clone_dir, &["bundle", "verify", &bundle_s])
         .map_err(|e| format!("bundle verify {rel}: {e}"))?;
     git_bare(
         &clone_dir,
-        &["fsck", "--connectivity-only", "--no-dangling"],
-    )
-    .map_err(|e| format!("fsck {rel}: {e}"))?;
-    git_bare(
-        &clone_dir,
         &["fetch", "--force", "--no-tags", &bundle_s, "+refs/*:refs/*"],
     )
     .map_err(|e| format!("restore refs {rel}: {e}"))?;
+    git_bare(
+        &clone_dir,
+        &["fsck", "--connectivity-only", "--no-dangling"],
+    )
+    .map_err(|e| format!("fsck {rel}: {e}"))?;
     let restored_refs = read_refs(&clone_dir)?;
     if restored_refs != repo.refs {
         return Err(format!(
