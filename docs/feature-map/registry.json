@@ -455,6 +455,7 @@
         "ref/git-testsuite/run.sh",
         "rsi/scenarios/check-graft.sh",
         "rsi/scenarios/no-test-database",
+        "rsi/scenarios/protected",
         "scripts/bench-vs-github.sh",
         "scripts/check-adt.py",
         "scripts/check-pr-bloat.py",
