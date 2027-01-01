@@ -1,0 +1,18 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "reconcile_and_gates.ca", "sha256": "b71841dd287020519e4d003d80b02e061a41dcaa97c433bcd518a02eec8751bb"}
+  ],
+  "canonical_ir_sha256": "820d0217e12e5f90ba139c17e032fb5bfd5f969b89491930ff7204e065f6d718",
+  "verify_llvm_ir_sha256": "7434fedc2a3f26af389c8efac5d492bfb065a4c87d5239f151cfd83d90dac96f",
+  "release_llvm_ir_sha256": "f09362cd11460c3daee1e263bec0c5c2e746d30e308debcb5091c11e9853ba06",
+  "header_sha256": "b6094801924ea71a3315026e027e60a1574fd9b8a1b0d5108c3e07945843710a",
+  "rust_sha256": "22ff6dd78eb576579f8d057d1663a4335f57fbda043e6d7141f2b785cc7fe87c",
+  "native_archive_sha256": "e1628868d6c7cbf684687c507b10f3fcd8877a57bca364e2b0f96ee4c61ae9e1",
+  "verified_cases": 65,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}

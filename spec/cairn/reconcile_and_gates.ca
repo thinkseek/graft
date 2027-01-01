@@ -1,0 +1,137 @@
+// Formally verified state-machine decision kernels for Graft peer
+// reconciliation, main-drift classification, bare-ODB tree scan outcomes,
+// and exact-triple attestation gating (`crates/graft-core`, `crates/graft-cp`,
+// and `crates/graft-dp`).
+
+unit graft.reconcile_gates v1
+
+// Closed repository authority mode matching `graft_core::model::RepoModeKind`.
+type RepoMode = Primary | ShadowReadOnly | ShadowWriteThrough
+
+// Closed peer relation classification matching `graft_core::model::PeerRelation`.
+type PeerRel = EmptyBoth | LocalOnly | PeerOnly | Equal | LocalAhead | PeerAhead | Diverged
+
+// Closed exhaustive action emitted by peer reconciliation.
+type ReconcileAction = NoOpSynced | FastForwardLocal | PushUpstream | MarkDiverged | RejectNonPrimary
+
+// Closed main-drift classification matching `graft_core::model::MainDriftVerdict`.
+type DriftClass = Unchanged | DisjointClean | Overlapping | Unverifiable
+
+// Closed tree-scan outcome matching `graft_core::wire::TreeScanOutcome`.
+type ScanOutcome = Clean | Findings | Truncated
+
+// Closed exact-triple attestation gate decision for speculative train slots.
+type AttestationDecision = Pass | Hold | Evict
+
+// Peer reconciliation action kernel:
+// - Non-Primary modes (including `ShadowReadOnly`) always reject and never
+//   push upstream, fast-forward local, or mark diverged.
+// - `Primary` + `EmptyBoth`/`Equal` converges as `NoOpSynced`.
+// - `Primary` + `PeerOnly`/`PeerAhead` fast-forwards local via CAS.
+// - `Primary` + `LocalOnly`/`LocalAhead` pushes upstream without force.
+// - `Primary` + `Diverged` always marks diverged (never force-pushes).
+op decide_peer_reconcile(mode: RepoMode, relation: PeerRel) -> ReconcileAction
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when mode == RepoMode.ShadowReadOnly => out != ReconcileAction.PushUpstream && out != ReconcileAction.MarkDiverged && out != ReconcileAction.FastForwardLocal
+  rule   when mode == RepoMode.ShadowReadOnly => out == ReconcileAction.RejectNonPrimary
+  rule   when mode == RepoMode.ShadowWriteThrough => out == ReconcileAction.RejectNonPrimary
+  rule   when mode == RepoMode.Primary && (relation == PeerRel.EmptyBoth || relation == PeerRel.Equal) => out == ReconcileAction.NoOpSynced
+  rule   when mode == RepoMode.Primary && (relation == PeerRel.PeerOnly || relation == PeerRel.PeerAhead) => out == ReconcileAction.FastForwardLocal
+  rule   when mode == RepoMode.Primary && (relation == PeerRel.LocalOnly || relation == PeerRel.LocalAhead) => out == ReconcileAction.PushUpstream
+  rule   when mode == RepoMode.Primary && relation == PeerRel.Diverged => out == ReconcileAction.MarkDiverged
+{
+  if mode != RepoMode.Primary {
+    return ReconcileAction.RejectNonPrimary;
+  }
+  if relation == PeerRel.EmptyBoth || relation == PeerRel.Equal {
+    return ReconcileAction.NoOpSynced;
+  }
+  if relation == PeerRel.PeerOnly || relation == PeerRel.PeerAhead {
+    return ReconcileAction.FastForwardLocal;
+  }
+  if relation == PeerRel.LocalOnly || relation == PeerRel.LocalAhead {
+    return ReconcileAction.PushUpstream;
+  }
+  return ReconcileAction.MarkDiverged;
+}
+
+// Fail-closed main-drift classification:
+// - `same_base` returns `Unchanged`.
+// - Otherwise any invalid/zero previous base, non-ancestor rewind, or
+//   incomplete touched-path set fails closed to `Unverifiable` (never
+//   `DisjointClean`).
+// - Otherwise `has_overlap` chooses `Overlapping` vs `DisjointClean`.
+op decide_main_drift(
+  same_base: bool,
+  prev_is_zero: bool,
+  prev_is_ancestor: bool,
+  paths_complete: bool,
+  has_overlap: bool
+) -> DriftClass
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when same_base => out == DriftClass.Unchanged
+  rule   when !same_base && (prev_is_zero || !prev_is_ancestor || !paths_complete) => out == DriftClass.Unverifiable
+  rule   when prev_is_zero || !prev_is_ancestor || !paths_complete => out != DriftClass.DisjointClean
+  rule   when !same_base && !prev_is_zero && prev_is_ancestor && paths_complete && has_overlap => out == DriftClass.Overlapping
+  rule   when !same_base && !prev_is_zero && prev_is_ancestor && paths_complete && !has_overlap => out == DriftClass.DisjointClean
+{
+  if same_base {
+    return DriftClass.Unchanged;
+  }
+  if prev_is_zero || !prev_is_ancestor || !paths_complete {
+    return DriftClass.Unverifiable;
+  }
+  if has_overlap {
+    return DriftClass.Overlapping;
+  }
+  return DriftClass.DisjointClean;
+}
+
+// Fail-closed bare-ODB tree-scan outcome: truncation always dominates even
+// when no findings were recorded.
+op decide_tree_scan_outcome(was_truncated: bool, has_findings: bool) -> ScanOutcome
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when was_truncated => out == ScanOutcome.Truncated
+  rule   when !was_truncated && has_findings => out == ScanOutcome.Findings
+  rule   when !was_truncated && !has_findings => out == ScanOutcome.Clean
+{
+  if was_truncated {
+    return ScanOutcome.Truncated;
+  }
+  if has_findings {
+    return ScanOutcome.Findings;
+  }
+  return ScanOutcome.Clean;
+}
+
+// Exact-triple attestation gate for speculative train slots:
+// - Any non-base failure always evicts.
+// - Required checks without all exact passes never pass.
+// - Without an exact pass, the gate holds fail-closed.
+op decide_attestation_gate(
+  has_required_checks: bool,
+  all_exact_pass: bool,
+  any_non_base_fail: bool
+) -> AttestationDecision
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when any_non_base_fail => out == AttestationDecision.Evict
+  rule   when has_required_checks && !all_exact_pass => out != AttestationDecision.Pass
+  rule   when !any_non_base_fail && has_required_checks && !all_exact_pass => out == AttestationDecision.Hold
+  rule   when !any_non_base_fail && !has_required_checks && !all_exact_pass => out == AttestationDecision.Hold
+  rule   when !any_non_base_fail && all_exact_pass => out == AttestationDecision.Pass
+{
+  if any_non_base_fail {
+    return AttestationDecision.Evict;
+  }
+  if has_required_checks && !all_exact_pass {
+    return AttestationDecision.Hold;
+  }
+  if all_exact_pass {
+    return AttestationDecision.Pass;
+  }
+  return AttestationDecision.Hold;
+}

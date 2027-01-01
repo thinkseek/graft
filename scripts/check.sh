@@ -48,6 +48,20 @@ fi
 
 echo "==> [G2] ADT / zero-unsafe / CP-zero-DP compile-time architecture guard"
 python3 -I scripts/check-adt.py
+if command -v cairnc >/dev/null 2>&1; then
+  echo "==> [G2a] Cairn formal proof verification (reconcile_and_gates)"
+  CAIRN_VERIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/graft-cairn-verify.XXXXXX")"
+  trap 'python3 -I -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$CAIRN_VERIFY_DIR"' EXIT
+  cairnc build spec/cairn/reconcile_and_gates.ca --out "$CAIRN_VERIFY_DIR" --emit-rust --json >/dev/null
+  cairnc proof verify spec/cairn/reconcile_and_gates.proof.json \
+    --out "$CAIRN_VERIFY_DIR" \
+    --source-root spec/cairn \
+    --require-real-externs
+  python3 -I -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$CAIRN_VERIFY_DIR"
+  trap - EXIT
+else
+  echo "INFO: cairnc not on PATH; skipping optional Cairn proof verify"
+fi
 if cargo tree -p graft-cp -e normal | grep -q 'graft-dp'; then
   echo "ARCHITECTURE VIOLATION: graft-cp must never depend on graft-dp" >&2
   exit 1

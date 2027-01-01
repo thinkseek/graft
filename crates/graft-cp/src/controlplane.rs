@@ -29,6 +29,12 @@ use graft_core::push_rbac_verified::{
     graft_push_rbac_decide_ref_update, graft_push_rbac_is_change_id_reserved_for_hook,
     graft_push_rbac_role_at_least,
 };
+use graft_core::reconcile_gates_verified::{
+    GraftReconcileGatesAttestationDecision, GraftReconcileGatesDriftClass,
+    GraftReconcileGatesPeerRel, GraftReconcileGatesReconcileAction, GraftReconcileGatesRepoMode,
+    graft_reconcile_gates_decide_attestation_gate, graft_reconcile_gates_decide_main_drift,
+    graft_reconcile_gates_decide_peer_reconcile,
+};
 use graft_core::text::short_oid;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
@@ -2674,23 +2680,39 @@ impl ControlPlane {
         touched_set: &std::collections::BTreeSet<String>,
         touched_incomplete: Option<&str>,
     ) -> Option<graft_core::model::MainDriftVerdict> {
-        use graft_core::model::MainDriftVerdict;
         let prev = previous_base_oid.trim();
         if prev.is_empty() {
             return None;
         }
         if prev.len() != 40 || prev == ZERO_OID || !prev.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(MainDriftVerdict::Unverifiable {
-                reason: "previous_base_oid must be a non-zero 40-hex commit OID".to_string(),
-            });
+            return Some(main_drift_verdict_from(
+                false,
+                true,
+                false,
+                false,
+                Vec::new(),
+                "previous_base_oid must be a non-zero 40-hex commit OID",
+            ));
         }
         if prev == base_oid {
-            return Some(MainDriftVerdict::Unchanged {});
+            return Some(main_drift_verdict_from(
+                true,
+                false,
+                true,
+                touched_incomplete.is_none(),
+                Vec::new(),
+                "",
+            ));
         }
         if let Some(reason) = touched_incomplete {
-            return Some(MainDriftVerdict::Unverifiable {
-                reason: format!("incomplete touched paths for batch: {reason}"),
-            });
+            return Some(main_drift_verdict_from(
+                false,
+                false,
+                true,
+                false,
+                Vec::new(),
+                &format!("incomplete touched paths for batch: {reason}"),
+            ));
         }
         match self.dp.diff(DiffRequest {
             owner: owner.to_string(),
@@ -2706,24 +2728,34 @@ impl ControlPlane {
                     .into_iter()
                     .filter(|p| touched_set.contains(p))
                     .collect();
-                if overlap.is_empty() {
-                    Some(MainDriftVerdict::DisjointClean {})
-                } else {
-                    Some(MainDriftVerdict::Overlapping {
-                        overlapping_paths: overlap,
-                    })
-                }
+                Some(main_drift_verdict_from(
+                    false, false, true, true, overlap, "",
+                ))
             }
-            Ok(diff) if diff.has_merge_base => Some(MainDriftVerdict::Unverifiable {
-                reason: "previous_base_oid is not an ancestor of current base (non-fast-forward or rewound main)"
-                    .to_string(),
-            }),
-            Ok(_) => Some(MainDriftVerdict::Unverifiable {
-                reason: "previous_base_oid has no common merge-base with current base".to_string(),
-            }),
-            Err(e) => Some(MainDriftVerdict::Unverifiable {
-                reason: e.to_string(),
-            }),
+            Ok(diff) if diff.has_merge_base => Some(main_drift_verdict_from(
+                false,
+                false,
+                false,
+                true,
+                Vec::new(),
+                "previous_base_oid is not an ancestor of current base (non-fast-forward or rewound main)",
+            )),
+            Ok(_) => Some(main_drift_verdict_from(
+                false,
+                false,
+                false,
+                true,
+                Vec::new(),
+                "previous_base_oid has no common merge-base with current base",
+            )),
+            Err(e) => Some(main_drift_verdict_from(
+                false,
+                false,
+                false,
+                false,
+                Vec::new(),
+                &e.to_string(),
+            )),
         }
     }
 
@@ -3834,7 +3866,10 @@ impl ControlPlane {
                 &base_oid,
                 &tp.policy_hash,
             )?;
-            if let Some(check) = first_eviction_failure(&tp.required_checks, &exact) {
+            if attestation_gate_decision(&tp.required_checks, &exact)
+                == GraftReconcileGatesAttestationDecision::Evict
+                && let Some(check) = first_eviction_failure(&tp.required_checks, &exact)
+            {
                 evict = Some((e.change_number, check));
                 break;
             }
@@ -4581,7 +4616,9 @@ impl ControlPlane {
         allow_retry: bool,
     ) -> CpResult<PeerStatus> {
         let cfg = self.store.get_repo(owner, name)?;
-        if cfg.mode != graft_core::model::RepoModeKind::Primary {
+        if peer_reconcile_action(cfg.mode, &PeerRelation::Equal {})
+            == GraftReconcileGatesReconcileAction::RejectNonPrimary
+        {
             return Err(CpError::invalid(format!(
                 "peer reconcile requires mode=primary (got {}) for {}",
                 cfg.mode.as_str(),
@@ -4689,8 +4726,13 @@ impl ControlPlane {
         st.relation = probe.relation.clone();
         st.last_sync_at = timex::now();
 
-        match probe.relation {
-            PeerRelation::EmptyBoth {} | PeerRelation::Equal {} => {
+        match peer_reconcile_action(cfg.mode, &probe.relation) {
+            GraftReconcileGatesReconcileAction::RejectNonPrimary => Err(CpError::invalid(format!(
+                "peer reconcile requires mode=primary (got {}) for {}",
+                cfg.mode.as_str(),
+                cfg.full_name()
+            ))),
+            GraftReconcileGatesReconcileAction::NoOpSynced => {
                 if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
                     st.staged_oid.clear();
                     st.staged_at = None;
@@ -4719,7 +4761,7 @@ impl ControlPlane {
                 }
                 Ok(st)
             }
-            PeerRelation::PeerOnly {} | PeerRelation::PeerAhead {} => {
+            GraftReconcileGatesReconcileAction::FastForwardLocal => {
                 // Always CAS against the observed local OID. For `PeerOnly`
                 // the observed state is "ref absent", encoded by git as the
                 // all-zero old OID; never omit it or a concurrent local commit
@@ -4807,7 +4849,7 @@ impl ControlPlane {
                 );
                 Ok(st)
             }
-            PeerRelation::LocalOnly {} | PeerRelation::LocalAhead {} => {
+            GraftReconcileGatesReconcileAction::PushUpstream => {
                 let ref_name = format!("refs/heads/{branch}");
                 let push = self.dp.push_upstream(UpstreamPushRequest {
                     owner: owner.to_string(),
@@ -4870,7 +4912,11 @@ impl ControlPlane {
                     ),
                 }
             }
-            PeerRelation::Diverged { merge_base } => {
+            GraftReconcileGatesReconcileAction::MarkDiverged => {
+                let merge_base = match probe.relation {
+                    PeerRelation::Diverged { merge_base } => merge_base,
+                    _ => String::new(),
+                };
                 // Clean up any stale staging ref left over before divergence so
                 // GitHub never leaks orphaned `refs/heads/graft-sync/<branch>`.
                 if !st.staged_oid.is_empty() && self.cleanup_peer_staging_ref(&cfg, &branch) {
@@ -8485,25 +8531,98 @@ fn first_eviction_failure(required: &[String], exact: &[Attestation]) -> Option<
     None
 }
 
-/// Whether a train slot may land: every required check passes; with no
-/// required checks, at least one Pass and zero Fail exact attestations.
-fn slot_passes(required: &[String], exact: &[Attestation]) -> bool {
-    if required.is_empty() {
-        let mut saw_pass = false;
-        for a in exact {
-            match a.verdict {
-                AttestationVerdictKind::Fail => return false,
-                AttestationVerdictKind::Pass => saw_pass = true,
-                AttestationVerdictKind::Pending | AttestationVerdictKind::InfraError => {}
-            }
+/// Classify a peer-reconciliation action through the Cairn-verified kernel.
+#[must_use]
+pub fn peer_reconcile_action(
+    mode: graft_core::model::RepoModeKind,
+    relation: &PeerRelation,
+) -> GraftReconcileGatesReconcileAction {
+    let cairn_mode = match mode {
+        graft_core::model::RepoModeKind::Primary => GraftReconcileGatesRepoMode::Primary,
+        graft_core::model::RepoModeKind::ShadowReadOnly => {
+            GraftReconcileGatesRepoMode::ShadowReadOnly
         }
-        saw_pass
-    } else {
+        graft_core::model::RepoModeKind::ShadowWriteThrough => {
+            GraftReconcileGatesRepoMode::ShadowWriteThrough
+        }
+    };
+    let cairn_rel = match relation {
+        PeerRelation::EmptyBoth {} => GraftReconcileGatesPeerRel::EmptyBoth,
+        PeerRelation::LocalOnly {} => GraftReconcileGatesPeerRel::LocalOnly,
+        PeerRelation::PeerOnly {} => GraftReconcileGatesPeerRel::PeerOnly,
+        PeerRelation::Equal {} => GraftReconcileGatesPeerRel::Equal,
+        PeerRelation::LocalAhead {} => GraftReconcileGatesPeerRel::LocalAhead,
+        PeerRelation::PeerAhead {} => GraftReconcileGatesPeerRel::PeerAhead,
+        PeerRelation::Diverged { .. } => GraftReconcileGatesPeerRel::Diverged,
+    };
+    graft_reconcile_gates_decide_peer_reconcile(cairn_mode, cairn_rel)
+}
+
+/// Build a [`graft_core::model::MainDriftVerdict`] through the Cairn-verified kernel.
+#[must_use]
+pub fn main_drift_verdict_from(
+    same_base: bool,
+    prev_is_zero: bool,
+    prev_is_ancestor: bool,
+    paths_complete: bool,
+    overlap: Vec<String>,
+    unverifiable_reason: &str,
+) -> graft_core::model::MainDriftVerdict {
+    use graft_core::model::MainDriftVerdict;
+    match graft_reconcile_gates_decide_main_drift(
+        same_base,
+        prev_is_zero,
+        prev_is_ancestor,
+        paths_complete,
+        !overlap.is_empty(),
+    ) {
+        GraftReconcileGatesDriftClass::Unchanged => MainDriftVerdict::Unchanged {},
+        GraftReconcileGatesDriftClass::DisjointClean => MainDriftVerdict::DisjointClean {},
+        GraftReconcileGatesDriftClass::Overlapping => MainDriftVerdict::Overlapping {
+            overlapping_paths: overlap,
+        },
+        GraftReconcileGatesDriftClass::Unverifiable => MainDriftVerdict::Unverifiable {
+            reason: unverifiable_reason.to_string(),
+        },
+    }
+}
+
+/// Evaluate the exact-triple attestation gate through the Cairn-verified kernel.
+#[must_use]
+pub fn attestation_gate_decision(
+    required: &[String],
+    exact: &[Attestation],
+) -> GraftReconcileGatesAttestationDecision {
+    let has_required_checks = !required.is_empty();
+    let any_non_base_fail = first_eviction_failure(required, exact).is_some();
+    let all_exact_pass = if has_required_checks {
         matches!(
             evaluate_required_gate(required, exact),
             RequiredGate::Passed {}
         )
-    }
+    } else {
+        let mut saw_pass = false;
+        let mut saw_fail = false;
+        for a in exact {
+            match a.verdict {
+                AttestationVerdictKind::Fail => saw_fail = true,
+                AttestationVerdictKind::Pass => saw_pass = true,
+                AttestationVerdictKind::Pending | AttestationVerdictKind::InfraError => {}
+            }
+        }
+        saw_pass && !saw_fail
+    };
+    graft_reconcile_gates_decide_attestation_gate(
+        has_required_checks,
+        all_exact_pass,
+        any_non_base_fail,
+    )
+}
+
+/// Whether a train slot may land: every required check passes; with no
+/// required checks, at least one Pass and zero Fail exact attestations.
+fn slot_passes(required: &[String], exact: &[Attestation]) -> bool {
+    attestation_gate_decision(required, exact) == GraftReconcileGatesAttestationDecision::Pass
 }
 
 /// Build the Persona CI state + reason from live exact-triple attestations.

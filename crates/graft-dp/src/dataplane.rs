@@ -198,28 +198,29 @@ fn scan_outcome(
     findings_empty: bool,
     oversized_blobs: u64,
 ) -> TreeScanOutcome {
-    if budget_truncated {
-        TreeScanOutcome::Truncated {
-            reason: format!(
-                "exceeded max_scan_bytes={} or deadline",
-                ctx.req.max_scan_bytes
-            ),
-        }
-    } else if findings_capped {
-        TreeScanOutcome::Truncated {
-            reason: format!("findings capped at {}", ctx.cap),
-        }
-    } else if !findings_empty {
-        TreeScanOutcome::Findings {}
-    } else if oversized_blobs > 0 {
-        TreeScanOutcome::Truncated {
-            reason: format!(
-                "{oversized_blobs} blob(s) > max_blob_bytes={}",
-                ctx.max_blob
-            ),
-        }
-    } else {
-        TreeScanOutcome::Clean {}
+    use graft_core::reconcile_gates_verified::{
+        GraftReconcileGatesScanOutcome, graft_reconcile_gates_decide_tree_scan_outcome,
+    };
+    let was_truncated =
+        budget_truncated || findings_capped || (findings_empty && oversized_blobs > 0);
+    match graft_reconcile_gates_decide_tree_scan_outcome(was_truncated, !findings_empty) {
+        GraftReconcileGatesScanOutcome::Truncated => TreeScanOutcome::Truncated {
+            reason: if budget_truncated {
+                format!(
+                    "exceeded max_scan_bytes={} or deadline",
+                    ctx.req.max_scan_bytes
+                )
+            } else if findings_capped {
+                format!("findings capped at {}", ctx.cap)
+            } else {
+                format!(
+                    "{oversized_blobs} blob(s) > max_blob_bytes={}",
+                    ctx.max_blob
+                )
+            },
+        },
+        GraftReconcileGatesScanOutcome::Findings => TreeScanOutcome::Findings {},
+        GraftReconcileGatesScanOutcome::Clean => TreeScanOutcome::Clean {},
     }
 }
 
