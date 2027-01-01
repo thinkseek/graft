@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -193,10 +193,10 @@ type WatchedConfigStamps = Vec<(PathBuf, Option<ConfigStatStamp>)>;
 /// Cached `(watched_files_and_stamps, [uploadpack, receivepack, uploadarchive, getanyfile])`.
 type CachedHttpConfig = (WatchedConfigStamps, [Option<Option<bool>>; 4]);
 
-static HTTP_CONFIG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedHttpConfig>>> = OnceLock::new();
+static HTTP_CONFIG_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedHttpConfig>>> = OnceLock::new();
 
-fn http_config_cache() -> &'static Mutex<HashMap<PathBuf, CachedHttpConfig>> {
-    HTTP_CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn http_config_cache() -> &'static RwLock<HashMap<PathBuf, CachedHttpConfig>> {
+    HTTP_CONFIG_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn has_git_config_env_overrides(mut has_var: impl FnMut(&str) -> bool) -> bool {
@@ -330,7 +330,7 @@ fn cached_http_config_bool(git_dir: &Path, idx: usize) -> Option<bool> {
     }
     let base_paths = standard_config_paths(git_dir);
     if let Some(val) = http_config_cache()
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(git_dir)
         .filter(|e| watched_stamps_match(&e.0, &base_paths))
@@ -343,7 +343,7 @@ fn cached_http_config_bool(git_dir: &Path, idx: usize) -> Option<bool> {
     };
     let val = config_bool(git_dir, key);
     let mut cache = http_config_cache()
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner());
     if !cache.contains_key(git_dir) && cache.len() >= HTTP_CONFIG_CACHE_MAX_REPOS {
         cache.clear();
@@ -553,13 +553,13 @@ fn build_info_refs_cache_key(
 }
 
 fn reusable_watched_config_stamps(git_dir: &Path, bp: &[PathBuf]) -> Option<WatchedConfigStamps> {
-    http_config_cache()
-        .lock()
+    let hit = http_config_cache()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(git_dir)
         .filter(|e| watched_stamps_match(&e.0, bp))
-        .map(|e| e.0.clone())
-        .or_else(|| collect_watched_config_stamps(git_dir, bp))
+        .map(|e| e.0.clone());
+    hit.or_else(|| collect_watched_config_stamps(git_dir, bp))
 }
 
 /// GET /.../info/refs.
@@ -697,14 +697,14 @@ const READ_THROUGH_TOTAL_BUDGET: Duration = Duration::from_secs(25);
 const READ_THROUGH_NEG_CACHE_TTL: Duration = Duration::from_secs(60);
 const READ_THROUGH_NEG_CACHE_MAX: usize = 4096;
 
-fn read_through_neg_cache() -> &'static Mutex<HashMap<(PathBuf, String), Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn read_through_neg_cache() -> &'static RwLock<HashMap<(PathBuf, String), Instant>> {
+    static CACHE: OnceLock<RwLock<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn is_neg_cached(git_dir: &Path, key: &str, now: Instant) -> bool {
     let guard = read_through_neg_cache()
-        .lock()
+        .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
         .get(&(git_dir.to_path_buf(), key.to_string()))
@@ -717,7 +717,7 @@ fn record_neg_cache(git_dir: &Path, keys: &[String], now: Instant) {
     }
     let exp = now + READ_THROUGH_NEG_CACHE_TTL;
     let mut guard = read_through_neg_cache()
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.len() + keys.len() > READ_THROUGH_NEG_CACHE_MAX {
         guard.retain(|_, v| *v > now);
@@ -2155,7 +2155,7 @@ mod tests {
 
         // Sentinel override proves the next call returns from cache without spawning git.
         http_config_cache()
-            .lock()
+            .write()
             .unwrap()
             .get_mut(&dir)
             .expect("cache populated")

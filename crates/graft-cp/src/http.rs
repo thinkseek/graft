@@ -185,6 +185,16 @@ fn try_acquire_overflow(active: &Arc<AtomicUsize>, limit: usize) -> Option<Overf
 }
 
 const DEFAULT_MAX_OVERFLOW_WORKERS: usize = 256;
+const DEFAULT_BASE_WORKERS: usize = 64;
+
+fn parse_base_workers(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_BASE_WORKERS, |n| n.clamp(4, 128))
+}
+
+fn base_http_workers() -> usize {
+    parse_base_workers(std::env::var("GRAFT_HTTP_BASE_WORKERS").ok().as_deref())
+}
 
 fn max_overflow_workers() -> usize {
     std::env::var("GRAFT_MAX_HTTP_CONNS")
@@ -192,6 +202,106 @@ fn max_overflow_workers() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_MAX_OVERFLOW_WORKERS)
+}
+
+struct BasePoolState {
+    queue: std::collections::VecDeque<TcpStream>,
+    idle: usize,
+    closed: bool,
+}
+
+struct IdleReturn<'a>(&'a Mutex<BasePoolState>);
+
+impl Drop for IdleReturn<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.idle += 1;
+    }
+}
+
+struct BaseWorkerPool {
+    state: Arc<(Mutex<BasePoolState>, std::sync::Condvar)>,
+}
+
+impl BaseWorkerPool {
+    fn spawn(base_workers: usize, ctx: Arc<ServerCtx>) -> Self {
+        let state = Arc::new((
+            Mutex::new(BasePoolState {
+                queue: std::collections::VecDeque::with_capacity(base_workers),
+                idle: base_workers,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        for _ in 0..base_workers {
+            let st = Arc::clone(&state);
+            let ctx_w = Arc::clone(&ctx);
+            std::thread::spawn(move || {
+                let (mu, cv) = &*st;
+                loop {
+                    let stream = {
+                        let mut guard = mu.lock().expect("http base pool lock poisoned");
+                        while guard.queue.is_empty() && !guard.closed {
+                            guard = cv.wait(guard).expect("http base pool cv poisoned");
+                        }
+                        let Some(s) = guard.queue.pop_front() else {
+                            break;
+                        };
+                        guard.idle = guard.idle.saturating_sub(1);
+                        s
+                    };
+                    let _ret = IdleReturn(mu);
+                    let _ = handle_connection(Arc::clone(&ctx_w), stream);
+                }
+            });
+        }
+        Self { state }
+    }
+
+    fn try_dispatch(&self, stream: TcpStream) -> Result<(), TcpStream> {
+        let (mu, cv) = &*self.state;
+        let mut guard = mu.lock().expect("http base pool lock poisoned");
+        if guard.idle > guard.queue.len() {
+            guard.queue.push_back(stream);
+            cv.notify_one();
+            Ok(())
+        } else {
+            Err(stream)
+        }
+    }
+
+    fn close(&self) {
+        let (mu, cv) = &*self.state;
+        let mut guard = mu.lock().expect("http base pool lock poisoned");
+        guard.closed = true;
+        cv.notify_all();
+    }
+}
+
+fn spawn_overflow_or_shed(ctx: &Arc<ServerCtx>, max_overflow: usize, mut s: TcpStream) {
+    let Some(permit) = try_acquire_overflow(&ctx.overflow_active, max_overflow) else {
+        ctx.cp.record_http_5xx();
+        let _ = s.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\n\
+              Retry-After: 1\r\n\
+              Content-Type: application/json\r\n\
+              Content-Length: 31\r\n\
+              Connection: close\r\n\r\n\
+              {\"error\":\"server busy, retry\"}\n",
+        );
+        return;
+    };
+    let ctx_o = Arc::clone(ctx);
+    if std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let _permit = permit;
+            let _ = handle_connection(ctx_o, s);
+        })
+        .is_err()
+    {
+        let _ = ctx_o;
+    }
 }
 
 /// Bind and serve the Control Plane with optional native TLS and a streaming
@@ -239,62 +349,24 @@ pub fn serve_with_timeouts(
         timeouts,
     });
     let thread = std::thread::spawn(move || {
-        // Reusable worker pool with strictly bounded overflow for concurrent
-        // Keep-Alive/SSE/Smart-HTTP connections. Caps thread count and memory
-        // under traffic spikes while shedding excess load cleanly with 503.
-        const BASE_WORKERS: usize = 16;
+        // Warm worker pool with idle-gated dispatch (`idle > queue.len()`) and
+        // strictly bounded overflow. Absorbs 48-way bursts with zero ephemeral
+        // thread-spawn churn, overflows immediately when all base workers are
+        // held by long-lived SSE/upload-pack streams (zero head-of-line
+        // starvation), and sheds excess load cleanly with 503 if overflow
+        // saturates.
+        let base_pool = BaseWorkerPool::spawn(base_http_workers(), Arc::clone(&ctx));
         let max_overflow = max_overflow_workers();
-        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(0);
-        let shared_rx = Arc::new(Mutex::new(rx));
-        for _ in 0..BASE_WORKERS {
-            let rx_w = Arc::clone(&shared_rx);
-            let ctx_w = Arc::clone(&ctx);
-            std::thread::spawn(move || {
-                loop {
-                    let stream = match rx_w.lock().expect("http worker rx poisoned").recv() {
-                        Ok(s) => s,
-                        Err(_) => break,
-                    };
-                    let _ = handle_connection(Arc::clone(&ctx_w), stream);
-                }
-            });
-        }
         for stream in listener.incoming() {
             if stop_t.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            match tx.try_send(stream) {
-                Ok(()) => {}
-                Err(std::sync::mpsc::TrySendError::Full(mut s)) => {
-                    let Some(permit) = try_acquire_overflow(&ctx.overflow_active, max_overflow)
-                    else {
-                        ctx.cp.record_http_5xx();
-                        let _ = s.write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\n\
-                              Retry-After: 1\r\n\
-                              Content-Type: application/json\r\n\
-                              Content-Length: 31\r\n\
-                              Connection: close\r\n\r\n\
-                              {\"error\":\"server busy, retry\"}\n",
-                        );
-                        continue;
-                    };
-                    let ctx_o = Arc::clone(&ctx);
-                    if std::thread::Builder::new()
-                        .stack_size(2 * 1024 * 1024)
-                        .spawn(move || {
-                            let _permit = permit;
-                            let _ = handle_connection(ctx_o, s);
-                        })
-                        .is_err()
-                    {
-                        let _ = ctx_o;
-                    }
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+            if let Err(s) = base_pool.try_dispatch(stream) {
+                spawn_overflow_or_shed(&ctx, max_overflow, s);
             }
         }
+        base_pool.close();
     });
     Ok(BoundServer {
         addr: bound,
@@ -8400,5 +8472,14 @@ mod link1_route_tests {
             parse(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
                 .expect("chunked allowed");
         assert_eq!(chunked.framing, super::BodyFraming::Chunked {});
+    }
+
+    #[test]
+    fn base_http_workers_clamps_bounds() {
+        assert_eq!(super::parse_base_workers(None), 64);
+        assert_eq!(super::parse_base_workers(Some("bad")), 64);
+        assert_eq!(super::parse_base_workers(Some("1")), 4);
+        assert_eq!(super::parse_base_workers(Some("48")), 48);
+        assert_eq!(super::parse_base_workers(Some("999")), 128);
     }
 }

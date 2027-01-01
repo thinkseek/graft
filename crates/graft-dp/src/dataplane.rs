@@ -266,10 +266,10 @@ pub struct DataPlane {
     hook_token: String,
     inner: RwLock<Inner>,
     epoch_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
-    ensured_repos: Mutex<HashMap<String, (String, String, String)>>,
+    ensured_repos: RwLock<HashMap<String, (String, String, String)>>,
     read_cache: OdbReadCache,
-    blob_scan_cache: Mutex<BlobScanCache>,
-    tree_scan_snapshots: Mutex<std::collections::VecDeque<(TreeSnapshotKey, TreeScanSnapshot)>>,
+    blob_scan_cache: RwLock<BlobScanCache>,
+    tree_scan_snapshots: RwLock<std::collections::VecDeque<(TreeSnapshotKey, TreeScanSnapshot)>>,
 }
 
 impl DataPlane {
@@ -306,10 +306,10 @@ impl DataPlane {
                 epochs: BTreeMap::new(),
             }),
             epoch_locks: Mutex::new(BTreeMap::new()),
-            ensured_repos: Mutex::new(HashMap::new()),
+            ensured_repos: RwLock::new(HashMap::new()),
             read_cache: read_cache::new_odb_cache(),
-            blob_scan_cache: Mutex::default(),
-            tree_scan_snapshots: Mutex::default(),
+            blob_scan_cache: RwLock::default(),
+            tree_scan_snapshots: RwLock::default(),
         };
         dp.load_persisted_epochs();
         Ok(dp)
@@ -1344,7 +1344,7 @@ impl DataPlane {
         if can_cache {
             let c = self
                 .blob_scan_cache
-                .lock()
+                .read()
                 .unwrap_or_else(|e| e.into_inner());
             for oid in unique_oids {
                 match decode_sha1_oid(oid).and_then(|r| c.0.get(&(r, ctx.blob_digest))) {
@@ -1368,7 +1368,7 @@ impl DataPlane {
             (bytes, budget_truncated) = (batch.scanned_bytes, batch.budget_truncated);
             let mut c = self
                 .blob_scan_cache
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             for (oid, v, sz) in batch.verdicts {
                 if !matches!(v, Oversized {}) {
@@ -1405,7 +1405,7 @@ impl DataPlane {
         }
         let mut q = self
             .tree_scan_snapshots
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         q.retain(|(k, _)| *k != key);
         while !q.is_empty()
@@ -1427,13 +1427,15 @@ impl DataPlane {
     ) -> Option<TreeScanReport> {
         use gitexec::BlobScanVerdict::{Binary, Matched, Oversized};
         let snap_key = (ctx.path.to_path_buf(), ctx.config_digest);
-        let prev_tree = self
-            .tree_scan_snapshots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|(k, s)| *k == snap_key && s.env == *env && s.tree_oid != tree_oid)
-            .map(|(_, s)| s.tree_oid.clone())?;
+        let prev_tree = {
+            let q = self
+                .tree_scan_snapshots
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            q.iter()
+                .find(|(k, s)| *k == snap_key && s.env == *env && s.tree_oid != tree_oid)
+                .map(|(_, s)| s.tree_oid.clone())
+        }?;
         let changes = gitexec::diff_tree_scan_changes(
             ctx.dir,
             &prev_tree,
@@ -1464,7 +1466,7 @@ impl DataPlane {
         }
         let mut q = self
             .tree_scan_snapshots
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner());
         let pos = q
             .iter()
@@ -1611,12 +1613,13 @@ impl DataPlaneClient for DataPlane {
         let base = self.base_url();
         let key = format!("{}/{}", req.owner, req.name);
         let desired = (branch.to_string(), req.bundle_uri.clone(), base.clone());
-        if self
+        let already_ensured = self
             .ensured_repos
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&key)
-            .is_some_and(|cur| *cur == desired)
+            .is_some_and(|cur| *cur == desired);
+        if already_ensured
             && git_dir_path.join("HEAD").is_file()
             && hdir.join("pre-receive").is_file()
         {
@@ -1632,7 +1635,7 @@ impl DataPlaneClient for DataPlane {
         )
         .map_err(internal_err)?;
         self.ensured_repos
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key, desired);
         Ok(())

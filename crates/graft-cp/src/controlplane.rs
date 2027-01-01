@@ -455,16 +455,25 @@ impl ConcurrencyGate {
         GatePermit { gate: self }
     }
 
-    fn try_acquire(&self) -> Option<GatePermit<'_>> {
+    fn acquire_timeout(&self, timeout: Duration) -> Option<GatePermit<'_>> {
+        let deadline = Instant::now() + timeout;
         let mut active = self.active.lock().expect("gate lock poisoned");
-        (*active < self.limit).then(|| {
-            *active += 1;
-            GatePermit { gate: self }
-        })
+        while *active >= self.limit {
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            let (guard, res) = self.cv.wait_timeout(active, rem).expect("gate cv poisoned");
+            active = guard;
+            if res.timed_out() && *active >= self.limit {
+                return None;
+            }
+        }
+        *active += 1;
+        Some(GatePermit { gate: self })
     }
 }
 
 const MAX_CONCURRENT_ANALYSIS: usize = 8;
+const MAX_CONCURRENT_SCANS: usize = 16;
+const SCAN_GATE_WAIT: Duration = Duration::from_secs(10);
 /// Cap per-pair `shared_paths` retained in [`RadarReport`] so even two
 /// legitimate multi-thousand-file PRs cannot inflate `radar_cache` O(N² × M).
 const MAX_RADAR_SHARED_PATHS: usize = 256;
@@ -644,7 +653,7 @@ impl ControlPlane {
             radar_locks: Mutex::new(HashMap::new()),
             train_locks: Mutex::new(HashMap::new()),
             analysis_gate: ConcurrencyGate::new(MAX_CONCURRENT_ANALYSIS),
-            scan_gate: ConcurrencyGate::new(4),
+            scan_gate: ConcurrencyGate::new(MAX_CONCURRENT_SCANS),
             shadow_locks: Mutex::new(HashMap::new()),
             epoch_locks: Mutex::new(HashMap::new()),
             mutation_locks: Mutex::new(HashMap::new()),
@@ -3209,7 +3218,7 @@ impl ControlPlane {
         };
         let _permit = self
             .scan_gate
-            .try_acquire()
+            .acquire_timeout(SCAN_GATE_WAIT)
             .ok_or_else(|| CpError::NodeUnavailable("too many concurrent scans".into()))?;
         let base_res = self.dp.resolve_ref(ResolveRefRequest {
             owner: owner.into(),
