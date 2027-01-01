@@ -393,7 +393,7 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
   border-bottom:1px solid var(--border); flex-wrap:wrap}
 .diff-file-head .fp{font-family:var(--mono); font-size:13px; font-weight:650; word-break:break-all; min-width:0}
 .diff-body{overflow-x:auto; background:var(--code-bg)}
-.diff-line{display:grid; grid-template-columns:52px 52px 26px minmax(0,1fr); font-family:var(--mono); font-size:12.5px; line-height:1.7; min-width:max-content}
+.diff-line{display:grid; grid-template-columns:52px 52px 26px minmax(0,1fr); font-family:var(--mono); font-size:12.5px; line-height:1.7; min-width:max-content; font-variant-ligatures:none; font-feature-settings:"liga" 0,"calt" 0; text-autospace:no-autospace}
 .diff-line .old,.diff-line .new{user-select:none; text-align:right; padding-right:12px; color:var(--faint); background:var(--code-bg)}
 .diff-line .sign{text-align:center; color:var(--faint); user-select:none}
 .diff-line .code{padding-right:18px; white-space:pre; padding-left:4px}
@@ -421,6 +421,7 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .state-badge{font-size:11px;font-weight:700;text-transform:uppercase;padding:2px 9px;border-radius:999px}
 .state-open{color:var(--blue);background:var(--blue-soft)} .state-queued{color:var(--amber);background:var(--amber-soft)}
 .state-merged{color:var(--accent);background:var(--accent-soft)} .state-closed{color:var(--muted);background:var(--surface-2)}
+.change-row.state-queued{color:var(--ink); background:color-mix(in srgb,var(--amber) 4%,transparent); box-shadow:inset 3px 0 0 color-mix(in srgb,var(--amber) 55%,transparent)}
 
 /* ops */
 .ops-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px}
@@ -544,8 +545,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 @media (max-width:720px){
   .wrap{padding:0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left))}
   main{padding:18px 0 calc(54px + env(safe-area-inset-bottom))}
-  .tabs{flex-wrap:wrap; overflow-x:visible; gap:0}
-  .tab{padding:9px 11px; font-size:13.5px; flex:1 1 auto; text-align:center}
+  .tabs{flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; gap:2px; scrollbar-width:none}
+  .tab{padding:9px 12px; font-size:13.5px; flex:0 0 auto; white-space:nowrap}
   .grid-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .page-title{font-size:21px}
   .tree-head{display:none}
@@ -1299,7 +1300,7 @@ async function renderOverview(view, gen){
     (canCreate ? '<button class="btn btn-primary" id="newRepoBtn" data-act="new-repo" type="button" title="Create a new repository"><span class="btn-full">+ New repository</span><span class="btn-short" aria-hidden="true">+ New</span></button>' : "")+'</div>'+
     '<div class="health" id="statusbar">Checking system health…</div>'+
     '<div class="search-row"><div class="search-wrap"><span class="ico" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.2-3.2"></path></svg></span>'+
-    '<input class="search-input" id="repoSearch" type="search" placeholder="Search repositories, owner, mode…" aria-label="Search repositories" aria-keyshortcuts="/">'+
+    '<input class="search-input" id="repoSearch" type="search" placeholder="Search repos, owner…" aria-label="Search repositories" aria-keyshortcuts="/">'+
     '<kbd class="kbd-hint" aria-hidden="true">/</kbd></div>'+
     '<div class="repo-filters" role="group" aria-label="Filter repositories">'+
       '<button type="button" class="repo-filter active" data-rfilter="all">All</button>'+
