@@ -2604,6 +2604,18 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
     {
         return Some(Role::Maintainer);
     }
+    // POST .../train/plan/execute -> Maintainer (#25 / CAP-19).
+    if method == "POST"
+        && segs.len() == 8
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "repos"
+        && segs[5] == "train"
+        && segs[6] == "plan"
+        && segs[7] == "execute"
+    {
+        return Some(Role::Maintainer);
+    }
     // Org bulk onboarding (/api/v1/orgs/{org}/repos/bulk) -> Maintainer (#38).
     if method == "POST"
         && segs.len() == 6
@@ -3481,6 +3493,34 @@ fn dispatch_repo(
                 }
             }
             _ => send_error(stream, 404, "not found"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+    if tail.len() == 3
+        && tail[0] == "train"
+        && tail[1] == "plan"
+        && tail[2] == "execute"
+        && m == "POST"
+    {
+        let batch_req: graft_core::model::TrainBatchExecuteRequest =
+            match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_error(
+                        stream,
+                        400,
+                        &format!("invalid train execute-batch body: {e}"),
+                    );
+                    return DispatchOutcome::Handled {};
+                }
+            };
+        let actor = token_principal
+            .as_ref()
+            .map(|p| p.login.clone())
+            .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
+        match cp.execute_train_batch(owner, repo, &batch_req, &actor) {
+            Ok(r) => send_json(stream, 200, &r),
+            Err(e) => send_cp_error(stream, &e),
         }
         return DispatchOutcome::Handled {};
     }

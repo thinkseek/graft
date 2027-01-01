@@ -65,6 +65,12 @@
         "pattern": "**/*.log",
         "category": "transient",
         "reason": "Runtime log files."
+      },
+      {
+        "id": "root-cargo-lock",
+        "pattern": "Cargo.lock",
+        "category": "build-cache",
+        "reason": "Generated root lockfile."
       }
     ]
   },
@@ -141,11 +147,15 @@
         "crates/graft-core/src/pattern.rs",
         "crates/graft-core/src/policy.rs",
         "crates/graft-core/src/process.rs",
+        "crates/graft-core/src/push_rbac_verified.rs",
+        "crates/graft-core/src/reconcile_gates_verified.rs",
         "crates/graft-core/src/text.rs",
         "crates/graft-core/src/tls.rs",
         "crates/graft-core/src/traits.rs",
         "crates/graft-core/src/wire.rs",
-        "crates/graft-core/tests/mechanical_conflict.rs"
+        "crates/graft-core/tests/mechanical_conflict.rs",
+        "crates/graft-core/tests/push_rbac.rs",
+        "crates/graft-core/tests/reconcile_gates.rs"
       ],
       "relations": [],
       "provenance": {
@@ -208,10 +218,12 @@
         "crates/graft-dp/src/httpmod.rs",
         "crates/graft-dp/src/lfs.rs",
         "crates/graft-dp/src/lib.rs",
+        "crates/graft-dp/src/read_cache.rs",
         "crates/graft-dp/src/reply.rs",
         "crates/graft-dp/src/rpc.rs",
         "crates/graft-dp/src/ssh.rs",
-        "crates/graft-dp/tests/dp_e2e.rs"
+        "crates/graft-dp/tests/dp_e2e.rs",
+        "crates/graft-dp/tests/dp_read_cache.rs"
       ],
       "relations": [
         {
@@ -264,6 +276,7 @@
         "crates/graft-cp/src/federation.rs",
         "crates/graft-cp/src/github.rs",
         "crates/graft-cp/src/http.rs",
+        "crates/graft-cp/src/http_cache.rs",
         "crates/graft-cp/src/lib.rs",
         "crates/graft-cp/src/nodes.rs",
         "crates/graft-cp/src/store.rs",
@@ -271,13 +284,20 @@
         "crates/graft-cp/src/web_ui.html",
         "crates/graft-cp/src/webhook.rs",
         "crates/graft-cp/tests/common/mod.rs",
+        "crates/graft-cp/tests/deferred_metrics.rs",
         "crates/graft-cp/tests/federation_cob.rs",
         "crates/graft-cp/tests/github_http.rs",
         "crates/graft-cp/tests/http_e2e.rs",
+        "crates/graft-cp/tests/http_read_cache.rs",
         "crates/graft-cp/tests/live_state.rs",
         "crates/graft-cp/tests/loops.rs",
         "crates/graft-cp/tests/p0_p1_regressions.rs",
-        "crates/graft-cp/tests/peer_and_terminal_invariants.rs"
+        "crates/graft-cp/tests/peer_and_terminal_invariants.rs",
+        "crates/graft-cp/tests/push_rbac_wiring.rs",
+        "crates/graft-cp/tests/reconcile_gates_wiring.rs",
+        "crates/graft-cp/tests/wal_replay.rs",
+        "spec/cairn/push_rbac.ca",
+        "spec/cairn/push_rbac.proof.json"
       ],
       "relations": [
         {
@@ -337,9 +357,12 @@
         "crates/graft/src/render.rs",
         "crates/graft/src/test_support.rs",
         "crates/graftd/Cargo.toml",
+        "crates/graftd/src/backup.rs",
         "crates/graftd/src/home.rs",
         "crates/graftd/src/main.rs",
         "crates/graftd/src/sshserve.rs",
+        "crates/graftd/tests/backup_restore_drill_e2e.rs",
+        "crates/graftd/tests/fleet_concurrency_e2e.rs",
         "crates/graftd/tests/git_lfs_e2e.rs",
         "crates/graftd/tests/git_protocol_link1_e2e.rs",
         "crates/graftd/tests/git_protocol_link2_e2e.rs",
@@ -352,6 +375,7 @@
         "crates/graftd/tests/security_gates_e2e.rs",
         "crates/graftd/tests/security_hardening_e2e.rs",
         "crates/graftd/tests/tls_and_ai_dropin_e2e.rs",
+        "crates/graftd/tests/train_batch_execute_e2e.rs",
         "crates/graftd/tests/train_proof_writethrough_e2e.rs",
         "crates/graftd/tests/v2_e2e.rs",
         "crates/graftd/tests/web_ui_and_browse_e2e.rs",
@@ -427,6 +451,7 @@
         "ref/git-testsuite/run.sh",
         "scripts/bench-vs-github.sh",
         "scripts/check-adt.py",
+        "scripts/check-pr-bloat.py",
         "scripts/check.sh",
         "scripts/graft-watchdog.py",
         "scripts/install-git-shim.sh",
@@ -435,7 +460,9 @@
         "scripts/test_graft_watchdog.py",
         "scripts/ui-l1-check.mjs",
         "scripts/upgrade-systemd.sh",
-        "scripts/verify-and-tag.sh"
+        "scripts/verify-and-tag.sh",
+        "spec/cairn/reconcile_and_gates.ca",
+        "spec/cairn/reconcile_and_gates.proof.json"
       ],
       "relations": [],
       "provenance": {

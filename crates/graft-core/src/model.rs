@@ -2711,6 +2711,34 @@ pub struct TrainBatchRequest {
     pub previous_base_oid: String,
 }
 
+/// Request parameters for `POST /api/v1/repos/{owner}/{repo}/train/plan/execute`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainBatchExecuteRequest {
+    /// Ordered candidate change numbers whose live batch must match `batch_digest`.
+    #[serde(default)]
+    pub changes: Vec<i64>,
+    /// Cryptographic `batch_digest` returned by `POST .../train/plan`.
+    #[serde(default)]
+    pub batch_digest: String,
+    /// Optional explicit optimistic lock on the default branch `base_oid`.
+    #[serde(default)]
+    pub base_oid: String,
+}
+
+/// Result of an atomic verified batch train execute (`CAP-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainBatchExecuteReport {
+    pub repo: String,
+    pub base_oid: String,
+    pub new_base_oid: String,
+    pub batch_digest: String,
+    pub speculative_commit_oid: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landed_changes: Vec<i64>,
+    #[serde(default, skip_serializing_if = "crate::model::is_default")]
+    pub released_leases: usize,
+}
+
 /// Deterministic speculative batch plan with cryptographic provenance binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrainBatchPlan {

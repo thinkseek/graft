@@ -216,6 +216,24 @@ impl Api {
                         global,
                     )
                 }
+                TrainAction::ExecuteBatch {
+                    changes,
+                    batch_digest,
+                    base_oid,
+                } => {
+                    let payload = graft_core::model::TrainBatchExecuteRequest {
+                        changes: changes.clone(),
+                        batch_digest: batch_digest.clone(),
+                        base_oid: base_oid.clone(),
+                    };
+                    self.send_json_and_render(
+                        "POST",
+                        &repo_suffix(&args.repo, "/train/plan/execute"),
+                        &payload,
+                        command,
+                        global,
+                    )
+                }
             },
             Command::Land(args) => {
                 let path = repo_suffix(&args.repo, &format!("/pulls/{}/land", args.number));
@@ -1649,6 +1667,10 @@ mod tests {
                 200,
                 r#"{"repo":"o/r","base_oid":"111111111111","input_changes":[10,11],"split_index":1,"left":{"repo":"o/r","base_branch":"main","base_oid":"111111111111","policy_hash":"abcd1234","final_tree_oid":"777777777777","batch_digest":"888888888888","included":[{"position":1,"change_number":10,"title":"PR 10","status":"clean"}],"excluded":[],"generated_at":"2026-12-31T00:00:00Z"},"right":{"repo":"o/r","base_branch":"main","base_oid":"111111111111","policy_hash":"abcd1234","final_tree_oid":"999999999999","batch_digest":"aaaaaaaaaaaa","included":[{"position":1,"change_number":11,"title":"PR 11","status":"clean"}],"excluded":[],"generated_at":"2026-12-31T00:00:00Z"}}"#,
             ),
+            "/api/v1/repos/o/r/train/plan/execute" => MockReply::json(
+                200,
+                r#"{"repo":"o/r","base_oid":"111111111111","new_base_oid":"666666666666","batch_digest":"555555555555","speculative_commit_oid":"666666666666","landed_changes":[10,11],"released_leases":2}"#,
+            ),
             _ => MockReply::json(404, r#"{"error":"not found"}"#),
         });
         let api = api_for(&mock);
@@ -1732,6 +1754,31 @@ mod tests {
             bisect.text
         );
 
+        // Train execute-batch (CAP-19).
+        let batch = api
+            .execute(&parse_cmd(
+                &[
+                    "train",
+                    "execute-batch",
+                    "o/r",
+                    "--changes",
+                    "10,11",
+                    "--batch-digest",
+                    "555555555555",
+                    "--base-oid",
+                    "111111111111",
+                ],
+                &mock.base_url,
+            ))
+            .unwrap();
+        assert!(
+            batch.ok
+                && batch.text.contains("landed: #10, #11")
+                && batch.text.contains("leases released: 2"),
+            "{}",
+            batch.text
+        );
+
         // Verify exact request payloads.
         assert_eq!(
             recorded_json(&mock, 0),
@@ -1749,6 +1796,10 @@ mod tests {
             recorded_json(&mock, 3),
             json!({"changes":[10,11],"max_batch":0,"materialize":true,"previous_base_oid":""})
         );
+        assert_eq!(
+            recorded_json(&mock, 4),
+            json!({"changes":[10,11],"batch_digest":"555555555555","base_oid":"111111111111"})
+        );
 
         // Invalid CLI combinations rejected cleanly.
         for bad in [
@@ -1756,6 +1807,8 @@ mod tests {
             vec!["scan", "o/r", "--rev", "main", "--base", "a", "--head", "b"],
             vec!["train", "bisect", "o/r", "--changes", "10"],
             vec!["train", "plan", "o/r", "--changes", "abc"],
+            vec!["train", "execute-batch", "o/r", "--changes", "10"],
+            vec!["train", "execute-batch", "o/r", "--batch-digest", "abc"],
         ] {
             let owned: Vec<String> = bad.into_iter().map(str::to_owned).collect();
             assert!(
