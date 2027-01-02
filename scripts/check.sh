@@ -72,7 +72,6 @@ if not isinstance(entries, list) or not entries:
     print("FAIL: cairn.manifest.json must contain a non-empty entries list", file=sys.stderr)
     sys.exit(1)
 
-ca_files: list[Path] = []
 total_cases = 0
 for entry in entries:
     name = entry.get("name", "<unnamed>")
@@ -93,8 +92,6 @@ for entry in entries:
         if src.get("sha256") != ca_sha:
             print(f"FAIL: {ca_path.relative_to(root)} SHA-256 drift vs {proof_rel}", file=sys.stderr)
             sys.exit(1)
-        if ca_path not in ca_files:
-            ca_files.append(ca_path)
     rs_sha = hashlib.sha256((root / rust_rel).read_bytes()).hexdigest()
     if proof.get("rust_sha256") != rs_sha:
         print(f"FAIL: {rust_rel} SHA-256 drift vs {proof_rel}", file=sys.stderr)
@@ -138,16 +135,15 @@ if cairnc:
     if not report.get("ok") or report.get("verified") != len(entries):
         print(f"FAIL: cairnc proof verify report mismatch: {r.stdout}", file=sys.stderr)
         sys.exit(1)
-    for ca_path in ca_files:
-        lr = subprocess.run(
-            [cairnc, "lint", str(ca_path), "--check-total-rules", "--check-contract-strength", "--json"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if lr.returncode != 0:
-            print(f"FAIL: cairnc lint {ca_path.relative_to(root)}: {lr.stdout} {lr.stderr}", file=sys.stderr)
-            sys.exit(1)
+    lr = subprocess.run(
+        [cairnc, "lint", "--manifest", str(manifest_path), "--require-total-rules", "--check-contract-strength", "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if lr.returncode != 0:
+        print(f"FAIL: cairnc lint --manifest: {lr.stdout} {lr.stderr}", file=sys.stderr)
+        sys.exit(1)
 
 print(
     f"cairn: OK ({len(entries)} manifest kernels, {total_cases} verified cases, "
