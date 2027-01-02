@@ -1110,6 +1110,12 @@ impl ControlPlane {
             totals.staging_cleanup_failed = totals
                 .staging_cleanup_failed
                 .saturating_add(m.staging_cleanup_failed);
+            totals.bundle_budget_skipped = totals
+                .bundle_budget_skipped
+                .saturating_add(m.bundle_budget_skipped);
+            totals.bundle_bytes_reclaimed = totals
+                .bundle_bytes_reclaimed
+                .saturating_add(m.bundle_bytes_reclaimed);
 
             if row.is_primary_upstream
                 && let Some(p) = row.snapshot.peer.as_ref()
@@ -1137,6 +1143,7 @@ impl ControlPlane {
             repos.push(row.snapshot);
         }
 
+        let (webhook_delivered, webhook_failed, webhook_dropped) = self.store.webhook_stats();
         DaemonMetrics {
             version: graft_core::BUILD_VERSION.to_string(),
             commit: graft_core::BUILD_GIT_SHA.to_string(),
@@ -1152,6 +1159,9 @@ impl ControlPlane {
                 http_auth_denied: self.telemetry.http_auth_denied.load(Ordering::Relaxed),
                 http_5xx: self.telemetry.http_5xx.load(Ordering::Relaxed),
                 sse_dropped_events: self.store.sse_dropped_events(),
+                webhook_delivered,
+                webhook_failed,
+                webhook_dropped,
             },
         }
     }
@@ -7927,6 +7937,16 @@ impl ControlPlane {
             artifact_max_age_seconds: artifact_max_age_sec,
             refresh_bundle,
         })?;
+        if let Some(graft_core::wire::BundleRefreshOutcome::SkippedBudget {
+            reclaimed_bytes, ..
+        }) = resp.bundle_outcome.as_ref()
+        {
+            let reclaimed = *reclaimed_bytes;
+            self.count_metric(owner, name, |m| {
+                m.bundle_budget_skipped = m.bundle_budget_skipped.saturating_add(1);
+                m.bundle_bytes_reclaimed = m.bundle_bytes_reclaimed.saturating_add(reclaimed);
+            });
+        }
         let repo_key = format!("{owner}/{name}");
         self.train_plan_cache
             .write()

@@ -340,28 +340,42 @@ struct WebhookJob {
     event: Event,
 }
 
+#[derive(Default)]
+struct WebhookStats {
+    delivered: AtomicU64,
+    failed: AtomicU64,
+    dropped: AtomicU64,
+}
+
 /// Bounded asynchronous webhook delivery queue with a small worker pool.
 /// Lazily spawns workers on first enqueue so repositories without webhooks
 /// spawn no threads; a slow target cannot head-of-line block other repos.
 #[derive(Default)]
 pub struct WebhookDispatcher {
     tx: OnceLock<SyncSender<WebhookJob>>,
-    dropped: AtomicU64,
+    stats: Arc<WebhookStats>,
 }
 
 impl WebhookDispatcher {
     #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            tx: OnceLock::new(),
-            dropped: AtomicU64::new(0),
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Number of webhook deliveries dropped because the bounded queue was full.
     #[must_use]
     pub fn dropped_jobs(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.stats.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot `(delivered, failed, dropped)` webhook delivery counters.
+    #[must_use]
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.stats.delivered.load(Ordering::Relaxed),
+            self.stats.failed.load(Ordering::Relaxed),
+            self.stats.dropped.load(Ordering::Relaxed),
+        )
     }
 
     /// Best-effort non-blocking enqueue for matching active webhooks.
@@ -379,6 +393,7 @@ impl WebhookDispatcher {
             let rx = Arc::new(Mutex::new(rx));
             for idx in 0..WEBHOOK_WORKERS {
                 let rx = Arc::clone(&rx);
+                let stats = Arc::clone(&self.stats);
                 let _ = std::thread::Builder::new()
                     .name(format!("graft-webhook-worker-{idx}"))
                     .stack_size(1024 * 1024)
@@ -389,7 +404,11 @@ impl WebhookDispatcher {
                                 guard.recv()
                             };
                             let Ok(job) = job else { break };
-                            deliver_with_retry(&job.target, &job.event);
+                            if deliver_with_retry(&job.target, &job.event) {
+                                stats.delivered.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                stats.failed.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     });
             }
@@ -403,21 +422,21 @@ impl WebhookDispatcher {
                 })
                 .is_err()
             {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 }
 
-fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
+fn deliver_with_retry(target: &WebhookConfig, event: &Event) -> bool {
     let Ok(parsed) = validate_webhook_url(&target.url) else {
-        return;
+        return false;
     };
     let Ok(addrs) = resolve_webhook_addrs(&parsed) else {
-        return;
+        return false;
     };
     let Ok(body) = serde_json::to_vec(event) else {
-        return;
+        return false;
     };
     let sig_header = if target.secret.is_empty() {
         None
@@ -438,12 +457,13 @@ fn deliver_with_retry(target: &WebhookConfig, event: &Event) {
             }
         };
         if ok {
-            return;
+            return true;
         }
         if let Some(&delay_ms) = RETRY_BACKOFF_MS.get(attempt) {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
     }
+    false
 }
 
 fn deliver_http(
@@ -855,5 +875,72 @@ mod tests {
             "safe.eventX-Injected:yes"
         );
         assert_eq!(sanitize_event_kind("\r\n\t "), "event");
+    }
+
+    #[test]
+    fn dispatcher_counts_delivered_and_failed_outcomes() {
+        if std::env::var_os("GRAFT_ALLOW_LOOPBACK_WEBHOOKS").is_none() {
+            let name = std::thread::current().name().unwrap().to_string();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(&name)
+                .env("GRAFT_ALLOW_LOOPBACK_WEBHOOKS", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child test failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        use std::net::TcpListener;
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_srv = std::thread::spawn(move || {
+            let (mut s, _) = ok_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err_port = err_listener.local_addr().unwrap().port();
+        let err_srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut s, _) = err_listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let dead_port = {
+            let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+            ln.local_addr().unwrap().port()
+        };
+        let dispatcher = WebhookDispatcher::new();
+        let event = test_event(42, "change.opened");
+        dispatcher.enqueue(
+            &[
+                test_webhook(&format!("http://127.0.0.1:{ok_port}/ok")),
+                test_webhook(&format!("http://127.0.0.1:{err_port}/err")),
+                test_webhook(&format!("http://127.0.0.1:{dead_port}/dead")),
+            ],
+            &event,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let (delivered, failed, _) = dispatcher.stats();
+            if delivered == 1 && failed == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(dispatcher.stats(), (1, 2, 0));
+        assert_eq!(dispatcher.dropped_jobs(), 0);
+        ok_srv.join().unwrap();
+        err_srv.join().unwrap();
     }
 }

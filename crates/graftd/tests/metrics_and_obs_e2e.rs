@@ -128,6 +128,17 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(addr: SocketAddr, data: &Path, tokens: &Path, log: &Path, extra: &[&str]) -> Self {
+        Self::spawn_with_env(addr, data, tokens, log, extra, &[])
+    }
+
+    fn spawn_with_env(
+        addr: SocketAddr,
+        data: &Path,
+        tokens: &Path,
+        log: &Path,
+        extra: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Self {
         let log_file = fs::File::create(log).expect("create daemon log");
         let mut cmd = Command::new(graftd_bin());
         cmd.args([
@@ -147,6 +158,7 @@ impl Daemon {
         .args(extra)
         .env_remove("GRAFT_AUTH_MODE")
         .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+        .envs(envs.iter().copied())
         .stdout(Stdio::from(log_file.try_clone().unwrap()))
         .stderr(Stdio::from(log_file));
         let child = cmd.spawn().expect("spawn graftd");
@@ -972,5 +984,253 @@ fn test_observability_accuracy_quarantine_auth_checkrun_412_trailers_and_concurr
     let (mcode3, m3) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
     assert_eq!(mcode3, 200);
     assert_eq!(m3["runtime"]["http_5xx"].as_u64(), Some(0));
+    assert_log_timestamped(&log);
+}
+
+#[test]
+fn test_webhook_delivery_and_bundle_budget_reclamation_metrics_e2e() {
+    let scratch = ScratchDir::new("wb-bundle");
+    let tokens = Tokens::new("wb");
+    let scoped_reader = "obs-wb-scoped-other-0005".to_string();
+    let tokens_file = tokens.write_file(scratch.path());
+    let mut tok_list: Vec<Value> =
+        serde_json::from_slice(&fs::read(&tokens_file).unwrap()).unwrap();
+    tok_list.push(json!({
+        "id": "tok-scoped-other",
+        "token_sha256": sha256_hex(&scoped_reader),
+        "principal": {"kind": "human", "login": "obs-scoped", "role": "read"},
+        "role": "read",
+        "repos": ["obsorg/other"],
+        "status": "active",
+        "created_at": "2026-01-01T00:00:00Z",
+    }));
+    fs::write(&tokens_file, serde_json::to_vec_pretty(&tok_list).unwrap()).unwrap();
+
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let addr = free_addr();
+    let log = scratch.path().join("graftd-1.log");
+    let daemon1 = Daemon::spawn_with_env(
+        addr,
+        &data,
+        &tokens_file,
+        &log,
+        &[],
+        &[("GRAFT_ALLOW_LOOPBACK_WEBHOOKS", "1")],
+    );
+
+    let owner = "obsorg";
+    let repo = "budgethook";
+    let full = format!("{owner}/{repo}");
+    for name in [repo, "other"] {
+        let (code, body) = create_repo(
+            addr,
+            &tokens.admin,
+            &json!({"owner": owner, "name": name, "default_branch": "main", "mode": "primary"}),
+        );
+        assert_eq!(code, 201, "create {name}: {body}");
+    }
+    let work = init_work(&scratch.path().join("work"));
+    seed_commit(&work, "README.md", "bundle seed\n", "init bundle seed");
+    let url = auth_url(addr, owner, repo, &tokens.writer);
+    let push = git_cmd(&work, &["push", url.as_str(), "main"]);
+    assert!(
+        push.status.success(),
+        "push main: {}",
+        String::from_utf8_lossy(&push.stderr)
+    );
+
+    // Phase A: create static bundle and verify baseline metrics are zero.
+    let maint_path = format!("/api/v1/repos/{full}/maintenance");
+    let (mc, maint_refreshed) = api(
+        addr,
+        "POST",
+        &maint_path,
+        Some(&tokens.maintainer),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(mc, 200, "refresh_bundle: {maint_refreshed}");
+    assert_eq!(maint_refreshed["bundle_outcome"]["kind"], "refreshed");
+    assert!(
+        maint_refreshed["bundle_outcome"]["bundle_bytes"]
+            .as_i64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    let (m0c, m0) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(m0c, 200, "baseline metrics: {m0}");
+    assert_eq!(m0["runtime"]["webhook_delivered"], json!(0));
+    assert_eq!(m0["runtime"]["webhook_failed"], json!(0));
+    assert_eq!(m0["runtime"]["webhook_dropped"], json!(0));
+    assert_eq!(m0["totals"]["bundle_budget_skipped"], json!(0));
+    assert_eq!(m0["totals"]["bundle_bytes_reclaimed"], json!(0));
+
+    let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ok_port = ok_listener.local_addr().unwrap().port();
+    let ok_srv = std::thread::spawn(move || {
+        let (mut s, _) = ok_listener.accept().unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = s.read(&mut buf);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let err_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let err_port = err_listener.local_addr().unwrap().port();
+    let err_srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut s, _) = err_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
+    for hook_url in [
+        format!("http://127.0.0.1:{ok_port}/ok"),
+        format!("http://127.0.0.1:{err_port}/err"),
+    ] {
+        let (wc, wb) = api(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/{full}/webhooks"),
+            Some(&tokens.maintainer),
+            Some(&json!({"url": hook_url, "events": ["lease.acquired"]})),
+        );
+        assert_eq!(wc, 201, "create webhook: {wb}");
+    }
+    let (lc, lb) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{full}/leases"),
+        Some(&tokens.writer),
+        Some(&json!({"scope_kind": "path_prefix", "scope_value": "src/", "ttl_seconds": 60})),
+    );
+    assert_eq!(lc, 201, "acquire lease: {lb}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut m1 = json!({});
+    while Instant::now() < deadline {
+        let (c, v) = api(addr, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+        assert_eq!(c, 200);
+        m1 = v;
+        if m1["runtime"]["webhook_delivered"] == json!(1)
+            && m1["runtime"]["webhook_failed"] == json!(1)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(m1["runtime"]["webhook_delivered"], json!(1), "{m1}");
+    assert_eq!(m1["runtime"]["webhook_failed"], json!(1), "{m1}");
+    assert_eq!(m1["runtime"]["webhook_dropped"], json!(0), "{m1}");
+    ok_srv.join().unwrap();
+    err_srv.join().unwrap();
+
+    let bearer_writer = format!("Bearer {}", tokens.writer);
+    let (pc1, ph1, pb1) =
+        http_call(addr, "GET", "/metrics", &[], Some(&bearer_writer), &[]).expect("GET /metrics");
+    assert_eq!(pc1, 200);
+    assert!(
+        ph1.iter()
+            .any(|(k, v)| k == "content-type" && v.starts_with("text/plain; version=0.0.4")),
+        "unexpected content-type: {ph1:?}"
+    );
+    let prom1 = String::from_utf8(pb1).unwrap();
+    for line in [
+        "graft_runtime_webhook_delivered_total 1",
+        "graft_runtime_webhook_failed_total 1",
+        "graft_runtime_webhook_dropped_total 0",
+        "graft_bundle_budget_skipped_total 0",
+        "graft_bundle_bytes_reclaimed_total 0",
+    ] {
+        assert!(
+            prom1.lines().any(|l| l == line),
+            "missing `{line}`:\n{prom1}"
+        );
+    }
+
+    // Phase B: budget-capped maintenance reclaims stale bundles and persists metrics.
+    drop(daemon1);
+    let addr2 = free_addr();
+    let log2 = scratch.path().join("graftd-2.log");
+    let daemon2 = Daemon::spawn_with_env(
+        addr2,
+        &data,
+        &tokens_file,
+        &log2,
+        &[],
+        &[("GRAFT_BUNDLE_MAX_REPO_BYTES", "1")],
+    );
+    let (sc, maint_skipped) = api(
+        addr2,
+        "POST",
+        &maint_path,
+        Some(&tokens.maintainer),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(sc, 200, "skipped_budget: {maint_skipped}");
+    assert_eq!(maint_skipped["bundle_outcome"]["kind"], "skipped_budget");
+    let reclaimed = maint_skipped["bundle_outcome"]["reclaimed_bytes"]
+        .as_u64()
+        .expect("reclaimed_bytes");
+    assert!(
+        reclaimed > 0,
+        "expected reclaimed_bytes > 0: {maint_skipped}"
+    );
+
+    let (m2c, m2) = api(addr2, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(m2c, 200, "metrics after budget skip: {m2}");
+    assert_eq!(m2["totals"]["bundle_budget_skipped"], json!(1));
+    assert_eq!(m2["totals"]["bundle_bytes_reclaimed"], json!(reclaimed));
+    let snap2 = repo_snapshot(&m2, &full);
+    assert_eq!(snap2["counters"]["bundle_budget_skipped"], json!(1));
+    assert_eq!(
+        snap2["counters"]["bundle_bytes_reclaimed"],
+        json!(reclaimed)
+    );
+    assert_eq!(m2["runtime"]["webhook_delivered"], json!(0));
+    assert_eq!(m2["runtime"]["webhook_failed"], json!(0));
+    assert_eq!(m2["runtime"]["webhook_dropped"], json!(0));
+
+    let (pc2, _, pb2) =
+        http_call(addr2, "GET", "/metrics", &[], Some(&bearer_writer), &[]).expect("GET /metrics");
+    assert_eq!(pc2, 200);
+    let prom2 = String::from_utf8(pb2).unwrap();
+    let reclaimed_line = format!("graft_bundle_bytes_reclaimed_total {reclaimed}");
+    for line in [
+        "# TYPE graft_runtime_webhook_delivered_total counter",
+        "# TYPE graft_runtime_webhook_failed_total counter",
+        "# TYPE graft_runtime_webhook_dropped_total counter",
+        "# TYPE graft_bundle_budget_skipped_total counter",
+        "# TYPE graft_bundle_bytes_reclaimed_total counter",
+        "graft_runtime_webhook_delivered_total 0",
+        "graft_runtime_webhook_failed_total 0",
+        "graft_runtime_webhook_dropped_total 0",
+        "graft_bundle_budget_skipped_total 1",
+        reclaimed_line.as_str(),
+    ] {
+        assert!(
+            prom2.lines().any(|l| l == line),
+            "missing `{line}`:\n{prom2}"
+        );
+    }
+
+    // Scoped reader restricted to obsorg/other must not see obsorg/budgethook bundle totals.
+    let (sm_code, sm) = api(addr2, "GET", "/api/v1/metrics", Some(&scoped_reader), None);
+    assert_eq!(sm_code, 200, "scoped metrics: {sm}");
+    assert_eq!(sm["totals"]["bundle_budget_skipped"], json!(0));
+    assert_eq!(sm["totals"]["bundle_bytes_reclaimed"], json!(0));
+
+    // Restart persists repo bundle budget counters via .runtime.json sidecar.
+    drop(daemon2);
+    let addr3 = free_addr();
+    let log3 = scratch.path().join("graftd-3.log");
+    let _daemon3 = Daemon::spawn(addr3, &data, &tokens_file, &log3, &[]);
+    let (m3c, m3) = api(addr3, "GET", "/api/v1/metrics", Some(&tokens.writer), None);
+    assert_eq!(m3c, 200, "metrics after restart: {m3}");
+    assert_eq!(m3["totals"]["bundle_budget_skipped"], json!(1));
+    assert_eq!(m3["totals"]["bundle_bytes_reclaimed"], json!(reclaimed));
     assert_log_timestamped(&log);
 }

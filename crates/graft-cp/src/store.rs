@@ -433,6 +433,12 @@ impl Store {
         self.sse_dropped_events.load(atomic::Ordering::Relaxed)
     }
 
+    /// Snapshot `(delivered, failed, dropped)` outbound webhook counters.
+    #[must_use]
+    pub fn webhook_stats(&self) -> (u64, u64, u64) {
+        self.webhooks.stats()
+    }
+
     /// Root data directory.
     #[must_use]
     pub fn data_dir(&self) -> &Path {
@@ -4483,6 +4489,12 @@ fn add_metrics(dst: &mut RepoMetrics, delta: &RepoMetrics) {
     dst.staging_cleanup_failed = dst
         .staging_cleanup_failed
         .saturating_add(delta.staging_cleanup_failed);
+    dst.bundle_budget_skipped = dst
+        .bundle_budget_skipped
+        .saturating_add(delta.bundle_budget_skipped);
+    dst.bundle_bytes_reclaimed = dst
+        .bundle_bytes_reclaimed
+        .saturating_add(delta.bundle_bytes_reclaimed);
 }
 
 fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
@@ -4503,6 +4515,10 @@ fn merge_monotonic_metrics(dst: &mut RepoMetrics, sidecar: &RepoMetrics) {
     dst.staging_cleanup_failed = dst
         .staging_cleanup_failed
         .max(sidecar.staging_cleanup_failed);
+    dst.bundle_budget_skipped = dst.bundle_budget_skipped.max(sidecar.bundle_budget_skipped);
+    dst.bundle_bytes_reclaimed = dst
+        .bundle_bytes_reclaimed
+        .max(sidecar.bundle_bytes_reclaimed);
 }
 
 #[cfg(test)]

@@ -706,6 +706,12 @@ pub struct RepoMetrics {
     /// Failed cleanup attempts for temporary `refs/heads/graft-sync/*` refs.
     #[serde(default)]
     pub staging_cleanup_failed: u64,
+    /// Bundle refreshes skipped because the repository exceeded the bundle size budget.
+    #[serde(default)]
+    pub bundle_budget_skipped: u64,
+    /// Stale bundle bytes reclaimed when bundle refresh was skipped due to budget.
+    #[serde(default)]
+    pub bundle_bytes_reclaimed: u64,
 }
 
 /// Live in-process runtime counters & gauges exported on `GET /api/v1/metrics`.
@@ -717,6 +723,12 @@ pub struct RuntimeMetrics {
     pub http_auth_denied: u64,
     pub http_5xx: u64,
     pub sse_dropped_events: u64,
+    #[serde(default)]
+    pub webhook_delivered: u64,
+    #[serde(default)]
+    pub webhook_failed: u64,
+    #[serde(default)]
+    pub webhook_dropped: u64,
 }
 
 /// Summary of one Primary repo currently staged on `refs/heads/graft-sync/<branch>`.
@@ -3657,5 +3669,19 @@ mod tests {
             let json = serde_json::to_string(&patch).unwrap();
             assert_eq!(serde_json::from_str::<RepoPatch>(&json).unwrap(), patch);
         }
+    }
+
+    #[test]
+    fn metrics_legacy_json_defaults_new_counters_to_zero() {
+        let repo: RepoMetrics = serde_json::from_str(r#"{"git_fetches":3}"#).unwrap();
+        assert_eq!(repo.git_fetches, 3);
+        assert_eq!(repo.bundle_budget_skipped, 0);
+        assert_eq!(repo.bundle_bytes_reclaimed, 0);
+
+        let runtime: RuntimeMetrics = serde_json::from_str(r#"{"http_5xx":2}"#).unwrap();
+        assert_eq!(runtime.http_5xx, 2);
+        assert_eq!(runtime.webhook_delivered, 0);
+        assert_eq!(runtime.webhook_failed, 0);
+        assert_eq!(runtime.webhook_dropped, 0);
     }
 }

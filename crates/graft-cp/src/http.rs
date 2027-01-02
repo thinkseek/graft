@@ -2273,6 +2273,12 @@ fn scoped_daemon_metrics(cp: &ControlPlane, auth: &HttpAuth) -> graft_core::mode
             totals.staging_cleanup_failed = totals
                 .staging_cleanup_failed
                 .saturating_add(c.staging_cleanup_failed);
+            totals.bundle_budget_skipped = totals
+                .bundle_budget_skipped
+                .saturating_add(c.bundle_budget_skipped);
+            totals.bundle_bytes_reclaimed = totals
+                .bundle_bytes_reclaimed
+                .saturating_add(c.bundle_bytes_reclaimed);
         }
         metrics.totals = totals;
     }
@@ -2372,6 +2378,24 @@ fn render_prometheus_metrics(m: &graft_core::model::DaemonMetrics) -> String {
             m.runtime.sse_dropped_events,
         ),
         (
+            "graft_runtime_webhook_delivered_total",
+            "counter",
+            "Outbound webhook deliveries that succeeded with HTTP 2xx.",
+            m.runtime.webhook_delivered,
+        ),
+        (
+            "graft_runtime_webhook_failed_total",
+            "counter",
+            "Outbound webhook deliveries that failed after retries.",
+            m.runtime.webhook_failed,
+        ),
+        (
+            "graft_runtime_webhook_dropped_total",
+            "counter",
+            "Outbound webhook deliveries dropped because the queue was full.",
+            m.runtime.webhook_dropped,
+        ),
+        (
             "graft_git_fetches_total",
             "counter",
             "Total Git fetches across repos.",
@@ -2430,6 +2454,18 @@ fn render_prometheus_metrics(m: &graft_core::model::DaemonMetrics) -> String {
             "counter",
             "Total peer divergence events.",
             m.totals.peer_diverged,
+        ),
+        (
+            "graft_bundle_budget_skipped_total",
+            "counter",
+            "Total bundle refreshes skipped due to repo size budget.",
+            m.totals.bundle_budget_skipped,
+        ),
+        (
+            "graft_bundle_bytes_reclaimed_total",
+            "counter",
+            "Total stale bundle bytes reclaimed when skipping bundle refresh.",
+            m.totals.bundle_bytes_reclaimed,
         ),
     ];
     for (name, kind, help, val) in scalars {
