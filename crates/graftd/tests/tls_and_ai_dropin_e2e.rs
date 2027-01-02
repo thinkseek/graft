@@ -392,6 +392,13 @@ fn make_cert_key(dir: &Path) -> (PathBuf, PathBuf) {
     (cert, key)
 }
 
+/// Pin C locale so git/graft-git/graft output is never localized by host LANG/LC_*.
+fn pin_c_locale(cmd: &mut Command) {
+    cmd.env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env_remove("LANGUAGE");
+}
+
 fn run(cmd: &mut Command) -> Output {
     cmd.output().expect("spawn command")
 }
@@ -429,6 +436,7 @@ impl Git {
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(real_git_bin());
+        pin_c_locale(&mut c);
         c.current_dir(&self.cwd);
         c.env("GIT_TERMINAL_PROMPT", "0");
         c.env("GIT_AUTHOR_NAME", "AI Agent");
@@ -555,6 +563,7 @@ fn test_issue12_allow_ref_in_want_gating_and_http2_conformance() {
     fs::create_dir_all(&www).unwrap();
     let bare = www.join("repo.git");
     let mut init_bare = Command::new(real_git_bin());
+    pin_c_locale(&mut init_bare);
     init_bare.args(["init", "--bare", "-b", "main", &bare.display().to_string()]);
     assert_ok(&run(&mut init_bare), "git init --bare");
 
@@ -571,6 +580,7 @@ fn test_issue12_allow_ref_in_want_gating_and_http2_conformance() {
         .trim()
         .to_string();
     let mut push = Command::new(real_git_bin());
+    pin_c_locale(&mut push);
     push.current_dir(&seed);
     push.args(["push", bare.to_str().unwrap(), "HEAD:main"]);
     assert_ok(&run(&mut push), "seed push");
@@ -608,6 +618,7 @@ fn test_issue12_allow_ref_in_want_gating_and_http2_conformance() {
     // Real git clone over TLS (its curl may fall back to http/1.1 ALPN).
     let clone_dir = root.join("clone");
     let mut clone = Command::new(real_git_bin());
+    pin_c_locale(&mut clone);
     clone
         .current_dir(root)
         .env("GIT_SSL_NO_VERIFY", "true")
@@ -930,17 +941,18 @@ fn test_ai_agent_seamless_dropin_git_workflow() {
     ];
 
     // `git --version` through the overlay must match real git verbatim.
-    let overlay_ver = Command::new("git")
+    let mut overlay_ver_cmd = Command::new("git");
+    overlay_ver_cmd
         .current_dir(root)
         .envs(agent_env.iter().cloned())
-        .arg("--version")
-        .output()
-        .unwrap();
+        .arg("--version");
+    pin_c_locale(&mut overlay_ver_cmd);
+    let overlay_ver = overlay_ver_cmd.output().unwrap();
     assert_ok(&overlay_ver, "overlay git --version");
-    let real_ver = Command::new(real_git_bin())
-        .arg("--version")
-        .output()
-        .unwrap();
+    let mut real_ver_cmd = Command::new(real_git_bin());
+    real_ver_cmd.arg("--version");
+    pin_c_locale(&mut real_ver_cmd);
+    let real_ver = real_ver_cmd.output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&overlay_ver.stdout).trim(),
         String::from_utf8_lossy(&real_ver.stdout).trim(),
@@ -948,10 +960,10 @@ fn test_ai_agent_seamless_dropin_git_workflow() {
     );
 
     // `graft-git --graft-version`.
-    let gv = Command::new(graft_git_bin())
-        .arg("--graft-version")
-        .output()
-        .unwrap();
+    let mut gv_cmd = Command::new(graft_git_bin());
+    gv_cmd.arg("--graft-version");
+    pin_c_locale(&mut gv_cmd);
+    let gv = gv_cmd.output().unwrap();
     let gv_text = assert_ok(&gv, "graft-git --graft-version");
     assert!(gv_text.contains("graft-git"), "{gv_text}");
 
@@ -963,6 +975,7 @@ fn test_ai_agent_seamless_dropin_git_workflow() {
         let mut c = Command::new("git");
         c.current_dir(&work);
         c.envs(agent_env.iter().cloned());
+        pin_c_locale(&mut c);
         c.env("GIT_TERMINAL_PROMPT", "0");
         c.env("GIT_AUTHOR_NAME", "AI Agent");
         c.env("GIT_AUTHOR_EMAIL", "agent@example.com");
@@ -1125,6 +1138,7 @@ fn test_ai_agent_seamless_dropin_git_workflow() {
     );
 
     let mut metrics_cmd = Command::new(graft_bin());
+    pin_c_locale(&mut metrics_cmd);
     metrics_cmd
         .args(["metrics", "--json"])
         .env("GRAFT_SERVER", format!("https://127.0.0.1:{port}"))
