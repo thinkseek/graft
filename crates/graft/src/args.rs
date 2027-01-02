@@ -109,6 +109,15 @@ pub struct RepoListArgs {
     pub global: GlobalOpts,
 }
 
+/// `repo get` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoGetArgs {
+    /// Global options.
+    pub global: GlobalOpts,
+    /// Repository coordinate.
+    pub repo: RepoRef,
+}
+
 /// Arguments for commands that only need a repository coordinate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommonArgs {
@@ -397,6 +406,10 @@ pub struct RepoUpdateArgs {
     pub required_checks: ListPatch,
     /// Replacement list for `hide_ref_prefixes` (`--hide-ref-prefix` / `--clear-hide-ref-prefixes`).
     pub hide_ref_prefixes: ListPatch,
+    /// Replacement list for `scan_exclude_globs` (`--scan-exclude-glob` / `--clear-scan-exclude-globs`).
+    pub scan_exclude_globs: ListPatch,
+    /// Replacement list for `hotspot_paths` (`--hotspot-path` / `--clear-hotspot-paths`).
+    pub hotspot_paths: ListPatch,
     /// Closed/merged change retention window in seconds (`--closed-retention-secs`).
     pub closed_retention_secs: Option<u64>,
 }
@@ -557,6 +570,8 @@ pub enum Command {
     RepoCreate(RepoCreateArgs),
     /// `graft repo list`
     RepoList(RepoListArgs),
+    /// `graft repo get <owner/name>`
+    RepoGet(RepoGetArgs),
     /// `graft repo update ...` (#21)
     RepoUpdate(RepoUpdateArgs),
     /// `graft repo delete <owner/name>` (Admin)
@@ -633,6 +648,7 @@ impl Command {
             Command::Version | Command::Help => None,
             Command::RepoCreate(a) => Some(&a.global),
             Command::RepoList(a) => Some(&a.global),
+            Command::RepoGet(a) => Some(&a.global),
             Command::RepoUpdate(a) => Some(&a.global),
             Command::RepoDelete(a) => Some(&a.global),
             Command::Metrics(a) => Some(&a.global),
@@ -774,6 +790,10 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("clear-required-checks", ValueKind::Boolean),
     ("hide-ref-prefix", ValueKind::String),
     ("clear-hide-ref-prefixes", ValueKind::Boolean),
+    ("scan-exclude-glob", ValueKind::String),
+    ("clear-scan-exclude-globs", ValueKind::Boolean),
+    ("hotspot-path", ValueKind::String),
+    ("clear-hotspot-paths", ValueKind::Boolean),
     ("bundle-access", ValueKind::String),
     ("closed-retention-secs", ValueKind::Integer),
 ];
@@ -1045,10 +1065,9 @@ fn parse_repo(
     positionals: &[String],
     env: &Env,
 ) -> Result<Command, ParseError> {
-    let sub = positionals
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| ParseError::new("usage: graft repo create|list|update|delete [flags]"))?;
+    let sub = positionals.first().map(String::as_str).ok_or_else(|| {
+        ParseError::new("usage: graft repo create|get|list|update|delete [flags]".to_owned())
+    })?;
     let rest = &positionals[1..];
     match sub {
         "create" => {
@@ -1064,6 +1083,10 @@ fn parse_repo(
         }
         "list" => Ok(Command::RepoList(RepoListArgs {
             global: global.clone(),
+        })),
+        "get" => Ok(Command::RepoGet(RepoGetArgs {
+            global: global.clone(),
+            repo: resolve_repo(bag, rest, env)?,
         })),
         "update" => {
             let repo = resolve_repo(bag, rest, env)?;
@@ -1107,6 +1130,12 @@ fn parse_repo(
                     "hide-ref-prefix",
                     "clear-hide-ref-prefixes",
                 )?,
+                scan_exclude_globs: parse_list_patch(
+                    bag,
+                    "scan-exclude-glob",
+                    "clear-scan-exclude-globs",
+                )?,
+                hotspot_paths: parse_list_patch(bag, "hotspot-path", "clear-hotspot-paths")?,
                 closed_retention_secs,
             }))
         }
@@ -1118,7 +1147,7 @@ fn parse_repo(
             }))
         }
         other => Err(ParseError::new(format!(
-            "unknown repo subcommand {other:?} (expected create|list|update|delete)"
+            "unknown repo subcommand {other:?} (expected create|get|list|update|delete)"
         ))),
     }
 }
@@ -1870,7 +1899,8 @@ Commands:
   graft version | --version | -V
   graft repo create   --server URL --repo owner/name [--mode primary|shadow_read_only|shadow_write_through] [--upstream URL] [--branch main] [--reject-ai-trailer=true]
   graft repo list     [--server URL] [--format table|json]
-  graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--bundle-access authenticated_only|public_read] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool] [--required-check ID]... [--clear-required-checks] [--hide-ref-prefix PFX]... [--clear-hide-ref-prefixes] [--closed-retention-secs SECS]
+  graft repo get      [owner/name] [--repo owner/name] [--server URL] [--format table|json]
+  graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--bundle-access authenticated_only|public_read] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool] [--required-check ID]... [--clear-required-checks] [--hide-ref-prefix PFX]... [--clear-hide-ref-prefixes] [--scan-exclude-glob GLOB]... [--clear-scan-exclude-globs] [--hotspot-path PATH]... [--clear-hotspot-paths] [--closed-retention-secs SECS]
   graft repo delete   [owner/name] [--server URL] [--token TOKEN]   (Admin only; removes CP state only, keeps the bare ODB)
   graft metrics       [--server URL] [--format table|json]
   graft changes       --server URL --repo owner/name [--state open|queued|merged|closed] [--limit N] [--offset N] [--compact]
@@ -2579,5 +2609,116 @@ mod tests {
                 .iter()
                 .all(|n| h.contains(n))
         );
+    }
+
+    #[test]
+    fn repo_get_resolves_coordinate_sources() {
+        let Ok(Command::RepoGet(a)) = parse_str(&["repo", "get", "acme/widget"]) else {
+            panic!("expected RepoGet");
+        };
+        assert_eq!(a.repo.full_name(), "acme/widget");
+        assert!(!a.global.json);
+        let Ok(Command::RepoGet(flag_repo)) = parse_str(&["repo", "get", "--repo", "o/r"]) else {
+            panic!("expected RepoGet via --repo");
+        };
+        assert_eq!(flag_repo.repo.full_name(), "o/r");
+        let mut env = env();
+        env.repo = Some("env/repo".to_owned());
+        let args: Vec<String> = ["repo", "get", "--json"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let Ok(Command::RepoGet(env_got)) = parse(&args, env) else {
+            panic!("expected RepoGet via env");
+        };
+        assert_eq!(env_got.repo.full_name(), "env/repo");
+        assert!(env_got.global.json);
+        assert!(parse_str(&["repo", "get"]).is_err());
+        assert!(parse_str(&["repo", "get", "bad"]).is_err());
+    }
+
+    #[test]
+    fn repo_update_parses_scan_exclude_and_hotspot_patches() {
+        let Ok(Command::RepoUpdate(defaults)) = parse_str(&["repo", "update", "o/r"]) else {
+            panic!("expected RepoUpdate");
+        };
+        assert_eq!(defaults.scan_exclude_globs, ListPatch::Unchanged {});
+        assert_eq!(defaults.hotspot_paths, ListPatch::Unchanged {});
+
+        let Ok(Command::RepoUpdate(set)) = parse_str(&[
+            "repo",
+            "update",
+            "o/r",
+            "--scan-exclude-glob",
+            "fixtures/**",
+            "--scan-exclude-glob=tests/**",
+            "--hotspot-path",
+            "docs/api/**",
+        ]) else {
+            panic!("expected RepoUpdate with patches");
+        };
+        assert_eq!(
+            set.scan_exclude_globs,
+            ListPatch::Replace {
+                values: vec!["fixtures/**".to_owned(), "tests/**".to_owned()]
+            }
+        );
+        assert_eq!(
+            set.hotspot_paths,
+            ListPatch::Replace {
+                values: vec!["docs/api/**".to_owned()]
+            }
+        );
+
+        let Ok(Command::RepoUpdate(clear)) = parse_str(&[
+            "repo",
+            "update",
+            "o/r",
+            "--clear-scan-exclude-globs",
+            "--clear-hotspot-paths",
+        ]) else {
+            panic!("expected cleared RepoUpdate");
+        };
+        assert_eq!(
+            clear.scan_exclude_globs,
+            ListPatch::Replace { values: Vec::new() }
+        );
+        assert_eq!(
+            clear.hotspot_paths,
+            ListPatch::Replace { values: Vec::new() }
+        );
+
+        for bad in [
+            &[
+                "repo",
+                "update",
+                "o/r",
+                "--scan-exclude-glob",
+                "a/**",
+                "--clear-scan-exclude-globs",
+            ][..],
+            &[
+                "repo",
+                "update",
+                "o/r",
+                "--hotspot-path",
+                "src/**",
+                "--clear-hotspot-paths",
+            ],
+            &["repo", "update", "o/r", "--scan-exclude-glob="],
+            &["repo", "update", "o/r", "--hotspot-path", "  "],
+        ] {
+            assert!(parse_str(bad).is_err(), "{bad:?}");
+        }
+        let h = usage();
+        for flag in [
+            "repo get",
+            "--scan-exclude-glob",
+            "--clear-scan-exclude-globs",
+            "--hotspot-path",
+            "--clear-hotspot-paths",
+        ] {
+            assert!(h.contains(flag), "usage missing {flag}");
+        }
     }
 }

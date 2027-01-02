@@ -2462,3 +2462,164 @@ fn test_wave11_cli_repo_policy_flags_and_doctor_fleet_health_e2e() {
         doc_bad_t.stdout
     );
 }
+
+#[test]
+fn test_wave12_cli_repo_get_and_scan_hotspot_policy_e2e() {
+    let scratch = Scratch::new("wave12-repo-get");
+    let (addr, _guard, _data_dir, token) = spawn_strict(&scratch);
+    let server = format!("http://{addr}");
+
+    let (code, created) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &token,
+        Some(json!({"owner":"acme","name":"cfgget","default_branch":"main"})),
+    );
+    assert_eq!(code, 201, "create acme/cfgget: {created}");
+
+    // (a) Set scan_exclude_globs and hotspot_paths via repeatable CLI flags.
+    let upd = run_graft(
+        &[
+            "repo",
+            "update",
+            "acme/cfgget",
+            "--scan-exclude-glob",
+            "fixtures/**",
+            "--scan-exclude-glob",
+            "tests/**",
+            "--hotspot-path",
+            "docs/api/**",
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(upd.status, "repo update: {}\n{}", upd.stderr, upd.stdout);
+    let upd_v: Value = serde_json::from_str(&upd.stdout).unwrap();
+    let (get_code, server_v) = api(addr, "GET", "/api/v1/repos/acme/cfgget", &token, None);
+    assert_eq!(get_code, 200);
+    for doc in [&upd_v, &server_v] {
+        assert_eq!(
+            doc["scan_exclude_globs"],
+            json!(["fixtures/**", "tests/**"])
+        );
+        assert_eq!(doc["hotspot_paths"], json!(["docs/api/**"]));
+    }
+
+    // (b) `graft repo get` renders the policy table and exact JSON.
+    let tbl = run_graft(&["repo", "get", "acme/cfgget"], &server, &token, &[]);
+    assert!(tbl.status, "repo get table: {}", tbl.stderr);
+    for needle in [
+        "repo: acme/cfgget",
+        "mode: primary",
+        "default_branch: main",
+        "bundle_access:",
+        "lease_enforcement:",
+        "reject_ai_trailer:",
+        "closed_change_retention_seconds:",
+        "required_checks:",
+        "hide_ref_prefixes:",
+        "scan_exclude_globs: fixtures/**, tests/**",
+        "hotspot_paths: docs/api/**",
+    ] {
+        assert!(
+            tbl.stdout.contains(needle),
+            "missing {needle:?}:\n{}",
+            tbl.stdout
+        );
+    }
+
+    let got_json = run_graft(
+        &["repo", "get", "acme/cfgget", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(got_json.status, "repo get --json: {}", got_json.stderr);
+    let got_v: Value = serde_json::from_str(&got_json.stdout).unwrap();
+    assert_eq!(
+        got_v["scan_exclude_globs"],
+        json!(["fixtures/**", "tests/**"])
+    );
+    assert_eq!(got_v["hotspot_paths"], json!(["docs/api/**"]));
+
+    // Standard repo resolution via GRAFT_REPO env.
+    let via_env = run_graft(
+        &["repo", "get", "--json"],
+        &server,
+        &token,
+        &[("GRAFT_REPO", "acme/cfgget")],
+    );
+    assert!(
+        via_env.status,
+        "repo get via GRAFT_REPO: {}",
+        via_env.stderr
+    );
+    let env_v: Value = serde_json::from_str(&via_env.stdout).unwrap();
+    assert_eq!(env_v["name"], "cfgget");
+
+    // (c) Conflicting set + clear flags fail closed and leave policy untouched.
+    for conflict in [
+        [
+            "--scan-exclude-glob",
+            "other/**",
+            "--clear-scan-exclude-globs",
+        ],
+        ["--hotspot-path", "other/**", "--clear-hotspot-paths"],
+    ] {
+        let mut args = vec!["repo", "update", "acme/cfgget"];
+        args.extend(conflict);
+        let bad = run_graft(&args, &server, &token, &[]);
+        assert!(
+            !bad.status,
+            "conflicting flags must fail: {args:?}\n{}",
+            bad.stdout
+        );
+    }
+    let after_conflict = run_graft(
+        &["repo", "get", "acme/cfgget", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    let after_v: Value = serde_json::from_str(&after_conflict.stdout).unwrap();
+    assert_eq!(
+        after_v["scan_exclude_globs"],
+        json!(["fixtures/**", "tests/**"])
+    );
+    assert_eq!(after_v["hotspot_paths"], json!(["docs/api/**"]));
+
+    // Clear both lists cleanly.
+    let clr = run_graft(
+        &[
+            "repo",
+            "update",
+            "acme/cfgget",
+            "--clear-scan-exclude-globs",
+            "--clear-hotspot-paths",
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(clr.status, "clear flags: {}\n{}", clr.stderr, clr.stdout);
+    let clr_v: Value = serde_json::from_str(&clr.stdout).unwrap();
+    let after_clear = run_graft(
+        &["repo", "get", "acme/cfgget", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    let cleared_v: Value = serde_json::from_str(&after_clear.stdout).unwrap();
+    for doc in [&clr_v, &cleared_v] {
+        for key in ["scan_exclude_globs", "hotspot_paths"] {
+            assert!(
+                doc.get(key).is_none() || doc[key] == json!([]),
+                "{key} must be empty after clear: {doc}"
+            );
+        }
+    }
+}

@@ -102,6 +102,7 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
     };
     match command {
         Command::RepoList(_) => render_repo_list(&value),
+        Command::RepoGet(_) => render_repo_get(&value),
         Command::RepoCreate(_) => render_repo_mutation(&value, "Created"),
         Command::RepoUpdate(_) => render_repo_mutation(&value, "Updated"),
         Command::RepoDelete(_) => render_repo_delete(&value),
@@ -227,6 +228,42 @@ fn render_repo_list(value: &Value) -> String {
             out.push('\n');
         }
     })
+}
+
+fn render_repo_get(value: &Value) -> String {
+    if !value.is_object() {
+        return json_fallback(value);
+    }
+    let list = |key: &str| {
+        as_array(value, key)
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let bundle = tag_kind(value, "bundle_access");
+    let lease = tag_kind(value, "lease_enforcement");
+    format!(
+        "repo: {}/{}\nmode: {}\ndefault_branch: {}\nupstream_url: {}\nbundle_access: {}\nlease_enforcement: {}\nreject_ai_trailer: {}\nclosed_change_retention_seconds: {}\nrequired_checks: {}\nhide_ref_prefixes: {}\nscan_exclude_globs: {}\nhotspot_paths: {}\n",
+        as_str(value, "owner"),
+        as_str(value, "name"),
+        as_str(value, "mode"),
+        as_str(value, "default_branch"),
+        as_str(value, "upstream_url"),
+        if bundle.is_empty() {
+            "authenticated"
+        } else {
+            bundle
+        },
+        if lease.is_empty() { "warn_only" } else { lease },
+        as_bool(value, "reject_ai_trailer"),
+        as_i64(value, "closed_change_retention_seconds"),
+        list("required_checks"),
+        list("hide_ref_prefixes"),
+        list("scan_exclude_globs"),
+        list("hotspot_paths"),
+    )
 }
 
 fn render_repo_mutation(value: &Value, verb: &str) -> String {
@@ -1400,6 +1437,45 @@ mod tests {
             false,
         );
         assert!(skipped.contains("[PASS] fleet_peers") && skipped.contains("skipped"));
+    }
+
+    #[test]
+    fn render_repo_get_shows_policy_table_and_json() {
+        let body = br#"{"owner":"o","name":"r","mode":"primary","default_branch":"trunk","upstream_url":"https://example.invalid/up.git","bundle_access":{"kind":"public_read"},"lease_enforcement":"enforce_on_push","reject_ai_trailer":true,"closed_change_retention_seconds":3600,"required_checks":["ci/unit"],"hide_ref_prefixes":["refs/heads/tmp/"],"scan_exclude_globs":["fixtures/**","tests/**"],"hotspot_paths":["docs/api/**"]}"#;
+        let cmd = Command::RepoGet(crate::args::RepoGetArgs {
+            global: global(false),
+            repo: crate::args::RepoRef {
+                owner: "o".to_owned(),
+                name: "r".to_owned(),
+            },
+        });
+        let out = render(&cmd, body, false);
+        for needle in [
+            "repo: o/r",
+            "mode: primary",
+            "default_branch: trunk",
+            "upstream_url: https://example.invalid/up.git",
+            "bundle_access: public_read",
+            "lease_enforcement: enforce_on_push",
+            "reject_ai_trailer: true",
+            "closed_change_retention_seconds: 3600",
+            "required_checks: ci/unit",
+            "hide_ref_prefixes: refs/heads/tmp/",
+            "scan_exclude_globs: fixtures/**, tests/**",
+            "hotspot_paths: docs/api/**",
+        ] {
+            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+        }
+        let json_out = render(&cmd, body, true);
+        let v: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(
+            v["scan_exclude_globs"],
+            serde_json::json!(["fixtures/**", "tests/**"])
+        );
+
+        let minimal = render(&cmd, br#"{"owner":"o","name":"r","mode":"primary"}"#, false);
+        assert!(minimal.contains("bundle_access: authenticated"));
+        assert!(minimal.contains("lease_enforcement: warn_only"));
     }
 
     #[test]

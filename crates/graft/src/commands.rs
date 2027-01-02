@@ -120,6 +120,9 @@ impl Api {
             Command::RepoList(_) => {
                 self.send_and_render("GET", "/api/v1/repos", None, command, global)
             }
+            Command::RepoGet(args) => {
+                self.send_and_render("GET", &repo_suffix(&args.repo, ""), None, command, global)
+            }
             Command::RepoUpdate(args) => self.repo_update(args, global, command),
             Command::RepoDelete(args) => self.send_and_render(
                 "DELETE",
@@ -875,6 +878,8 @@ impl Api {
             reject_ai_trailer: args.reject_ai_trailer,
             required_checks: args.required_checks.to_option(),
             hide_ref_prefixes: args.hide_ref_prefixes.to_option(),
+            scan_exclude_globs: args.scan_exclude_globs.to_option(),
+            hotspot_paths: args.hotspot_paths.to_option(),
             closed_change_retention_seconds: args.closed_retention_secs,
         };
         let path = repo_suffix(&args.repo, "");
@@ -1290,6 +1295,10 @@ struct RepoPatchBody {
     required_checks: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hide_ref_prefixes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_exclude_globs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hotspot_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     closed_change_retention_seconds: Option<u64>,
 }
@@ -1809,6 +1818,14 @@ mod tests {
                 "repo update o/r --clear-required-checks --clear-hide-ref-prefixes --bundle-access authenticated_only",
                 json!({"required_checks":[],"hide_ref_prefixes":[],"bundle_access":{"kind":"authenticated"}}),
             ),
+            (
+                "repo update o/r --scan-exclude-glob fixtures/** --scan-exclude-glob tests/** --hotspot-path docs/api/**",
+                json!({"scan_exclude_globs":["fixtures/**","tests/**"],"hotspot_paths":["docs/api/**"]}),
+            ),
+            (
+                "repo update o/r --clear-scan-exclude-globs --clear-hotspot-paths",
+                json!({"scan_exclude_globs":[],"hotspot_paths":[]}),
+            ),
             ("repo update o/r --mode primary", json!({"mode":"primary"})),
         ];
         for (line, expected) in cases {
@@ -1817,6 +1834,32 @@ mod tests {
             let idx = mock.requests.lock().unwrap().len() - 1;
             assert_eq!(recorded_json(&mock, idx), expected);
         }
+    }
+
+    #[test]
+    fn repo_get_requests_repo_root_and_renders_policy() {
+        let body = r#"{"owner":"o","name":"r","mode":"primary","default_branch":"main","scan_exclude_globs":["fixtures/**"],"hotspot_paths":["docs/api/**"]}"#;
+        let mock = MockServer::start(move |_| MockReply::json(200, body));
+        let api = api_for(&mock);
+        let out = api
+            .execute(&parse_cmd(&["repo", "get", "o/r"], &mock.base_url))
+            .unwrap();
+        assert!(out.ok);
+        assert!(out.text.contains("repo: o/r"), "{}", out.text);
+        assert!(
+            out.text.contains("scan_exclude_globs: fixtures/**"),
+            "{}",
+            out.text
+        );
+        assert_eq!(mock.requests.lock().unwrap()[0].target, "/api/v1/repos/o/r");
+        let json_out = api
+            .execute(&parse_cmd(
+                &["repo", "get", "o/r", "--json"],
+                &mock.base_url,
+            ))
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&json_out.text).unwrap();
+        assert_eq!(parsed["hotspot_paths"], json!(["docs/api/**"]));
     }
 
     #[test]
