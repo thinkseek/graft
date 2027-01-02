@@ -662,7 +662,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .stat .v{font-size:19px}
   .topbar .brand .parent{display:none}
   .topbar .brand .sub{color:var(--ink); font-weight:660; font-size:15.5px}
-  .clone-box:not(.expanded) .clone-origin{display:none}
+  .clone-box:not(.expanded) .clone-origin{min-width:52px; max-width:34%}
+  .clone-box:not(.expanded) .clone-path{flex:1 1 auto; min-width:0}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; scroll-behavior:auto !important}
