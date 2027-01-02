@@ -12,12 +12,22 @@
 
 #![forbid(unsafe_code)]
 
+const fn non_empty_or(opt: Option<&'static str>, fallback: &'static str) -> &'static str {
+    match opt {
+        Some(v) if !v.is_empty() => v,
+        _ => fallback,
+    }
+}
+
 /// Semantic version embedded at build time (`GRAFT_BUILD_VERSION` or the
 /// crate version). Single source of truth for every Graft binary.
-pub const BUILD_VERSION: &str = env!("GRAFT_BUILD_VERSION");
-/// Short (12-char) commit SHA embedded at build time (`GRAFT_BUILD_SHA` or
-/// `git rev-parse --short=12 HEAD`, falling back to `unknown`).
-pub const BUILD_GIT_SHA: &str = env!("GRAFT_BUILD_SHA");
+pub const BUILD_VERSION: &str = non_empty_or(
+    option_env!("GRAFT_BUILD_VERSION"),
+    env!("CARGO_PKG_VERSION"),
+);
+/// Short (12-char) commit SHA embedded at build time (`GRAFT_BUILD_SHA`,
+/// falling back to `unknown` when built outside release scripts).
+pub const BUILD_GIT_SHA: &str = non_empty_or(option_env!("GRAFT_BUILD_SHA"), "unknown");
 
 /// One-line version banner shared by `graft`, `graftd`, and the `--graft-version`
 /// introspection flag of `graft-git`, e.g. `graft 0.1.0 (327576566b97)`.

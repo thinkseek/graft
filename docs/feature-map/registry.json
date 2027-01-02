@@ -137,7 +137,6 @@
       ],
       "files": [
         "crates/graft-core/Cargo.toml",
-        "crates/graft-core/build.rs",
         "crates/graft-core/examples/cross_dump.rs",
         "crates/graft-core/src/federation.rs",
         "crates/graft-core/src/http_body.rs",
@@ -170,8 +169,8 @@
       },
       "verification": {
         "check": {
-          "kind": "test",
-          "command": "cargo test -p graft-core"
+          "kind": "scenario",
+          "name": "check-graft"
         }
       },
       "derives_from": [
@@ -243,8 +242,8 @@
       },
       "verification": {
         "check": {
-          "kind": "test",
-          "command": "cargo test -p graft-dp"
+          "kind": "scenario",
+          "name": "check-graft"
         }
       },
       "derives_from": [
@@ -321,8 +320,8 @@
       },
       "verification": {
         "check": {
-          "kind": "test",
-          "command": "cargo test -p graft-cp"
+          "kind": "scenario",
+          "name": "check-graft"
         }
       },
       "derives_from": [
@@ -399,8 +398,8 @@
       },
       "verification": {
         "check": {
-          "kind": "test",
-          "command": "cargo test -p graftd -p graft"
+          "kind": "scenario",
+          "name": "check-graft"
         }
       },
       "derives_from": [
@@ -484,8 +483,8 @@
       },
       "verification": {
         "check": {
-          "kind": "test",
-          "command": "scripts/check.sh"
+          "kind": "scenario",
+          "name": "check-graft"
         }
       },
       "derives_from": [

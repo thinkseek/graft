@@ -569,7 +569,7 @@ impl Api {
                     if !version.is_empty() {
                         detail.push_str(&format!(" version={version}"));
                     }
-                    if !commit.is_empty() && commit != "unknown" {
+                    if !commit.is_empty() {
                         detail.push_str(&format!(" commit={commit}"));
                     }
                     (ok, detail, version, commit)

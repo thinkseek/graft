@@ -17,6 +17,10 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/data01/cargo-target-graft-check}"
+if [ -z "${GRAFT_BUILD_SHA:-}" ]; then
+  GRAFT_BUILD_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+fi
+export GRAFT_BUILD_SHA
 
 echo "==> [G1] cargo fmt + cargo clippy (--all-targets -D warnings)"
 cargo fmt --all -- --check

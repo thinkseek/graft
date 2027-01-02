@@ -83,6 +83,11 @@ fi
 if [ -z "$VERSION" ]; then
   VERSION="0.1.0"
 fi
+export GRAFT_BUILD_VERSION="${GRAFT_BUILD_VERSION:-$VERSION}"
+if [ -z "${GRAFT_BUILD_SHA:-}" ]; then
+  GRAFT_BUILD_SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+fi
+export GRAFT_BUILD_SHA
 
 if [ -n "$TARGET_DIR_ARG" ]; then
   export CARGO_TARGET_DIR="$TARGET_DIR_ARG"
