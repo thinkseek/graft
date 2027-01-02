@@ -271,10 +271,13 @@ main{flex:1 0 auto; padding:26px 0 70px}
 
 /* clone bar */
 .clone-bar{display:flex; gap:8px; align-items:center; margin-bottom:18px; flex-wrap:wrap}
-.clone-box{flex:1 1 320px; display:flex; align-items:center; background:var(--code-bg); border:1px solid var(--code-border);
+.clone-box{flex:1 1 320px; display:flex; align-items:center; gap:8px; background:var(--code-bg); border:1px solid var(--code-border);
   border-radius:10px; padding:0 6px 0 14px; min-width:0}
-.clone-box code{flex:1; padding:10px 0; font-size:13px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; cursor:pointer}
-.clone-box.expanded code{white-space:normal; word-break:break-all; overflow:visible; text-overflow:clip; line-height:1.45}
+.clone-box code{flex:1; min-width:0; display:flex; align-items:center; padding:10px 0; font-size:13px; color:var(--muted); overflow:hidden; white-space:nowrap; cursor:pointer}
+.clone-box .clone-origin{flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; color:var(--muted)}
+.clone-box .clone-path{flex:0 0 auto; max-width:100%; overflow:hidden; text-overflow:ellipsis; color:var(--ink); font-weight:500}
+.clone-box.expanded code{display:block; white-space:normal; word-break:break-all; overflow:visible; text-overflow:clip; line-height:1.45}
+.clone-box.expanded .clone-origin,.clone-box.expanded .clone-path{display:inline; overflow:visible; text-overflow:clip; max-width:none}
 .ref-select{background:var(--surface-2); color:var(--ink); border:1px solid var(--border); border-radius:10px;
   padding:9px 12px; font-size:13.5px; font-weight:600; max-width:260px}
 
@@ -595,9 +598,10 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 @media (max-width:720px){
   .wrap{padding:0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left))}
   main{padding:18px 0 calc(54px + env(safe-area-inset-bottom))}
-  .tabs{flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; gap:4px; scrollbar-width:none; padding-right:44px;
-    -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 44px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 44px),transparent)}
-  .tab{padding:9px 12px; font-size:13.5px; flex:0 0 auto; white-space:nowrap}
+  .tabs{flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; gap:2px; scrollbar-width:none; padding-right:0}
+  .tabs.is-overflowing{padding-right:32px;
+    -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 32px),transparent)}
+  .tab{padding:9px 9px; font-size:13px; flex:0 0 auto; white-space:nowrap}
   .grid-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .page-title{font-size:21px}
   .tree-head{display:none}
@@ -658,6 +662,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .stat .v{font-size:19px}
   .topbar .brand .parent{display:none}
   .topbar .brand .sub{color:var(--ink); font-weight:660; font-size:15.5px}
+  .clone-box:not(.expanded) .clone-origin{display:none}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important; scroll-behavior:auto !important}
@@ -1640,7 +1645,18 @@ async function routeRepo(view,o,r,rest,query,gen){
       renderNotFound(view);
     }
   }catch(e){ if(gen===state.routeGen) renderError(view,e,function(){route();}); }
+  if(gen===state.routeGen) requestAnimationFrame(syncTabsOverflow);
 }
+
+function syncTabsOverflow(){
+  var nav=document.querySelector(".tabs");
+  if(!nav) return;
+  nav.classList.toggle("is-overflowing", nav.scrollWidth - nav.scrollLeft - nav.clientWidth > 4);
+}
+window.addEventListener("resize", syncTabsOverflow, {passive:true});
+document.addEventListener("scroll", function(e){
+  if(e.target && e.target.classList && e.target.classList.contains("tabs")) syncTabsOverflow();
+}, true);
 
 function notFoundHtml(){ return '<div class="card card-pad"><div class="empty"><div class="big">404</div>Not found</div></div>'; }
 function renderNotFound(view){ view.innerHTML=notFoundHtml(); }
@@ -1666,10 +1682,11 @@ async function refBar(o,r,cfg,currentRef,mode){
   } else if(!branches.some(function(b){return b.name===currentRef;}) && !tags.some(function(t){return t.name===currentRef;})){
     opts='<option value="'+esc(currentRef)+'" selected>'+esc(shortOid(currentRef)||currentRef)+"</option>"+opts;
   }
-  var cloneUrl=gitCloneUrl(o,r);
+  var cloneOrigin=location.origin + (BASE || "");
+  var clonePath="/" + enc(o) + "/" + enc(r) + ".git";
   return '<div class="clone-bar">'+
     '<select class="ref-select" data-act="ref-select" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-mode="'+esc(mode||"tree")+'" aria-label="Select ref">'+opts+"</select>"+
-    '<div class="clone-box"><code id="cloneUrl" data-act="toggle-clone" title="Click to expand or collapse clone URL">'+esc(cloneUrl)+'</code>'+
+    '<div class="clone-box"><code id="cloneUrl" data-act="toggle-clone" title="Click to expand or collapse clone URL"><span class="clone-origin">'+esc(cloneOrigin)+'</span><span class="clone-path">'+esc(clonePath)+'</span></code>'+
     '<button class="btn btn-sm" data-act="copy-clone" title="Copy clone URL">Copy</button></div>'+
   "</div>";
 }
