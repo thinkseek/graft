@@ -39,7 +39,9 @@ use graft_core::wire::{
 
 use crate::auth::{HttpAuth, repo_scope_allows};
 use crate::compat::{attestation_from_value, change_from_value, repo_config_from_value};
-use crate::controlplane::{ControlPlane, PersonaGate, ShadowSyncOptions, parse_change_state};
+use crate::controlplane::{
+    ControlPlane, PeerHealOutcome, PersonaGate, ShadowSyncOptions, parse_change_state,
+};
 use crate::error::CpError;
 use crate::http_cache::{HttpCacheKey, HttpReadCache, WireEncoding};
 
@@ -1994,6 +1996,38 @@ fn dispatch(
         return DispatchOutcome::Handled {};
     }
 
+    // -- fleet / org multi-repo train & peer readiness aggregator ------------
+    if segs == ["api", "v1", "fleet", "train"] {
+        match m {
+            "GET" => {
+                let summary = cp.fleet_train_summary(None, |o, r| token_allows_repo(&auth, o, r));
+                send_json(stream, 200, &summary);
+            }
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+    if segs.len() == 5
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "orgs"
+        && segs[4] == "train"
+    {
+        if !graft_core::valid_segment(&segs[3]) {
+            send_error(stream, 400, "invalid organization name");
+            return DispatchOutcome::Handled {};
+        }
+        match m {
+            "GET" => {
+                let summary =
+                    cp.fleet_train_summary(Some(&segs[3]), |o, r| token_allows_repo(&auth, o, r));
+                send_json(stream, 200, &summary);
+            }
+            _ => send_error(stream, 405, "method not allowed"),
+        }
+        return DispatchOutcome::Handled {};
+    }
+
     // -- organization repo enumeration & bulk onboarding (#38) -------------
     if segs.len() >= 5
         && segs[0] == "api"
@@ -2540,9 +2574,28 @@ fn required_api_role(method: &str, segs: &[String]) -> Option<Role> {
             return Some(Role::Maintainer);
         }
     }
-    // GET /metrics, GET /api/v1/metrics, and read-only POST .../repos/{o}/{r}/scan -> Read.
-    if method == "GET" && (segs == ["metrics"] || segs == ["api", "v1", "metrics"]) {
+    // GET /metrics, GET /api/v1/metrics, GET /api/v1/fleet/train,
+    // GET /api/v1/orgs/{org}/train, and read-only POST .../repos/{o}/{r}/scan -> Read.
+    if method == "GET"
+        && (segs == ["metrics"]
+            || segs == ["api", "v1", "metrics"]
+            || segs == ["api", "v1", "fleet", "train"]
+            || (segs.len() == 5
+                && segs[0] == "api"
+                && segs[1] == "v1"
+                && segs[2] == "orgs"
+                && segs[4] == "train"))
+    {
         return Some(Role::Read);
+    }
+    // POST .../repos/{o}/{r}/peer/heal -> Maintainer.
+    if method == "POST"
+        && segs.len() == 7
+        && segs[..3] == ["api", "v1", "repos"]
+        && segs[5] == "peer"
+        && segs[6] == "heal"
+    {
+        return Some(Role::Maintainer);
     }
     if method == "POST"
         && segs.len() == 6
@@ -3542,7 +3595,7 @@ fn dispatch_repo(
         return DispatchOutcome::Handled {};
     }
 
-    // PeerReconcile: GET .../peer (Read) / POST .../peer/sync (Write).
+    // PeerReconcile: GET .../peer (Read) / POST .../peer/sync (Write) / POST .../peer/heal (Maintainer).
     if tail.first().is_some_and(|t| t == "peer") {
         if tail.len() == 1 && m == "GET" {
             match cp.store.get_peer_status(owner, repo) {
@@ -3566,6 +3619,39 @@ fn dispatch_repo(
         if tail.len() == 2 && tail[1] == "sync" && m == "POST" {
             match cp.reconcile_peer(owner, repo) {
                 Ok(status) => send_json(stream, 200, &status),
+                Err(e) => send_cp_error(stream, &e),
+            }
+            return DispatchOutcome::Handled {};
+        }
+        if tail.len() == 2 && tail[1] == "heal" {
+            if m != "POST" {
+                send_error(stream, 405, "method not allowed");
+                return DispatchOutcome::Handled {};
+            }
+            let actor = token_principal
+                .as_ref()
+                .map(|p| p.login.clone())
+                .unwrap_or_else(|| header(req, "X-Graft-Actor").unwrap_or("").to_string());
+            match cp.try_heal_diverged_peer(owner, repo, &actor) {
+                Ok(report) => match &report.outcome {
+                    PeerHealOutcome::HealedSynced {} => send_json(stream, 200, &report),
+                    PeerHealOutcome::ConflictManualRequired { conflict_paths } => send_json_value(
+                        stream,
+                        409,
+                        serde_json::json!({
+                            "error": format!(
+                                "diverged peer change #{} has semantic conflicts requiring manual resolution: {}",
+                                report.change_number,
+                                conflict_paths.join(", ")
+                            ),
+                            "repo": report.repo,
+                            "change_number": report.change_number,
+                            "conflict_paths": conflict_paths,
+                            "outcome": report.outcome,
+                            "peer_status": report.peer_status,
+                        }),
+                    ),
+                },
                 Err(e) => send_cp_error(stream, &e),
             }
             return DispatchOutcome::Handled {};
@@ -8521,5 +8607,29 @@ mod link1_route_tests {
         assert_eq!(super::parse_base_workers(Some("1")), 4);
         assert_eq!(super::parse_base_workers(Some("48")), 48);
         assert_eq!(super::parse_base_workers(Some("999")), 128);
+    }
+
+    #[test]
+    fn fleet_org_train_and_peer_heal_required_roles() {
+        assert_eq!(
+            required_api_role("GET", &segs("/api/v1/fleet/train")),
+            Some(Role::Read)
+        );
+        assert_eq!(
+            required_api_role("GET", &segs("/api/v1/orgs/acme/train")),
+            Some(Role::Read)
+        );
+        assert_eq!(
+            required_api_role("POST", &segs("/api/v1/repos/acme/widgets/peer/heal")),
+            Some(Role::Maintainer)
+        );
+        assert_ne!(
+            required_api_role("GET", &segs("/api/v1/repos/acme/widgets/peer/heal")),
+            Some(Role::Maintainer)
+        );
+        assert_eq!(
+            required_api_role("POST", &segs("/api/v1/repos/acme/widgets/peer/sync")),
+            Some(Role::Write)
+        );
     }
 }

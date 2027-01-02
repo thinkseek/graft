@@ -144,6 +144,55 @@ pub enum GitHubApiMode {
     Disabled,
 }
 
+/// Closed outcome of evaluating and healing a diverged peer tip.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PeerHealOutcome {
+    HealedSynced {},
+    ConflictManualRequired { conflict_paths: Vec<String> },
+}
+
+/// Result of lossless peer divergence self-healing (`POST .../peer/heal`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerHealReport {
+    pub repo: String,
+    pub change_number: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub merged_commit_oid: String,
+    pub outcome: PeerHealOutcome,
+    pub peer_status: PeerStatus,
+}
+
+/// Per-repository merge-train and peer-reconcile readiness row.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FleetRepoTrainRow {
+    pub repo: String,
+    pub mode: String,
+    pub default_branch: String,
+    pub base_oid: String,
+    pub open_changes: usize,
+    pub clean_count: usize,
+    pub blocked_count: usize,
+    pub active_leases: usize,
+    pub peer_state: String,
+    pub peer_consecutive_failures: u32,
+}
+
+/// Aggregated merge-train and peer readiness across a fleet or organization.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FleetTrainSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    pub total_repos: usize,
+    pub repos_with_open_changes: usize,
+    pub total_open_changes: usize,
+    pub total_clean: usize,
+    pub total_blocked: usize,
+    pub unhealthy_peers: usize,
+    pub diverged_peers: usize,
+    pub repos: Vec<FleetRepoTrainRow>,
+}
+
 impl Default for ShadowSyncOptions {
     fn default() -> Self {
         Self {
@@ -2597,6 +2646,124 @@ impl ControlPlane {
             .expect("train cache poisoned")
             .insert(repo_key, (train_key, Arc::new(report.clone())));
         Ok(report)
+    }
+
+    /// Aggregate merge-train and peer readiness across sorted repositories
+    /// matching optional `org` and `allow_repo(owner, name)`. Idle repos skip
+    /// `simulate_train` so fleet polling stays O(1) per idle repo.
+    pub fn fleet_train_summary(
+        &self,
+        org: Option<&str>,
+        allow_repo: impl Fn(&str, &str) -> bool,
+    ) -> FleetTrainSummary {
+        let mut summary = FleetTrainSummary {
+            org: org.map(str::to_owned),
+            total_repos: 0,
+            repos_with_open_changes: 0,
+            total_open_changes: 0,
+            total_clean: 0,
+            total_blocked: 0,
+            unhealthy_peers: 0,
+            diverged_peers: 0,
+            repos: Vec::new(),
+        };
+        for cfg in self.store.list_repos() {
+            if org.is_some_and(|o| cfg.owner != o) || !allow_repo(&cfg.owner, &cfg.name) {
+                continue;
+            }
+            let active = self
+                .store
+                .list_active_changes(&cfg.owner, &cfg.name)
+                .unwrap_or_default();
+            let open_changes = active.len();
+            let active_leases = self
+                .store
+                .list_leases(&cfg.owner, &cfg.name)
+                .map_or(0, |l| l.len());
+            let peer = self
+                .store
+                .get_peer_status(&cfg.owner, &cfg.name)
+                .ok()
+                .flatten();
+            let peer_state = peer
+                .as_ref()
+                .map_or_else(|| PeerSyncState::Idle {}.kind_str(), |p| p.state.kind_str())
+                .to_string();
+            let peer_consecutive_failures = peer.as_ref().map_or(0, |p| p.consecutive_failures);
+            let repo_key = cfg.full_name();
+            let (clean_count, blocked_count, mut base_oid) = if open_changes > 0 {
+                match self.simulate_train(&cfg.owner, &cfg.name) {
+                    Ok(rep) => (
+                        rep.clean_count.max(0) as usize,
+                        rep.blocked_count.max(0) as usize,
+                        rep.base_oid,
+                    ),
+                    Err(_) => (0, 0, String::new()),
+                }
+            } else {
+                let oid = self
+                    .dp
+                    .resolve_ref(ResolveRefRequest {
+                        owner: cfg.owner.clone(),
+                        name: cfg.name.clone(),
+                        rev: format!("refs/heads/{}", cfg.default_branch),
+                        git_env: Vec::new(),
+                    })
+                    .ok()
+                    .filter(|r| r.found && !r.oid.is_empty())
+                    .map(|r| r.oid)
+                    .unwrap_or_default();
+                (0, 0, oid)
+            };
+            if base_oid.is_empty() {
+                base_oid = self
+                    .train_cache
+                    .read()
+                    .expect("train cache poisoned")
+                    .get(&repo_key)
+                    .map(|(_, rep)| rep.base_oid.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        peer.as_ref()
+                            .map(|p| p.local_oid.clone())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        active
+                            .first()
+                            .map(|c| c.base_oid.clone())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_default();
+            }
+            summary.total_repos += 1;
+            if open_changes > 0 {
+                summary.repos_with_open_changes += 1;
+            }
+            summary.total_open_changes += open_changes;
+            summary.total_clean += clean_count;
+            summary.total_blocked += blocked_count;
+            let is_diverged = peer_state == "diverged";
+            if is_diverged {
+                summary.diverged_peers += 1;
+            }
+            if peer_consecutive_failures > 0 || is_diverged || peer_state == "failed" {
+                summary.unhealthy_peers += 1;
+            }
+            summary.repos.push(FleetRepoTrainRow {
+                repo: repo_key,
+                mode: cfg.mode.as_str().to_string(),
+                default_branch: cfg.default_branch,
+                base_oid,
+                open_changes,
+                clean_count,
+                blocked_count,
+                active_leases,
+                peer_state,
+                peer_consecutive_failures,
+            });
+        }
+        summary
     }
 
     fn select_batch_candidates(
@@ -5309,6 +5476,154 @@ impl ControlPlane {
         }
     }
 
+    /// Evaluate a diverged peer tip against the current default branch and, if
+    /// clean (or mechanically auto-resolvable), land it via `LandMode::Merge {}`
+    /// and reconcile upstream without force-pushing. Semantic conflicts return
+    /// `Ok(PeerHealReport { outcome: ConflictManualRequired { .. }, .. })`
+    /// without mutating local refs, peer refs, or the open change.
+    pub fn try_heal_diverged_peer(
+        &self,
+        owner: &str,
+        name: &str,
+        actor: &str,
+    ) -> CpResult<PeerHealReport> {
+        let cfg = self.store.get_repo(owner, name)?;
+        if cfg.mode != graft_core::model::RepoModeKind::Primary {
+            return Err(CpError::invalid(format!(
+                "peer heal requires mode=primary (got {}) for {}",
+                cfg.mode.as_str(),
+                cfg.full_name()
+            )));
+        }
+        if cfg.upstream_url.trim().is_empty() {
+            return Err(CpError::invalid(format!(
+                "peer heal requires a non-empty upstream_url for {}",
+                cfg.full_name()
+            )));
+        }
+        let repo_key = cfg.full_name();
+        let status = self
+            .store
+            .get_peer_status(owner, name)?
+            .ok_or_else(|| CpError::conflict(format!("peer status missing for {repo_key}")))?;
+        if !matches!(status.state, PeerSyncState::Diverged {}) || status.diverged_change_number <= 0
+        {
+            return Err(CpError::conflict(format!(
+                "repository {repo_key} is not in diverged state (state={})",
+                status.state.kind_str()
+            )));
+        }
+        let change_num = status.diverged_change_number;
+        let change = self
+            .store
+            .get_change(owner, name, change_num)
+            .map_err(|_| {
+                CpError::conflict(format!(
+                    "diverged change #{change_num} not found for {repo_key}"
+                ))
+            })?;
+        if !matches!(
+            change.state,
+            ChangeStateKind::Open | ChangeStateKind::Queued
+        ) || status.last_diverged_peer_oid.is_empty()
+            || change.head_oid != status.last_diverged_peer_oid
+            || change_target_branch(&change, &cfg) != cfg.default_branch
+        {
+            return Err(CpError::conflict(format!(
+                "diverged change #{change_num} does not match open diverged peer tip for {repo_key}"
+            )));
+        }
+        let (evaluated, _tp) = self.evaluate_change(owner, name, &[], change)?;
+        match evaluated.mergeability.kind {
+            MergeabilityKind::Clean => {}
+            MergeabilityKind::Conflict if evaluated.mergeability.mechanical_only => {}
+            MergeabilityKind::Conflict => {
+                return Ok(PeerHealReport {
+                    repo: repo_key,
+                    change_number: change_num,
+                    merged_commit_oid: String::new(),
+                    outcome: PeerHealOutcome::ConflictManualRequired {
+                        conflict_paths: evaluated.mergeability.conflict_paths,
+                    },
+                    peer_status: status,
+                });
+            }
+            MergeabilityKind::Unchecked => {
+                return Err(CpError::conflict(format!(
+                    "unable to verify mergeability for diverged change #{change_num}: {}",
+                    evaluated.mergeability.reason
+                )));
+            }
+        }
+        let actor = if actor.trim().is_empty() {
+            "graft-peer-heal"
+        } else {
+            actor
+        };
+        let landed = match self.land_change_with_mode(
+            owner,
+            name,
+            change_num,
+            actor,
+            graft_core::wire::LandMode::Merge {},
+        ) {
+            Ok(c) => c,
+            Err(CpError::Invalid(ref msg))
+                if evaluated.mergeability.kind == MergeabilityKind::Conflict
+                    && msg.contains("conflicts on ") =>
+            {
+                return Ok(PeerHealReport {
+                    repo: repo_key,
+                    change_number: change_num,
+                    merged_commit_oid: String::new(),
+                    outcome: PeerHealOutcome::ConflictManualRequired {
+                        conflict_paths: evaluated.mergeability.conflict_paths,
+                    },
+                    peer_status: status,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let peer_status = self.reconcile_peer(owner, name)?;
+        self.store.emit(
+            &repo_key,
+            "peer.healed",
+            serde_json::json!({
+                "repo": repo_key,
+                "change_number": change_num,
+                "merged_commit_oid": landed.merged_commit_oid,
+                "peer_state": peer_status.state.kind_str(),
+                "actor": actor,
+            }),
+        );
+        Ok(PeerHealReport {
+            repo: repo_key,
+            change_number: change_num,
+            merged_commit_oid: landed.merged_commit_oid,
+            outcome: PeerHealOutcome::HealedSynced {},
+            peer_status,
+        })
+    }
+
+    /// Losslessly heal a diverged peer tip, returning `CpError::Conflict` when
+    /// semantic conflicts require manual resolution.
+    pub fn heal_diverged_peer(
+        &self,
+        owner: &str,
+        name: &str,
+        actor: &str,
+    ) -> CpResult<PeerHealReport> {
+        let report = self.try_heal_diverged_peer(owner, name, actor)?;
+        if let PeerHealOutcome::ConflictManualRequired { conflict_paths } = report.outcome {
+            return Err(CpError::conflict(format!(
+                "diverged peer change #{} conflicts on [{}]; manual resolution required",
+                report.change_number,
+                conflict_paths.join(", ")
+            )));
+        }
+        Ok(report)
+    }
+
     fn record_quarantine_reject(
         &self,
         owner: &str,
@@ -8001,12 +8316,25 @@ fn sleep_until_stop(stop: &AtomicBool, total: Duration) -> bool {
 /// Reconcile Primary+upstream repos with bounded parallelism (up to 4 workers)
 /// so multi-repo fleets converge in one round-trip instead of serially.
 fn run_peer_reconcile_pass(cp: &ControlPlane, stop: &AtomicBool) {
+    let now_s = timex::now().unix_seconds();
     let targets: Vec<RepoConfig> = cp
         .store
         .list_repos()
         .into_iter()
         .filter(|cfg| {
-            cfg.mode == graft_core::model::RepoModeKind::Primary && !cfg.upstream_url.is_empty()
+            if cfg.mode != graft_core::model::RepoModeKind::Primary || cfg.upstream_url.is_empty() {
+                return false;
+            }
+            if let Ok(Some(st)) = cp.store.get_peer_status(&cfg.owner, &cfg.name)
+                && matches!(st.state, PeerSyncState::Failed {})
+                && st.last_sync_at.unix_seconds() > 0
+            {
+                let wait_s = peer_failed_backoff(st.consecutive_failures).as_secs() as i64;
+                if now_s.saturating_sub(st.last_sync_at.unix_seconds()) < wait_s {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
     if targets.is_empty() {
@@ -9162,39 +9490,45 @@ fn peer_stage_grace_secs() -> i64 {
         .unwrap_or(5400)
 }
 
+fn peer_failed_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    Duration::from_secs(60u64.saturating_mul(1u64 << shift).min(600))
+}
+
 fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
     let now_s = timex::now().unix_seconds();
-    let mut best = base_interval;
+    let mut best: Option<Duration> = None;
     for cfg in cp.store.list_repos() {
         if cfg.mode != graft_core::model::RepoModeKind::Primary || cfg.upstream_url.is_empty() {
             continue;
         }
-        let Ok(Some(st)) = cp.store.get_peer_status(&cfg.owner, &cfg.name) else {
-            continue;
-        };
-        let cand = match st.state {
-            PeerSyncState::PendingPush {} if st.staged_oid.is_empty() => Duration::from_secs(5),
-            PeerSyncState::PendingPush {} => {
-                let age = st
-                    .staged_at
-                    .as_ref()
-                    .map_or(0, |t| now_s.saturating_sub(t.unix_seconds()));
-                if age < 120 {
-                    Duration::from_secs(15)
-                } else if age < 600 {
-                    Duration::from_secs(30)
-                } else {
-                    Duration::from_secs(60)
+        let cand = match cp.store.get_peer_status(&cfg.owner, &cfg.name) {
+            Ok(Some(st)) => match st.state {
+                PeerSyncState::PendingPush {} if st.staged_oid.is_empty() => {
+                    Duration::from_secs(5).min(base_interval)
                 }
-            }
-            PeerSyncState::Failed {} => Duration::from_secs(60),
+                PeerSyncState::PendingPush {} => {
+                    let age = st
+                        .staged_at
+                        .as_ref()
+                        .map_or(0, |t| now_s.saturating_sub(t.unix_seconds()));
+                    let staged = if age < 120 {
+                        Duration::from_secs(15)
+                    } else if age < 600 {
+                        Duration::from_secs(30)
+                    } else {
+                        Duration::from_secs(60)
+                    };
+                    staged.min(base_interval)
+                }
+                PeerSyncState::Failed {} => peer_failed_backoff(st.consecutive_failures),
+                _ => base_interval,
+            },
             _ => base_interval,
         };
-        if cand < best {
-            best = cand;
-        }
+        best = Some(best.map_or(cand, |cur| cur.min(cand)));
     }
-    best
+    best.unwrap_or(base_interval)
 }
 
 #[cfg(test)]
@@ -9446,6 +9780,175 @@ mod wave1_tests {
             .unwrap();
         assert_eq!(peer_poll_interval(&cp, base), Duration::from_secs(60));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_poll_interval_exponential_failed_backoff_and_pending_push_priority() {
+        let (dir, cp) = temp_cp("exp-backoff");
+        let base = Duration::from_secs(120);
+        let mut cfg = RepoConfig::new("org", "fail", Some("https://example.com/fail.git".into()));
+        cfg.mode = graft_core::model::RepoModeKind::Primary;
+        cp.store.create_repo(cfg).unwrap();
+        for (cf, expected) in [
+            (0, 60),
+            (1, 60),
+            (2, 120),
+            (3, 240),
+            (4, 480),
+            (5, 600),
+            (10, 600),
+        ] {
+            let st = PeerStatus {
+                repo: "org/fail".into(),
+                branch: "main".into(),
+                state: PeerSyncState::Failed {},
+                consecutive_failures: cf,
+                ..PeerStatus::default()
+            };
+            cp.store
+                .update_peer_status_and_metrics("org", "fail", st, |_| {})
+                .unwrap();
+            assert_eq!(
+                peer_poll_interval(&cp, base),
+                Duration::from_secs(expected),
+                "cf={cf}"
+            );
+        }
+        let mut healthy = RepoConfig::new("org", "ok", Some("https://example.com/ok.git".into()));
+        healthy.mode = graft_core::model::RepoModeKind::Primary;
+        cp.store.create_repo(healthy).unwrap();
+        cp.store
+            .update_peer_status_and_metrics(
+                "org",
+                "ok",
+                PeerStatus {
+                    repo: "org/ok".into(),
+                    branch: "main".into(),
+                    state: PeerSyncState::Synced {},
+                    ..PeerStatus::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(peer_poll_interval(&cp, base), base);
+        cp.store
+            .update_peer_status_and_metrics(
+                "org",
+                "ok",
+                PeerStatus {
+                    repo: "org/ok".into(),
+                    branch: "main".into(),
+                    state: PeerSyncState::PendingPush {},
+                    ..PeerStatus::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(peer_poll_interval(&cp, base), Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fleet_train_summary_idle_fast_path_and_org_rbac_filter() {
+        let (dir, cp) = temp_cp("fleet-idle");
+        let oid = "a".repeat(40);
+        for (o, r, st, cf) in [
+            ("org-a", "alpha", PeerSyncState::Synced {}, 0),
+            ("org-b", "beta", PeerSyncState::Diverged {}, 0),
+            ("org-b", "gamma", PeerSyncState::Failed {}, 3),
+        ] {
+            let mut cfg = RepoConfig::new(o, r, Some(format!("https://example.com/{r}.git")));
+            cfg.mode = graft_core::model::RepoModeKind::Primary;
+            cp.store.create_repo(cfg).unwrap();
+            cp.store
+                .update_peer_status_and_metrics(
+                    o,
+                    r,
+                    PeerStatus {
+                        repo: format!("{o}/{r}"),
+                        branch: "main".into(),
+                        state: st,
+                        local_oid: oid.clone(),
+                        consecutive_failures: cf,
+                        ..PeerStatus::default()
+                    },
+                    |_| {},
+                )
+                .unwrap();
+        }
+        let all = cp.fleet_train_summary(None, |_, _| true);
+        assert_eq!(all.total_repos, 3);
+        assert_eq!(all.repos_with_open_changes, 0);
+        assert_eq!(all.diverged_peers, 1);
+        assert_eq!(all.unhealthy_peers, 2);
+        assert_eq!(all.repos[0].base_oid, oid);
+        let org_b = cp.fleet_train_summary(Some("org-b"), |o, r| o == "org-b" && r == "beta");
+        assert_eq!(org_b.org.as_deref(), Some("org-b"));
+        assert_eq!(org_b.total_repos, 1);
+        assert_eq!(org_b.diverged_peers, 1);
+        assert_eq!(org_b.unhealthy_peers, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heal_diverged_peer_fail_closed_guards() {
+        let (dir, cp) = temp_cp("heal-guards");
+        cp.store
+            .create_repo(RepoConfig::new(
+                "org",
+                "shadow",
+                Some("https://example.com/s.git".into()),
+            ))
+            .unwrap();
+        assert!(matches!(
+            cp.heal_diverged_peer("org", "shadow", "maint"),
+            Err(CpError::Invalid(_))
+        ));
+        let mut pri = RepoConfig::new("org", "pri", Some("https://example.com/p.git".into()));
+        pri.mode = graft_core::model::RepoModeKind::Primary;
+        cp.store.create_repo(pri).unwrap();
+        cp.store
+            .update_peer_status_and_metrics(
+                "org",
+                "pri",
+                PeerStatus {
+                    repo: "org/pri".into(),
+                    branch: "main".into(),
+                    state: PeerSyncState::Synced {},
+                    ..PeerStatus::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(matches!(
+            cp.heal_diverged_peer("org", "pri", "maint"),
+            Err(CpError::Conflict(_))
+        ));
+        let mut ch = zero_change();
+        ch.change_id = "peer-diverged-deadbeef".into();
+        ch.head_oid = "1".repeat(40);
+        ch.state = ChangeStateKind::Closed;
+        let saved = cp.store.upsert_change("org", "pri", ch).unwrap();
+        cp.store
+            .update_peer_status_and_metrics(
+                "org",
+                "pri",
+                PeerStatus {
+                    repo: "org/pri".into(),
+                    branch: "main".into(),
+                    state: PeerSyncState::Diverged {},
+                    diverged_change_number: saved.number,
+                    last_diverged_peer_oid: "2".repeat(40),
+                    ..PeerStatus::default()
+                },
+                |_| {},
+            )
+            .unwrap();
+        assert!(matches!(
+            cp.heal_diverged_peer("org", "pri", "maint"),
+            Err(CpError::Conflict(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

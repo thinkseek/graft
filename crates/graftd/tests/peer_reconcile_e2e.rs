@@ -1371,3 +1371,466 @@ fn test_peer_reconcile_diverged_cleans_staging_ref_and_exports_staged_peers() {
         "diverged must delete refs/heads/graft-sync/main on peer"
     );
 }
+
+fn post_peer_heal(addr: SocketAddr, token: &str, owner: &str, repo: &str) -> (u16, Value) {
+    api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{owner}/{repo}/peer/heal"),
+        Some(token),
+        None,
+    )
+}
+
+fn clone_and_commit(src: &Path, dst: &Path, file: &str, content: &str, msg: &str) -> String {
+    let clone = Command::new("git")
+        .args(["clone", src.to_str().unwrap(), dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        clone.status.success(),
+        "clone {}: {}",
+        src.display(),
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    git_ok(dst, &["config", "user.name", "peer-e2e"]);
+    git_ok(dst, &["config", "user.email", "peer@localhost"]);
+    seed_commit(dst, file, content, msg)
+}
+
+#[test]
+fn test_peer_heal_clean_divergence_lossless_merge_and_conflict_fail_closed() {
+    let scratch = ScratchDir::new("t7-heal");
+    let tokens = Tokens::new("t7");
+    let (addr, _guard, data) = spawn_daemon(&scratch, &tokens, "0");
+
+    let owner = "peerorg";
+    let repo = "healtest";
+    let peer = scratch.path().join("peer.git");
+    init_bare(&peer);
+    create_primary(addr, &tokens.admin, owner, repo, Some(&peer));
+    let graft = graft_bare(&data, owner, repo);
+    let url = auth_url(addr, owner, repo, &tokens.writer);
+
+    // Shadow repo for non-Primary 400 guard.
+    let (scode, _) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(&tokens.admin),
+        Some(&json!({
+            "owner": owner, "name": "healshadow", "default_branch": "main",
+            "mode": "shadow_read_only", "upstream_url": peer.to_str().unwrap()
+        })),
+    );
+    assert_eq!(scode, 201);
+
+    let base_work = init_work(&scratch.path().join("base"));
+    fs::write(base_work.join("README.md"), "base\n").unwrap();
+    fs::write(base_work.join("shared.txt"), "line1\n").unwrap();
+    git_ok(&base_work, &["add", "."]);
+    git_ok(&base_work, &["commit", "-m", "base"]);
+    assert!(
+        git_cmd(&base_work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&base_work, &["push", peer.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+
+    // RBAC and fail-closed guards before divergence.
+    let (writer_code, _) = post_peer_heal(addr, &tokens.writer, owner, repo);
+    assert_eq!(writer_code, 403, "writer must not invoke peer/heal");
+    let (not_div_code, _) = post_peer_heal(addr, &tokens.maintainer, owner, repo);
+    assert_eq!(not_div_code, 409, "non-diverged repo must reject 409");
+    let (shadow_code, _) = post_peer_heal(addr, &tokens.maintainer, owner, "healshadow");
+    assert_eq!(shadow_code, 400, "shadow repo must reject 400");
+
+    // Clean disjoint divergence.
+    let graft_work = scratch.path().join("graft-w1");
+    let local_a = clone_and_commit(&graft, &graft_work, "local-only.txt", "L\n", "local A");
+    assert!(
+        git_cmd(&graft_work, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    let peer_work = scratch.path().join("peer-w1");
+    let peer_b = clone_and_commit(&peer, &peer_work, "peer-only.txt", "P\n", "peer B");
+    git_ok(&peer_work, &["push", "origin", "main"]);
+
+    let (sync_code, sync_st) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(sync_code, 200, "sync diverge: {sync_st}");
+    assert_eq!(state_kind(&sync_st), "diverged");
+    let div_num = sync_st["diverged_change_number"].as_i64().unwrap();
+
+    let (heal_code, heal) = post_peer_heal(addr, &tokens.maintainer, owner, repo);
+    assert_eq!(heal_code, 200, "clean heal must succeed: {heal}");
+    assert_eq!(heal["outcome"]["kind"].as_str(), Some("healed_synced"));
+    assert_eq!(heal["change_number"].as_i64(), Some(div_num));
+    assert_eq!(state_kind(&heal["peer_status"]), "synced");
+    let merge_oid = heal["merged_commit_oid"].as_str().unwrap();
+    assert_eq!(heal["peer_status"]["local_oid"].as_str(), Some(merge_oid));
+    assert_eq!(heal["peer_status"]["peer_oid"].as_str(), Some(merge_oid));
+
+    for bare in [&graft, &peer] {
+        assert_eq!(bare_ok(bare, &["rev-parse", "refs/heads/main"]), merge_oid);
+        let parents = bare_ok(
+            bare,
+            &["rev-list", "--parents", "-n", "1", "refs/heads/main"],
+        );
+        let parts: Vec<&str> = parents.split_whitespace().collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "expected 2 parents on {}: {parents}",
+            bare.display()
+        );
+        assert_eq!(parts[1], local_a);
+        assert_eq!(parts[2], peer_b);
+        let history = bare_text(bare, &["rev-list", "refs/heads/main"]);
+        assert!(history.contains(&local_a) && history.contains(&peer_b));
+        assert!(bare_text(bare, &["show", "refs/heads/main:local-only.txt"]).contains('L'));
+        assert!(bare_text(bare, &["show", "refs/heads/main:peer-only.txt"]).contains('P'));
+    }
+
+    // Conflicting divergence fails closed with HTTP 409 and preserves both tips.
+    let graft_work2 = scratch.path().join("graft-w2");
+    let local_c = clone_and_commit(
+        &graft,
+        &graft_work2,
+        "shared.txt",
+        "local-edit\n",
+        "local C",
+    );
+    assert!(
+        git_cmd(&graft_work2, &["push", url.as_str(), "main"])
+            .status
+            .success()
+    );
+    let peer_work2 = scratch.path().join("peer-w2");
+    let peer_c = clone_and_commit(&peer, &peer_work2, "shared.txt", "peer-edit\n", "peer C");
+    git_ok(&peer_work2, &["push", "origin", "main"]);
+
+    let (sc2, st2) = post_peer_sync(addr, &tokens.writer, owner, repo);
+    assert_eq!(sc2, 200, "sync conflict: {st2}");
+    assert_eq!(state_kind(&st2), "diverged");
+    let conflict_num = st2["diverged_change_number"].as_i64().unwrap();
+
+    let (hc2, hb2) = post_peer_heal(addr, &tokens.maintainer, owner, repo);
+    assert_eq!(hc2, 409, "conflict heal must fail closed 409: {hb2}");
+    assert_eq!(
+        hb2["outcome"]["kind"].as_str(),
+        Some("conflict_manual_required")
+    );
+    let conflicts: Vec<&str> = hb2["conflict_paths"]
+        .as_array()
+        .expect("conflict_paths array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        conflicts.contains(&"shared.txt"),
+        "conflicts: {conflicts:?}"
+    );
+
+    assert_eq!(bare_ok(&graft, &["rev-parse", "refs/heads/main"]), local_c);
+    assert_eq!(bare_ok(&peer, &["rev-parse", "refs/heads/main"]), peer_c);
+    assert_eq!(
+        state_kind(&get_peer(addr, &tokens.writer, owner, repo)),
+        "diverged"
+    );
+    let (cc, ch) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{owner}/{repo}/changes/{conflict_num}"),
+        Some(&tokens.writer),
+        None,
+    );
+    assert_eq!(cc, 200);
+    let ch = ch.get("change").cloned().unwrap_or(ch);
+    assert_eq!(ch["state"].as_str(), Some("open"));
+}
+
+#[test]
+fn test_fleet_and_org_train_aggregator_rbac_and_counts() {
+    let scratch = ScratchDir::new("t8-fleet");
+    let admin = "fleet-admin-0001";
+    let writer = "fleet-writer-0002";
+    let reader_all = "fleet-reader-0003";
+    let scoped_reader = "fleet-scoped-0004";
+    let now = "2026-01-01T00:00:00Z";
+    let rec = |id: &str, raw: &str, login: &str, role: &str, repos: Value| {
+        json!({
+            "id": id,
+            "token_sha256": sha256_hex(raw),
+            "principal": {"kind": "human", "login": login, "role": role},
+            "role": role,
+            "repos": repos,
+            "status": "active",
+            "created_at": now,
+        })
+    };
+    let tokens_file = scratch.path().join("tokens.json");
+    fs::write(
+        &tokens_file,
+        serde_json::to_vec_pretty(&json!([
+            rec("tok-admin", admin, "fleet-admin", "admin", json!([])),
+            rec("tok-writer", writer, "fleet-writer", "write", json!([])),
+            rec(
+                "tok-read-all",
+                reader_all,
+                "fleet-reader",
+                "read",
+                json!([])
+            ),
+            rec(
+                "tok-read-scoped",
+                scoped_reader,
+                "fleet-scoped",
+                "read",
+                json!(["org-a/alpha"])
+            ),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let log = scratch.path().join("graftd.log");
+    let _guard = DaemonGuard::spawn(addr, &data, &tokens_file, "0", &log);
+
+    // org-a/alpha: synced peer, 3 open changes (2 clean, 1 blocked), 1 active lease.
+    let peer_a = scratch.path().join("peer-a.git");
+    init_bare(&peer_a);
+    create_primary(addr, admin, "org-a", "alpha", Some(&peer_a));
+    let url_a = auth_url(addr, "org-a", "alpha", writer);
+    let wa = init_work(&scratch.path().join("wa"));
+    let base_a = seed_commit(&wa, "README.md", "base\n", "base");
+    assert!(
+        git_cmd(&wa, &["push", peer_a.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&wa, &["push", url_a.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        state_kind(&post_peer_sync(addr, writer, "org-a", "alpha").1),
+        "synced"
+    );
+
+    git_ok(&wa, &["checkout", "-B", "c1", &base_a]);
+    seed_commit(&wa, "clean.txt", "ok\n", "clean 1");
+    assert!(
+        git_cmd(&wa, &["push", url_a.as_str(), "HEAD:refs/for/main"])
+            .status
+            .success()
+    );
+
+    git_ok(&wa, &["checkout", "-B", "c2", &base_a]);
+    seed_commit(&wa, "conflict.txt", "v1\n", "conflict v1");
+    assert!(
+        git_cmd(&wa, &["push", url_a.as_str(), "HEAD:refs/for/main"])
+            .status
+            .success()
+    );
+
+    git_ok(&wa, &["checkout", "-B", "c3", &base_a]);
+    seed_commit(&wa, "conflict.txt", "v2\n", "conflict v2");
+    assert!(
+        git_cmd(&wa, &["push", url_a.as_str(), "HEAD:refs/for/main"])
+            .status
+            .success()
+    );
+
+    let (lc, lease) = api(
+        addr,
+        "POST",
+        "/api/v1/repos/org-a/alpha/leases",
+        Some(writer),
+        Some(&json!({"scope_kind": "issue", "scope_value": "42", "ttl_seconds": 3600})),
+    );
+    assert_eq!(lc, 201, "create lease: {lease}");
+
+    // org-a/beta: synced idle repo (0 open changes, 0 leases).
+    let peer_b = scratch.path().join("peer-b.git");
+    init_bare(&peer_b);
+    create_primary(addr, admin, "org-a", "beta", Some(&peer_b));
+    let url_b = auth_url(addr, "org-a", "beta", writer);
+    let wb = init_work(&scratch.path().join("wb"));
+    let base_b = seed_commit(&wb, "README.md", "beta\n", "base");
+    assert!(
+        git_cmd(&wb, &["push", peer_b.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&wb, &["push", url_b.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        state_kind(&post_peer_sync(addr, writer, "org-a", "beta").1),
+        "synced"
+    );
+
+    // org-b/gamma: diverged peer with 1 auto-created clean open change.
+    let peer_g = scratch.path().join("peer-g.git");
+    init_bare(&peer_g);
+    create_primary(addr, admin, "org-b", "gamma", Some(&peer_g));
+    let graft_g = graft_bare(&data, "org-b", "gamma");
+    let url_g = auth_url(addr, "org-b", "gamma", writer);
+    let wg = init_work(&scratch.path().join("wg"));
+    seed_commit(&wg, "README.md", "gamma\n", "base");
+    assert!(
+        git_cmd(&wg, &["push", url_g.as_str(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        git_cmd(&wg, &["push", peer_g.to_str().unwrap(), "main"])
+            .status
+            .success()
+    );
+    let wg_loc = scratch.path().join("wg-loc");
+    clone_and_commit(&graft_g, &wg_loc, "g-local.txt", "L\n", "local gamma");
+    assert!(
+        git_cmd(&wg_loc, &["push", url_g.as_str(), "main"])
+            .status
+            .success()
+    );
+    let wg_peer = scratch.path().join("wg-peer");
+    clone_and_commit(&peer_g, &wg_peer, "g-peer.txt", "P\n", "peer gamma");
+    git_ok(&wg_peer, &["push", "origin", "main"]);
+    assert_eq!(
+        state_kind(&post_peer_sync(addr, writer, "org-b", "gamma").1),
+        "diverged"
+    );
+
+    // org-b/delta: missing upstream with no local commits -> failed (cf=1).
+    let missing_peer = scratch.path().join("does-not-exist.git");
+    create_primary(addr, admin, "org-b", "delta", Some(&missing_peer));
+    let (dc, dst) = post_peer_sync(addr, writer, "org-b", "delta");
+    assert_eq!(dc, 200);
+    assert_eq!(state_kind(&dst), "failed");
+
+    // Unauthenticated callers rejected with 401.
+    assert_eq!(api(addr, "GET", "/api/v1/fleet/train", None, None).0, 401);
+    assert_eq!(
+        api(addr, "GET", "/api/v1/orgs/org-a/train", None, None).0,
+        401
+    );
+
+    // Unscoped reader sees all 4 repos sorted with exact totals.
+    let (fc, fleet) = api(addr, "GET", "/api/v1/fleet/train", Some(reader_all), None);
+    assert_eq!(fc, 200, "fleet train: {fleet}");
+    assert!(fleet.get("org").is_none());
+    assert_eq!(fleet["total_repos"].as_u64(), Some(4));
+    assert_eq!(fleet["repos_with_open_changes"].as_u64(), Some(2));
+    assert_eq!(fleet["total_open_changes"].as_u64(), Some(4));
+    assert_eq!(fleet["total_clean"].as_u64(), Some(3));
+    assert_eq!(fleet["total_blocked"].as_u64(), Some(1));
+    assert_eq!(fleet["diverged_peers"].as_u64(), Some(1));
+    assert_eq!(fleet["unhealthy_peers"].as_u64(), Some(2));
+    let names: Vec<&str> = fleet["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["repo"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["org-a/alpha", "org-a/beta", "org-b/delta", "org-b/gamma"]
+    );
+    let alpha = &fleet["repos"][0];
+    assert_eq!(alpha["base_oid"].as_str(), Some(base_a.as_str()));
+    assert_eq!(alpha["open_changes"].as_u64(), Some(3));
+    assert_eq!(alpha["clean_count"].as_u64(), Some(2));
+    assert_eq!(alpha["blocked_count"].as_u64(), Some(1));
+    assert_eq!(alpha["active_leases"].as_u64(), Some(1));
+    assert_eq!(alpha["peer_state"].as_str(), Some("synced"));
+    let beta = &fleet["repos"][1];
+    assert_eq!(beta["base_oid"].as_str(), Some(base_b.as_str()));
+    assert_eq!(beta["open_changes"].as_u64(), Some(0));
+    let delta = &fleet["repos"][2];
+    assert_eq!(delta["peer_state"].as_str(), Some("failed"));
+    assert_eq!(delta["peer_consecutive_failures"].as_u64(), Some(1));
+
+    // Org filters match exact subsets.
+    let (oc_a, org_a) = api(
+        addr,
+        "GET",
+        "/api/v1/orgs/org-a/train",
+        Some(reader_all),
+        None,
+    );
+    assert_eq!(oc_a, 200);
+    assert_eq!(org_a["org"].as_str(), Some("org-a"));
+    assert_eq!(org_a["total_repos"].as_u64(), Some(2));
+    assert_eq!(org_a["total_open_changes"].as_u64(), Some(3));
+    assert_eq!(org_a["total_clean"].as_u64(), Some(2));
+    assert_eq!(org_a["total_blocked"].as_u64(), Some(1));
+    assert_eq!(org_a["diverged_peers"].as_u64(), Some(0));
+    assert_eq!(org_a["unhealthy_peers"].as_u64(), Some(0));
+
+    let (oc_b, org_b) = api(
+        addr,
+        "GET",
+        "/api/v1/orgs/org-b/train",
+        Some(reader_all),
+        None,
+    );
+    assert_eq!(oc_b, 200);
+    assert_eq!(org_b["org"].as_str(), Some("org-b"));
+    assert_eq!(org_b["total_repos"].as_u64(), Some(2));
+    assert_eq!(org_b["total_open_changes"].as_u64(), Some(1));
+    assert_eq!(org_b["total_clean"].as_u64(), Some(1));
+    assert_eq!(org_b["total_blocked"].as_u64(), Some(0));
+    assert_eq!(org_b["diverged_peers"].as_u64(), Some(1));
+    assert_eq!(org_b["unhealthy_peers"].as_u64(), Some(2));
+
+    // Scoped reader only sees org-a/alpha across fleet and org routes.
+    let (sfc, sfleet) = api(
+        addr,
+        "GET",
+        "/api/v1/fleet/train",
+        Some(scoped_reader),
+        None,
+    );
+    assert_eq!(sfc, 200);
+    assert_eq!(sfleet["total_repos"].as_u64(), Some(1));
+    assert_eq!(sfleet["repos"][0]["repo"].as_str(), Some("org-a/alpha"));
+    assert_eq!(sfleet["total_open_changes"].as_u64(), Some(3));
+    assert_eq!(sfleet["diverged_peers"].as_u64(), Some(0));
+    assert_eq!(sfleet["unhealthy_peers"].as_u64(), Some(0));
+
+    let (soc_a, sorg_a) = api(
+        addr,
+        "GET",
+        "/api/v1/orgs/org-a/train",
+        Some(scoped_reader),
+        None,
+    );
+    assert_eq!(soc_a, 200);
+    assert_eq!(sorg_a["total_repos"].as_u64(), Some(1));
+    assert_eq!(sorg_a["repos"][0]["repo"].as_str(), Some("org-a/alpha"));
+
+    let (soc_b, sorg_b) = api(
+        addr,
+        "GET",
+        "/api/v1/orgs/org-b/train",
+        Some(scoped_reader),
+        None,
+    );
+    assert_eq!(soc_b, 200);
+    assert_eq!(sorg_b["total_repos"].as_u64(), Some(0));
+    assert_eq!(sorg_b["repos"].as_array().unwrap().len(), 0);
+    assert_eq!(sorg_b["diverged_peers"].as_u64(), Some(0));
+    assert_eq!(sorg_b["unhealthy_peers"].as_u64(), Some(0));
+}
