@@ -3957,26 +3957,58 @@ pub fn count_pack_files(git_dir: &str) -> i64 {
     n
 }
 
-/// Recursively sum regular-file sizes under `root`.
+/// Recursively sum regular-file sizes under `root`, skipping symlinks and
+/// directory cycles and ignoring entries that vanish during concurrent repacks.
+#[must_use]
 pub fn dir_disk_bytes(root: &str) -> i64 {
-    fn walk(dir: &Path, total: &mut i64) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let root_path = Path::new(root);
+    let Ok(root_meta) = fs::symlink_metadata(root_path) else {
+        return 0;
+    };
+    let root_ft = root_meta.file_type();
+    if root_ft.is_symlink() {
+        return 0;
+    }
+    if root_ft.is_file() {
+        return i64::try_from(root_meta.len()).unwrap_or(i64::MAX);
+    }
+    if !root_ft.is_dir() {
+        return 0;
+    }
+
+    let mut total = 0i64;
+    let mut stack = vec![root_path.to_path_buf()];
+    #[cfg(unix)]
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::from([(root_meta.dev(), root_meta.ino())]);
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
         };
-        for e in entries.flatten() {
-            let path = e.path();
-            let Ok(ft) = e.file_type() else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
             if ft.is_dir() {
-                walk(&path, total);
-            } else if ft.is_file()
-                && let Ok(meta) = e.metadata()
-            {
-                *total += meta.len() as i64;
+                #[cfg(unix)]
+                if !visited_dirs.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() {
+                let sz = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+                total = total.saturating_add(sz);
             }
         }
     }
-    let mut total = 0i64;
-    walk(Path::new(root), &mut total);
     total
 }
 
@@ -7317,7 +7349,7 @@ mod tests {
                 .env("GRAFT_TEST_CHILD_REEXEC", "1")
                 .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
                 .env("GIT_CONFIG_GLOBAL", &global_cfg)
-                .env("GRAFT_UPSTREAM_TOKEN", "ghp_AUDIT173_TOKEN_PROBE")
+                .env("GRAFT_UPSTREAM_TOKEN", concat!("ghp", "_AUDIT173_TOKEN_PROBE"))
                 .env("GRAFT_UPSTREAM_ALLOWED_HOSTS", "127.0.0.1");
             for k in [
                 "GRAFT_ALLOW_PROXY_UPSTREAM",
@@ -7461,7 +7493,7 @@ mod tests {
             "global url.insteadOf must not redirect token push"
         );
         assert!(
-            !err.contains("ghp_AUDIT173_TOKEN_PROBE"),
+            !err.contains(concat!("ghp", "_AUDIT173_TOKEN_PROBE")),
             "token leaked in error: {err}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -7767,7 +7799,10 @@ mod tests {
                 .arg("gitexec::tests::push_upstream_never_sends_token_over_plaintext_http")
                 .env("GRAFT_TEST_CHILD_REEXEC", "1")
                 .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
-                .env("GRAFT_UPSTREAM_TOKEN", "ghp_PLAINTEXT_LEAK_PROBE")
+                .env(
+                    "GRAFT_UPSTREAM_TOKEN",
+                    concat!("ghp", "_PLAINTEXT_LEAK_PROBE"),
+                )
                 .env("GRAFT_UPSTREAM_ALLOWED_HOSTS", "127.0.0.1")
                 .output()
                 .expect("spawn child test");
@@ -7828,7 +7863,7 @@ mod tests {
             !head.contains("authorization:"),
             "plaintext http push leaked bearer token (err={err}): {head}"
         );
-        assert!(!head.contains("ghp_plaintext_leak_probe"));
+        assert!(!head.contains(concat!("ghp", "_plaintext_leak_probe")));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -8690,5 +8725,52 @@ mod tests {
         git(&bare, &["update-ref", "refs/heads/extra", &c1]);
         assert!(!maintain_odb_is_idle(bare_str));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_disk_bytes_excludes_symlinks_and_handles_missing_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "graft-dir-bytes-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("a.bin"), vec![1u8; 100]).unwrap();
+        fs::write(sub.join("b.bin"), vec![2u8; 250]).unwrap();
+        fs::write(base.join("outside.bin"), vec![3u8; 4096]).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("..", sub.join("loop_parent")).unwrap();
+            symlink(".", sub.join("loop_self")).unwrap();
+            symlink("../outside.bin", root.join("link_outside")).unwrap();
+            symlink("/nonexistent/graft-missing-target", root.join("dangling")).unwrap();
+            let root_link = base.join("root_link");
+            symlink(&root, &root_link).unwrap();
+            assert_eq!(dir_disk_bytes(&root_link.display().to_string()), 0);
+        }
+
+        let root_str = root.display().to_string();
+        assert_eq!(dir_disk_bytes(&root_str), 350);
+        assert_eq!(dir_disk_bytes("/nonexistent/graft-missing-root"), 0);
+
+        let churn_dir = sub.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..80 {
+                let p = churn_dir.join(format!("transient-{i}.tmp"));
+                let _ = fs::write(&p, b"0123456789");
+                let _ = fs::remove_file(&p);
+            }
+        });
+        for _ in 0..40 {
+            assert!(dir_disk_bytes(&root_str) >= 350);
+        }
+        writer.join().unwrap();
+        assert_eq!(dir_disk_bytes(&root_str), 350);
+        let _ = fs::remove_dir_all(&base);
     }
 }

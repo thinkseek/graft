@@ -405,3 +405,200 @@ fn test_scale_pipe_deadlock_streaming_packfile_and_train_singleflight() {
         "expected 413 under GRAFT_MAX_GIT_BODY, got: {raw}"
     );
 }
+
+#[test]
+fn test_bundle_uri_disk_budget_governance_and_stale_reclamation() {
+    let scratch = ScratchDir::new("bundle-budget");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let token = "scale-admin-token-budget";
+    let tokens_path = write_admin_tokens(scratch.path(), token);
+    let addr = free_addr();
+    let _daemon = Daemon::spawn(
+        addr,
+        &data,
+        &tokens_path,
+        &[("GRAFT_BUNDLE_MAX_REPO_BYTES", "65536")],
+    );
+
+    // 1) Tiny repo stays under 65,536 bytes and generates + serves base.bundle + list.
+    let (st, _) = http_json(
+        addr,
+        token,
+        "POST",
+        "/api/v1/repos",
+        Some(&json!({"owner": "budget", "name": "tiny", "default_branch": "main"})),
+    );
+    assert!(st == 200 || st == 201, "create tiny status={st}");
+    let tiny = scratch.path().join("tiny");
+    fs::create_dir_all(&tiny).unwrap();
+    assert!(git_cmd(&tiny, &["init", "-b", "main"]).status.success());
+    fs::write(tiny.join("README.md"), "tiny\n").unwrap();
+    assert!(git_cmd(&tiny, &["add", "."]).status.success());
+    assert!(git_cmd(&tiny, &["commit", "-m", "tiny"]).status.success());
+    let tiny_remote = format!("http://admin:{token}@{addr}/budget/tiny.git");
+    assert!(
+        git_cmd(&tiny, &["push", &tiny_remote, "main:main"])
+            .status
+            .success()
+    );
+    let (st, body) = http_json(
+        addr,
+        token,
+        "POST",
+        "/api/v1/repos/budget/tiny/maintenance",
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(st, 200, "tiny maintain body={body}");
+    let tiny_m: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        tiny_m["bundle_bytes"].as_i64().unwrap_or(0) > 0,
+        "expected bundle_bytes > 0: {body}"
+    );
+    assert!(
+        tiny_m["bundle_uri"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("/budget/tiny/bundles/list"),
+        "unexpected bundle_uri: {body}"
+    );
+    let tiny_bdir = data.join("dp-repos/budget/tiny/bundles");
+    for f in ["base.bundle", "list", "manifest.json"] {
+        assert!(tiny_bdir.join(f).is_file(), "missing tiny {f}");
+    }
+    let (list_st, list_body) = http_json(addr, token, "GET", "/budget/tiny/bundles/list", None);
+    assert_eq!(list_st, 200, "tiny list body={list_body}");
+    assert!(list_body.contains("base.bundle"), "{list_body}");
+
+    // 2) Oversized repo builds stale base + incremental while tiny, then exceeds 65,536 bytes.
+    let (st, _) = http_json(
+        addr,
+        token,
+        "POST",
+        "/api/v1/repos",
+        Some(&json!({"owner": "budget", "name": "oversized", "default_branch": "main"})),
+    );
+    assert!(st == 200 || st == 201, "create oversized status={st}");
+    let over = scratch.path().join("oversized");
+    fs::create_dir_all(&over).unwrap();
+    assert!(git_cmd(&over, &["init", "-b", "main"]).status.success());
+    let over_remote = format!("http://admin:{token}@{addr}/budget/oversized.git");
+    fs::write(over.join("seed.txt"), "seed\n").unwrap();
+    assert!(git_cmd(&over, &["add", "."]).status.success());
+    assert!(git_cmd(&over, &["commit", "-m", "c1"]).status.success());
+    assert!(
+        git_cmd(&over, &["push", &over_remote, "main:main"])
+            .status
+            .success()
+    );
+    let (st, body) = http_json(
+        addr,
+        token,
+        "POST",
+        "/api/v1/repos/budget/oversized/maintenance",
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(st, 200, "oversized c1 maintain body={body}");
+    let m1: Value = serde_json::from_str(&body).unwrap();
+    assert!(m1["bundle_bytes"].as_i64().unwrap_or(0) > 0, "{body}");
+
+    let over_bdir = data.join("dp-repos/budget/oversized/bundles");
+    for f in ["base.bundle", "list", "manifest.json"] {
+        assert!(over_bdir.join(f).is_file(), "missing initial {f}");
+    }
+
+    fs::write(over.join("inc.txt"), "inc\n").unwrap();
+    assert!(git_cmd(&over, &["add", "."]).status.success());
+    assert!(git_cmd(&over, &["commit", "-m", "c2"]).status.success());
+    assert!(
+        git_cmd(&over, &["push", &over_remote, "main:main"])
+            .status
+            .success()
+    );
+    let (st, body) = http_json(
+        addr,
+        token,
+        "POST",
+        "/api/v1/repos/budget/oversized/maintenance",
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(st, 200, "oversized c2 maintain body={body}");
+    assert!(
+        over_bdir.join("inc-2.bundle").is_file(),
+        "expected inc-2.bundle before exceeding budget"
+    );
+
+    // Push 256 KiB pseudo-random (uncompressible) payload so repo.git clearly exceeds 65,536 bytes.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut payload = vec![0u8; 256 * 1024];
+    for word in payload.as_chunks_mut::<8>().0 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let x = state ^ (state >> 29);
+        *word = x.to_le_bytes();
+    }
+    fs::write(over.join("payload.bin"), &payload).unwrap();
+    assert!(git_cmd(&over, &["add", "."]).status.success());
+    assert!(
+        git_cmd(&over, &["commit", "-m", "over budget"])
+            .status
+            .success()
+    );
+    let push_over = git_cmd(&over, &["push", &over_remote, "main:main"]);
+    assert!(
+        push_over.status.success(),
+        "oversized push failed: {}",
+        String::from_utf8_lossy(&push_over.stderr)
+    );
+
+    let (st, body) = http_json(
+        addr,
+        token,
+        "POST",
+        "/api/v1/repos/budget/oversized/maintenance",
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(st, 200, "oversized maintain body={body}");
+    let m_over: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(m_over["bundle_bytes"].as_i64().unwrap_or(0), 0, "{body}");
+    assert_eq!(m_over["bundle_uri"].as_str().unwrap_or(""), "", "{body}");
+    for stale in ["base.bundle", "inc-2.bundle", "list", "manifest.json"] {
+        assert!(
+            !over_bdir.join(stale).exists(),
+            "stale {stale} must be gone"
+        );
+    }
+    assert!(
+        data.join("dp-repos/budget/oversized/repo.git/HEAD")
+            .is_file(),
+        "repo.git must stay intact"
+    );
+    let (list_st, _) = http_json(addr, token, "GET", "/budget/oversized/bundles/list", None);
+    assert_eq!(list_st, 404, "reclaimed bundle list must return 404");
+
+    let log_text = fs::read_to_string(data.join("graftd.log")).unwrap_or_default();
+    assert!(
+        log_text.contains("refresh_static_bundle budget/oversized skipped: repo_bytes=")
+            && log_text.contains("limit_bytes=65536"),
+        "expected budget-skip log line in graftd.log:\n{log_text}"
+    );
+
+    let cloned = scratch.path().join("oversized-clone");
+    let clone_out = git_cmd(
+        scratch.path(),
+        &[
+            "-c",
+            "transfer.bundleURI=true",
+            "clone",
+            &over_remote,
+            cloned.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        clone_out.status.success(),
+        "smart-HTTP clone failed after bundle reclamation: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    assert_eq!(fs::read(cloned.join("payload.bin")).unwrap(), payload);
+}

@@ -876,10 +876,33 @@ impl DataPlane {
         name: &str,
         branch: &str,
     ) -> Result<(i64, String), String> {
-        let branch = if branch.is_empty() { "main" } else { branch };
+        self.refresh_static_bundle_with_limit(owner, name, branch, bundle_max_repo_bytes())
+    }
+
+    fn refresh_static_bundle_with_limit(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+        limit_bytes: i64,
+    ) -> Result<(i64, String), String> {
         let bdir = self.bundles_dir(owner, name);
-        fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
         let git_dir = self.git_dir(owner, name).display().to_string();
+        let repo_bytes = gitexec::dir_disk_bytes(&git_dir);
+        if let BundleBudgetVerdict::ExceedsBudget {
+            repo_bytes,
+            limit_bytes,
+        } = evaluate_bundle_budget(repo_bytes, limit_bytes)
+        {
+            let (reclaimed_files, reclaimed_bytes) = reclaim_stale_bundles(&bdir);
+            log_runtime(&format!(
+                "graft-dp: refresh_static_bundle {owner}/{name} skipped: repo_bytes={repo_bytes} > limit_bytes={limit_bytes} reclaimed_files={reclaimed_files} reclaimed_bytes={reclaimed_bytes}"
+            ));
+            return Ok((0, String::new()));
+        }
+
+        let branch = if branch.is_empty() { "main" } else { branch };
+        fs::create_dir_all(&bdir).map_err(|e| e.to_string())?;
         let base_path = bdir.join("base.bundle");
         let list_path = bdir.join("list");
         let manifest_path = bdir.join("manifest.json");
@@ -988,6 +1011,90 @@ impl BundleManifest {
         let inc: i64 = self.incrementals.iter().map(|i| i.size).sum();
         self.base_size.saturating_add(inc)
     }
+}
+
+/// Default maximum bare ODB size eligible for static `bundle-uri` generation (512 MiB).
+pub const DEFAULT_BUNDLE_MAX_REPO_BYTES: i64 = 512 * 1024 * 1024;
+
+/// Closed outcome evaluating whether a repository's bare ODB fits within the bundle budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleBudgetVerdict {
+    WithinBudget { repo_bytes: i64 },
+    ExceedsBudget { repo_bytes: i64, limit_bytes: i64 },
+}
+
+/// Evaluate whether `repo_bytes` fits within `limit_bytes` (`<= 0` means unlimited).
+#[must_use]
+pub fn evaluate_bundle_budget(repo_bytes: i64, limit_bytes: i64) -> BundleBudgetVerdict {
+    if limit_bytes > 0 && repo_bytes > limit_bytes {
+        BundleBudgetVerdict::ExceedsBudget {
+            repo_bytes,
+            limit_bytes,
+        }
+    } else {
+        BundleBudgetVerdict::WithinBudget { repo_bytes }
+    }
+}
+
+fn parse_bundle_max_repo_bytes(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&n| n >= 0)
+        .unwrap_or(DEFAULT_BUNDLE_MAX_REPO_BYTES)
+}
+
+/// Configured static bundle repo-size ceiling (`GRAFT_BUNDLE_MAX_REPO_BYTES`, `0` = unlimited).
+#[must_use]
+pub fn bundle_max_repo_bytes() -> i64 {
+    let raw = std::env::var("GRAFT_BUNDLE_MAX_REPO_BYTES").ok();
+    parse_bundle_max_repo_bytes(raw.as_deref())
+}
+
+fn is_reclaimable_bundle_artifact(name: &str) -> bool {
+    name == "base.bundle"
+        || name == "list"
+        || name == "manifest.json"
+        || name == "base.oid"
+        || (name.starts_with("inc-") && name.ends_with(".bundle"))
+        || name.ends_with(".tmp")
+        || name.ends_with(".tmp.lock")
+}
+
+fn reclaim_stale_bundles(bdir: &Path) -> (usize, i64) {
+    let Ok(dir_meta) = fs::symlink_metadata(bdir) else {
+        return (0, 0);
+    };
+    if !dir_meta.file_type().is_dir() {
+        return (0, 0);
+    }
+    let Ok(rd) = fs::read_dir(bdir) else {
+        return (0, 0);
+    };
+    let mut victims: Vec<(String, PathBuf, i64)> = rd
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_string();
+            is_reclaimable_bundle_artifact(&name).then(|| {
+                let sz = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+                (name, path, sz)
+            })
+        })
+        .collect();
+    victims.sort_by(|a, b| (a.0 != "list", &a.0).cmp(&(b.0 != "list", &b.0)));
+
+    let mut removed_files = 0usize;
+    let mut removed_bytes = 0i64;
+    for (_, path, sz) in victims {
+        if fs::remove_file(&path).is_ok() {
+            removed_files += 1;
+            removed_bytes = removed_bytes.saturating_add(sz);
+        }
+    }
+    (removed_files, removed_bytes)
 }
 
 fn bundle_max_incrementals() -> usize {
@@ -3750,6 +3857,144 @@ mod tests {
         let (b2, _) = dp.refresh_static_bundle("o", "r", "main").unwrap();
         assert_eq!(b1, b2);
         assert!(!stale_lock.exists(), "fast path must prune stale .tmp.lock");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundle_budget_evaluation_and_env_parsing() {
+        assert_eq!(DEFAULT_BUNDLE_MAX_REPO_BYTES, 512 * 1024 * 1024);
+        assert_eq!(
+            evaluate_bundle_budget(i64::MAX, 0),
+            BundleBudgetVerdict::WithinBudget {
+                repo_bytes: i64::MAX
+            }
+        );
+        assert_eq!(
+            evaluate_bundle_budget(1024, -1),
+            BundleBudgetVerdict::WithinBudget { repo_bytes: 1024 }
+        );
+        assert_eq!(
+            evaluate_bundle_budget(1024, 1024),
+            BundleBudgetVerdict::WithinBudget { repo_bytes: 1024 }
+        );
+        assert_eq!(
+            evaluate_bundle_budget(1025, 1024),
+            BundleBudgetVerdict::ExceedsBudget {
+                repo_bytes: 1025,
+                limit_bytes: 1024
+            }
+        );
+        assert_eq!(
+            parse_bundle_max_repo_bytes(None),
+            DEFAULT_BUNDLE_MAX_REPO_BYTES
+        );
+        assert_eq!(
+            parse_bundle_max_repo_bytes(Some("")),
+            DEFAULT_BUNDLE_MAX_REPO_BYTES
+        );
+        assert_eq!(parse_bundle_max_repo_bytes(Some("0")), 0);
+        assert_eq!(parse_bundle_max_repo_bytes(Some(" 65536 ")), 65_536);
+        assert_eq!(
+            parse_bundle_max_repo_bytes(Some("-1")),
+            DEFAULT_BUNDLE_MAX_REPO_BYTES
+        );
+        assert_eq!(
+            parse_bundle_max_repo_bytes(Some("bad")),
+            DEFAULT_BUNDLE_MAX_REPO_BYTES
+        );
+        assert_eq!(
+            parse_bundle_max_repo_bytes(Some("99999999999999999999999")),
+            DEFAULT_BUNDLE_MAX_REPO_BYTES
+        );
+        assert!(bundle_max_repo_bytes() >= 0);
+    }
+
+    #[test]
+    fn refresh_static_bundle_skips_and_reclaims_when_over_budget() {
+        let root = std::env::temp_dir().join(format!("graft-dp-budget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dp = DataPlane::new(
+            root.join("data"),
+            "http://127.0.0.1:0".into(),
+            "tok".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        for name in ["r", "fresh"] {
+            dp.ensure_repo(EnsureRepoRequest {
+                owner: "o".into(),
+                name: name.into(),
+                default_branch: "main".into(),
+                bundle_uri: String::new(),
+            })
+            .unwrap();
+        }
+        let bare = dp.git_dir("o", "r");
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-b", "main"]);
+        fs::write(work.join("base.txt"), "hello\n".repeat(400)).unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "c1"]);
+        run_git(
+            &bare,
+            &["fetch", work.to_str().unwrap(), "main:refs/heads/main"],
+        );
+        let (b1, uri1) = dp
+            .refresh_static_bundle_with_limit("o", "r", "main", 0)
+            .unwrap();
+        assert!(b1 > 0 && uri1.ends_with("/o/r/bundles/list"));
+
+        fs::write(work.join("inc.txt"), "inc\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "c2"]);
+        run_git(
+            &bare,
+            &["fetch", work.to_str().unwrap(), "main:refs/heads/main"],
+        );
+        let (b2, _) = dp
+            .refresh_static_bundle_with_limit("o", "r", "main", 0)
+            .unwrap();
+        assert!(b2 >= b1);
+
+        let bdir = dp.bundles_dir("o", "r");
+        fs::write(bdir.join("base.bundle.tmp.lock"), b"stale").unwrap();
+        let sentinel = dp.repo_dir("o", "r").join("keep.sentinel");
+        fs::write(&sentinel, b"keep").unwrap();
+        let repo_bytes = gitexec::dir_disk_bytes(&bare.display().to_string());
+        assert!(repo_bytes > 1);
+
+        // Exact boundary remains within budget; 1 byte below skips even on unchanged tip.
+        let (exact, _) = dp
+            .refresh_static_bundle_with_limit("o", "r", "main", repo_bytes)
+            .unwrap();
+        assert!(exact > 0);
+        let (over, over_uri) = dp
+            .refresh_static_bundle_with_limit("o", "r", "main", repo_bytes - 1)
+            .unwrap();
+        assert_eq!((over, over_uri), (0, String::new()));
+        for stale in [
+            "base.bundle",
+            "inc-2.bundle",
+            "list",
+            "manifest.json",
+            "base.bundle.tmp.lock",
+        ] {
+            assert!(
+                !bdir.join(stale).exists(),
+                "stale {stale} must be reclaimed"
+            );
+        }
+        assert_eq!(dp.default_bundle_uri("o", "r"), "");
+        assert!(bare.join("HEAD").is_file() && sentinel.is_file());
+
+        // Fresh repo over budget skips cleanly without creating bundles/.
+        let (fresh_b, fresh_uri) = dp
+            .refresh_static_bundle_with_limit("o", "fresh", "main", 1)
+            .unwrap();
+        assert_eq!((fresh_b, fresh_uri), (0, String::new()));
+        assert!(!dp.bundles_dir("o", "fresh").exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
