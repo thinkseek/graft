@@ -21,6 +21,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -585,6 +586,14 @@ def parse_rfc3339_epoch(value: Any) -> int | None:
     text = value.strip()
     if text.endswith("Z") or text.endswith("z"):
         text = text[:-1] + "+00:00"
+    # Python < 3.11 datetime.fromisoformat rejects fractional seconds whose
+    # length is not 3 or 6 (e.g. Rust RFC3339 9-digit nanoseconds).
+    text = re.sub(
+        r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)",
+        lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+        text,
+        count=1,
+    )
     try:
         parsed = dt.datetime.fromisoformat(text)
     except ValueError:

@@ -202,9 +202,14 @@ class GraftWatchdogTests(unittest.TestCase):
             self.assertTrue(empty["err"])
 
             # Older valid snapshot + newest-of-multiple selection by created_at
-            self._write_manifest(root, "snap-20260501T010000Z", "2026-05-01T01:00:00Z")
+            # Include 9-digit nanosecond RFC3339 timestamps emitted by Rust graftd backup
+            # to guard Python 3.7..3.10 fromisoformat compatibility.
+            self._write_manifest(root, "snap-20260501T010000Z", "2026-05-01T01:00:00.5Z")
             self._write_manifest(
-                root, "snap-20260502T060000Z", "2026-05-02T06:00:00Z", repos=["thinkseek/graft"]
+                root,
+                "snap-20260502T060000Z",
+                "2026-05-02T06:00:00.227049001Z",
+                repos=["thinkseek/graft"],
             )
             fresh = MOD.probe_backup_freshness(root, now_epoch, 129600)
             self.assertTrue(fresh["ok"], fresh)
@@ -212,6 +217,10 @@ class GraftWatchdogTests(unittest.TestCase):
             self.assertEqual(fresh["age_s"], 6 * 3600)
             self.assertEqual(fresh["repos"], 1)
             self.assertEqual(fresh["err"], "")
+            self.assertEqual(
+                MOD.parse_rfc3339_epoch("2026-05-02T14:00:00.123456789+08:00"),
+                int(dt.datetime(2026, 5, 2, 6, 0, 0, tzinfo=dt.timezone.utc).timestamp()),
+            )
 
             # Stale snapshot exceeding max_age_s fails closed with "stale" in err
             stale = MOD.probe_backup_freshness(root, now_epoch + 40 * 3600, 129600)
