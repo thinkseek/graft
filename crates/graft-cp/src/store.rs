@@ -3935,6 +3935,13 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
     if let Some(paths) = &patch.hotspot_paths {
         candidate.hotspot_paths = paths.clone();
     }
+    if let Some(checks) = &patch.required_checks {
+        candidate.required_checks = checks
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
+    }
     if let Some(reject) = patch.reject_ai_trailer {
         candidate.reject_ai_trailer = reject;
     }

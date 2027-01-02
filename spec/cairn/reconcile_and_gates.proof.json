@@ -6,13 +6,15 @@
     {"path": "reconcile_and_gates.ca", "sha256": "62d309d6a424cb9a4e9ca7b14c4d5011903bb9e7fd2c5d69ee9a3b0755cb339e"}
   ],
   "canonical_ir_sha256": "771013f5fb8b536436e8b77ff2306e3e2fef467104bcddbd8029e9913e39950c",
-  "verify_llvm_ir_sha256": "ad59e0c90b79793571c9dbe6839a42845b9c1f733c5acdeff53f07800e5fa9f5",
-  "release_llvm_ir_sha256": "163b1d399dface891aca4830ad5a0f449734e8d4953e6e990c2161ad9ef5a1af",
+  "verify_llvm_ir_sha256": "157069da83f06a5f3a7f757596dd31e9823c5547c1ffa051c597d9bd9d353147",
+  "release_llvm_ir_sha256": "62da61f0d8a6caffaeddf10e09c7c4e197d273f888d49853334712265e05d829",
   "header_sha256": "461b4223810e40f74046d728b00368196807b780f2606a49c860270623d3b5d6",
-  "rust_sha256": "d1460529c653126e3c9a561f81919f915c14e2f5e474e6c4086ac08c6d397154",
-  "native_archive_sha256": "871485331d8bc0d8ce324763591e5ef81083c02579c31113bd4fbc0c319b08a6",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "a33045f544f9720957b072e65fe29b675f6524e66f5c5de107240a27c8b0fac9",
+  "native_archive_sha256": "4321132f5cdb35da2129e32d51650ef2f519cecce34e3ef663a55bfe182c979d",
   "verified_cases": 487,
   "extern_policy": "require_real",
   "extern_stubbed": [],
+  "extern_inputs": [],
   "extern_bindings": []
 }

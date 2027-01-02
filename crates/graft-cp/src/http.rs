@@ -2821,6 +2821,9 @@ fn privileged_repo_patch_field(
     if patch.hotspot_paths.is_some() || raw_body_field_supplied(raw, "hotspot_paths") {
         return Some("hotspot_paths");
     }
+    if patch.required_checks.is_some() || raw_body_field_supplied(raw, "required_checks") {
+        return Some("required_checks");
+    }
     if patch.reject_ai_trailer.is_some() || raw_body_field_supplied(raw, "reject_ai_trailer") {
         return Some("reject_ai_trailer");
     }

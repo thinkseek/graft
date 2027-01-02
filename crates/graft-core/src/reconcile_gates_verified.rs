@@ -11,12 +11,12 @@ pub enum GraftReconcileGatesRepoMode {
 }
 
 impl GraftReconcileGatesRepoMode {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Primary),
-            1 => Some(Self::ShadowReadOnly),
-            2 => Some(Self::ShadowWriteThrough),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Primary),
+            1 => ::core::option::Option::Some(Self::ShadowReadOnly),
+            2 => ::core::option::Option::Some(Self::ShadowWriteThrough),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -38,16 +38,16 @@ pub enum GraftReconcileGatesPeerRel {
 }
 
 impl GraftReconcileGatesPeerRel {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::EmptyBoth),
-            1 => Some(Self::LocalOnly),
-            2 => Some(Self::PeerOnly),
-            3 => Some(Self::Equal),
-            4 => Some(Self::LocalAhead),
-            5 => Some(Self::PeerAhead),
-            6 => Some(Self::Diverged),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::EmptyBoth),
+            1 => ::core::option::Option::Some(Self::LocalOnly),
+            2 => ::core::option::Option::Some(Self::PeerOnly),
+            3 => ::core::option::Option::Some(Self::Equal),
+            4 => ::core::option::Option::Some(Self::LocalAhead),
+            5 => ::core::option::Option::Some(Self::PeerAhead),
+            6 => ::core::option::Option::Some(Self::Diverged),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -67,14 +67,14 @@ pub enum GraftReconcileGatesReconcileAction {
 }
 
 impl GraftReconcileGatesReconcileAction {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::NoOpSynced),
-            1 => Some(Self::FastForwardLocal),
-            2 => Some(Self::PushUpstream),
-            3 => Some(Self::MarkDiverged),
-            4 => Some(Self::RejectNonPrimary),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::NoOpSynced),
+            1 => ::core::option::Option::Some(Self::FastForwardLocal),
+            2 => ::core::option::Option::Some(Self::PushUpstream),
+            3 => ::core::option::Option::Some(Self::MarkDiverged),
+            4 => ::core::option::Option::Some(Self::RejectNonPrimary),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -93,13 +93,13 @@ pub enum GraftReconcileGatesDriftClass {
 }
 
 impl GraftReconcileGatesDriftClass {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Unchanged),
-            1 => Some(Self::DisjointClean),
-            2 => Some(Self::Overlapping),
-            3 => Some(Self::Unverifiable),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Unchanged),
+            1 => ::core::option::Option::Some(Self::DisjointClean),
+            2 => ::core::option::Option::Some(Self::Overlapping),
+            3 => ::core::option::Option::Some(Self::Unverifiable),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -117,12 +117,12 @@ pub enum GraftReconcileGatesScanOutcome {
 }
 
 impl GraftReconcileGatesScanOutcome {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Clean),
-            1 => Some(Self::Findings),
-            2 => Some(Self::Truncated),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Clean),
+            1 => ::core::option::Option::Some(Self::Findings),
+            2 => ::core::option::Option::Some(Self::Truncated),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -140,12 +140,12 @@ pub enum GraftReconcileGatesAttestationDecision {
 }
 
 impl GraftReconcileGatesAttestationDecision {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Pass),
-            1 => Some(Self::Hold),
-            2 => Some(Self::Evict),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Pass),
+            1 => ::core::option::Option::Some(Self::Hold),
+            2 => ::core::option::Option::Some(Self::Evict),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -167,16 +167,16 @@ pub enum GraftReconcileGatesBatchExecuteVerdict {
 }
 
 impl GraftReconcileGatesBatchExecuteVerdict {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::ExecuteAtomic),
-            1 => Some(Self::RejectNonPrimary),
-            2 => Some(Self::RejectBaseDrift),
-            3 => Some(Self::RejectDigestMismatch),
-            4 => Some(Self::RejectUnmaterialized),
-            5 => Some(Self::RejectAttestationIncomplete),
-            6 => Some(Self::RejectConcurrentChange),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::ExecuteAtomic),
+            1 => ::core::option::Option::Some(Self::RejectNonPrimary),
+            2 => ::core::option::Option::Some(Self::RejectBaseDrift),
+            3 => ::core::option::Option::Some(Self::RejectDigestMismatch),
+            4 => ::core::option::Option::Some(Self::RejectUnmaterialized),
+            5 => ::core::option::Option::Some(Self::RejectAttestationIncomplete),
+            6 => ::core::option::Option::Some(Self::RejectConcurrentChange),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -194,12 +194,12 @@ pub enum GraftReconcileGatesSagaOutcome {
 }
 
 impl GraftReconcileGatesSagaOutcome {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::CommitOk),
-            1 => Some(Self::RollbackChanges),
-            2 => Some(Self::HaltBranchStillMoved),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::CommitOk),
+            1 => ::core::option::Option::Some(Self::RollbackChanges),
+            2 => ::core::option::Option::Some(Self::HaltBranchStillMoved),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -216,11 +216,11 @@ pub enum GraftReconcileGatesModeTransitionVerdict {
 }
 
 impl GraftReconcileGatesModeTransitionVerdict {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Allow),
-            1 => Some(Self::DenyShadowWithoutUpstream),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Allow),
+            1 => ::core::option::Option::Some(Self::DenyShadowWithoutUpstream),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -238,12 +238,12 @@ pub enum GraftReconcileGatesFailureBucket {
 }
 
 impl GraftReconcileGatesFailureBucket {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::FailuresNone),
-            1 => Some(Self::FailuresLow),
-            2 => Some(Self::FailuresHigh),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::FailuresNone),
+            1 => ::core::option::Option::Some(Self::FailuresLow),
+            2 => ::core::option::Option::Some(Self::FailuresHigh),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -264,15 +264,15 @@ pub enum GraftReconcileGatesPeerHealAction {
 }
 
 impl GraftReconcileGatesPeerHealAction {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::NoOp),
-            1 => Some(Self::AutoMergeDiverged),
-            2 => Some(Self::OpenDivergedChange),
-            3 => Some(Self::BackoffRetry),
-            4 => Some(Self::EscalateCircuitOpen),
-            5 => Some(Self::RejectNonPrimary),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::NoOp),
+            1 => ::core::option::Option::Some(Self::AutoMergeDiverged),
+            2 => ::core::option::Option::Some(Self::OpenDivergedChange),
+            3 => ::core::option::Option::Some(Self::BackoffRetry),
+            4 => ::core::option::Option::Some(Self::EscalateCircuitOpen),
+            5 => ::core::option::Option::Some(Self::RejectNonPrimary),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -393,4 +393,3 @@ pub fn graft_reconcile_gates_decide_peer_self_heal(mode: GraftReconcileGatesRepo
     }
     GraftReconcileGatesPeerHealAction::NoOp
 }
-
