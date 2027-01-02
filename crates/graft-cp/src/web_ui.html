@@ -1121,7 +1121,7 @@ if (BASE === "/") BASE = "";
 
 var state = {
   token: null, me:null,
-  repos: [], metrics:null,
+  repos: [], metrics:null, fleetTrain:null,
   configs: {}, refs: {}, refsInflight: {}, peers: {}, heads: {},
   commitPage: null,
   changesPage: null,
@@ -1153,13 +1153,14 @@ function authHeaders(extra){
 }
 async function api(path, opts){
   opts=opts||{};
+  var ignore401=Boolean(opts.ignore401);
   var headers=authHeaders(opts.headers||{});
   if(opts.json!==undefined){ headers["Content-Type"]="application/json"; opts.body=JSON.stringify(opts.json); }
   var res;
   try{
     res=await fetch(BASE+path, Object.assign({method:opts.method||"GET", credentials:"same-origin"}, opts, {headers:headers}));
   }catch(e){ throw new ApiError(0,"network error: "+e.message); }
-  if(res.status===401){ handleUnauthorized(); throw new ApiError(401,"unauthorized"); }
+  if(res.status===401){ if(!ignore401) handleUnauthorized(); throw new ApiError(401,"unauthorized"); }
   var ct=res.headers.get("content-type")||"";
   var data=null;
   if(ct.indexOf("application/json")>=0){ try{ data=await res.json(); }catch(e){ data=null; } }
@@ -1427,13 +1428,18 @@ async function renderOverview(view, gen){
   });
 
   try{
-    var results=await Promise.allSettled([ api("/api/v1/metrics"), api("/api/v1/repos") ]);
+    var results=await Promise.allSettled([
+      api("/api/v1/metrics"),
+      api("/api/v1/repos"),
+      api("/api/v1/fleet/train", {ignore401:true})
+    ]);
     if(gen!==state.routeGen) return;
     var metrics = results[0].status==="fulfilled"?results[0].value:null;
     var repos = results[1].status==="fulfilled"?results[1].value:[];
-    state.metrics=metrics; state.repos=Array.isArray(repos)?repos:[];
+    var fleet = results[2].status==="fulfilled" && results[2].value && typeof results[2].value==="object" ? results[2].value : null;
+    state.metrics=metrics; state.repos=Array.isArray(repos)?repos:[]; state.fleetTrain=fleet;
     state.repos.forEach(function(c){ if(c && c.owner && c.name) state.configs[c.owner+"/"+c.name]=c; });
-    paintHealth(metrics);
+    paintHealth(metrics, fleet);
     // Reuse peer snapshots already included in /api/v1/metrics (eliminates N+1 requests).
     var seenPeers={};
     ((metrics&&metrics.repos)||[]).forEach(function(s){
@@ -1471,19 +1477,27 @@ async function renderOverview(view, gen){
   }
 }
 
-function paintHealth(m){
+function paintHealth(m, fleet){
   var bar=$("#statusbar");
+  if(!bar) return;
   if(!m){ bar.textContent="System health unavailable"; return; }
-  var unhealthy=m.unhealthy_peers, totals=m.totals;
+  var unhealthy=Array.isArray(m.unhealthy_peers)?m.unhealthy_peers:[], totals=m.totals||{};
   var summary=unhealthy.length
     ? '<span class="problem">'+unhealthy.length+' unhealthy peer'+(unhealthy.length===1?'':'s')+'</span>'
     : 'No peer issues';
-  function metric(label, value){ return '<div><dt>'+label+'</dt><dd>'+esc(value)+'</dd></div>'; }
+  function metric(label, value){ return '<div><dt>'+esc(label)+'</dt><dd>'+esc(value)+'</dd></div>'; }
+  var fleetHtml="";
+  if(fleet && typeof fleet==="object"){
+    fleetHtml += metric("Train queue", (Number(fleet.total_clean)||0)+" clean / "+(Number(fleet.total_blocked)||0)+" blocked");
+    if((Number(fleet.diverged_peers)||0) > 0){
+      fleetHtml += metric("Diverged peers", Number(fleet.diverged_peers));
+    }
+  }
   bar.innerHTML='<details><summary>System health · '+summary+'</summary><dl>'+
     (unhealthy.length ? metric('Affected repositories', unhealthy.join(', ')) : '')+
-    metric('Uptime', fmtUptime(m.uptime_secs))+metric('Repositories', m.repos.length)+
-    metric('Lands', totals.lands_ok+' ok / '+totals.lands_failed+' failed')+
-    metric('Peer pushes', totals.peer_pushes)+'</dl></details>';
+    metric('Uptime', fmtUptime(m.uptime_secs))+metric('Repositories', (m.repos||[]).length)+
+    metric('Lands', (totals.lands_ok||0)+' ok / '+(totals.lands_failed||0)+' failed')+
+    metric('Peer pushes', totals.peer_pushes||0)+fleetHtml+'</dl></details>';
 }
 
 function peerPill(p, cfg){
@@ -3375,6 +3389,7 @@ function renderReadiness(o,r,cfg){
   var hidden=Array.isArray(cfg.hide_ref_prefixes)?cfg.hide_ref_prefixes:[];
   var reqChecks=Array.isArray(cfg.required_checks)?cfg.required_checks.filter(Boolean):[];
   var scanExcludes=Array.isArray(cfg.scan_exclude_globs)?cfg.scan_exclude_globs.filter(Boolean):[];
+  var hotspotPaths=Array.isArray(cfg.hotspot_paths)?cfg.hotspot_paths.filter(Boolean):[];
   var retentionSec=Math.floor(Number(cfg.closed_change_retention_seconds)||0);
   var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
   var nextAccess=isPublic?"authenticated":"public_read";
@@ -3383,6 +3398,7 @@ function renderReadiness(o,r,cfg){
     ? '<div class="readiness-actions">'+
         '<button class="btn btn-sm" id="toggleBundleAccessBtn" type="button" data-act="toggle-bundle-access" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-next="'+esc(nextAccess)+'">'+esc(toggleLabel)+'</button>'+
         '<button class="btn btn-sm" id="runMaintainBtn" type="button" data-act="run-maintain" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Maintenance</button>'+
+        '<button class="btn btn-sm" id="runMaintainBundleBtn" type="button" data-act="run-maintain-bundle" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Maintain + Bundle</button>'+
       '</div>'
     : "";
   var rows =
@@ -3392,6 +3408,7 @@ function renderReadiness(o,r,cfg){
     (hidden.length ? '<div class="k kv-wide-k">Hidden ref prefixes</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
     (reqChecks.length ? '<div class="k kv-wide-k">Required checks</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+reqChecks.map(function(x){ return '<span class="path-chip info">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
     (scanExcludes.length ? '<div class="k kv-wide-k">Scan exclude globs</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+scanExcludes.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
+    (hotspotPaths.length ? '<div class="k kv-wide-k">Hotspot paths</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+hotspotPaths.map(function(x){ return '<span class="path-chip warn">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
     (retentionSec>0 ? kv("Closed retention", '<span class="mono num" title="'+esc(String(retentionSec))+'s">'+esc(fmtDuration(retentionSec))+"</span>") : "");
   return '<div class="readiness-head">'+
       '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+
@@ -3401,20 +3418,46 @@ function renderReadiness(o,r,cfg){
     "</div>"+
     (rows ? '<div class="kv">'+rows+"</div>" : '<div class="muted" style="font-size:13px">Default primary storage — no bundle URI or mirror configured.</div>');
 }
+function formatBundleOutcome(res){
+  res=res||{};
+  var bo=res.bundle_outcome;
+  if(bo && typeof bo==="object"){
+    var k=kindOf(bo);
+    if(k==="refreshed"){
+      var bytes=(bo.bundle_bytes!==undefined && bo.bundle_bytes!==null)?bo.bundle_bytes:res.bundle_bytes;
+      var uri=String(bo.bundle_uri||res.bundle_uri||"").trim();
+      return {text:"Refreshed \u00b7 "+fmtBytes(bytes), uri:uri};
+    }
+    if(k==="skipped_budget"){
+      var files=Number(bo.reclaimed_files)||0;
+      return {
+        text:"Skipped (budget: "+fmtBytes(bo.repo_bytes)+" / "+fmtBytes(bo.limit_bytes)+
+          ", reclaimed "+fmtBytes(bo.reclaimed_bytes)+" \u00b7 "+files+" files)",
+        uri:""
+      };
+    }
+    if(k==="not_requested"){
+      return {text:"Not requested", uri:""};
+    }
+  }
+  return {text:fmtBytes(res.bundle_bytes), uri:String(res.bundle_uri||"").trim()};
+}
 function renderMaintainResult(res){
   res=res||{};
   var packs=(res.packs_before||0)+" \u2192 "+(res.packs_after||0);
   var refs=(res.ref_tables_before||0)+" \u2192 "+(res.ref_tables_after||0);
   var disk=fmtBytes(res.disk_bytes_before)+" \u2192 "+fmtBytes(res.disk_bytes_after);
+  var bundle=formatBundleOutcome(res);
   return '<div class="radar-subhead">Maintenance Result</div>'+
     '<div class="scan-metrics" id="maintainStats">'+
       scanMetricHtml("Packs",packs)+
       scanMetricHtml("Refs",refs)+
       scanMetricHtml("Disk",disk)+
-      scanMetricHtml("Bundle",fmtBytes(res.bundle_bytes))+
+      scanMetricHtml("Bundle",bundle.text)+
       scanMetricHtml("Closed pruned",res.closed_changes_pruned||0)+
       scanMetricHtml("Duration",(res.duration_ms||0)+" ms")+
-    "</div>";
+    "</div>"+
+    (bundle.uri ? '<div class="muted" id="maintainBundleUri" style="font-size:12px;overflow-wrap:anywhere;margin-top:4px">Bundle URI: <span class="mono">'+esc(bundle.uri)+"</span></div>" : "");
 }
 async function loadShadowReadiness(o,r,gen){
   var host=$("#shadowReadiness"); if(!host) return;
@@ -3808,19 +3851,30 @@ document.addEventListener("click", async function(e){
       toast("Scan failed: "+err.message,"error");
     }finally{ if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Scan Delta"; } }
   }
-  else if(act==="run-maintain"){
+  else if(act==="run-maintain" || act==="run-maintain-bundle"){
     var mo=actEl.dataset.o, mr=actEl.dataset.r;
+    var withBundle=(act==="run-maintain-bundle");
+    var idleLabel=withBundle?"Maintain + Bundle":"Run Maintenance";
+    var busyLabel=withBundle?"Maintaining + Bundling\u2026":"Maintaining\u2026";
     var mhost=$("#maintainResult");
-    actEl.disabled=true; actEl.textContent="Maintaining…";
+    var runBtn=$("#runMaintainBtn"), bundleBtn=$("#runMaintainBundleBtn");
+    if(runBtn) runBtn.disabled=true;
+    if(bundleBtn) bundleBtn.disabled=true;
+    actEl.disabled=true; actEl.textContent=busyLabel;
     if(mhost) mhost.innerHTML='<div class="loading" style="padding:14px"><div class="spinner"></div></div>';
     try{
-      var mres=await api("/api/v1/repos/"+enc(mo)+"/"+enc(mr)+"/maintenance",{method:"POST", json:{}});
+      var payload=withBundle?{refresh_bundle:true}:{};
+      var mres=await api("/api/v1/repos/"+enc(mo)+"/"+enc(mr)+"/maintenance",{method:"POST", json:payload});
       if(mhost && mhost.isConnected) mhost.innerHTML=renderMaintainResult(mres);
-      toast("ODB maintenance complete ("+(mres.duration_ms||0)+" ms)");
+      toast((withBundle?"ODB maintenance + bundle complete (":"ODB maintenance complete (")+(mres.duration_ms||0)+" ms)");
     }catch(err){
       if(mhost && mhost.isConnected) mhost.innerHTML='<div class="field-err" role="alert" style="margin-top:8px">'+esc(err.message||"Maintenance failed")+"</div>";
       toast("Maintenance failed: "+err.message,"error");
-    }finally{ if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Run Maintenance"; } }
+    }finally{
+      if(runBtn && runBtn.isConnected) runBtn.disabled=false;
+      if(bundleBtn && bundleBtn.isConnected) bundleBtn.disabled=false;
+      if(actEl.isConnected){ actEl.disabled=false; actEl.textContent=idleLabel; }
+    }
   }
   else if(act==="toggle-bundle-access"){
     var bao=actEl.dataset.o, bar=actEl.dataset.r, nextKind=actEl.dataset.next||"authenticated";

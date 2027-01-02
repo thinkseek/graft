@@ -593,6 +593,34 @@ fn web_ui_shell_and_browse_e2e() {
             "web_ui.html must include Wave 12 Ops symbol {needle:?}"
         );
     }
+    // Wave 13 021: fleet train status bar, hotspot paths, Maintain + Bundle & BundleRefreshOutcome.
+    for needle in [
+        "/api/v1/fleet/train",
+        "Train queue",
+        "Diverged peers",
+        "total_clean",
+        "total_blocked",
+        "diverged_peers",
+        "Hotspot paths",
+        "cfg.hotspot_paths",
+        "data-act=\"run-maintain-bundle\"",
+        "id=\"runMaintainBundleBtn\"",
+        "Maintain + Bundle",
+        "refresh_bundle",
+        "formatBundleOutcome",
+        "skipped_budget",
+        "not_requested",
+        "refreshed",
+        "reclaimed_files",
+        "reclaimed_bytes",
+        "limit_bytes",
+        "repo_bytes",
+    ] {
+        assert!(
+            html.contains(needle),
+            "web_ui.html must include Wave 13 021 symbol {needle:?}"
+        );
+    }
     assert_html_scripts_valid_with_node(&html, scratch.path());
     let mobile_block = html
         .split("@media (max-width:720px){")
@@ -2485,4 +2513,560 @@ fn web_ui_wave12_peer_heal_and_policy_readiness_e2e() {
             .is_some_and(|s| !s.is_empty()),
         "409 response must carry non-empty error: {conflict_body}"
     );
+}
+
+fn spawn_daemon_with_env(
+    addr: SocketAddr,
+    data: &Path,
+    tokens: &Path,
+    log: &Path,
+    extra_env: &[(&str, &str)],
+) -> Daemon {
+    let log_file = fs::File::create(log).expect("create daemon log");
+    let mut cmd = Command::new(graftd_bin());
+    cmd.args([
+        "--role",
+        "all-in-one",
+        "--listen",
+        &addr.to_string(),
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--tokens-file",
+        tokens.to_str().unwrap(),
+        "--auth-mode",
+        "strict",
+        "--maintenance-interval",
+        "0",
+        "--shadow-interval",
+        "0",
+    ])
+    .stdout(Stdio::from(log_file.try_clone().unwrap()))
+    .stderr(Stdio::from(log_file));
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("spawn graftd");
+    let guard = Daemon { child };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
+            return guard;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("graftd failed healthz; see {}", log.display());
+}
+
+fn write_four_role_tokens(dir: &Path, write_token: &str) -> PathBuf {
+    let now = "2026-01-01T00:00:00Z";
+    let rec = |id: &str, raw: &str, login: &str, role: &str| {
+        json!({
+            "id": id,
+            "token_sha256": sha256_hex(raw),
+            "principal": {"kind": "human", "login": login, "role": role},
+            "role": role,
+            "repos": [],
+            "status": "active",
+            "created_at": now,
+        })
+    };
+    let path = dir.join("tokens.json");
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&json!([
+            rec("tok-admin", TOKEN, "webui-admin", "admin"),
+            rec(
+                "tok-maint",
+                MAINTAINER_TOKEN,
+                "webui-maintainer",
+                "maintainer"
+            ),
+            rec("tok-write", write_token, "webui-write", "write"),
+            rec("tok-read", READ_TOKEN, "webui-read", "read"),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+fn run_wave13_ui_vm_checks(scratch: &Path, fixtures: &Value) {
+    let script_path = scratch.join("web_ui_script_0.js");
+    let fixtures_path = scratch.join("wave13_fixtures.json");
+    let harness_path = scratch.join("verify_wave13_ui.js");
+    fs::write(&fixtures_path, serde_json::to_vec_pretty(fixtures).unwrap())
+        .expect("write wave13 fixtures");
+    let harness = r#"
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const fx = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+
+assert.ok(src.includes('\ninitTheme();'), 'expected initTheme() boot marker');
+const patched = src.replace(
+  '\ninitTheme();',
+  '\nglobalThis.__graftTest = { paintHealth, renderReadiness, formatBundleOutcome, renderMaintainResult, state };\nreturn;\ninitTheme();'
+);
+
+const statusbar = { innerHTML: '', textContent: '' };
+const makeDummy = () => ({
+  addEventListener() {},
+  textContent: '',
+  innerHTML: '',
+  className: '',
+  hidden: false,
+  value: '',
+  style: {},
+  classList: { add() {}, remove() {}, toggle() {} },
+  focus() {},
+  setAttribute() {},
+});
+
+const ctx = {
+  location: { pathname: '/', hash: '#/', origin: 'http://127.0.0.1' },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  document: {
+    documentElement: { setAttribute() {} },
+    querySelector: (sel) => (sel === '#statusbar' ? statusbar : makeDummy()),
+    querySelectorAll: () => [],
+    addEventListener() {},
+    createElement: makeDummy,
+  },
+  window: { addEventListener() {}, innerWidth: 1440 },
+  navigator: {},
+  fetch: () => Promise.reject(new Error('unused')),
+  setTimeout,
+  clearTimeout,
+  console,
+  encodeURIComponent,
+  URL,
+  Date,
+  Math,
+  Number,
+  String,
+  Array,
+  Object,
+  Boolean,
+  JSON,
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(patched, ctx, { filename: 'web_ui_script_0.js' });
+const ui = ctx.__graftTest;
+assert.ok(ui, 'exported UI helpers');
+
+// 1. paintHealth with real metrics + fleet train data, zero-diverged, and null fleet.
+ui.paintHealth(fx.metrics, null);
+const summaryNull = statusbar.innerHTML.match(/<summary>[\s\S]*?<\/summary>/)[0];
+assert.ok(!statusbar.innerHTML.includes('Train queue'), 'null fleet omits Train queue');
+assert.ok(!statusbar.innerHTML.includes('Diverged peers'), 'null fleet omits Diverged peers');
+
+ui.paintHealth(fx.metrics, fx.fleet);
+const summaryFleet = statusbar.innerHTML.match(/<summary>[\s\S]*?<\/summary>/)[0];
+assert.equal(summaryFleet, summaryNull, 'collapsed summary markup must stay unchanged');
+const expectedQueue = `${fx.fleet.total_clean} clean / ${fx.fleet.total_blocked} blocked`;
+assert.ok(statusbar.innerHTML.includes('Train queue'), 'fleet shows Train queue');
+assert.ok(statusbar.innerHTML.includes(expectedQueue), `missing ${expectedQueue} in ${statusbar.innerHTML}`);
+assert.ok(statusbar.innerHTML.includes('Diverged peers'), 'diverged_peers > 0 shown');
+assert.ok(statusbar.innerHTML.includes(`<dd>${fx.fleet.diverged_peers}</dd>`), 'diverged peer count rendered');
+
+ui.paintHealth(fx.metrics, Object.assign({}, fx.fleet, { diverged_peers: 0 }));
+assert.ok(statusbar.innerHTML.includes('Train queue'), 'zero-diverged fleet still shows Train queue');
+assert.ok(!statusbar.innerHTML.includes('Diverged peers'), 'zero diverged_peers omitted');
+
+// 2. renderReadiness hotspot_paths escaping and maintainer+ button gating.
+ui.state.me = { role: 'maintainer' };
+const maintHtml = ui.renderReadiness('uiowner', 'traindemo', {
+  mode: 'primary',
+  hotspot_paths: ['Cargo.lock', 'src/<img onerror=1>'],
+});
+assert.ok(maintHtml.includes('Hotspot paths'), 'non-empty hotspot_paths rendered');
+assert.ok(maintHtml.includes('Cargo.lock'), 'hotspot chip rendered');
+assert.ok(maintHtml.includes('&lt;img onerror=1&gt;'), 'hotspot chip HTML-escaped');
+assert.ok(!maintHtml.includes('<img'), 'no raw injected img tag');
+assert.ok(maintHtml.includes('id="runMaintainBundleBtn"'), 'maintainer sees runMaintainBundleBtn');
+assert.ok(maintHtml.includes('data-act="run-maintain-bundle"'), 'maintainer sees run-maintain-bundle act');
+assert.ok(maintHtml.includes('Maintain + Bundle'), 'maintainer sees Maintain + Bundle label');
+
+const emptyHotspotHtml = ui.renderReadiness('uiowner', 'traindemo', {
+  mode: 'primary',
+  hotspot_paths: [],
+});
+assert.ok(!emptyHotspotHtml.includes('Hotspot paths'), 'empty hotspot_paths omitted');
+
+ui.state.me = { role: 'read' };
+const readHtml = ui.renderReadiness('uiowner', 'traindemo', {
+  mode: 'primary',
+  hotspot_paths: ['Cargo.lock'],
+});
+assert.ok(!readHtml.includes('runMaintainBundleBtn'), 'read role hides Maintain + Bundle');
+assert.ok(!readHtml.includes('data-act="run-maintain-bundle"'), 'read role hides action');
+
+// 3. formatBundleOutcome + renderMaintainResult across real API outputs and edge cases.
+const notReq = ui.formatBundleOutcome(fx.maint_not_req);
+assert.equal(notReq.text, 'Not requested');
+const notReqHtml = ui.renderMaintainResult(fx.maint_not_req);
+assert.ok(notReqHtml.includes('Not requested'), `not_requested html: ${notReqHtml}`);
+assert.ok(!notReqHtml.includes('maintainBundleUri'), 'not_requested omits bundle URI note');
+
+const refreshed = ui.formatBundleOutcome(fx.maint_refreshed);
+assert.ok(refreshed.text.startsWith('Refreshed \u00b7 '), `refreshed text: ${refreshed.text}`);
+const refreshedHtml = ui.renderMaintainResult(fx.maint_refreshed);
+assert.ok(refreshedHtml.includes('Refreshed \u00b7 '), `refreshed html: ${refreshedHtml}`);
+
+const advRefreshedHtml = ui.renderMaintainResult({
+  bundle_outcome: {
+    kind: 'refreshed',
+    bundle_bytes: 2048,
+    bundle_uri: 'https://cdn.example.com/<xss>&"q"',
+  },
+});
+assert.ok(advRefreshedHtml.includes('Refreshed \u00b7 2.0\u00a0KiB'), advRefreshedHtml);
+assert.ok(advRefreshedHtml.includes('id="maintainBundleUri"'), advRefreshedHtml);
+assert.ok(advRefreshedHtml.includes('&lt;xss&gt;&amp;&quot;q&quot;'), advRefreshedHtml);
+assert.ok(!advRefreshedHtml.includes('<xss>'), 'no raw injected xss tag');
+
+const noUriRefreshedHtml = ui.renderMaintainResult({
+  bundle_outcome: { kind: 'refreshed', bundle_bytes: 512, bundle_uri: '' },
+});
+assert.ok(!noUriRefreshedHtml.includes('maintainBundleUri'), 'empty bundle_uri omits note');
+
+const skipped = ui.formatBundleOutcome(fx.maint_skipped);
+assert.ok(skipped.text.startsWith('Skipped (budget: '), `skipped text: ${skipped.text}`);
+assert.ok(skipped.text.includes(', reclaimed '), `skipped reclaimed: ${skipped.text}`);
+assert.ok(
+  skipped.text.includes(` \u00b7 ${fx.maint_skipped.bundle_outcome.reclaimed_files} files)`),
+  `skipped files: ${skipped.text}`
+);
+const skippedHtml = ui.renderMaintainResult(fx.maint_skipped);
+assert.ok(skippedHtml.includes('Skipped (budget: '), skippedHtml);
+
+const legacy = ui.formatBundleOutcome({ bundle_bytes: 4096 });
+assert.equal(legacy.text, '4.0\u00a0KiB');
+assert.equal(legacy.uri, '');
+const legacyHtml = ui.renderMaintainResult({ bundle_bytes: 4096 });
+assert.ok(legacyHtml.includes('4.0\u00a0KiB'), legacyHtml);
+"#;
+    fs::write(&harness_path, harness).expect("write wave13 node harness");
+    let out = Command::new("node")
+        .args([
+            harness_path.to_str().unwrap(),
+            script_path.to_str().unwrap(),
+            fixtures_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run wave13 node harness");
+    assert!(
+        out.status.success(),
+        "wave13 JS render check failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn web_ui_wave13_fleet_train_hotspot_and_bundle_outcome_e2e() {
+    let scratch = ScratchDir::new("wave13-ui");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let write_token = "webui-write-token-0013";
+    let tokens = write_four_role_tokens(scratch.path(), write_token);
+    let log = scratch.path().join("graftd.log");
+    let addr = free_addr();
+    let daemon = spawn_daemon_with_env(
+        addr,
+        &data,
+        &tokens,
+        &log,
+        &[("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")],
+    );
+
+    // 1. hotspot_paths RBAC, persistence, clear, and restore.
+    let train_repo = "traindemo";
+    let train_repo_url = format!("/api/v1/repos/{OWNER}/{train_repo}");
+    let (code, created_train) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": train_repo,
+            "default_branch": "main",
+            "mode": "primary",
+        })),
+    );
+    assert_eq!(code, 201, "create traindemo: {created_train}");
+    let hotspots = json!(["Cargo.lock", "schema/core.json"]);
+    let (code, denied) = api(
+        addr,
+        "PATCH",
+        &train_repo_url,
+        Some(write_token),
+        Some(&json!({"hotspot_paths": hotspots})),
+    );
+    assert_eq!(code, 403, "write role cannot patch hotspot_paths: {denied}");
+    let (code, patched_hs) = api(
+        addr,
+        "PATCH",
+        &train_repo_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"hotspot_paths": hotspots})),
+    );
+    assert_eq!(code, 200, "patch hotspot_paths: {patched_hs}");
+    assert_eq!(patched_hs["hotspot_paths"], hotspots);
+    let (code, fetched_hs) = api(addr, "GET", &train_repo_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "get hotspot_paths: {fetched_hs}");
+    assert_eq!(fetched_hs["hotspot_paths"], hotspots);
+    let (code, cleared_hs) = api(
+        addr,
+        "PATCH",
+        &train_repo_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"hotspot_paths": []})),
+    );
+    assert_eq!(code, 200, "clear hotspot_paths: {cleared_hs}");
+    assert!(
+        cleared_hs["hotspot_paths"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "cleared hotspot_paths must be empty/omitted: {cleared_hs}"
+    );
+    let (code, restored_hs) = api(
+        addr,
+        "PATCH",
+        &train_repo_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"hotspot_paths": hotspots})),
+    );
+    assert_eq!(code, 200, "restore hotspot_paths: {restored_hs}");
+
+    // 2. Seed traindemo with 2 clean + 1 conflicting change on the speculative train.
+    let seed = scratch.path().join("seed-train");
+    fs::create_dir_all(&seed).unwrap();
+    fs::write(seed.join("shared.txt"), "base\n").unwrap();
+    fs::write(seed.join("clean.txt"), "base\n").unwrap();
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "WebUI Wave13"]);
+    git_ok(&seed, &["config", "user.email", "wave13@localhost"]);
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "base commit"]);
+    let base_oid = git_ok(&seed, &["rev-parse", "HEAD"]);
+    let train_push_url = format!(
+        "http://{TOKEN}@127.0.0.1:{}/{OWNER}/{train_repo}.git",
+        addr.port()
+    );
+    git_ok(&seed, &["push", train_push_url.as_str(), "main"]);
+
+    let writer_train_push_url = format!(
+        "http://{write_token}@127.0.0.1:{}/{OWNER}/{train_repo}.git",
+        addr.port()
+    );
+    let changes_url = format!("/api/v1/repos/{OWNER}/{train_repo}/changes");
+    for (branch, file, body, title) in [
+        ("feat/conflict-a", "shared.txt", "one\n", "Conflict A"),
+        ("feat/conflict-b", "shared.txt", "two\n", "Conflict B"),
+        ("feat/clean", "clean.txt", "updated\n", "Clean update"),
+    ] {
+        git_ok(&seed, &["checkout", "-b", branch, base_oid.as_str()]);
+        fs::write(seed.join(file), body).unwrap();
+        git_ok(&seed, &["add", file]);
+        git_ok(&seed, &["commit", "-m", title]);
+        let head_oid = git_ok(&seed, &["rev-parse", "HEAD"]);
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        git_ok(
+            &seed,
+            &["push", writer_train_push_url.as_str(), refspec.as_str()],
+        );
+        let (code, ch) = api(
+            addr,
+            "POST",
+            &changes_url,
+            Some(write_token),
+            Some(&json!({
+                "title": title,
+                "source_ref": format!("refs/heads/{branch}"),
+                "target_branch": "main",
+                "base_oid": base_oid,
+                "head_oid": head_oid,
+                "state": "open",
+            })),
+        );
+        assert_eq!(code, 201, "create {title}: {ch}");
+    }
+
+    // 3. Seed divdemo with a diverged peer so fleet/train reports diverged_peers == 1.
+    let div_repo = "divdemo";
+    let peer = scratch.path().join("div-peer.git");
+    fs::create_dir_all(&peer).unwrap();
+    git_ok(&peer, &["init", "--bare", "-b", "main"]);
+    let (code, created_div) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": div_repo,
+            "default_branch": "main",
+            "mode": "primary",
+            "upstream_url": peer.to_str().unwrap(),
+        })),
+    );
+    assert_eq!(code, 201, "create divdemo: {created_div}");
+    let div_base = scratch.path().join("div-base");
+    fs::create_dir_all(&div_base).unwrap();
+    fs::write(div_base.join("README.md"), "div base\n").unwrap();
+    git_ok(&div_base, &["init", "-b", "main"]);
+    git_ok(&div_base, &["config", "user.name", "WebUI Wave13"]);
+    git_ok(&div_base, &["config", "user.email", "wave13@localhost"]);
+    git_ok(&div_base, &["add", "."]);
+    git_ok(&div_base, &["commit", "-m", "shared base"]);
+    let div_push_url = format!(
+        "http://{TOKEN}@127.0.0.1:{}/{OWNER}/{div_repo}.git",
+        addr.port()
+    );
+    git_ok(&div_base, &["push", div_push_url.as_str(), "main"]);
+    git_ok(&div_base, &["push", peer.to_str().unwrap(), "main"]);
+
+    let div_bare = data
+        .join("dp-repos")
+        .join(OWNER)
+        .join(div_repo)
+        .join("repo.git");
+    let div_local = scratch.path().join("div-local");
+    let _ = clone_and_commit_file(&div_bare, &div_local, "local.txt", "L\n", "local diverge");
+    git_ok(&div_local, &["push", div_push_url.as_str(), "main"]);
+    let div_peer = scratch.path().join("div-peer-work");
+    let _ = clone_and_commit_file(&peer, &div_peer, "peer.txt", "P\n", "peer diverge");
+    git_ok(&div_peer, &["push", "origin", "main"]);
+    let (code, synced_div) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{div_repo}/peer/sync"),
+        Some(write_token),
+        None,
+    );
+    assert_eq!(code, 200, "sync divdemo: {synced_div}");
+    assert_eq!(synced_div["state"]["kind"], "diverged");
+
+    // 4. GET /api/v1/fleet/train & /api/v1/metrics.
+    let (code, _) = api(addr, "GET", "/api/v1/fleet/train", None, None);
+    assert_eq!(code, 401, "unauthenticated fleet/train must return 401");
+    let (code, fleet) = api(addr, "GET", "/api/v1/fleet/train", Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "fleet/train: {fleet}");
+    assert!(
+        fleet["total_clean"].as_u64().unwrap_or(0) >= 1,
+        "expected total_clean >= 1: {fleet}"
+    );
+    assert!(
+        fleet["total_blocked"].as_u64().unwrap_or(0) >= 1,
+        "expected total_blocked >= 1: {fleet}"
+    );
+    assert_eq!(fleet["diverged_peers"], json!(1), "fleet/train: {fleet}");
+    let (code, metrics) = api(addr, "GET", "/api/v1/metrics", Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "metrics: {metrics}");
+
+    // 5. POST /maintenance with {}, {refresh_bundle: true}, and over-budget skipped_budget.
+    let maint_url = format!("/api/v1/repos/{OWNER}/{train_repo}/maintenance");
+    let (code, denied_maint) = api(
+        addr,
+        "POST",
+        &maint_url,
+        Some(write_token),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(
+        code, 403,
+        "write role cannot refresh bundle: {denied_maint}"
+    );
+    let (code, maint_not_req) = api(
+        addr,
+        "POST",
+        &maint_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 200, "maintenance default: {maint_not_req}");
+    assert_eq!(
+        maint_not_req["bundle_outcome"]["kind"], "not_requested",
+        "expected not_requested: {maint_not_req}"
+    );
+    let (code, maint_refreshed) = api(
+        addr,
+        "POST",
+        &maint_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(code, 200, "maintenance refresh_bundle: {maint_refreshed}");
+    assert_eq!(
+        maint_refreshed["bundle_outcome"]["kind"], "refreshed",
+        "expected refreshed: {maint_refreshed}"
+    );
+    assert!(
+        maint_refreshed["bundle_outcome"]["bundle_bytes"]
+            .as_i64()
+            .unwrap_or(0)
+            > 0,
+        "expected positive bundle_bytes: {maint_refreshed}"
+    );
+    assert!(
+        maint_refreshed["bundle_outcome"]["bundle_uri"].is_string(),
+        "expected string bundle_uri: {maint_refreshed}"
+    );
+
+    // Restart with a 1-byte bundle budget limit to exercise skipped_budget reclamation.
+    drop(daemon);
+    let log2 = scratch.path().join("graftd-budget.log");
+    let addr2 = free_addr();
+    let _daemon2 = spawn_daemon_with_env(
+        addr2,
+        &data,
+        &tokens,
+        &log2,
+        &[
+            ("GRAFT_ALLOW_LOCAL_UPSTREAM", "1"),
+            ("GRAFT_BUNDLE_MAX_REPO_BYTES", "1"),
+        ],
+    );
+    let (code, maint_skipped) = api(
+        addr2,
+        "POST",
+        &maint_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"refresh_bundle": true})),
+    );
+    assert_eq!(code, 200, "maintenance skipped_budget: {maint_skipped}");
+    let skipped = &maint_skipped["bundle_outcome"];
+    assert_eq!(
+        skipped["kind"], "skipped_budget",
+        "expected skipped_budget: {maint_skipped}"
+    );
+    assert!(skipped["repo_bytes"].as_i64().unwrap_or(0) > 1, "{skipped}");
+    assert_eq!(skipped["limit_bytes"], json!(1), "{skipped}");
+    assert!(
+        skipped["reclaimed_files"].as_u64().unwrap_or(0) >= 2,
+        "{skipped}"
+    );
+    assert!(
+        skipped["reclaimed_bytes"].as_u64().unwrap_or(0) > 0,
+        "{skipped}"
+    );
+
+    // 6. Verify extracted Web UI JS renders real API payloads & escapes adversarial strings.
+    let (sc, _, body) = http_call(addr2, "GET", "/", &[], None, &[]).expect("GET /");
+    assert_eq!(sc, 200, "GET / status");
+    let html = String::from_utf8_lossy(&body);
+    assert_html_scripts_valid_with_node(&html, scratch.path());
+    let fixtures = json!({
+        "metrics": metrics,
+        "fleet": fleet,
+        "maint_not_req": maint_not_req,
+        "maint_refreshed": maint_refreshed,
+        "maint_skipped": maint_skipped,
+    });
+    run_wave13_ui_vm_checks(scratch.path(), &fixtures);
 }
