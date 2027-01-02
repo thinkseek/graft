@@ -53,7 +53,10 @@ fn nested_str<'a>(value: &'a Value, outer: &str, inner: &str) -> &'a str {
 fn as_i64(value: &Value, key: &str) -> i64 {
     value
         .get(key)
-        .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64)))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX)))
+        })
         .unwrap_or(0)
 }
 
@@ -1376,5 +1379,55 @@ mod tests {
         assert!(render_note(&serde_json::json!({"id":"c1","change_number":4,"path":"a.rs","line":7,"body":"nit","author":{"login":"bob"}}), true).contains("Comment c1 on #4 a.rs:7 by bob"));
         assert!(render_train_execute(&serde_json::json!({"repo":"o/r","base_branch":"main","old_base_oid":"1111111111111111","new_base_oid":"2222222222222222","landed_numbers":[1,2],"evicted_numbers":[]})).contains("landed: #1, #2  evicted: none"));
         assert!(pretty_json(br#"{"landed_numbers":[1]}"#).contains("\"landed_numbers\""));
+    }
+
+    #[test]
+    fn as_i64_saturates_u64_overflow_and_handles_edge_values() {
+        let obj = serde_json::json!({
+            "neg": -42_i64,
+            "normal": 123_u64,
+            "above_max": (i64::MAX as u64) + 1,
+            "max": u64::MAX,
+            "text": "99",
+        });
+        assert_eq!(as_i64(&obj, "neg"), -42);
+        assert_eq!(as_i64(&obj, "normal"), 123);
+        assert_eq!(as_i64(&obj, "above_max"), i64::MAX);
+        assert_eq!(as_i64(&obj, "max"), i64::MAX);
+        assert_eq!(as_i64(&obj, "text"), 0);
+        assert_eq!(as_i64(&obj, "missing"), 0);
+    }
+
+    #[test]
+    fn pretty_json_handles_plain_text_newline_and_invalid_utf8() {
+        assert_eq!(pretty_json(b"plain text\n"), "plain text\n");
+        assert_eq!(pretty_json(b"plain text"), "plain text\n");
+        assert_eq!(
+            pretty_json(b"raw \xff\xfe bytes"),
+            "raw \u{fffd}\u{fffd} bytes\n"
+        );
+        assert_eq!(pretty_json(b"raw \xff\n"), "raw \u{fffd}\n");
+    }
+
+    #[test]
+    fn render_list_handles_empty_null_and_object_fallback() {
+        let empty = render_list(&serde_json::json!([]), "empty\n", |_, _| {
+            panic!("should not render items for empty array")
+        });
+        assert_eq!(empty, "empty\n");
+
+        let null = render_list(&Value::Null, "empty\n", |_, _| {
+            panic!("should not render items for null")
+        });
+        assert_eq!(null, "empty\n");
+
+        let obj = render_list(
+            &serde_json::json!({"error": "unexpected", "code": 500}),
+            "empty\n",
+            |_, _| panic!("should not render items for object"),
+        );
+        assert!(obj.contains("\"error\": \"unexpected\""));
+        assert!(obj.contains("\"code\": 500"));
+        assert!(obj.ends_with('\n'));
     }
 }
