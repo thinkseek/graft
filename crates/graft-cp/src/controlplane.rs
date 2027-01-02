@@ -148,6 +148,40 @@ pub enum GitHubApiMode {
     Disabled,
 }
 
+/// Opt-in background peer auto-heal policy (closed Sum; never a bool).
+///
+/// Default is [`PeerAutoHealPolicy::Disabled {}`] so diverged peers stay
+/// fail-closed unless the operator explicitly opts in via
+/// `GRAFT_PEER_AUTO_HEAL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAutoHealPolicy {
+    Disabled {},
+    Enabled {},
+}
+
+/// Parse the opt-in toggle: `1`/`true`/`yes`/`on` (ASCII case-insensitive)
+/// enable auto-heal; unset, empty, or any other value fail closed.
+#[must_use]
+pub fn parse_peer_auto_heal_policy(raw: Option<&str>) -> PeerAutoHealPolicy {
+    let raw = raw.unwrap_or("").trim();
+    if raw.eq_ignore_ascii_case("1")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
+    {
+        PeerAutoHealPolicy::Enabled {}
+    } else {
+        PeerAutoHealPolicy::Disabled {}
+    }
+}
+
+/// Read [`PeerAutoHealPolicy`] from `GRAFT_PEER_AUTO_HEAL`.
+#[must_use]
+pub fn peer_auto_heal_policy_from_env() -> PeerAutoHealPolicy {
+    let raw = std::env::var("GRAFT_PEER_AUTO_HEAL").ok();
+    parse_peer_auto_heal_policy(raw.as_deref())
+}
+
 /// Closed outcome of evaluating and healing a diverged peer tip.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -8494,6 +8528,19 @@ fn sleep_until_stop(stop: &AtomicBool, total: Duration) -> bool {
 /// Reconcile Primary+upstream repos with bounded parallelism (up to 4 workers)
 /// so multi-repo fleets converge in one round-trip instead of serially.
 fn run_peer_reconcile_pass(cp: &ControlPlane, stop: &AtomicBool) {
+    run_peer_reconcile_pass_with_policy(cp, stop, peer_auto_heal_policy_from_env());
+}
+
+/// Reconcile Primary+upstream repos under an explicit [`PeerAutoHealPolicy`].
+///
+/// When the policy is [`PeerAutoHealPolicy::Enabled {}`] and a repo converges
+/// to [`PeerSyncState::Diverged {}`], invoke Wave 10's Cairn-gated lossless
+/// self-heal and log the outcome without aborting the rest of the pass.
+pub fn run_peer_reconcile_pass_with_policy(
+    cp: &ControlPlane,
+    stop: &AtomicBool,
+    policy: PeerAutoHealPolicy,
+) {
     let now_s = timex::now().unix_seconds();
     let targets: Vec<RepoConfig> = cp
         .store
@@ -8546,6 +8593,19 @@ fn run_peer_reconcile_pass(cp: &ControlPlane, stop: &AtomicBool) {
                             short_oid(&st.peer_oid),
                             st.consecutive_failures
                         ));
+                        if matches!(st.state, PeerSyncState::Diverged {})
+                            && matches!(policy, PeerAutoHealPolicy::Enabled {})
+                        {
+                            log_peer_auto_heal_result(
+                                cfg.full_name(),
+                                cp.maybe_auto_heal_diverged_peer(
+                                    &cfg.owner,
+                                    &cfg.name,
+                                    "graft-auto-heal",
+                                    true,
+                                ),
+                            );
+                        }
                     }
                     Err(e) => timex::log_line(format!(
                         "peer reconcile {} failed: {}",
@@ -8556,6 +8616,33 @@ fn run_peer_reconcile_pass(cp: &ControlPlane, stop: &AtomicBool) {
             });
         }
     });
+}
+
+fn log_peer_auto_heal_result(repo: String, result: CpResult<Option<PeerHealReport>>) {
+    match result {
+        Ok(Some(report)) => match report.outcome {
+            PeerHealOutcome::HealedSynced {} => timex::log_line(format!(
+                "peer auto-heal {repo} healed: change={} commit={} state={}",
+                report.change_number,
+                short_oid(&report.merged_commit_oid),
+                report.peer_status.state.kind_str()
+            )),
+            PeerHealOutcome::ConflictManualRequired { conflict_paths } => {
+                timex::log_line(format!(
+                    "peer auto-heal {repo} conflict_manual_required: change={} paths={}",
+                    report.change_number,
+                    conflict_paths.join(",")
+                ));
+            }
+        },
+        Ok(None) => timex::log_line(format!(
+            "peer auto-heal {repo} skipped: cairn gate declined auto-merge"
+        )),
+        Err(e) => timex::log_line(format!(
+            "peer auto-heal {repo} failed: {}",
+            sanitize_log_error(&e.to_string())
+        )),
+    }
 }
 
 /// Run one pass of non-Primary shadow syncs independently of PeerReconcile.

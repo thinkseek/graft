@@ -3942,6 +3942,24 @@ fn apply_repo_patch(candidate: &mut RepoConfig, patch: &RepoPatch) -> CpResult<(
             .filter(|c| !c.is_empty())
             .collect();
     }
+    if let Some(globs) = &patch.scan_exclude_globs {
+        let mut normalized: Vec<String> = Vec::with_capacity(globs.len());
+        for raw in globs {
+            if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+                return Err(CpError::Invalid(
+                    "scan_exclude_globs entries must not contain NUL, CR, or LF characters"
+                        .to_string(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        normalized.sort();
+        normalized.dedup();
+        candidate.scan_exclude_globs = normalized;
+    }
     if let Some(reject) = patch.reject_ai_trailer {
         candidate.reject_ai_trailer = reject;
     }
@@ -6247,6 +6265,91 @@ mod tests {
         let all = store.list_changes("o", "uid", None).unwrap();
         let ids: HashSet<String> = all.into_iter().map(|c| c.change_id).collect();
         assert_eq!(ids.len(), 4, "all change ids must be unique");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_patch_scan_exclude_globs_normalizes_validates_and_persists() {
+        let dir = temp_dir();
+        let store = Store::open(&dir).unwrap();
+        store
+            .create_repo(RepoConfig::new("o", "scan", None))
+            .unwrap();
+        let patch = RepoPatch {
+            scan_exclude_globs: Some(vec![
+                "  tests/**  ".into(),
+                "fixtures/**".into(),
+                "tests/**".into(),
+                "".into(),
+                "   ".into(),
+            ]),
+            ..RepoPatch::default()
+        };
+        let updated = store.update_repo("o", "scan", &patch).unwrap();
+        assert_eq!(
+            updated.scan_exclude_globs,
+            vec!["fixtures/**".to_string(), "tests/**".to_string()]
+        );
+
+        // State persistence / WAL replay must keep the normalized field.
+        drop(store);
+        let reopened = Store::open(&dir).unwrap();
+        assert_eq!(
+            reopened.get_repo("o", "scan").unwrap().scan_exclude_globs,
+            vec!["fixtures/**".to_string(), "tests/**".to_string()]
+        );
+
+        // Control characters are rejected atomically with CpError::Invalid.
+        for bad in ["a\0b", "a\rb", "a\nb"] {
+            let err = reopened
+                .update_repo(
+                    "o",
+                    "scan",
+                    &RepoPatch {
+                        scan_exclude_globs: Some(vec![bad.into()]),
+                        ..RepoPatch::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, CpError::Invalid(_)),
+                "expected Invalid for {bad:?}, got {err:?}"
+            );
+        }
+        assert_eq!(
+            reopened.get_repo("o", "scan").unwrap().scan_exclude_globs,
+            vec!["fixtures/**".to_string(), "tests/**".to_string()]
+        );
+
+        // An explicit Some(vec![]) clears exclusions.
+        let cleared = reopened
+            .update_repo(
+                "o",
+                "scan",
+                &RepoPatch {
+                    scan_exclude_globs: Some(Vec::new()),
+                    ..RepoPatch::default()
+                },
+            )
+            .unwrap();
+        assert!(cleared.scan_exclude_globs.is_empty());
+
+        // Event payload redaction preserves scan_exclude_globs and strips secrets.
+        let mut cfg = RepoConfig::new("o", "scan", None);
+        cfg.scan_exclude_globs = vec!["vendor/**".into()];
+        cfg.github_webhook_secret = "top-secret".into();
+        let payload = Store::redact_repo_config_event_payload(&cfg).unwrap();
+        assert_eq!(
+            payload["scan_exclude_globs"],
+            serde_json::json!(["vendor/**"])
+        );
+        assert!(
+            payload
+                .get("github_webhook_secret")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty),
+            "webhook secret must be redacted: {payload}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

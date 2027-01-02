@@ -592,3 +592,124 @@ fn oversized_api_body_returns_http_413() {
     );
     assert!(raw.contains("request body too large"), "{raw}");
 }
+
+#[test]
+fn repo_patch_persists_normalized_scan_exclude_globs_and_updates_policy_hash() {
+    let h = Harness::start("", None);
+    let created = h.request(
+        "POST",
+        "/api/v1/repos",
+        &[("Content-Type", "application/json")],
+        br#"{"owner":"o","name":"r","mode":"primary"}"#,
+    );
+    assert_eq!(created.status, 201);
+
+    let base_pol = h.request("GET", "/api/v1/repos/o/r/policy", &[], &[]);
+    assert_eq!(base_pol.status, 200);
+    let base_hash = json_body(&base_pol)["policy"]["policy_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        json_body(&base_pol)["policy"]["scan_exclude_globs"],
+        serde_json::json!([])
+    );
+
+    // Unsorted, duplicated, whitespace-padded, and empty globs normalize
+    // deterministically (trim, drop empty, sort, dedup).
+    let patched = h.request(
+        "PATCH",
+        "/api/v1/repos/o/r",
+        &[("Content-Type", "application/json")],
+        br#"{"scan_exclude_globs":["  tests/**  ","fixtures/**","tests/**","","  "]} "#,
+    );
+    assert_eq!(
+        patched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&patched.body)
+    );
+    assert_eq!(
+        json_body(&patched)["scan_exclude_globs"],
+        serde_json::json!(["fixtures/**", "tests/**"])
+    );
+    assert_eq!(
+        h.cp.store.get_repo("o", "r").unwrap().scan_exclude_globs,
+        vec!["fixtures/**".to_string(), "tests/**".to_string()]
+    );
+
+    // Effective TrustedPolicy exposes the normalized globs and the policy_hash
+    // changes accordingly.
+    let pol = h.request("GET", "/api/v1/repos/o/r/policy", &[], &[]);
+    assert_eq!(pol.status, 200);
+    let pol_body = json_body(&pol);
+    assert_eq!(
+        pol_body["policy"]["scan_exclude_globs"],
+        serde_json::json!(["fixtures/**", "tests/**"])
+    );
+    let patched_hash = pol_body["policy"]["policy_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(patched_hash, base_hash);
+
+    // Control characters in any glob are rejected with HTTP 400 and leave the
+    // persisted config untouched.
+    for bad in [
+        br#"{"scan_exclude_globs":["ok/**","bad\u0000glob"]}"#.as_slice(),
+        br#"{"scan_exclude_globs":["bad\rglob"]}"#.as_slice(),
+        br#"{"scan_exclude_globs":["bad\nglob"]}"#.as_slice(),
+    ] {
+        let resp = h.request(
+            "PATCH",
+            "/api/v1/repos/o/r",
+            &[("Content-Type", "application/json")],
+            bad,
+        );
+        assert_eq!(
+            resp.status,
+            400,
+            "expected 400 for {:?}, got {}: {}",
+            String::from_utf8_lossy(bad),
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+    assert_eq!(
+        h.cp.store.get_repo("o", "r").unwrap().scan_exclude_globs,
+        vec!["fixtures/**".to_string(), "tests/**".to_string()]
+    );
+
+    // An explicit empty array cleanly clears exclusions and restores the
+    // baseline policy hash.
+    let cleared = h.request(
+        "PATCH",
+        "/api/v1/repos/o/r",
+        &[("Content-Type", "application/json")],
+        br#"{"scan_exclude_globs":[]}"#,
+    );
+    assert_eq!(
+        cleared.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&cleared.body)
+    );
+    assert!(
+        h.cp.store
+            .get_repo("o", "r")
+            .unwrap()
+            .scan_exclude_globs
+            .is_empty()
+    );
+    let cleared_pol = h.request("GET", "/api/v1/repos/o/r/policy", &[], &[]);
+    assert_eq!(cleared_pol.status, 200);
+    let cleared_body = json_body(&cleared_pol);
+    assert_eq!(
+        cleared_body["policy"]["scan_exclude_globs"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        cleared_body["policy"]["policy_hash"].as_str().unwrap(),
+        base_hash
+    );
+}

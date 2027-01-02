@@ -9,8 +9,12 @@ mod common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use graft_cp::controlplane::zero_change;
+use graft_cp::controlplane::{
+    PeerAutoHealPolicy, parse_peer_auto_heal_policy, run_peer_reconcile_pass_with_policy,
+    zero_change,
+};
 use graft_cp::error::CpError;
 use graft_cp::timex;
 use graft_cp::{ControlPlane, Store};
@@ -526,4 +530,162 @@ fn pre_receive_rejects_reserved_namespaces_and_default_branch_destruction_for_wr
         ))
         .unwrap();
     assert!(maint_del.allowed, "Maintainer delete main: {maint_del:?}");
+}
+
+#[test]
+fn parse_peer_auto_heal_policy_is_fail_closed() {
+    for raw in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("0"),
+        Some("false"),
+        Some("FALSE"),
+        Some("no"),
+        Some("off"),
+        Some("invalid"),
+        Some("2"),
+    ] {
+        assert_eq!(
+            parse_peer_auto_heal_policy(raw),
+            PeerAutoHealPolicy::Disabled {},
+            "raw={raw:?} must fail closed"
+        );
+    }
+    for raw in ["1", "true", "TRUE", "True", "yes", "YES", "Yes", "on", "ON"] {
+        assert_eq!(
+            parse_peer_auto_heal_policy(Some(raw)),
+            PeerAutoHealPolicy::Enabled {},
+            "raw={raw:?} must enable auto-heal"
+        );
+    }
+}
+
+#[test]
+fn peer_reconcile_pass_disabled_policy_leaves_diverged_peer_untouched() {
+    let h = Harness::new("autoheal-disabled");
+    h.create_repo("r", true);
+    let peer_oid = "d".repeat(40);
+    h.dp.probe_responses
+        .lock()
+        .unwrap()
+        .push_back(PeerProbeResponse {
+            local_oid: "a".repeat(40),
+            peer_oid: peer_oid.clone(),
+            relation: PeerRelation::Diverged {
+                merge_base: "b".repeat(40),
+            },
+        });
+
+    let stop = AtomicBool::new(false);
+    run_peer_reconcile_pass_with_policy(&h.cp, &stop, PeerAutoHealPolicy::Disabled {});
+
+    let st = h.cp.store.get_peer_status("o", "r").unwrap().unwrap();
+    assert_eq!(st.state, PeerSyncState::Diverged {});
+    assert_eq!(st.last_diverged_peer_oid, peer_oid);
+    let change =
+        h.cp.store
+            .get_change("o", "r", st.diverged_change_number)
+            .unwrap();
+    assert_eq!(
+        change.state,
+        ChangeStateKind::Open,
+        "Disabled policy must leave the diverged change open"
+    );
+    let calls = h.dp.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c == "land"),
+        "Disabled policy must not call land: {calls:?}"
+    );
+}
+
+#[test]
+fn peer_reconcile_pass_enabled_policy_heals_clean_diverged_peer() {
+    let h = Harness::new("autoheal-enabled-clean");
+    h.create_repo("r", true);
+    let peer_oid = "d".repeat(40);
+    h.dp.probe_responses
+        .lock()
+        .unwrap()
+        .push_back(PeerProbeResponse {
+            local_oid: "a".repeat(40),
+            peer_oid: peer_oid.clone(),
+            relation: PeerRelation::Diverged {
+                merge_base: "b".repeat(40),
+            },
+        });
+
+    let stop = AtomicBool::new(false);
+    run_peer_reconcile_pass_with_policy(&h.cp, &stop, PeerAutoHealPolicy::Enabled {});
+
+    let st = h.cp.store.get_peer_status("o", "r").unwrap().unwrap();
+    assert_eq!(
+        st.state,
+        PeerSyncState::Synced {},
+        "lossless auto-heal must converge a cleanly mergeable diverged peer: {st:?}"
+    );
+    let change = h.cp.store.get_change("o", "r", 1).unwrap();
+    assert_eq!(
+        change.change_id,
+        format!("peer-diverged-{}", &peer_oid[..12])
+    );
+    assert_eq!(change.state, ChangeStateKind::Merged);
+    let calls = h.dp.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().any(|c| c == "land"),
+        "Enabled policy must land the clean diverged peer: {calls:?}"
+    );
+}
+
+#[test]
+fn peer_reconcile_pass_enabled_policy_stays_fail_closed_on_semantic_conflict() {
+    let h = Harness::new("autoheal-enabled-conflict");
+    h.create_repo("r", true);
+    *h.dp.conflict.lock().unwrap() = true;
+    h.dp.probe_responses
+        .lock()
+        .unwrap()
+        .push_back(PeerProbeResponse {
+            local_oid: "a".repeat(40),
+            peer_oid: "d".repeat(40),
+            relation: PeerRelation::Diverged {
+                merge_base: "b".repeat(40),
+            },
+        });
+
+    let stop = AtomicBool::new(false);
+    run_peer_reconcile_pass_with_policy(&h.cp, &stop, PeerAutoHealPolicy::Enabled {});
+
+    let st = h.cp.store.get_peer_status("o", "r").unwrap().unwrap();
+    assert_eq!(
+        st.state,
+        PeerSyncState::Diverged {},
+        "semantic conflict must stay diverged: {st:?}"
+    );
+    let change =
+        h.cp.store
+            .get_change("o", "r", st.diverged_change_number)
+            .unwrap();
+    assert_eq!(
+        change.state,
+        ChangeStateKind::Open,
+        "conflicting diverged change must remain open for manual resolution"
+    );
+    let calls = h.dp.calls.lock().unwrap().clone();
+    assert!(
+        !calls.iter().any(|c| c == "land"),
+        "semantic conflict must never call land: {calls:?}"
+    );
+    let main_ref_writes: Vec<_> =
+        h.dp.update_ref_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.r#ref == "refs/heads/main")
+            .cloned()
+            .collect();
+    assert!(
+        main_ref_writes.is_empty(),
+        "semantic conflict must not move refs/heads/main: {main_ref_writes:?}"
+    );
 }
