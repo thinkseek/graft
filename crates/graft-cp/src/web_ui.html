@@ -397,8 +397,8 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .diff-line .old,.diff-line .new{user-select:none; text-align:right; padding-right:12px; color:var(--faint); background:var(--code-bg)}
 .diff-line .sign{text-align:center; color:var(--faint); user-select:none}
 .diff-line .code{padding-right:18px; white-space:pre; padding-left:4px}
-.diff-line.add{background:rgba(121,210,159,.10)} .diff-line.add .sign,.diff-line.add .code{color:var(--accent)}
-.diff-line.del{background:rgba(239,111,108,.10)} .diff-line.del .sign,.diff-line.del .code{color:var(--red)}
+.diff-line.add{background:rgba(121,210,159,.11)} .diff-line.add .sign{color:var(--accent)} .diff-line.add .code{color:var(--ink)}
+.diff-line.del{background:rgba(239,111,108,.11)} .diff-line.del .sign{color:var(--red)} .diff-line.del .code{color:var(--ink)}
 .diff-line.hunk{background:var(--surface-2); color:var(--muted); border-top:1px solid var(--code-border); border-bottom:1px solid var(--code-border)} .diff-line.hunk .old,.diff-line.hunk .new{background:var(--surface-2)} .diff-line.hunk .code{color:var(--muted)}
 .diff-line.meta{color:var(--faint)}
 .diff-line.nonl{color:var(--faint); font-style:italic}
@@ -612,8 +612,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .repo-stats{gap:14px}
   .repo-actions{width:100%}
   .repo-actions .btn{flex:1}
-  .kv{grid-template-columns:minmax(0,1fr); gap:4px}
-  .kv .k{margin-top:8px}
+  .kv{grid-template-columns:minmax(96px,auto) minmax(0,1fr); gap:6px 12px}
   .meta-grid{grid-template-columns:1fr; gap:2px}
   .meta-grid .k{margin-top:8px}
   .topbar-inner{gap:10px; height:56px}
@@ -636,8 +635,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .lease-form .lease-val{flex:1 1 100%}
   .lease-ttl-field{min-height:44px}
   .lease-ttl-field .input.lease-ttl{min-height:42px; width:74px; font-size:16px}
-  .toast-host{top:calc(62px + env(safe-area-inset-top)); bottom:auto; left:auto; right:max(12px,env(safe-area-inset-right)); max-width:calc(100vw - 24px); gap:6px; align-items:flex-end}
-  .toast{padding:8px 12px; font-size:12.5px}
+  .toast-host{top:calc(58px + env(safe-area-inset-top)); bottom:auto; left:auto; right:max(12px,env(safe-area-inset-right)); max-width:calc(100vw - 24px); gap:6px; align-items:flex-end}
+  .toast{padding:6px 10px; font-size:12px}
 }
 @media (max-width:440px){
   .tabs{padding-right:0; -webkit-mask-image:none; mask-image:none; gap:0}
@@ -2755,7 +2754,7 @@ async function renderRadarTrain(view,o,r,cfg,gen){
         '<div class="scan-form">'+
           '<input class="input" id="scanRefInput" type="text" value="'+esc(defaultRef)+'" placeholder="HEAD or branch" aria-label="Scan revision" spellcheck="false" autocapitalize="off">'+
           '<label class="scan-check"><input type="checkbox" id="scanSkipBinary"> Skip binary</label>'+
-          '<button class="btn btn-sm btn-primary" type="button" data-act="run-scan" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Scan</button>'+
+          '<button class="btn btn-sm" type="button" data-act="run-scan" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Scan</button>'+
         "</div>"+
         '<div id="odbScanBody"><div class="muted" style="font-size:13px">Scan a tree or delta directly from the bare ODB — no worktree checkout.</div></div>'+
       "</section>"+
@@ -2830,24 +2829,29 @@ async function loadPeer(o,r,gen){
     var stagedRow = p.staged_oid
       ? kv("Staged OID", '<span class="mono">'+esc(p.staged_oid)+"</span>"+(p.staged_at?' <span class="faint">since '+esc(fmtTime(p.staged_at))+"</span>":""))
       : "";
+    var hasSyncAt = Boolean(p.last_sync_at && !isZeroTime(p.last_sync_at));
+    var isLocalEmpty = !p.peer_url && !p.local_oid && !p.peer_oid && !p.last_synced_oid && !hasSyncAt && !(p.consecutive_failures > 0) && !p.last_error && !p.staged_oid && !(p.diverged_change_number > 0);
+    var relRaw = kindOf(p.relation)||p.relation||"";
+    var relLabel = relRaw==="empty_both" ? "in sync (empty)" : relRaw;
+    var kvRows = isLocalEmpty
+      ? kv("Mode", "Local-only primary") + kv("Peer", '<span class="muted">Not configured</span>')
+      : kv("State", kindOf(p.state)||p.state||"—")+
+        (relLabel ? kv("Relation", esc(relLabel)) : "")+
+        divRow+
+        stagedRow+
+        (p.local_oid ? kv("Local OID", '<span class="mono">'+esc(p.local_oid)+"</span>") : "")+
+        (p.peer_oid ? kv("Peer OID", '<span class="mono">'+esc(p.peer_oid)+"</span>") : "")+
+        (p.last_synced_oid ? kv("Last synced", '<span class="mono">'+esc(p.last_synced_oid)+"</span>") : "")+
+        (hasSyncAt ? kv("Last attempt", esc(fmtTime(p.last_sync_at))) : "")+
+        ((p.consecutive_failures||0) > 0 ? kv("Failures", '<span style="color:var(--red)">'+esc(String(p.consecutive_failures))+"</span>") : "")+
+        (p.last_error ? kv("Last error", esc(p.last_error)) : "")+
+        (p.peer_url ? kv("Peer URL", esc(p.peer_url)) : "");
     host.innerHTML=
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
         '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
         (canWrite?'<button class="btn btn-sm'+(p.peer_url?' btn-primary':'')+'" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>':"")+
       "</div>"+
-      '<div class="kv">'+
-        kv("State", kindOf(p.state)||p.state||"—")+
-        kv("Relation", kindOf(p.relation)||p.relation||"—")+
-        divRow+
-        stagedRow+
-        kv("Local OID", p.local_oid?('<span class="mono">'+esc(p.local_oid)+"</span>"):"—")+
-        kv("Peer OID", p.peer_oid?('<span class="mono">'+esc(p.peer_oid)+"</span>"):"—")+
-        kv("Last synced", p.last_synced_oid?('<span class="mono">'+esc(p.last_synced_oid)+"</span>"):"—")+
-        kv("Last attempt", p.last_sync_at?esc(fmtTime(p.last_sync_at)):"—")+
-        kv("Failures", String(p.consecutive_failures||0))+
-        (p.last_error?kv("Last error",esc(p.last_error)):"")+
-        kv("Peer URL", p.peer_url?esc(p.peer_url):"—")+
-      "</div>";
+      '<div class="kv">'+kvRows+"</div>";
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 function kv(k,v){ return '<span class="k">'+esc(k)+'</span><span class="v">'+v+"</span>"; }
@@ -2923,10 +2927,10 @@ async function loadRadar(o,r,gen){
     var html='<div class="kv">'+
       kv("Active changes",String(rep.active_changes||0))+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+
-      kv("Overlapping pairs",String(overlaps.length)+(conflictsCount?' (<span style="color:var(--red)">'+conflictsCount+" conflicts</span>)":""))+
-      kv("Dangling deletions",dangling.length?('<span style="color:var(--red)">'+dangling.length+"</span>"):"0")+
-      kv("Budget alerts",budgets.length?('<span style="color:var(--amber)">'+budgets.length+"</span>"):"0")+
-      kv("Hotspot contention",String(hot.length))+"</div>";
+      (overlaps.length ? kv("Overlapping pairs",String(overlaps.length)+(conflictsCount?' (<span style="color:var(--red)">'+conflictsCount+" conflicts</span>)":"")) : "")+
+      (dangling.length ? kv("Dangling deletions",'<span style="color:var(--red)">'+dangling.length+"</span>") : "")+
+      (budgets.length ? kv("Budget alerts",'<span style="color:var(--amber)">'+budgets.length+"</span>") : "")+
+      (hot.length ? kv("Hotspot contention",String(hot.length)) : "")+"</div>";
 
     if(overlaps.length){
       html+='<div class="radar-subhead">Pairwise Overlaps</div>'+overlaps.slice(0,10).map(function(p){
@@ -3110,15 +3114,16 @@ function paintPlanner(o,r){
       "</label>";
     }).join("")+"</div>";
     var count=selectedPlannerNums(ps).length;
-    var hasPlanExec=Boolean(ps.plan && Array.isArray(ps.plan.included) && ps.plan.included.length>0 && ps.plan.batch_digest);
     html+='<div class="planner-toolbar">'+
-      '<button class="btn btn-sm'+(hasPlanExec?'':' btn-primary')+'" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
+      '<button class="btn btn-sm" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
       '<label class="scan-check"><input type="checkbox" id="planMaterialize" data-act="plan-materialize"'+(ps.materialize?" checked":"")+(ps.busy?" disabled":"")+'> Materialize speculative commit</label>'+
       '<span class="muted" id="planSelectedCount" style="font-size:12px">'+count+' selected</span>'+
     "</div>";
   }
   html+='<div id="plannerResult">'+renderPlanResult(o,r,ps)+"</div>";
   host.innerHTML=html;
+  var trainExec=$('[data-act="train-execute"]');
+  if(trainExec) trainExec.classList.toggle("btn-primary", !$("#execBatchBtn"));
 }
 function planDigestHtml(digest){
   if(!digest) return '<span class="muted" style="font-size:12px">no digest</span>';
@@ -3318,21 +3323,18 @@ function renderReadiness(o,r,cfg){
         '<button class="btn btn-sm" id="runMaintainBtn" type="button" data-act="run-maintain" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Maintenance</button>'+
       '</div>'
     : "";
+  var rows =
+    (cfg.bundle_uri ? kv("Bundle URI", '<span class="mono">'+esc(cfg.bundle_uri)+"</span>") : "")+
+    (cfg.upstream_url ? kv("Upstream", '<span class="mono">'+esc(cfg.upstream_url)+"</span>") : "")+
+    (cfg.mirror_url ? kv("Mirror", '<span class="mono">'+esc(cfg.mirror_url)+"</span>") : "")+
+    (hidden.length ? kv("Hidden ref prefixes", '<div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div>") : "");
   return '<div class="readiness-head">'+
       '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+
       '<span class="pill '+(shadow?"info":"")+'">'+esc(modeKind)+"</span>"+
       '<span class="pill '+(shadow?"ok":"")+'">read-through '+(shadow?"enabled":"off")+"</span>"+
       maintBtns+
     "</div>"+
-    '<div class="kv">'+
-      kv("Bundle access", esc(access))+
-      kv("Bundle URI", cfg.bundle_uri?'<span class="mono">'+esc(cfg.bundle_uri)+"</span>":'<span class="faint">not configured</span>')+
-      kv("Mode", esc(modeKind))+
-      kv("Read-through", shadow?"pull-on-miss (shadow)":"disabled (primary)")+
-      kv("Upstream", cfg.upstream_url?'<span class="mono">'+esc(cfg.upstream_url)+"</span>":'<span class="faint">none</span>')+
-      kv("Mirror", cfg.mirror_url?'<span class="mono">'+esc(cfg.mirror_url)+"</span>":'<span class="faint">none</span>')+
-      kv("Hidden ref prefixes", hidden.length?'<div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div>":'<span class="faint">none</span>')+
-    "</div>";
+    (rows ? '<div class="kv">'+rows+"</div>" : '<div class="muted" style="font-size:13px">Default primary storage — no bundle URI or mirror configured.</div>');
 }
 function renderMaintainResult(res){
   res=res||{};
