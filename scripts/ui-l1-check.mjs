@@ -362,10 +362,99 @@ async function main() {
     }
     await auditAt('ops-readiness desktop', false);
 
+    // Ops closed-loop controls: toggle bundle_access, run maintenance, acquire lease.
+    await evalJs('document.querySelector("[data-act=\'toggle-bundle-access\']").click();');
+    await waitJs('document.querySelector("#readinessBody").textContent.includes("AuthenticatedOnly")', 'bundle access AuthenticatedOnly');
+    await evalJs('document.querySelector("[data-act=\'toggle-bundle-access\']").click();');
+    await waitJs('!!document.querySelector(".modal-back [data-ok]")', 'public bundle confirm modal');
+    await evalJs('document.querySelector(".modal-back [data-ok]").click();');
+    await waitJs('document.querySelector("#readinessBody").textContent.includes("PublicRead")', 'bundle access PublicRead');
+
+    await evalJs('document.querySelector("[data-act=\'run-maintain\']").click();');
+    await waitJs('!!document.querySelector("#maintainStats")', 'maintenance stats');
+    const maintText = await evalJs('document.querySelector("#maintainStats").textContent');
+    for (const needle of ['Packs', 'Refs', 'Disk', 'Bundle', 'Closed pruned', 'Duration']) {
+      if (!maintText.includes(needle)) throw new Error(`maintain stats missing ${needle}: ${maintText.slice(0, 400)}`);
+    }
+    if (!/\d+ ms/.test(maintText)) throw new Error(`maintain duration missing: ${maintText.slice(0, 400)}`);
+
+    await evalJs(`document.querySelector("#leaseScopeKind").value='path_prefix';document.querySelector("#leaseScopeValue").value='src/main.rs';document.querySelector("#leaseTtlSeconds").value='1800';document.querySelector("[data-act='claim-lease']").click();`);
+    await waitJs('!!document.querySelector("#leasesBody .lease-item") && document.querySelector("#leasesBody").textContent.includes("src/main.rs")', 'acquired lease');
+    const leaseText = await evalJs('document.querySelector("#leasesBody").textContent');
+    if (!leaseText.includes('path_prefix') || !leaseText.includes('src/main.rs')) {
+      throw new Error(`acquired lease text unexpected: ${leaseText.slice(0, 400)}`);
+    }
+    await auditAt('ops-controls desktop', false);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await auditAt('ops-controls mobile', true);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // CAP-19: materialize speculative batch commit, verify fail-closed attestation
+    // error, attest exact triple, then execute verified batch atomically.
+    const rcPatch = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo`, {
+      method: 'PATCH', headers: authJson,
+      body: JSON.stringify({ required_checks: ['ci/l1'] }),
+    });
+    if (!rcPatch.ok) throw new Error(`patch required_checks failed: ${rcPatch.status}`);
+    await evalJs(`location.hash='#/repo/uiowner/webdemo/radar';`);
+    await waitJs('!!document.querySelector("#planMaterialize") && !!document.querySelector("#plannerBody .plan-candidate input:checked")', 'planner ready for CAP-19');
+    await evalJs('if (!document.querySelector("#planMaterialize").checked) document.querySelector("#planMaterialize").click(); document.querySelector("[data-act=\'plan-batch\']").click();');
+    await waitJs('!!document.querySelector("#execBatchBtn") && !!document.querySelector("#planSpecCommit")', 'materialized batch plan');
+    const matPlanText = await evalJs('document.querySelector("#planResult").textContent');
+    for (const needle of ['Spec commit', 'Spec ref', 'refs/graft/train/batch/']) {
+      if (!matPlanText.includes(needle)) throw new Error(`materialized plan missing ${needle}: ${matPlanText.slice(0, 400)}`);
+    }
+    const specOid = await evalJs('document.querySelector("#planSpecCommit").dataset.copy || ""');
+    if (specOid.length !== 40) throw new Error(`expected 40-hex speculative commit oid, got ${specOid}`);
+    const digestPrefix = (await evalJs('document.querySelector("#planResult .plan-digest").dataset.copy || ""')).slice(0, 16);
+
+    await evalJs('document.querySelector("#execBatchBtn").click();');
+    await waitJs('!!document.querySelector(".modal-back [data-ok]")', 'execute batch confirm modal');
+    const confirmText = await evalJs('document.querySelector(".modal-back .modal").textContent');
+    if (!confirmText.includes(`#${chNum}`) || !confirmText.includes(digestPrefix)) {
+      throw new Error(`execute batch confirm missing change/digest: ${confirmText.slice(0, 400)}`);
+    }
+    await evalJs('document.querySelector(".modal-back [data-ok]").click();');
+    await waitJs('!!document.querySelector("#execBatchError")', 'fail-closed attestation error');
+    const execErrText = await evalJs('document.querySelector("#execBatchError").textContent');
+    if (!execErrText.includes('ci/l1') || !execErrText.includes('missing')) {
+      throw new Error(`exec batch error unexpected: ${execErrText.slice(0, 400)}`);
+    }
+    await auditAt('radar-exec-failclosed desktop', false);
+
+    const polRes = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/policy`, { headers: authJson });
+    if (!polRes.ok) throw new Error(`get policy failed: ${polRes.status}`);
+    const pol = await polRes.json();
+    const attRes = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/attestations`, {
+      method: 'POST', headers: authJson,
+      body: JSON.stringify({
+        check_id: 'ci/l1', verdict: 'pass',
+        base_oid: pol.base_oid, head_oid: specOid, policy_hash: pol.policy.policy_hash,
+      }),
+    });
+    if (!attRes.ok) throw new Error(`post attestation failed: ${attRes.status}`);
+
+    await evalJs('document.querySelector("#execBatchBtn").click();');
+    await waitJs('!!document.querySelector(".modal-back [data-ok]")', 'attested execute batch confirm modal');
+    await evalJs('document.querySelector(".modal-back [data-ok]").click();');
+    await waitJs('!!document.querySelector("#execBatchResult")', 'verified batch execute result');
+    const execOkText = await evalJs('document.querySelector("#execBatchResult").textContent');
+    for (const needle of [`#${chNum}`, `#${chBNum}`, 'Released leases', 'New base OID']) {
+      if (!execOkText.includes(needle)) throw new Error(`exec batch result missing ${needle}: ${execOkText.slice(0, 400)}`);
+    }
+    const leasesAfter = await (await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo/leases`, { headers: authJson })).json();
+    if (!Array.isArray(leasesAfter) || leasesAfter.length !== 0) {
+      throw new Error(`expected 0 leases after batch land, got ${JSON.stringify(leasesAfter)}`);
+    }
+    await auditAt('radar-exec-success desktop', false);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await auditAt('radar-exec-success mobile', true);
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
     if (cdp.errors.length) console.log(`  consoleErrors: ${cdp.errors.slice(0, 5).join(' | ')}`);
     cdp.close();
-    const failCount = totals.overflow + totals.consoleErrors + totals.autospaceFails + totals.contrastVeto + totals.contrastAaFail + totals.touchVeto + totals.codeWrapFails;
-    console.log(`VERDICT: ${failCount > 0 ? 'Veto' : totals.touchWarn > 0 ? 'Warn' : 'Pass'} ${JSON.stringify(totals)}`);
+    const failCount = totals.overflow + totals.consoleErrors + totals.autospaceFails + totals.contrastVeto + totals.contrastAaFail + totals.touchVeto + totals.touchWarn + totals.codeWrapFails;
+    console.log(`VERDICT: ${failCount > 0 ? 'Veto' : 'Pass'} ${JSON.stringify(totals)}`);
     if (failCount > 0) process.exitCode = 1;
   } finally {
     graftd.kill('SIGKILL'); chrome.kill('SIGKILL'); fs.rmSync(tmp, { recursive: true, force: true });

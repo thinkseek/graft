@@ -549,6 +549,11 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .scan-metric .v{font-size:16px;font-weight:720;margin-top:2px;overflow-wrap:anywhere}
 .findings-table td{overflow-wrap:anywhere}
 .readiness-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.lease-form{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
+.lease-form .input{padding:8px 10px;font-size:13px;width:auto;min-width:0}
+.lease-form .lease-kind{flex:0 0 auto}
+.lease-form .lease-val{flex:1 1 150px}
+.lease-form .lease-ttl{width:92px;flex:0 0 auto}
 
 footer.site{border-top:1px solid var(--border); padding:22px 0 calc(22px + env(safe-area-inset-bottom)); color:var(--faint); font-size:12.5px}
 footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
@@ -561,7 +566,7 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 @media (max-width:720px), (pointer:coarse){
   .health summary{min-height:44px; padding:11px 0}
   .tab{display:inline-flex; align-items:center; justify-content:center; min-height:44px}
-  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px}
+  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px; padding:12px 11px; line-height:1.45; box-sizing:border-box}
   .icon-btn{min-width:44px; min-height:44px; width:44px; height:44px}
   .filter-chip{display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 16px}
   .ref-select,.search-input,.input{min-height:44px; font-size:16px}
@@ -607,11 +612,14 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .land-group .btn{flex:1}
   .login-card{padding:30px 24px 26px}
   .clone-box{flex:1 1 0; min-width:0; min-height:44px; padding:2px 2px 2px 10px; gap:6px}
-  .clone-box .btn-sm{min-width:44px; min-height:44px; padding:0 10px}
+  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px; padding:12px 11px; line-height:1.45; box-sizing:border-box}
+  .clone-box .btn-sm{min-width:44px; min-height:44px; padding:0 10px; box-sizing:border-box}
   .clone-box code{font-size:12px}
   .bisect-grid{grid-template-columns:minmax(0,1fr)}
   .scan-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
   .plan-meta-row .k{min-width:0}
+  .lease-form .input{font-size:16px; min-height:44px}
+  .lease-form .lease-val{flex:1 1 100%}
 }
 @media (max-width:640px){
   .repo-card{padding:16px}
@@ -2736,18 +2744,43 @@ async function renderRadarTrain(view,o,r,cfg,gen){
 async function renderOps(view,o,r,cfg,gen){
   document.title="Ops · "+o+"/"+r+" · graft";
   var head=repoHeader(o,r,cfg,"ops",cfg.default_branch);
+  var canLease=atLeast(state.me&&state.me.role,"write") && !isShadowReadOnly(cfg);
+  var leaseFormHtml=canLease
+    ? '<form class="lease-form" id="acquireLeaseForm" novalidate>'+
+        '<select class="input lease-kind" id="leaseScopeKind" aria-label="Lease scope kind">'+
+          '<option value="path_prefix" selected>path_prefix</option>'+
+          '<option value="issue">issue</option>'+
+        '</select>'+
+        '<input class="input lease-val" id="leaseScopeValue" type="text" placeholder="src/ or issue #123" aria-label="Lease scope value" spellcheck="false" autocomplete="off">'+
+        '<input class="input lease-ttl" id="leaseTtlSeconds" type="number" min="60" max="86400" value="1800" aria-label="Lease TTL seconds">'+
+        '<button class="btn btn-sm btn-primary" id="claimLeaseBtn" type="button" data-act="claim-lease" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Acquire Lease</button>'+
+      '</form>'+
+      '<div class="field-err" id="leaseFormErr" role="alert" hidden style="margin-top:6px"></div>'
+    : "";
   view.innerHTML=head+
     '<div class="ops-grid">'+
       '<section class="card card-pad" id="peerCard"><div class="section-title">PeerReconcile</div><div id="peerBody"><div class="spinner"></div></div></section>'+
-      '<section class="card card-pad"><div class="section-title">Active Leases</div><div id="leasesBody"><div class="spinner"></div></div></section>'+
+      '<section class="card card-pad" id="leasesCard"><div class="section-title">Active Leases</div><div id="leasesBody"><div class="spinner"></div></div>'+leaseFormHtml+'</section>'+
     "</div>"+
     '<div style="height:16px"></div>'+
-    '<section class="card card-pad" id="readinessCard"><div class="section-title">Bundle-URI &amp; Shadow Readiness</div><div id="readinessBody">'+renderReadiness(o,r,cfg)+"</div></section>"+
+    '<section class="card card-pad" id="readinessCard"><div class="section-title">Bundle-URI &amp; Shadow Readiness</div>'+
+      '<div id="readinessBody">'+renderReadiness(o,r,cfg)+'</div>'+
+      '<div class="field-err" id="readinessErr" role="alert" hidden style="margin-top:8px"></div>'+
+      '<div id="maintainResult"></div>'+
+      '<div id="shadowReadiness"></div>'+
+    '</section>'+
     '<div style="height:16px"></div>'+
     '<section class="card card-pad"><div class="section-title">Live Event Log</div>'+
       '<div class="log-box" id="eventLog" aria-live="polite"></div>'+
     "</section>";
 
+  var leaseForm=$("#acquireLeaseForm");
+  if(leaseForm){
+    leaseForm.addEventListener("submit",function(e){
+      e.preventDefault();
+      var b=$("#claimLeaseBtn"); if(b) b.click();
+    });
+  }
   loadPeer(o,r,gen);
   loadLeases(o,r,gen);
   if(isShadowMode(cfg)) loadShadowReadiness(o,r,gen);
@@ -2976,7 +3009,7 @@ async function loadTrain(o,r,gen){
 function plannerState(o,r){
   var key=o+"/"+r;
   if(!state.planners[key]){
-    state.planners[key]={changes:[],statuses:{},selected:{},trainBase:"",loaded:false,plan:null,bisect:null,busy:false,error:""};
+    state.planners[key]={changes:[],statuses:{},selected:{},trainBase:"",loaded:false,materialize:false,plan:null,bisect:null,execReport:null,execError:"",busy:false,error:""};
   }
   return state.planners[key];
 }
@@ -3042,6 +3075,7 @@ function paintPlanner(o,r){
     var count=selectedPlannerNums(ps).length;
     html+='<div class="planner-toolbar">'+
       '<button class="btn btn-sm btn-primary" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
+      '<label class="scan-check"><input type="checkbox" id="planMaterialize" data-act="plan-materialize"'+(ps.materialize?" checked":"")+(ps.busy?" disabled":"")+'> Materialize speculative commit</label>'+
       '<span class="muted" id="planSelectedCount" style="font-size:12px">'+count+' selected</span>'+
     "</div>";
   }
@@ -3091,26 +3125,68 @@ function renderBatchPlanBody(o,r,plan){
   plan=plan||{};
   var included=Array.isArray(plan.included)?plan.included:[];
   var excluded=Array.isArray(plan.excluded)?plan.excluded:[];
+  var specCommit=plan.speculative_commit_oid?String(plan.speculative_commit_oid):"";
+  var specCommitHtml=specCommit
+    ? '<div class="plan-meta-row"><span class="k">Spec commit</span><button class="sha-chip" id="planSpecCommit" type="button" data-act="copy" data-copy="'+esc(specCommit)+'" title="Copy speculative commit OID: '+esc(specCommit)+'">'+esc(shortOid(specCommit))+"</button></div>"
+    : "";
   return '<div class="plan-meta">'+
     '<div class="plan-meta-row"><span class="k">Batch digest</span>'+planDigestHtml(plan.batch_digest)+"</div>"+
     '<div class="plan-meta-row"><span class="k">Drift</span>'+driftVerdictHtml(plan.drift_verdict)+"</div>"+
     '<div class="plan-meta-row"><span class="k">Final tree</span>'+planTreeHtml(plan.final_tree_oid)+"</div>"+
-    (plan.speculative_ref?'<div class="plan-meta-row"><span class="k">Spec ref</span><span class="mono" style="font-size:12px">'+esc(plan.speculative_ref)+"</span></div>":"")+
+    specCommitHtml+
+    (plan.speculative_ref?'<div class="plan-meta-row"><span class="k">Spec ref</span><span class="mono" style="font-size:12px;overflow-wrap:anywhere">'+esc(plan.speculative_ref)+"</span></div>":"")+
   "</div>"+
   '<div class="radar-subhead">Included ('+included.length+")</div>"+
   '<div class="pill-row" style="margin-top:0">'+planChangeLinks(o,r,included,"ok")+"</div>"+
   planExcludedHtml(o,r,excluded);
 }
+function renderBatchExecResult(o,r,ps){
+  var out="";
+  if(ps.execError){
+    out+='<div class="banner bad" id="execBatchError" role="alert" style="margin-top:10px;border-radius:10px;overflow-wrap:anywhere">'+esc(ps.execError)+"</div>";
+  }
+  if(ps.execReport){
+    var rep=ps.execReport;
+    var landed=Array.isArray(rep.landed_changes)?rep.landed_changes:[];
+    var released=Number(rep.released_leases)||0;
+    var landedHtml=landed.length
+      ? landed.map(function(n){
+          return '<a class="path-chip ok" href="#/repo/'+enc(o)+"/"+enc(r)+'/change/'+esc(n)+'">#'+esc(n)+"</a>";
+        }).join(" ")
+      : '<span class="faint">none</span>';
+    var newBase=rep.new_base_oid?String(rep.new_base_oid):"";
+    var newBaseHtml=newBase
+      ? '<button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(newBase)+'" title="Copy new base OID: '+esc(newBase)+'">'+esc(shortOid(newBase))+"</button>"
+      : '<span class="faint">—</span>';
+    out+='<div class="plan-result" id="execBatchResult">'+
+      '<div class="banner ok" style="border-radius:10px;margin-bottom:10px">Verified batch landed atomically ('+landed.length+' change'+(landed.length===1?"":"s")+').</div>'+
+      '<div class="kv">'+
+        kv("Landed changes", landedHtml)+
+        kv("Released leases", '<span class="num">'+esc(String(released))+"</span>")+
+        kv("New base OID", newBaseHtml)+
+        kv("Batch digest", planDigestHtml(rep.batch_digest))+
+      "</div>"+
+    "</div>";
+  }
+  return out;
+}
 function renderPlanResult(o,r,ps){
   var html="";
   if(ps.error) html+='<div class="field-err" role="alert" style="margin-top:10px">'+esc(ps.error)+"</div>";
-  if(!ps.plan) return html;
+  if(!ps.plan) return html+renderBatchExecResult(o,r,ps);
   var included=Array.isArray(ps.plan.included)?ps.plan.included:[];
+  var cfg=state.configs[o+"/"+r];
+  var modeKind=kindOf(cfg&&cfg.mode)||(cfg&&cfg.mode)||"";
+  var canExecBatch=Boolean(included.length>0 && ps.plan.batch_digest && modeKind==="primary" && atLeast(state.me&&state.me.role,"maintainer"));
   html+='<div class="plan-result" id="planResult">'+renderBatchPlanBody(o,r,ps.plan);
-  if(included.length>=2){
-    html+='<div style="margin-top:12px"><button class="btn btn-sm" id="bisectBtn" type="button" data-act="bisect-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy?" disabled":"")+'>Bisect Split</button></div>';
+  if(canExecBatch || included.length>=2){
+    html+='<div class="form-actions" style="margin-top:12px">'+
+      (canExecBatch?'<button class="btn btn-sm btn-primary" id="execBatchBtn" type="button" data-act="execute-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy?" disabled":"")+'>Execute Verified Batch</button>':"")+
+      (included.length>=2?'<button class="btn btn-sm" id="bisectBtn" type="button" data-act="bisect-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy?" disabled":"")+'>Bisect Split</button>':"")+
+    "</div>";
   }
   html+="</div>";
+  html+=renderBatchExecResult(o,r,ps);
   if(ps.bisect){
     var b=ps.bisect, left=b.left||{}, right=b.right||{};
     var inputs=Array.isArray(b.input_changes)?b.input_changes.map(function(n){ return "#"+n; }).join(", "):"";
@@ -3190,14 +3266,23 @@ function bundleAccessLabel(cfg){
 function renderReadiness(o,r,cfg){
   cfg=cfg||{};
   var access=bundleAccessLabel(cfg);
-  var accessCls=access==="PublicRead"?"warn":"ok";
+  var isPublic=access==="PublicRead";
+  var accessCls=isPublic?"warn":"ok";
   var modeKind=kindOf(cfg.mode)||cfg.mode||"primary";
   var shadow=isShadowMode(cfg);
   var hidden=Array.isArray(cfg.hide_ref_prefixes)?cfg.hide_ref_prefixes:[];
+  var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
+  var nextAccess=isPublic?"authenticated":"public_read";
+  var toggleLabel=isPublic?"Restrict to AuthenticatedOnly":"Enable PublicRead Bundles";
+  var maintBtns=canMaintain
+    ? '<button class="btn btn-sm" id="toggleBundleAccessBtn" type="button" data-act="toggle-bundle-access" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-next="'+esc(nextAccess)+'">'+esc(toggleLabel)+'</button>'+
+      '<button class="btn btn-sm btn-primary" id="runMaintainBtn" type="button" data-act="run-maintain" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Maintenance</button>'
+    : "";
   return '<div class="readiness-head">'+
       '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+
       '<span class="pill '+(shadow?"info":"")+'">'+esc(modeKind)+"</span>"+
       '<span class="pill '+(shadow?"ok":"")+'">read-through '+(shadow?"enabled":"off")+"</span>"+
+      maintBtns+
     "</div>"+
     '<div class="kv">'+
       kv("Bundle access", esc(access))+
@@ -3207,16 +3292,37 @@ function renderReadiness(o,r,cfg){
       kv("Upstream", cfg.upstream_url?'<span class="mono">'+esc(cfg.upstream_url)+"</span>":'<span class="faint">none</span>')+
       kv("Mirror", cfg.mirror_url?'<span class="mono">'+esc(cfg.mirror_url)+"</span>":'<span class="faint">none</span>')+
       kv("Hidden ref prefixes", hidden.length?'<span class="mono">'+esc(hidden.join(", "))+"</span>":'<span class="faint">none</span>')+
-    "</div>"+
-    '<div id="shadowReadiness"></div>';
+    "</div>";
+}
+function renderMaintainResult(res){
+  res=res||{};
+  var packs=(res.packs_before||0)+" \u2192 "+(res.packs_after||0);
+  var refs=(res.ref_tables_before||0)+" \u2192 "+(res.ref_tables_after||0);
+  var disk=fmtBytes(res.disk_bytes_before)+" \u2192 "+fmtBytes(res.disk_bytes_after);
+  return '<div class="radar-subhead">Maintenance Result</div>'+
+    '<div class="scan-metrics" id="maintainStats">'+
+      scanMetricHtml("Packs",packs)+
+      scanMetricHtml("Refs",refs)+
+      scanMetricHtml("Disk",disk)+
+      scanMetricHtml("Bundle",fmtBytes(res.bundle_bytes))+
+      scanMetricHtml("Closed pruned",res.closed_changes_pruned||0)+
+      scanMetricHtml("Duration",(res.duration_ms||0)+" ms")+
+    "</div>";
 }
 async function loadShadowReadiness(o,r,gen){
   var host=$("#shadowReadiness"); if(!host) return;
+  var cfg=state.configs[o+"/"+r];
+  var canSyncShadow=isShadowMode(cfg) && atLeast(state.me&&state.me.role,"maintainer");
+  var headHtml='<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0 8px">'+
+    '<div class="radar-subhead" style="margin:0;flex:1">Shadow Sync Status</div>'+
+    (canSyncShadow?'<button class="btn btn-sm btn-primary" id="syncShadowBtn" type="button" data-act="sync-shadow" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Shadow Now</button>':"")+
+  '</div>'+
+  '<div class="field-err" id="shadowSyncErr" role="alert" hidden style="margin-bottom:8px"></div>';
   try{
     var s=await api("/api/v1/repos/"+enc(o)+"/"+enc(r)+"/shadow/status");
     if(gen!==undefined && gen!==state.routeGen) return;
     host=$("#shadowReadiness"); if(!host) return;
-    host.innerHTML='<div class="radar-subhead">Shadow Sync Status</div><div class="kv">'+
+    host.innerHTML=headHtml+'<div class="kv">'+
       kv("Last sync", esc(fmtTime(s.last_sync_at)))+
       kv("Base OID", s.base_oid?'<span class="mono">'+esc(s.base_oid)+"</span>":"—")+
       kv("Upstream refs", String(s.upstream_ref_count||0))+
@@ -3227,14 +3333,15 @@ async function loadShadowReadiness(o,r,gen){
   }catch(e){
     if(gen!==undefined && gen!==state.routeGen) return;
     host=$("#shadowReadiness"); if(!host) return;
-    host.innerHTML='<div class="radar-subhead">Shadow Sync Status</div><div class="muted" style="font-size:12.5px">'+esc(e.message||"shadow status unavailable")+"</div>";
+    host.innerHTML=headHtml+'<div class="muted" style="font-size:12.5px">'+esc(e.message||"shadow status unavailable")+"</div>";
   }
 }
 
 function classifyEventTargets(evType){
   var t=String(evType||"").toLowerCase();
   if(!t) return [];
-  if(t.indexOf("peer.")===0 || t.indexOf("shadow.")===0) return ["peer"];
+  if(t.indexOf("peer.")===0) return ["peer"];
+  if(t.indexOf("shadow.")===0) return ["peer","shadow"];
   if(t.indexOf("lease.")===0) return ["leases"];
   if(t.indexOf("train.")===0) return ["train","radar","planner"];
   if(t==="change.closed" || t==="change.deleted") return ["radar","train","leases","planner"];
@@ -3247,12 +3354,13 @@ function connectEvents(o,r,gen,opts){
   opts=opts||{};
   var lastSeq=0;
   var refreshTimer=null;
-  var dirty={peer:false, leases:false, radar:false, train:false, planner:false};
+  var dirty={peer:false, shadow:false, leases:false, radar:false, train:false, planner:false};
   function scheduleFilteredRefresh(evType){
     var targets=classifyEventTargets(evType);
     var any=false;
     targets.forEach(function(k){
       if(k==="peer" && $("#peerBody")){ dirty.peer=true; any=true; }
+      else if(k==="shadow" && $("#shadowReadiness") && isShadowMode(state.configs[o+"/"+r])){ dirty.shadow=true; any=true; }
       else if(k==="leases" && $("#leasesBody")){ dirty.leases=true; any=true; }
       else if(k==="radar" && $("#radarBody")){ dirty.radar=true; any=true; }
       else if(k==="train" && $("#trainBody")){ dirty.train=true; any=true; }
@@ -3264,6 +3372,7 @@ function connectEvents(o,r,gen,opts){
       refreshTimer=null;
       if(gen!==state.routeGen) return;
       if(dirty.peer){ dirty.peer=false; loadPeer(o,r,gen); }
+      if(dirty.shadow){ dirty.shadow=false; loadShadowReadiness(o,r,gen); }
       if(dirty.leases){ dirty.leases=false; loadLeases(o,r,gen); }
       if(dirty.radar){ dirty.radar=false; loadRadar(o,r,gen); }
       if(dirty.train){ dirty.train=false; loadTrain(o,r,gen); }
@@ -3396,6 +3505,34 @@ document.addEventListener("click", async function(e){
     var o=r.parts[1], rn=r.parts[2];
     go("#/repo/"+enc(o)+"/"+enc(rn)+"/changes?state="+enc(s));
   }
+  else if(act==="claim-lease"){
+    var clo=actEl.dataset.o, clr=actEl.dataset.r;
+    var skEl=$("#leaseScopeKind"), svEl=$("#leaseScopeValue"), sttlEl=$("#leaseTtlSeconds"), lerr=$("#leaseFormErr");
+    var skind=(skEl && skEl.value)||"path_prefix";
+    var sval=(svEl && svEl.value.trim())||"";
+    var sttl=Number(sttlEl && sttlEl.value);
+    if(!sval){
+      if(lerr){ lerr.textContent="Lease scope value is required."; lerr.hidden=false; }
+      if(svEl) svEl.focus();
+      return;
+    }
+    if(!isFinite(sttl) || sttl<=0){
+      if(lerr){ lerr.textContent="Lease TTL must be a positive number of seconds."; lerr.hidden=false; }
+      if(sttlEl) sttlEl.focus();
+      return;
+    }
+    if(lerr){ lerr.textContent=""; lerr.hidden=true; }
+    actEl.disabled=true; actEl.textContent="Acquiring…";
+    try{
+      await api("/api/v1/repos/"+enc(clo)+"/"+enc(clr)+"/leases",{method:"POST", json:{scope_kind:skind, scope_value:sval, ttl_seconds:Math.floor(sttl)}});
+      if(svEl) svEl.value="";
+      toast("Lease acquired: "+skind+" "+sval);
+      await loadLeases(clo,clr);
+    }catch(err){
+      if(lerr){ lerr.textContent=err.message||"Lease claim failed"; lerr.hidden=false; }
+      toast("Lease claim failed: "+err.message,"error");
+    }finally{ if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Acquire Lease"; } }
+  }
   else if(act==="release-lease"){
     var lo2=actEl.dataset.o, lr2=actEl.dataset.r, lid=actEl.dataset.id;
     actEl.disabled=true;
@@ -3433,10 +3570,13 @@ document.addEventListener("click", async function(e){
     var ps=plannerState(po,pr);
     var nums=selectedPlannerNums(ps);
     if(!nums.length){ toast("Select at least one change to plan","warn"); return; }
-    ps.busy=true; ps.error="";
+    var matEl=$("#planMaterialize");
+    var materialize=Boolean(matEl ? matEl.checked : ps.materialize);
+    ps.materialize=materialize;
+    ps.busy=true; ps.error=""; ps.execReport=null; ps.execError="";
     paintPlanner(po,pr);
     try{
-      var pbody={changes:nums, materialize:false};
+      var pbody={changes:nums, materialize:materialize};
       if(ps.trainBase && /^[0-9a-fA-F]{40}$/.test(ps.trainBase)) pbody.previous_base_oid=ps.trainBase;
       ps.plan=await api("/api/v1/repos/"+enc(po)+"/"+enc(pr)+"/train/plan",{method:"POST", json:pbody});
       ps.bisect=null;
@@ -3444,6 +3584,46 @@ document.addEventListener("click", async function(e){
     }catch(err){ ps.error=err.message||"Plan failed"; toast("Plan failed: "+err.message,"error"); }
     ps.busy=false;
     if($("#plannerBody")) paintPlanner(po,pr);
+  }
+  else if(act==="execute-batch"){
+    var xo=actEl.dataset.o, xr=actEl.dataset.r;
+    var xps=plannerState(xo,xr);
+    var xplan=xps.plan;
+    var xinc=(xplan&&Array.isArray(xplan.included)?xplan.included:[]);
+    var xnums=xinc.map(function(e){ return e.change_number; });
+    var xbase=String((xplan&&xplan.base_oid)||"");
+    var xdig=String((xplan&&xplan.batch_digest)||"");
+    if(!xnums.length || !xdig){ toast("No verified batch plan available","warn"); return; }
+    var xlist=xnums.map(function(n){ return "#"+n; }).join(", ");
+    var okBatch=await confirmDialog({
+      title:"Execute verified batch?",
+      body:"Atomically land "+xlist+" onto "+xo+"/"+xr+"?\nBase OID: "+(shortOid(xbase)||"—")+"\nBatch digest: "+xdig.slice(0,16),
+      confirmText:"Execute Verified Batch"
+    });
+    if(!okBatch) return;
+    xps.busy=true; xps.execError=""; xps.execReport=null;
+    paintPlanner(xo,xr);
+    try{
+      var xbody={changes:xnums, batch_digest:xdig};
+      if(xbase) xbody.base_oid=xbase;
+      var xrep=await api("/api/v1/repos/"+enc(xo)+"/"+enc(xr)+"/train/plan/execute",{method:"POST", json:xbody});
+      var xlanded=Array.isArray(xrep.landed_changes)?xrep.landed_changes.length:0;
+      var xrel=Number(xrep.released_leases)||0;
+      xps.execReport=xrep; xps.execError=""; xps.plan=null; xps.bisect=null; xps.busy=false;
+      invalidateRefs(xo,xr);
+      toast("Verified batch landed: "+xlanded+" change"+(xlanded===1?"":"s")+", "+xrel+" lease"+(xrel===1?"":"s")+" released");
+      if($("#plannerBody")) paintPlanner(xo,xr);
+      loadTrain(xo,xr);
+      loadRadar(xo,xr);
+      loadPlanner(xo,xr);
+      if($("#leasesBody")) loadLeases(xo,xr);
+    }catch(err){
+      xps.execError=err.message||"Batch execute failed";
+      xps.execReport=null;
+      xps.busy=false;
+      toast("Batch execute failed: "+xps.execError,"error");
+      if($("#plannerBody")) paintPlanner(xo,xr);
+    }
   }
   else if(act==="bisect-batch"){
     var bo=actEl.dataset.o, br=actEl.dataset.r;
@@ -3497,6 +3677,65 @@ document.addEventListener("click", async function(e){
       if(dhost && dhost.isConnected) dhost.innerHTML='<div class="field-err" role="alert">'+esc(err.message||"Scan failed")+"</div>";
       toast("Scan failed: "+err.message,"error");
     }finally{ if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Scan Delta"; } }
+  }
+  else if(act==="run-maintain"){
+    var mo=actEl.dataset.o, mr=actEl.dataset.r;
+    var mhost=$("#maintainResult");
+    actEl.disabled=true; actEl.textContent="Maintaining…";
+    if(mhost) mhost.innerHTML='<div class="loading" style="padding:14px"><div class="spinner"></div></div>';
+    try{
+      var mres=await api("/api/v1/repos/"+enc(mo)+"/"+enc(mr)+"/maintenance",{method:"POST", json:{}});
+      if(mhost && mhost.isConnected) mhost.innerHTML=renderMaintainResult(mres);
+      toast("ODB maintenance complete ("+(mres.duration_ms||0)+" ms)");
+    }catch(err){
+      if(mhost && mhost.isConnected) mhost.innerHTML='<div class="field-err" role="alert" style="margin-top:8px">'+esc(err.message||"Maintenance failed")+"</div>";
+      toast("Maintenance failed: "+err.message,"error");
+    }finally{ if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Run Maintenance"; } }
+  }
+  else if(act==="toggle-bundle-access"){
+    var bao=actEl.dataset.o, bar=actEl.dataset.r, nextKind=actEl.dataset.next||"authenticated";
+    var baErr=$("#readinessErr");
+    if(nextKind==="public_read"){
+      var okPub=await confirmDialog({
+        title:"Enable public bundle read?",
+        body:"Unauthenticated clients will be able to download static bundle-uri archives for "+bao+"/"+bar+". Continue?",
+        confirmText:"Enable PublicRead",
+        danger:true
+      });
+      if(!okPub) return;
+    }
+    if(baErr){ baErr.textContent=""; baErr.hidden=true; }
+    actEl.disabled=true; actEl.textContent="Updating…";
+    try{
+      var updatedCfg=await api("/api/v1/repos/"+enc(bao)+"/"+enc(bar),{method:"PATCH", json:{bundle_access:{kind:nextKind}}});
+      state.configs[bao+"/"+bar]=updatedCfg;
+      var rb=$("#readinessBody"); if(rb && rb.isConnected) rb.innerHTML=renderReadiness(bao,bar,updatedCfg);
+      toast("Bundle access updated to "+bundleAccessLabel(updatedCfg));
+    }catch(err){
+      if(baErr){ baErr.textContent=err.message||"Update failed"; baErr.hidden=false; }
+      toast("Bundle access update failed: "+err.message,"error");
+      if(actEl.isConnected){
+        actEl.disabled=false;
+        actEl.textContent=nextKind==="public_read"?"Enable PublicRead Bundles":"Restrict to AuthenticatedOnly";
+      }
+    }
+  }
+  else if(act==="sync-shadow"){
+    var sso=actEl.dataset.o, ssr=actEl.dataset.r;
+    var ssErr=$("#shadowSyncErr");
+    if(ssErr){ ssErr.textContent=""; ssErr.hidden=true; }
+    actEl.disabled=true; actEl.textContent="Syncing…";
+    try{
+      await api("/api/v1/repos/"+enc(sso)+"/"+enc(ssr)+"/shadow/sync",{method:"POST", json:{}});
+      invalidateRefs(sso,ssr);
+      toast("Shadow sync complete");
+      await loadShadowReadiness(sso,ssr);
+    }catch(err){
+      ssErr=$("#shadowSyncErr");
+      if(ssErr){ ssErr.textContent=err.message||"Shadow sync failed"; ssErr.hidden=false; }
+      toast("Shadow sync failed: "+err.message,"error");
+      if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Sync Shadow Now"; }
+    }
   }
   else if(act==="sync-peer"){
     var o=actEl.dataset.o, rr=actEl.dataset.r;
@@ -3664,6 +3903,13 @@ document.addEventListener("click", async function(e){
 });
 
 document.addEventListener("change", function(e){
+  var matChk=e.target.closest("[data-act='plan-materialize']");
+  if(matChk){
+    var mh=parseHash(), mo=mh.parts[1], mr=mh.parts[2];
+    if(!mo || !mr) return;
+    plannerState(mo,mr).materialize=matChk.checked;
+    return;
+  }
   var planChk=e.target.closest("[data-act='plan-toggle']");
   if(planChk){
     var ph=parseHash(), po=ph.parts[1], pr=ph.parts[2];

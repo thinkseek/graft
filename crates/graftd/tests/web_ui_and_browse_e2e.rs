@@ -474,6 +474,49 @@ fn web_ui_shell_and_browse_e2e() {
         "web_ui.html must never reference github_webhook_secret"
     );
 
+    // Wave 9 CAP-19 batch execute, Ops closed-loop controls, and mobile >=44px target guards.
+    for needle in [
+        "planMaterialize",
+        "speculative_commit_oid",
+        "execBatchBtn",
+        "execute-batch",
+        "train/plan/execute",
+        "landed_changes",
+        "released_leases",
+        "new_base_oid",
+        "run-maintain",
+        "/maintenance",
+        "packs_before",
+        "ref_tables_before",
+        "closed_changes_pruned",
+        "sync-shadow",
+        "shadow/sync",
+        "toggle-bundle-access",
+        "\"authenticated\"",
+        "acquireLeaseForm",
+        "leaseScopeKind",
+        "leaseScopeValue",
+        "leaseTtlSeconds",
+        "claim-lease",
+    ] {
+        assert!(
+            html.contains(needle),
+            "web_ui.html must include Wave 9 Ops symbol {needle:?}"
+        );
+    }
+    let mobile_block = html
+        .split("@media (max-width:720px){")
+        .nth(1)
+        .expect("mobile @media (max-width:720px) CSS block");
+    let mobile_body = mobile_block
+        .split("\n}")
+        .next()
+        .expect("mobile CSS block end");
+    assert!(
+        mobile_body.contains(".btn,.btn-sm") && mobile_body.contains("min-height:44px"),
+        "mobile @media (max-width:720px) must enforce >=44px .btn/.btn-sm touch targets"
+    );
+
     // /index.html is the same shell.
     let (sc2, _, body2) = http_call(addr, "GET", "/index.html", &[], None, &[]).unwrap();
     assert_eq!(sc2, 200);
@@ -1646,4 +1689,394 @@ fn web_ui_shell_and_browse_e2e() {
         status2.contains("200"),
         "second request on reused keep-alive socket failed: {status2}"
     );
+}
+
+#[test]
+fn web_ui_cap19_batch_execute_and_ops_closed_loop_e2e() {
+    let scratch = ScratchDir::new("cap19-ops");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let write_token = "webui-write-token-0004";
+    let now = "2026-01-01T00:00:00Z";
+    let rec = |id: &str, raw: &str, login: &str, role: &str| {
+        json!({
+            "id": id,
+            "token_sha256": sha256_hex(raw),
+            "principal": {"kind": "human", "login": login, "role": role},
+            "role": role,
+            "repos": [],
+            "status": "active",
+            "created_at": now,
+        })
+    };
+    let tokens = scratch.path().join("tokens.json");
+    fs::write(
+        &tokens,
+        serde_json::to_vec_pretty(&json!([
+            rec("tok-admin", TOKEN, "webui-admin", "admin"),
+            rec(
+                "tok-maint",
+                MAINTAINER_TOKEN,
+                "webui-maintainer",
+                "maintainer"
+            ),
+            rec("tok-write", write_token, "webui-write", "write"),
+            rec("tok-read", READ_TOKEN, "webui-read", "read"),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let log = scratch.path().join("graftd.log");
+    let addr = free_addr();
+    let log_file = fs::File::create(&log).expect("create daemon log");
+    let child = Command::new(graftd_bin())
+        .args([
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--tokens-file",
+            tokens.to_str().unwrap(),
+            "--auth-mode",
+            "strict",
+            "--maintenance-interval",
+            "0",
+            "--shadow-interval",
+            "0",
+        ])
+        .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .expect("spawn graftd");
+    let _daemon = Daemon { child };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Seed primary repo with a required check for fail-closed CAP-19 execute.
+    let ops_repo = "opsdemo";
+    let (code, created) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": ops_repo,
+            "default_branch": "main",
+            "mode": "primary",
+            "required_checks": ["ci/gate"],
+        })),
+    );
+    assert_eq!(code, 201, "create opsdemo: {created}");
+
+    let seed = scratch.path().join("seed-ops");
+    fs::create_dir_all(seed.join("src")).unwrap();
+    fs::write(seed.join("src/app.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    git_ok(&seed, &["init", "-b", "main"]);
+    git_ok(&seed, &["config", "user.name", "Ops E2E"]);
+    git_ok(&seed, &["config", "user.email", "ops@localhost"]);
+    git_ok(&seed, &["add", "."]);
+    git_ok(&seed, &["commit", "-m", "base commit"]);
+    let base_oid = git_ok(&seed, &["rev-parse", "HEAD"]);
+    let push_url = format!(
+        "http://{TOKEN}@127.0.0.1:{}/{OWNER}/{ops_repo}.git",
+        addr.port()
+    );
+    git_ok(&seed, &["push", push_url.as_str(), "main"]);
+
+    // 1. Leases API: read 403, write 201 (path_prefix + issue), 409 conflict, list, delete.
+    let leases_url = format!("/api/v1/repos/{OWNER}/{ops_repo}/leases");
+    let (code, _) = api(
+        addr,
+        "POST",
+        &leases_url,
+        Some(READ_TOKEN),
+        Some(
+            &json!({"scope_kind": "path_prefix", "scope_value": "src/app.rs", "ttl_seconds": 1800}),
+        ),
+    );
+    assert_eq!(code, 403, "read role cannot acquire lease");
+    let (code, path_lease) = api(
+        addr,
+        "POST",
+        &leases_url,
+        Some(write_token),
+        Some(
+            &json!({"scope_kind": "path_prefix", "scope_value": "src/app.rs", "ttl_seconds": 1800}),
+        ),
+    );
+    assert_eq!(code, 201, "write acquire path_prefix lease: {path_lease}");
+    assert_eq!(path_lease["scope_kind"], "path_prefix");
+    assert_eq!(path_lease["scope_value"], "src/app.rs");
+    let (code, issue_lease) = api(
+        addr,
+        "POST",
+        &leases_url,
+        Some(write_token),
+        Some(&json!({"scope_kind": "issue", "scope_value": "issue-99", "ttl_seconds": 1800})),
+    );
+    assert_eq!(code, 201, "write acquire issue lease: {issue_lease}");
+    let issue_lease_id = issue_lease["id"]
+        .as_str()
+        .expect("issue lease id")
+        .to_string();
+    let (code, _) = api(
+        addr,
+        "POST",
+        &leases_url,
+        Some(MAINTAINER_TOKEN),
+        Some(
+            &json!({"scope_kind": "path_prefix", "scope_value": "src/app.rs", "ttl_seconds": 1800}),
+        ),
+    );
+    assert_eq!(code, 409, "overlapping lease must return 409 conflict");
+    let (code, listed) = api(addr, "GET", &leases_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "list leases: {listed}");
+    assert_eq!(listed.as_array().map_or(0, Vec::len), 2);
+    let (code, _) = api(
+        addr,
+        "DELETE",
+        &format!("{leases_url}/{issue_lease_id}"),
+        Some(write_token),
+        None,
+    );
+    assert_eq!(code, 200, "delete issue lease");
+
+    // 2. CAP-19 batch materialize + fail-closed execute + attested execute + lease auto-release.
+    git_ok(&seed, &["checkout", "-b", "feat/ops", base_oid.as_str()]);
+    fs::write(seed.join("src/app.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    git_ok(&seed, &["add", "src/app.rs"]);
+    git_ok(&seed, &["commit", "-m", "bump v"]);
+    let head_oid = git_ok(&seed, &["rev-parse", "HEAD"]);
+    let writer_push_url = format!(
+        "http://{write_token}@127.0.0.1:{}/{OWNER}/{ops_repo}.git",
+        addr.port()
+    );
+    git_ok(
+        &seed,
+        &["push", writer_push_url.as_str(), "HEAD:refs/heads/feat/ops"],
+    );
+    let (code, ch) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{ops_repo}/changes"),
+        Some(write_token),
+        Some(&json!({
+            "title": "Bump version",
+            "source_ref": "refs/heads/feat/ops",
+            "target_branch": "main",
+            "base_oid": base_oid,
+            "head_oid": head_oid,
+            "state": "open",
+        })),
+    );
+    assert_eq!(code, 201, "create change: {ch}");
+    let ch_num = ch["number"].as_i64().expect("change number");
+
+    let (code, plan) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{ops_repo}/train/plan"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"changes": [ch_num], "materialize": true, "previous_base_oid": base_oid})),
+    );
+    assert_eq!(code, 200, "materialize plan: {plan}");
+    let digest = plan["batch_digest"].as_str().expect("batch_digest");
+    assert_eq!(digest.len(), 64, "batch_digest len: {plan}");
+    let spec_oid = plan["speculative_commit_oid"]
+        .as_str()
+        .expect("speculative_commit_oid");
+    assert_eq!(spec_oid.len(), 40, "speculative_commit_oid len: {plan}");
+    assert!(
+        plan["speculative_ref"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("refs/graft/train/batch/")),
+        "speculative_ref: {plan}"
+    );
+    assert_eq!(plan["drift_verdict"]["kind"], "unchanged", "drift: {plan}");
+
+    let exec_url = format!("/api/v1/repos/{OWNER}/{ops_repo}/train/plan/execute");
+    let exec_body = json!({"changes": [ch_num], "batch_digest": digest, "base_oid": base_oid});
+    let (code, _) = api(addr, "POST", &exec_url, Some(write_token), Some(&exec_body));
+    assert_eq!(code, 403, "write role cannot execute verified batch");
+    let (code, missing_att) = api(
+        addr,
+        "POST",
+        &exec_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&exec_body),
+    );
+    assert_eq!(
+        code, 409,
+        "missing attestation must fail closed: {missing_att}"
+    );
+    assert!(
+        missing_att.to_string().contains("ci/gate"),
+        "409 must mention ci/gate: {missing_att}"
+    );
+
+    let (code, policy) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/{ops_repo}/policy"),
+        Some(READ_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "get policy: {policy}");
+    let policy_hash = policy["policy"]["policy_hash"]
+        .as_str()
+        .expect("policy_hash");
+    let (code, att) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/{ops_repo}/attestations"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "check_id": "ci/gate",
+            "verdict": "pass",
+            "base_oid": base_oid,
+            "head_oid": spec_oid,
+            "policy_hash": policy_hash,
+        })),
+    );
+    assert_eq!(code, 201, "record attestation: {att}");
+
+    let (code, exec_rep) = api(
+        addr,
+        "POST",
+        &exec_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&exec_body),
+    );
+    assert_eq!(code, 200, "execute verified batch: {exec_rep}");
+    assert_eq!(exec_rep["landed_changes"], json!([ch_num]));
+    assert_eq!(exec_rep["new_base_oid"], spec_oid);
+    assert!(
+        exec_rep["released_leases"].as_u64().unwrap_or(0) >= 1,
+        "matching lease should auto-release: {exec_rep}"
+    );
+    let (code, leases_after) = api(addr, "GET", &leases_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200);
+    assert_eq!(leases_after.as_array().map_or(99, Vec::len), 0);
+
+    // 3. Bundle access toggle via PATCH /repos/{o}/{r}.
+    let repo_url = format!("/api/v1/repos/{OWNER}/{ops_repo}");
+    let (code, _) = api(
+        addr,
+        "PATCH",
+        &repo_url,
+        Some(write_token),
+        Some(&json!({"bundle_access": {"kind": "public_read"}})),
+    );
+    assert_eq!(code, 403, "write role cannot toggle bundle_access");
+    let (code, pub_cfg) = api(
+        addr,
+        "PATCH",
+        &repo_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"bundle_access": {"kind": "public_read"}})),
+    );
+    assert_eq!(code, 200, "patch bundle_access=public_read: {pub_cfg}");
+    assert_eq!(pub_cfg["bundle_access"]["kind"], "public_read");
+    let (code, auth_cfg) = api(
+        addr,
+        "PATCH",
+        &repo_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({"bundle_access": {"kind": "authenticated"}})),
+    );
+    assert_eq!(code, 200, "patch bundle_access=authenticated: {auth_cfg}");
+    assert!(
+        auth_cfg.get("bundle_access").is_none()
+            || auth_cfg["bundle_access"]["kind"] == "authenticated",
+        "authenticated bundle_access should be omitted (default) or authenticated: {auth_cfg}"
+    );
+
+    // 4. ODB maintenance via POST /maintenance (not /maintain).
+    let maint_url = format!("/api/v1/repos/{OWNER}/{ops_repo}/maintenance");
+    let (code, _) = api(
+        addr,
+        "POST",
+        &maint_url,
+        Some(write_token),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 403, "write role cannot run maintenance");
+    let (code, maint) = api(
+        addr,
+        "POST",
+        &maint_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 200, "maintenance: {maint}");
+    for field in [
+        "packs_before",
+        "packs_after",
+        "disk_bytes_before",
+        "disk_bytes_after",
+        "duration_ms",
+    ] {
+        assert!(
+            maint.get(field).is_some(),
+            "maintenance missing {field}: {maint}"
+        );
+    }
+
+    // 5. Shadow sync via POST /shadow/sync against a local bare upstream repo.
+    let upstream = scratch.path().join("upstream.git");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(&upstream, &["init", "--bare", "-b", "main"]);
+    let up_work = scratch.path().join("up-work");
+    fs::create_dir_all(&up_work).unwrap();
+    fs::write(up_work.join("README.md"), "upstream shadow seed\n").unwrap();
+    git_ok(&up_work, &["init", "-b", "main"]);
+    git_ok(&up_work, &["config", "user.name", "Upstream"]);
+    git_ok(&up_work, &["config", "user.email", "up@localhost"]);
+    git_ok(&up_work, &["add", "."]);
+    git_ok(&up_work, &["commit", "-m", "upstream initial"]);
+    let up_oid = git_ok(&up_work, &["rev-parse", "HEAD"]);
+    let up_url = format!("file://{}", upstream.display());
+    git_ok(&up_work, &["push", up_url.as_str(), "main"]);
+
+    let (code, srepo) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": "shadow-sync-demo",
+            "default_branch": "main",
+            "mode": "shadow_read_only",
+            "upstream_url": up_url,
+        })),
+    );
+    assert_eq!(code, 201, "create shadow-sync-demo: {srepo}");
+    let (code, synced) = api(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{OWNER}/shadow-sync-demo/shadow/sync"),
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 200, "shadow sync: {synced}");
+    assert_eq!(synced["base_oid"], up_oid);
+    let (code, sstat) = api(
+        addr,
+        "GET",
+        &format!("/api/v1/repos/{OWNER}/shadow-sync-demo/shadow/status"),
+        Some(READ_TOKEN),
+        None,
+    );
+    assert_eq!(code, 200, "shadow status: {sstat}");
+    assert_eq!(sstat["base_oid"], up_oid);
 }
