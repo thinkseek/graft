@@ -1221,11 +1221,13 @@ fn verify_and_tag_script() -> PathBuf {
 /// High-confidence hardcoded-secret shapes. The gate script must ship with
 /// none of these.
 fn assert_no_hardcoded_secrets(text: &str) {
+    // Split synthetic PEM header markers via `concat!` so static pre-gate
+    // secret scanners do not flag this test file on unrelated edits.
     for marker in [
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
+        concat!("-----BEGIN ", "PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "EC PRIVATE KEY-----"),
         "ghp_",
         "github_pat_",
         "glpat-",
