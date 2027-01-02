@@ -579,6 +579,93 @@ def post_monitor_report(report_url: str, token_file: Path, sample: dict[str, Any
     return f"ok:{st}" if 200 <= st < 300 else f"err:{st}:{err[:80]}"
 
 
+def parse_rfc3339_epoch(value: Any) -> int | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp())
+
+
+def probe_backup_manifest(manifest_path: Path) -> tuple[int, int] | None:
+    try:
+        d = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    ver = d.get("schema_version")
+    if not isinstance(ver, int) or isinstance(ver, bool) or ver < 1:
+        return None
+    created_epoch = parse_rfc3339_epoch(d.get("created_at"))
+    if created_epoch is None:
+        return None
+    repos = d.get("repos")
+    files = d.get("files")
+    if not isinstance(repos, list) or not isinstance(files, dict):
+        return None
+    return created_epoch, len(repos)
+
+
+def probe_backup_freshness(backup_dir: Path, now_epoch: int, max_age_s: int) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "ok": False,
+        "latest_snapshot": "",
+        "age_s": -1,
+        "repos": 0,
+        "err": "",
+    }
+    if not backup_dir.is_dir():
+        out["err"] = f"backup_dir_missing:{backup_dir}"
+        return out
+    try:
+        children = sorted(p for p in backup_dir.iterdir() if p.is_dir())
+    except OSError as exc:
+        out["err"] = f"backup_dir_unreadable:{exc}"
+        return out
+
+    candidates = [p for p in children if (p / "backup-manifest.json").is_file()]
+    snap_candidates = [p for p in candidates if p.name.startswith("snap-")]
+    if snap_candidates:
+        candidates = snap_candidates
+
+    valid: list[tuple[int, Path, int]] = []
+    corrupt: list[str] = []
+    for snap in candidates:
+        res = probe_backup_manifest(snap / "backup-manifest.json")
+        if res is None:
+            corrupt.append(snap.name)
+        else:
+            valid.append((res[0], snap, res[1]))
+
+    if not valid:
+        if corrupt:
+            out["err"] = f"corrupt_backup_manifests:{','.join(corrupt[:5])}"
+        else:
+            out["err"] = f"no_backup_snapshots:{backup_dir}"
+        return out
+
+    created_epoch, snap, repo_count = max(valid, key=lambda item: (item[0], item[1].name))
+    age_s = max(0, now_epoch - created_epoch)
+    out.update(
+        {
+            "ok": age_s <= max_age_s,
+            "latest_snapshot": snap.name,
+            "age_s": age_s,
+            "repos": repo_count,
+            "err": "" if age_s <= max_age_s else f"stale backup: age_s={age_s} > max_age_s={max_age_s}",
+        }
+    )
+    return out
+
+
 def trigger_peer_sync(base_url: str, token: str, repo: str) -> tuple[bool, str]:
     # Explicit JSON Content-Type prevents urllib from injecting
     # application/x-www-form-urlencoded, which graft-cp CSRF guard rejects (415).
@@ -597,6 +684,41 @@ def trigger_peer_sync(base_url: str, token: str, repo: str) -> tuple[bool, str]:
         return True, f"peer_sync:{repo}"
     detail = str(st) if st else err[:40]
     return False, f"peer_sync_err:{repo}:{detail}"
+
+
+def trigger_peer_heal(base_url: str, token: str, repo: str) -> tuple[str, str]:
+    hdrs = {"Content-Type": "application/json"}
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    st, _ms, _h, raw, err = http_req(
+        f"{base_url}/api/v1/repos/{repo}/peer/heal",
+        method="POST",
+        headers=hdrs,
+        body=b"{}",
+        timeout=30.0,
+        no_proxy=True,
+    )
+    if 200 <= st < 300:
+        return "healed", f"peer_heal:{repo}"
+    if st == 409:
+        summary = ""
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {}
+        if isinstance(body, dict):
+            paths = body.get("conflict_paths")
+            if not isinstance(paths, list) and isinstance(body.get("outcome"), dict):
+                paths = body["outcome"].get("conflict_paths")
+            if isinstance(paths, list) and paths:
+                summary = ",".join(str(x) for x in paths[:5])[:500]
+            if not summary:
+                err_field = body.get("error")
+                if isinstance(err_field, str) and err_field:
+                    summary = err_field
+        summary = summary or err or "conflict"
+        return "conflict", f"peer_heal_conflict:{repo}:{summary}"
+    return "error", f"peer_heal_err:{repo}:{st or str(err)[:40]}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -618,6 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shadow-ms-warn", type=int, default=30000)
     p.add_argument("--pr-verify-health", default="")
     p.add_argument("--pr-verify-max-age-s", type=int, default=300)
+    p.add_argument("--backup-dir", default="")
+    p.add_argument("--backup-max-age-s", type=int, default=129600)
+    p.add_argument("--auto-heal-diverged", action="store_true")
     p.add_argument("--cooldown-s", type=int, default=1800)
     p.add_argument("--webhook-file", default="")
     p.add_argument("--report-url", default="")
@@ -677,27 +802,40 @@ def main() -> int:
                 }
             )
 
-    # 2. Retryable unhealthy peers L1 peer/sync
+    # 2. Retryable unhealthy peers L1 peer/sync (+ opt-in lossless diverged heal)
     if local["metrics_ok"] and local["unhealthy_peers"]:
         retried = False
+        healed_any = False
+        conflict_details: list[str] = []
         for repo in list(local["unhealthy_peers"]):
             rstate = local["repo_states"].get(repo, "")
             if rstate in ("pending_push", "failed", "") and not dry:
                 _ok, action = trigger_peer_sync(args.url, token, repo)
                 l1_actions.append(action)
                 retried = True
-        if retried:
+        if args.auto_heal_diverged and not dry:
+            for repo in list(local["unhealthy_peers"]):
+                if local["repo_states"].get(repo) == "diverged":
+                    outcome, action = trigger_peer_heal(args.url, token, repo)
+                    l1_actions.append(action)
+                    if outcome == "healed":
+                        healed_any = True
+                    elif outcome == "conflict":
+                        conflict_details.append(action)
+        if retried or healed_any:
             local = probe_local_graft(args.url, token)
         if local["unhealthy_peers"]:
+            detail = "unhealthy=" + ",".join(
+                f"{r}({local['repo_states'].get(r, 'unknown')})"
+                for r in local["unhealthy_peers"]
+            )
+            if conflict_details:
+                detail += "; conflicts=" + "; ".join(conflict_details)
             alerts.append(
                 {
                     "code": "graft_unhealthy_peers",
                     "severity": "high",
-                    "detail": "unhealthy="
-                    + ",".join(
-                        f"{r}({local['repo_states'].get(r, 'unknown')})"
-                        for r in local["unhealthy_peers"]
-                    ),
+                    "detail": detail,
                 }
             )
     elif local["health_ok"] and not local["metrics_ok"]:
@@ -872,6 +1010,19 @@ def main() -> int:
             }
         )
 
+    # 6b. Optional rolling backup freshness & manifest integrity probe
+    backup: dict[str, Any] | None = None
+    if args.backup_dir:
+        backup = probe_backup_freshness(Path(args.backup_dir), now_epoch, args.backup_max_age_s)
+        if not backup["ok"]:
+            alerts.append(
+                {
+                    "code": "graft_backup_stale",
+                    "severity": "high",
+                    "detail": backup["err"],
+                }
+            )
+
     # 7. Persist 7-day rolling sample
     sample: dict[str, Any] = {
         "ts": utc_iso(),
@@ -907,6 +1058,10 @@ def main() -> int:
         sample["pr_verify_ok"] = pr_verify.get("ok")
         sample["pr_verify_age_s"] = pr_verify.get("age_s")
         sample["pr_verify_outbox"] = pr_verify.get("outbox_pending")
+    if backup is not None:
+        sample["backup_ok"] = backup.get("ok")
+        sample["backup_age_s"] = backup.get("age_s")
+        sample["backup_latest"] = backup.get("latest_snapshot")
     if public:
         sample["public_ok"] = public.get("ok")
         sample["public_ms"] = public.get("ms")

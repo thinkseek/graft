@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/graft-watchdog.py observability & ground-truth self-checks."""
 
+import datetime as dt
 import http.server
 import importlib.util
 import json
@@ -168,6 +169,160 @@ class GraftWatchdogTests(unittest.TestCase):
             self.assertEqual(action2, "peer_sync_err:thinkseek/media:502")
         finally:
             srv.shutdown()
+            srv.server_close()
+
+    @staticmethod
+    def _write_manifest(root: Path, name: str, created_at: str, **overrides: object) -> Path:
+        snap = root / name
+        snap.mkdir(parents=True, exist_ok=True)
+        manifest: dict[str, object] = {
+            "schema_version": 1,
+            "created_at": created_at,
+            "repos": ["thinkseek/graft", "thinkseek/spawn"],
+            "files": {"repos.bundle": 1234},
+        }
+        manifest.update(overrides)
+        (snap / "backup-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return snap
+
+    def test_probe_backup_freshness_valid_stale_missing_and_selection(self) -> None:
+        now_epoch = int(dt.datetime(2026, 5, 2, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "backups"
+            # Missing dir fails closed
+            missing = MOD.probe_backup_freshness(root, now_epoch, 129600)
+            self.assertFalse(missing["ok"])
+            self.assertTrue(missing["err"])
+            self.assertEqual(set(missing), {"ok", "latest_snapshot", "age_s", "repos", "err"})
+
+            # Empty dir fails closed
+            root.mkdir()
+            empty = MOD.probe_backup_freshness(root, now_epoch, 129600)
+            self.assertFalse(empty["ok"])
+            self.assertTrue(empty["err"])
+
+            # Older valid snapshot + newest-of-multiple selection by created_at
+            self._write_manifest(root, "snap-20260501T010000Z", "2026-05-01T01:00:00Z")
+            self._write_manifest(
+                root, "snap-20260502T060000Z", "2026-05-02T06:00:00Z", repos=["thinkseek/graft"]
+            )
+            fresh = MOD.probe_backup_freshness(root, now_epoch, 129600)
+            self.assertTrue(fresh["ok"], fresh)
+            self.assertEqual(fresh["latest_snapshot"], "snap-20260502T060000Z")
+            self.assertEqual(fresh["age_s"], 6 * 3600)
+            self.assertEqual(fresh["repos"], 1)
+            self.assertEqual(fresh["err"], "")
+
+            # Stale snapshot exceeding max_age_s fails closed with "stale" in err
+            stale = MOD.probe_backup_freshness(root, now_epoch + 40 * 3600, 129600)
+            self.assertFalse(stale["ok"])
+            self.assertIn("stale", stale["err"])
+
+            # Invalid manifests (bad schema_version or missing fields) are rejected
+            self._write_manifest(root, "snap-badver", "2026-05-02T11:00:00Z", schema_version=0)
+            self._write_manifest(root, "snap-badtype", "2026-05-02T11:00:00Z", files=[])
+            still = MOD.probe_backup_freshness(root, now_epoch, 129600)
+            self.assertTrue(still["ok"])
+            self.assertEqual(still["latest_snapshot"], "snap-20260502T060000Z")
+
+            # Fallback to non-snap-* child dir containing backup-manifest.json
+            with tempfile.TemporaryDirectory() as td2:
+                alt_root = Path(td2)
+                self._write_manifest(alt_root, "20260502-060000", "2026-05-02T06:00:00Z")
+                fallback = MOD.probe_backup_freshness(alt_root, now_epoch, 129600)
+                self.assertTrue(fallback["ok"])
+                self.assertEqual(fallback["latest_snapshot"], "20260502-060000")
+
+    def test_probe_backup_freshness_corrupt_manifests_flagged_cleanly(self) -> None:
+        now_epoch = int(dt.datetime(2026, 5, 2, 12, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bad = root / "snap-20260502T110000Z"
+            bad.mkdir(parents=True)
+            (bad / "backup-manifest.json").write_text("{not valid json", encoding="utf-8")
+
+            # Only corrupt snapshot -> fails closed cleanly (no exception)
+            only_bad = MOD.probe_backup_freshness(root, now_epoch, 129600)
+            self.assertFalse(only_bad["ok"])
+            self.assertIn("corrupt", only_bad["err"])
+
+            # Valid fresh snapshot + corrupt sibling -> newest valid used
+            self._write_manifest(root, "snap-20260502T100000Z", "2026-05-02T10:00:00Z")
+            with_good = MOD.probe_backup_freshness(root, now_epoch, 129600)
+            self.assertTrue(with_good["ok"])
+            self.assertEqual(with_good["latest_snapshot"], "snap-20260502T100000Z")
+
+    def test_trigger_peer_heal_csrf_200_409_and_500(self) -> None:
+        seen: list[dict[str, str]] = []
+        mode: dict[str, object] = {"code": 200, "body": b'{"ok":true}'}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                ct = (self.headers.get("Content-Type") or "").lower()
+                auth = self.headers.get("Authorization") or ""
+                n = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(n).decode("utf-8", errors="replace") if n else ""
+                seen.append({"path": self.path, "ct": ct, "auth": auth, "body": body})
+                if ct != "application/json" or body != "{}":
+                    self.send_response(415)
+                    self.end_headers()
+                    return
+                self.send_response(int(mode["code"]))
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(mode["body"])  # type: ignore[arg-type]
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        url = f"http://127.0.0.1:{port}"
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            outcome, action = MOD.trigger_peer_heal(url, "tok-heal", "thinkseek/media")
+            self.assertEqual((outcome, action), ("healed", "peer_heal:thinkseek/media"))
+            self.assertEqual(seen[-1]["path"], "/api/v1/repos/thinkseek/media/peer/heal")
+            self.assertEqual(seen[-1]["ct"], "application/json")
+            self.assertEqual(seen[-1]["auth"], "Bearer tok-heal")
+            self.assertEqual(seen[-1]["body"], "{}")
+
+            mode["code"] = 409
+            mode["body"] = json.dumps(
+                {"outcome": {"kind": "conflict_manual_required"}, "conflict_paths": ["b.rs", "a.rs"]}
+            ).encode()
+            outcome409, action409 = MOD.trigger_peer_heal(url, "tok-heal", "thinkseek/media")
+            self.assertEqual(outcome409, "conflict")
+            self.assertEqual(action409, "peer_heal_conflict:thinkseek/media:b.rs,a.rs")
+
+            # Up to 5 conflict paths
+            mode["body"] = json.dumps({"conflict_paths": ["p1", "p2", "p3", "p4", "p5", "p6"]}).encode()
+            _, action_many = MOD.trigger_peer_heal(url, "tok-heal", "thinkseek/media")
+            self.assertEqual(action_many, "peer_heal_conflict:thinkseek/media:p1,p2,p3,p4,p5")
+
+            # Fallback to error field on 409
+            mode["body"] = json.dumps({"error": "semantic divergence"}).encode()
+            _, action_err = MOD.trigger_peer_heal(url, "tok-heal", "thinkseek/media")
+            self.assertEqual(action_err, "peer_heal_conflict:thinkseek/media:semantic divergence")
+
+            mode["code"] = 500
+            mode["body"] = b"internal error"
+            outcome500, action500 = MOD.trigger_peer_heal(url, "tok-heal", "thinkseek/media")
+            self.assertEqual(outcome500, "error")
+            self.assertEqual(action500, "peer_heal_err:thinkseek/media:500")
+
+            # Transport error (unreachable port)
+            srv.shutdown()
+            srv.server_close()
+            outcome_err, action_err2 = MOD.trigger_peer_heal(url, "tok-heal", "thinkseek/media")
+            self.assertEqual(outcome_err, "error")
+            self.assertTrue(action_err2.startswith("peer_heal_err:thinkseek/media:"))
+        finally:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
             srv.server_close()
 
 
