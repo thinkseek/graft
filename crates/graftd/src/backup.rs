@@ -1,5 +1,6 @@
-//! Native atomic backup (`graftd backup`) and verified restore drill
-//! (`graftd restore-drill`). Bundles never include credential files and
+//! Native atomic backup (`graftd backup`), verified restore drill
+//! (`graftd restore-drill`), and production home materialization
+//! (`graftd restore`). Bundles never include credential files and
 //! restore drills run inside an auto-cleaned isolated scratch directory.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +63,75 @@ impl Drop for ScratchDir {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupMode {
+    Backup {},
+    Restore {},
+    RestoreDrill {},
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreTargetPolicy {
+    EmptyOrMissing {},
+    OverwriteExisting {},
+}
+
+impl Default for RestoreTargetPolicy {
+    fn default() -> Self {
+        Self::EmptyOrMissing {}
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsckMode {
+    ConnectivityOnly {},
+    FullStrict {},
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct RestoreSummary {
+    ok: bool,
+    home: PathBuf,
+    repos_restored: usize,
+    refs_restored: usize,
+    artifacts_restored: usize,
+    counts: StateCounts,
+}
+
+struct StageDir(PathBuf);
+
+impl StageDir {
+    fn create_near(home_abs: &Path) -> Result<Self, String> {
+        let name = format!(
+            ".graft-restore-stage-{}-{}",
+            std::process::id(),
+            graft_cp::timex::unix_nanos()
+        );
+        if let Some(parent) = home_abs.parent() {
+            let candidate = parent.join(&name);
+            if create_private_dir_all(parent).is_ok() && create_private_dir_all(&candidate).is_ok()
+            {
+                return Ok(Self(candidate));
+            }
+        }
+        if home_abs.is_dir() {
+            let candidate = home_abs.join(&name);
+            create_private_dir_all(&candidate)?;
+            return Ok(Self(candidate));
+        }
+        Err(format!(
+            "failed to create staging directory near {}",
+            home_abs.display()
+        ))
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Default)]
 struct Opts {
     home: Option<PathBuf>,
@@ -69,6 +139,8 @@ struct Opts {
     bundle: Option<PathBuf>,
     live_home: Option<PathBuf>,
     repos: Option<BTreeSet<String>>,
+    keep: Option<usize>,
+    target_policy: RestoreTargetPolicy,
     json: bool,
 }
 
@@ -80,34 +152,53 @@ fn valid_repo_slug(item: &str) -> bool {
     )
 }
 
-fn parse_opts(args: &[String], drill: bool) -> Result<Opts, String> {
+fn parse_opts(args: &[String], mode: BackupMode) -> Result<Opts, String> {
     let mut o = Opts::default();
     let mut i = 0;
     while i < args.len() {
-        let (key, inline) = match args[i].trim_start_matches('-').split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (args[i].trim_start_matches('-').to_string(), None),
+        let tok = args[i].as_str();
+        let trimmed = tok
+            .strip_prefix("--")
+            .or_else(|| tok.strip_prefix('-'))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("unexpected positional argument: {tok}"))?;
+        let (key, inline) = match trimmed.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (trimmed, None),
         };
         if key == "json" && inline.is_none() {
             o.json = true;
             i += 1;
             continue;
         }
+        if key == "force" && inline.is_none() && matches!(mode, BackupMode::Restore {}) {
+            o.target_policy = RestoreTargetPolicy::OverwriteExisting {};
+            i += 1;
+            continue;
+        }
         let val = |i: &mut usize| -> Result<String, String> {
-            if let Some(v) = inline.clone() {
-                return Ok(v);
+            if let Some(v) = inline {
+                return Ok(v.to_string());
             }
             *i += 1;
             args.get(*i)
                 .cloned()
                 .ok_or_else(|| format!("flag --{key} requires a value"))
         };
-        match key.as_str() {
-            "home" if !drill => o.home = Some(PathBuf::from(val(&mut i)?)),
-            "out" if !drill => o.out = Some(PathBuf::from(val(&mut i)?)),
-            "bundle" if drill => o.bundle = Some(PathBuf::from(val(&mut i)?)),
-            "verify-against-home" if drill => o.live_home = Some(PathBuf::from(val(&mut i)?)),
-            "repos" if !drill => {
+        match key {
+            "home" if matches!(mode, BackupMode::Backup {} | BackupMode::Restore {}) => {
+                o.home = Some(PathBuf::from(val(&mut i)?));
+            }
+            "out" if matches!(mode, BackupMode::Backup {}) => {
+                o.out = Some(PathBuf::from(val(&mut i)?));
+            }
+            "bundle" if matches!(mode, BackupMode::Restore {} | BackupMode::RestoreDrill {}) => {
+                o.bundle = Some(PathBuf::from(val(&mut i)?));
+            }
+            "verify-against-home" if matches!(mode, BackupMode::RestoreDrill {}) => {
+                o.live_home = Some(PathBuf::from(val(&mut i)?));
+            }
+            "repos" if matches!(mode, BackupMode::Backup {} | BackupMode::Restore {}) => {
                 let mut set = BTreeSet::new();
                 for item in val(&mut i)?
                     .split(',')
@@ -119,7 +210,20 @@ fn parse_opts(args: &[String], drill: bool) -> Result<Opts, String> {
                     }
                     set.insert(item.to_string());
                 }
+                if set.is_empty() {
+                    return Err("--repos requires at least one owner/repo".to_string());
+                }
                 o.repos = Some(set);
+            }
+            "keep" if matches!(mode, BackupMode::Backup {}) => {
+                let raw = val(&mut i)?;
+                let n = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --keep value {raw:?} (want integer >= 1)"))?;
+                if n == 0 {
+                    return Err("--keep must be >= 1".to_string());
+                }
+                o.keep = Some(n);
             }
             _ => return Err(format!("unknown flag for mode: --{key}")),
         }
@@ -129,7 +233,20 @@ fn parse_opts(args: &[String], drill: bool) -> Result<Opts, String> {
 }
 
 fn is_secret_name(name: &str) -> bool {
-    matches!(name, "admin.token" | "tokens.json" | "watchdog-webhook.url") || name.ends_with(".key")
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "admin.token" | "tokens.json" | "watchdog-webhook.url" | ".env"
+    ) || lower.ends_with(".key")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".env")
+        || lower.starts_with(".env.")
+}
+
+fn rel_contains_secret(rel: &str) -> bool {
+    Path::new(rel)
+        .components()
+        .any(|c| matches!(c, Component::Normal(s) if is_secret_name(&s.to_string_lossy())))
 }
 
 fn valid_rel(rel: &str) -> bool {
@@ -274,6 +391,56 @@ fn collect_files(
     Ok(())
 }
 
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {mode:o} {}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn create_private_dir_all(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+    set_mode(path, 0o700)
+}
+
+fn ensure_private_dirs(root: &Path, rel_dir: &Path) -> Result<(), String> {
+    create_private_dir_all(root)?;
+    let mut cur = root.to_path_buf();
+    for comp in rel_dir.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            create_private_dir_all(&cur)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_private_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        create_private_dir_all(parent)?;
+    }
+    fs::copy(src, dst)
+        .map(|_| ())
+        .map_err(|e| format!("copy {}: {e}", src.display()))?;
+    set_mode(dst, 0o600)
+}
+
+fn copy_private_into(src: &Path, dst_root: &Path, rel: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(rel).parent() {
+        ensure_private_dirs(dst_root, parent)?;
+    }
+    let dst = dst_root.join(rel);
+    fs::copy(src, &dst)
+        .map(|_| ())
+        .map_err(|e| format!("copy {}: {e}", src.display()))?;
+    set_mode(&dst, 0o600)
+}
+
 fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -281,6 +448,70 @@ fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
     fs::copy(src, dst)
         .map(|_| ())
         .map_err(|e| format!("copy {}: {e}", src.display()))
+}
+
+fn read_and_validate_manifest(bundle: &Path) -> Result<BackupManifest, String> {
+    let raw = fs::read(bundle.join(MANIFEST_NAME)).map_err(|e| format!("read manifest: {e}"))?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse manifest: {e}"))?;
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported schema_version {}",
+            manifest.schema_version
+        ));
+    }
+    Ok(manifest)
+}
+
+fn rfc3339_sort_key(raw: &str) -> String {
+    let Some(body) = raw.strip_suffix('Z') else {
+        return raw.to_string();
+    };
+    let (base, frac) = body.split_once('.').unwrap_or((body, ""));
+    let mut frac9 = frac.to_string();
+    if frac9.len() >= 9 {
+        frac9.truncate(9);
+    } else {
+        frac9.push_str(&"0".repeat(9 - frac9.len()));
+    }
+    format!("{base}.{frac9}Z")
+}
+
+fn prune_old_backups(out: &Path, keep: usize) -> Result<usize, String> {
+    let out_canon = out
+        .canonicalize()
+        .map_err(|e| format!("canonicalize {}: {e}", out.display()))?;
+    let Some(parent) = out_canon.parent() else {
+        return Ok(0);
+    };
+    let entries =
+        fs::read_dir(parent).map_err(|e| format!("read_dir {}: {e}", parent.display()))?;
+    let mut siblings = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir {}: {e}", parent.display()))?;
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if canon == out_canon || !path.join(MANIFEST_NAME).is_file() {
+            continue;
+        }
+        let Ok(manifest) = read_and_validate_manifest(&path) else {
+            continue;
+        };
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        siblings.push((rfc3339_sort_key(&manifest.created_at), dir_name, path));
+    }
+    siblings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut pruned = 0usize;
+    for (_, _, old) in siblings.into_iter().skip(keep.saturating_sub(1)) {
+        fs::remove_dir_all(&old).map_err(|e| format!("prune {}: {e}", old.display()))?;
+        pruned += 1;
+    }
+    Ok(pruned)
 }
 
 fn discover_bare_repos(data: &Path) -> BTreeMap<String, PathBuf> {
@@ -321,7 +552,7 @@ fn store_counts(store: &Store) -> Result<StateCounts, String> {
 }
 
 pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
-    let o = parse_opts(args, false)?;
+    let o = parse_opts(args, BackupMode::Backup {})?;
     let home_dir = o.home.ok_or("--home is required")?;
     let out = o.out.ok_or("--out is required")?;
     let data = home_dir.join("data");
@@ -425,17 +656,62 @@ pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
     };
     let body = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic(&out.join(MANIFEST_NAME), &body)?;
+    let pruned_backups = if let Some(keep) = o.keep {
+        let written = read_and_validate_manifest(&out)?;
+        verify_bundle_files(&out, &written)?;
+        prune_old_backups(&out, keep)?
+    } else {
+        0
+    };
     let summary = serde_json::json!({
         "ok": true, "out": out, "repos": manifest.repos.len(),
-        "files": manifest.files.len(), "counts": manifest.counts,
+        "files": manifest.files.len(), "pruned_backups": pruned_backups,
+        "counts": manifest.counts,
     });
     let prefix = if o.json { "" } else { "backup ok: " };
     println!("{prefix}{summary}");
     Ok(())
 }
 
+pub(crate) fn run_restore(args: &[String]) -> i32 {
+    let o = match parse_opts(args, BackupMode::Restore {}) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("graftd restore: {e}");
+            return 1;
+        }
+    };
+    let (Some(bundle), Some(home_dir)) = (o.bundle.clone(), o.home.clone()) else {
+        let msg = if o.bundle.is_none() {
+            "--bundle is required"
+        } else {
+            "--home is required"
+        };
+        eprintln!("graftd restore: {msg}");
+        if o.json {
+            println!("{}", serde_json::json!({"ok": false, "error": msg}));
+        }
+        return 1;
+    };
+    match run_restore_impl(&bundle, &home_dir, o.repos.as_ref(), o.target_policy) {
+        Ok(summary) => {
+            let encoded = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
+            let prefix = if o.json { "" } else { "restore ok: " };
+            println!("{prefix}{encoded}");
+            0
+        }
+        Err(e) => {
+            eprintln!("graftd restore: {e}");
+            if o.json {
+                println!("{}", serde_json::json!({"ok": false, "error": e}));
+            }
+            1
+        }
+    }
+}
+
 pub(crate) fn run_restore_drill(args: &[String]) -> i32 {
-    let o = match parse_opts(args, true) {
+    let o = match parse_opts(args, BackupMode::RestoreDrill {}) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("graftd restore-drill: {e}");
@@ -496,40 +772,51 @@ fn verify_bundle_files(bundle: &Path, manifest: &BackupManifest) -> Result<(), S
     Ok(())
 }
 
-fn verify_repo_bundle(
-    scratch: &Path,
+fn materialize_bare_repo(
+    bare_dir: &Path,
     bundle: &Path,
-    rel: &str,
     repo: &RepoBackup,
+    default_branch: Option<&str>,
+    fsck: FsckMode,
 ) -> Result<(), String> {
-    let bundle_abs = bundle.join(rel).canonicalize().map_err(|e| e.to_string())?;
-    let clone_dir = scratch
-        .join("clones")
-        .join(format!("{}.git", repo.full_name));
-    fs::create_dir_all(clone_dir.parent().expect("clone parent")).map_err(|e| e.to_string())?;
-    let clone_s = clone_dir.to_string_lossy().into_owned();
-    let bundle_s = bundle_abs.to_string_lossy().into_owned();
+    if let Some(parent) = bare_dir.parent() {
+        create_private_dir_all(parent)?;
+    }
+    let clone_s = bare_dir.to_string_lossy().into_owned();
     if git(&["init", "--bare", "--ref-format=reftable", &clone_s]).is_err() {
-        let _ = fs::remove_dir_all(&clone_dir);
+        let _ = fs::remove_dir_all(bare_dir);
         git(&["init", "--bare", &clone_s])?;
     }
     let shallow_src = bundle.join(format!("dp-repos/{}/shallow", repo.full_name));
     if shallow_src.is_file() {
-        copy_into(&shallow_src, &clone_dir.join("shallow"))?;
+        copy_private_file(&shallow_src, &bare_dir.join("shallow"))?;
     }
-    git_bare(&clone_dir, &["bundle", "verify", &bundle_s])
-        .map_err(|e| format!("bundle verify {rel}: {e}"))?;
-    git_bare(
-        &clone_dir,
-        &["fetch", "--force", "--no-tags", &bundle_s, "+refs/*:refs/*"],
-    )
-    .map_err(|e| format!("restore refs {rel}: {e}"))?;
-    git_bare(
-        &clone_dir,
-        &["fsck", "--connectivity-only", "--no-dangling"],
-    )
-    .map_err(|e| format!("fsck {rel}: {e}"))?;
-    let restored_refs = read_refs(&clone_dir)?;
+    if let Some(rel) = &repo.bundle_path {
+        let bundle_abs = bundle.join(rel).canonicalize().map_err(|e| e.to_string())?;
+        let bundle_s = bundle_abs.to_string_lossy().into_owned();
+        git_bare(bare_dir, &["bundle", "verify", &bundle_s])
+            .map_err(|e| format!("bundle verify {rel}: {e}"))?;
+        git_bare(
+            bare_dir,
+            &["fetch", "--force", "--no-tags", &bundle_s, "+refs/*:refs/*"],
+        )
+        .map_err(|e| format!("restore refs {rel}: {e}"))?;
+    }
+    let target_branch = default_branch
+        .filter(|b| !b.is_empty())
+        .or_else(|| repo.refs.contains_key("refs/heads/main").then_some("main"));
+    if let Some(b) = target_branch {
+        git_bare(
+            bare_dir,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{b}")],
+        )?;
+    }
+    let fsck_args: &[&str] = match fsck {
+        FsckMode::ConnectivityOnly {} => &["fsck", "--connectivity-only", "--no-dangling"],
+        FsckMode::FullStrict {} => &["fsck", "--full", "--strict"],
+    };
+    git_bare(bare_dir, fsck_args).map_err(|e| format!("fsck {}: {e}", repo.full_name))?;
+    let restored_refs = read_refs(bare_dir)?;
     if restored_refs != repo.refs {
         return Err(format!(
             "restored refs mismatch for {} (expected {} refs, got {} refs)",
@@ -541,17 +828,241 @@ fn verify_repo_bundle(
     Ok(())
 }
 
-fn run_drill(bundle: &Path, live_home: Option<&Path>) -> Result<serde_json::Value, String> {
-    let raw = fs::read(bundle.join(MANIFEST_NAME)).map_err(|e| format!("read manifest: {e}"))?;
-    let manifest: BackupManifest =
-        serde_json::from_slice(&raw).map_err(|e| format!("parse manifest: {e}"))?;
-    if manifest.schema_version != SCHEMA_VERSION {
+fn verify_repo_bundle(scratch: &Path, bundle: &Path, repo: &RepoBackup) -> Result<(), String> {
+    let clone_dir = scratch
+        .join("clones")
+        .join(format!("{}.git", repo.full_name));
+    materialize_bare_repo(
+        &clone_dir,
+        bundle,
+        repo,
+        None,
+        FsckMode::ConnectivityOnly {},
+    )
+}
+
+fn validate_manifest_repos(manifest: &BackupManifest) -> Result<(), String> {
+    for repo in &manifest.repos {
+        if !valid_repo_slug(&repo.full_name) {
+            return Err(format!("invalid repo slug in manifest: {}", repo.full_name));
+        }
+        match &repo.bundle_path {
+            None if !repo.refs.is_empty() => {
+                return Err(format!("{} has refs but no bundle_path", repo.full_name));
+            }
+            Some(rel) if !manifest.files.contains_key(rel) => {
+                return Err(format!("{rel} missing from files checksum table"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn state_file_selected(rel: &str, selected: &BTreeSet<String>) -> bool {
+    let mut parts = rel.split('/');
+    let (_, Some(owner), Some(file), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return true;
+    };
+    let stem = file.strip_suffix(".changes.jsonl").unwrap_or(file);
+    let name = stem.strip_suffix(".json").unwrap_or(stem);
+    selected.contains(&format!("{owner}/{stem}")) || selected.contains(&format!("{owner}/{name}"))
+}
+
+fn artifact_file_selected(rel: &str, selected: &BTreeSet<String>) -> bool {
+    let mut parts = rel.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(_), Some(owner), Some(repo), Some(_)) if selected.contains(&format!("{owner}/{repo}"))
+    )
+}
+
+fn restore_data_files(
+    bundle: &Path,
+    manifest: &BackupManifest,
+    stage_data: &Path,
+    repos_filter: Option<&BTreeSet<String>>,
+) -> Result<usize, String> {
+    let mut artifacts_restored = 0usize;
+    for rel in manifest.files.keys() {
+        if !valid_rel(rel) || rel_contains_secret(rel) {
+            return Err(format!("disallowed path in backup manifest: {rel}"));
+        }
+        if rel.starts_with("bundles/") || rel.starts_with("dp-repos/") {
+            continue;
+        }
+        if rel.starts_with("cp-state/") || rel.starts_with("cp-runtime/") {
+            if repos_filter.is_none_or(|sel| state_file_selected(rel, sel)) {
+                copy_private_into(&bundle.join(rel), stage_data, rel)?;
+            }
+        } else if matches!(rel.as_str(), "cp-state.json" | "cp-wal.jsonl") {
+            copy_private_into(&bundle.join(rel), stage_data, rel)?;
+        } else if rel.starts_with("dp-artifacts/") || rel.starts_with("artifacts/") {
+            if repos_filter.is_none_or(|sel| artifact_file_selected(rel, sel)) {
+                copy_private_into(&bundle.join(rel), stage_data, rel)?;
+                artifacts_restored += 1;
+            }
+        } else {
+            return Err(format!("unexpected file in backup manifest: {rel}"));
+        }
+    }
+    Ok(artifacts_restored)
+}
+
+fn swap_staged_data(stage_data: &Path, home_abs: &Path) -> Result<(), String> {
+    if !home_abs.exists() {
+        create_private_dir_all(home_abs)?;
+    }
+    let target_data = home_abs.join("data");
+    if target_data.symlink_metadata().is_ok() {
+        let old_backup = home_abs.join(format!(
+            ".data-pre-restore-{}-{}",
+            std::process::id(),
+            graft_cp::timex::unix_nanos()
+        ));
+        fs::rename(&target_data, &old_backup)
+            .map_err(|e| format!("move existing data aside: {e}"))?;
+        if let Err(e) = fs::rename(stage_data, &target_data) {
+            let _ = fs::rename(&old_backup, &target_data);
+            return Err(format!("move staged data into place: {e}"));
+        }
+        if let Ok(d) = File::open(home_abs) {
+            let _ = d.sync_all();
+        }
+        let _ = if old_backup.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&old_backup)
+        } else {
+            fs::remove_file(&old_backup)
+        };
+    } else {
+        fs::rename(stage_data, &target_data)
+            .map_err(|e| format!("move staged data into place: {e}"))?;
+        if let Ok(d) = File::open(home_abs) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn run_restore_impl(
+    bundle: &Path,
+    target_home: &Path,
+    repos_filter: Option<&BTreeSet<String>>,
+    target_policy: RestoreTargetPolicy,
+) -> Result<RestoreSummary, String> {
+    let manifest = read_and_validate_manifest(bundle)?;
+    verify_bundle_files(bundle, &manifest)?;
+    validate_manifest_repos(&manifest)?;
+
+    let available: BTreeSet<&str> = manifest
+        .repos
+        .iter()
+        .map(|r| r.full_name.as_str())
+        .collect();
+    if let Some(want) = repos_filter {
+        for slug in want {
+            if !available.contains(slug.as_str()) {
+                return Err(format!("--repos requested repo not in manifest: {slug}"));
+            }
+        }
+    }
+    let selected_repos: Vec<&RepoBackup> = manifest
+        .repos
+        .iter()
+        .filter(|r| repos_filter.is_none_or(|want| want.contains(&r.full_name)))
+        .collect();
+
+    let home_abs = if target_home.is_absolute() {
+        target_home.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("resolve cwd: {e}"))?
+            .join(target_home)
+    };
+    let target_data = home_abs.join("data");
+    match fs::symlink_metadata(&target_data) {
+        Ok(meta) => {
+            let occupied = !meta.is_dir()
+                || fs::read_dir(&target_data)
+                    .map_err(|e| format!("read_dir {}: {e}", target_data.display()))?
+                    .next()
+                    .is_some();
+            if occupied && matches!(target_policy, RestoreTargetPolicy::EmptyOrMissing {}) {
+                return Err(format!(
+                    "target data dir {} already exists and is non-empty (pass --force to overwrite)",
+                    target_data.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat {}: {e}", target_data.display())),
+    }
+
+    let stage = StageDir::create_near(&home_abs)?;
+    let stage_data = stage.0.join("data");
+    for base in ["", "cp-state", "dp-repos", "dp-artifacts"] {
+        create_private_dir_all(&stage_data.join(base))?;
+    }
+    let artifacts_restored = restore_data_files(bundle, &manifest, &stage_data, repos_filter)?;
+
+    let store = Store::open(&stage_data).map_err(|e| format!("open staged CP store: {e}"))?;
+    let counts = store_counts(&store)?;
+    if repos_filter.is_none() && counts != manifest.counts {
         return Err(format!(
-            "unsupported schema_version {}",
-            manifest.schema_version
+            "CP counts mismatch: manifest {:?} vs restored {:?}",
+            manifest.counts, counts
         ));
     }
+
+    let mut repos_restored = 0usize;
+    let mut refs_restored = 0usize;
+    for repo in selected_repos {
+        let (owner, name) = repo.full_name.split_once('/').expect("validated repo slug");
+        let default_branch = store.get_repo(owner, name).ok().map(|r| r.default_branch);
+        let bare_dir = stage_data
+            .join("dp-repos")
+            .join(&repo.full_name)
+            .join("repo.git");
+        materialize_bare_repo(
+            &bare_dir,
+            bundle,
+            repo,
+            default_branch.as_deref(),
+            FsckMode::FullStrict {},
+        )?;
+        let epoch_rel = format!("dp-repos/{}/epoch.meta", repo.full_name);
+        if manifest.files.contains_key(&epoch_rel) {
+            copy_private_into(&bundle.join(&epoch_rel), &stage_data, &epoch_rel)?;
+        }
+        repos_restored += 1;
+        refs_restored += repo.refs.len();
+    }
+    drop(store);
+
+    swap_staged_data(&stage_data, &home_abs)?;
+    for sub in ["bin", "config", "logs", "tmp"] {
+        let dir = home_abs.join(sub);
+        if !dir.exists() {
+            create_private_dir_all(&dir)?;
+        }
+    }
+
+    Ok(RestoreSummary {
+        ok: true,
+        home: target_home.to_path_buf(),
+        repos_restored,
+        refs_restored,
+        artifacts_restored,
+        counts,
+    })
+}
+
+fn run_drill(bundle: &Path, live_home: Option<&Path>) -> Result<serde_json::Value, String> {
+    let manifest = read_and_validate_manifest(bundle)?;
     verify_bundle_files(bundle, &manifest)?;
+    validate_manifest_repos(&manifest)?;
 
     let scratch = ScratchDir::create("restore-drill")?;
     let restored_data = scratch.0.join("data");
@@ -573,19 +1084,10 @@ fn run_drill(bundle: &Path, live_home: Option<&Path>) -> Result<serde_json::Valu
     let mut refs_verified = 0usize;
     let mut bundles_verified = 0usize;
     for repo in &manifest.repos {
-        if !valid_repo_slug(&repo.full_name) {
-            return Err(format!("invalid repo slug in manifest: {}", repo.full_name));
-        }
-        let Some(rel) = &repo.bundle_path else {
-            if !repo.refs.is_empty() {
-                return Err(format!("{} has refs but no bundle_path", repo.full_name));
-            }
+        if repo.bundle_path.is_none() {
             continue;
-        };
-        if !manifest.files.contains_key(rel) {
-            return Err(format!("{rel} missing from files checksum table"));
         }
-        verify_repo_bundle(&scratch.0, bundle, rel, repo)?;
+        verify_repo_bundle(&scratch.0, bundle, repo)?;
         refs_verified += repo.refs.len();
         bundles_verified += 1;
     }
@@ -629,4 +1131,113 @@ fn run_drill(bundle: &Path, live_home: Option<&Path>) -> Result<serde_json::Valu
         "ok": true, "verified_files": manifest.files.len(), "repos_verified": bundles_verified,
         "refs_verified": refs_verified, "ancestor_checks": ancestor_checks, "counts": counts,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    fn write_stub_manifest(dir: &Path, created_at: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let m = BackupManifest {
+            schema_version: SCHEMA_VERSION,
+            created_at: created_at.to_string(),
+            counts: StateCounts {
+                repos: 0,
+                changes: 0,
+                leases: 0,
+                attestations: 0,
+            },
+            repos: Vec::new(),
+            files: BTreeMap::new(),
+        };
+        fs::write(dir.join(MANIFEST_NAME), serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn parse_opts_modes_and_validation() {
+        let r = parse_opts(
+            &s(&[
+                "--bundle",
+                "/b",
+                "--home",
+                "/h",
+                "--repos",
+                "org/a,org/b",
+                "--force",
+                "--json",
+            ]),
+            BackupMode::Restore {},
+        )
+        .unwrap();
+        assert_eq!(r.target_policy, RestoreTargetPolicy::OverwriteExisting {});
+        assert!(r.json);
+        assert_eq!(r.repos.unwrap().len(), 2);
+
+        let b = parse_opts(
+            &s(&["--home", "/h", "--out", "/o", "--keep", "3"]),
+            BackupMode::Backup {},
+        )
+        .unwrap();
+        assert_eq!(b.keep, Some(3));
+        assert!(parse_opts(&s(&["--keep", "0"]), BackupMode::Backup {}).is_err());
+        assert!(parse_opts(&s(&["--keep", "2"]), BackupMode::Restore {}).is_err());
+        assert!(parse_opts(&s(&["--force"]), BackupMode::Backup {}).is_err());
+        assert!(parse_opts(&s(&["--repos", " , "]), BackupMode::Restore {}).is_err());
+        assert!(parse_opts(&s(&["stray"]), BackupMode::Restore {}).is_err());
+    }
+
+    #[test]
+    fn secret_name_filter_blocks_credentials_and_env() {
+        for blocked in [
+            "tokens.json",
+            "admin.token",
+            "watchdog-webhook.url",
+            "tls.key",
+            "cert.pem",
+            ".env",
+            "prod.env",
+            ".env.local",
+        ] {
+            assert!(is_secret_name(blocked), "must block {blocked}");
+        }
+        assert!(rel_contains_secret("config/TLS.PEM"));
+        for allowed in ["repo.json", "epoch.meta", "shallow", "build.log"] {
+            assert!(!is_secret_name(allowed), "must allow {allowed}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_sort_key_and_prune_old_backups_respect_unrelated_dirs() {
+        assert!(
+            rfc3339_sort_key("2026-01-01T00:00:01Z")
+                < rfc3339_sort_key("2026-01-01T00:00:01.000000001Z")
+        );
+        let root = ScratchDir::create("prune-unit").unwrap();
+        let snap1 = root.0.join("snap-1");
+        let snap2 = root.0.join("snap-2");
+        let snap3 = root.0.join("snap-3");
+        let unrelated = root.0.join("unrelated");
+        let bad_manifest = root.0.join("bad-manifest");
+        write_stub_manifest(&snap1, "2026-01-01T00:00:01Z");
+        write_stub_manifest(&snap2, "2026-01-01T00:00:02.5Z");
+        // Deliberately older timestamp on `out` to verify `out` itself is never pruned.
+        write_stub_manifest(&snap3, "2025-12-31T00:00:00Z");
+        fs::create_dir_all(&unrelated).unwrap();
+        fs::write(unrelated.join("keep.txt"), b"ok").unwrap();
+        fs::create_dir_all(&bad_manifest).unwrap();
+        fs::write(bad_manifest.join(MANIFEST_NAME), b"{}").unwrap();
+
+        let pruned = prune_old_backups(&snap3, 2).unwrap();
+        assert_eq!(pruned, 1);
+        assert!(!snap1.exists());
+        assert!(snap2.exists());
+        assert!(snap3.exists());
+        assert!(unrelated.join("keep.txt").is_file());
+        assert!(bad_manifest.join(MANIFEST_NAME).is_file());
+    }
 }

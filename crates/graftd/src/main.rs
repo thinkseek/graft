@@ -124,6 +124,7 @@ fn main() {
                 }
                 return;
             }
+            "restore" => process::exit(backup::run_restore(&args[2..])),
             "restore-drill" => process::exit(backup::run_restore_drill(&args[2..])),
             "hook" => process::exit(graft_dp::hooks::run_hook(&args[1..])),
             "ssh-serve" => process::exit(sshserve::run(&args[2..])),
@@ -156,7 +157,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Usage: graftd [init --home <dir> ... | backup --home <dir> --out <dir> [--repos o/r,...] [--json] | restore-drill --bundle <dir> [--verify-against-home <dir>] [--json] | hook ... | ssh-serve ... | httpd-compat ... | --home <dir> ...]\n\
+        "Usage: graftd [init --home <dir> ... | backup --home <dir> --out <dir> [--repos o/r,...] [--keep <N>] [--json] | restore --bundle <dir> --home <dir> [--repos o/r,...] [--force] [--json] | restore-drill --bundle <dir> [--verify-against-home <dir>] [--json] | hook ... | ssh-serve ... | httpd-compat ... | --home <dir> ...]\n\
          \nSSH Git transport (OpenSSH ForceCommand):\n\
          \x20 graftd ssh-serve [--home <dir> | --data-dir <dir>] [--cp-url <url>] \\\n\
          \x20   [--internal-token <tok>] [--auth-mode strict|dev-open] [--tokens-file <path>] \\\n\

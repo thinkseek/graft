@@ -679,3 +679,584 @@ fn backup_and_restore_drill_shallow_bare_repo_e2e() {
     assert_eq!(dj["ok"], true);
     assert_eq!(dj["repos_verified"], 1);
 }
+
+fn http_call_raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    token: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), String> {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let req_head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req_head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("bad http response")?;
+    let status = String::from_utf8_lossy(&buf[..split])
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, buf[split + 4..].to_vec()))
+}
+
+fn init_commit_repo(dir: &Path, file: &str, content: &str, msg: &str) -> String {
+    fs::create_dir_all(dir).unwrap();
+    git_ok(&["init", "-q", "-b", "main"], Some(dir));
+    git_ok(&["config", "user.email", "cap15@example.test"], Some(dir));
+    git_ok(&["config", "user.name", "CAP15"], Some(dir));
+    fs::write(dir.join(file), content).unwrap();
+    git_ok(&["add", "."], Some(dir));
+    git_ok(&["commit", "-qm", msg], Some(dir));
+    git_ok(&["rev-parse", "HEAD"], Some(dir))
+}
+
+fn assert_no_secret_files(root: &Path) {
+    for f in all_files(root) {
+        let name = f.file_name().unwrap().to_str().unwrap();
+        let lower = name.to_ascii_lowercase();
+        assert!(
+            !matches!(
+                lower.as_str(),
+                "admin.token" | "tokens.json" | "watchdog-webhook.url" | ".env"
+            ) && !lower.ends_with(".key")
+                && !lower.ends_with(".pem")
+                && !lower.ends_with(".env")
+                && !lower.starts_with(".env."),
+            "secret file leaked into {}: {}",
+            root.display(),
+            f.display()
+        );
+    }
+}
+
+#[test]
+fn test_backup_restore_live_daemon_boot_and_retention() {
+    let scratch = Scratch::new();
+    let h1_home = scratch.0.join("h1_home");
+    let h1_cfg = h1_home.join("config");
+    fs::create_dir_all(&h1_cfg).unwrap();
+    let admin_tok = "cap15-dr-admin-secret-0001";
+    let writer_tok = "cap15-dr-writer-secret-002";
+    let maint_tok = "cap15-dr-maint-secret-0003";
+    write_token_file(
+        &h1_cfg.join("tokens.json"),
+        admin_tok,
+        writer_tok,
+        maint_tok,
+    );
+
+    let addr1 = free_addr();
+    let guard1 = spawn_home_daemon(&h1_home, addr1, &scratch.0.join("graftd1.log"));
+    let h1_data = h1_home.join("data");
+    for (name, body) in [
+        ("admin.token", b"decoy-admin\n".as_slice()),
+        ("tls.pem", b"DECOY PEM\n".as_slice()),
+        ("service.env", b"SECRET=1\n".as_slice()),
+        ("private.key", b"DECOY KEY\n".as_slice()),
+    ] {
+        fs::write(h1_data.join(name), body).unwrap();
+    }
+
+    for name in ["primary", "shallow"] {
+        let (code, v) = api_json(
+            addr1,
+            "POST",
+            "/api/v1/repos",
+            admin_tok,
+            &json!({"owner": "cap15", "name": name, "default_branch": "main", "mode": "primary"}),
+        );
+        assert_eq!(code, 201, "create {name}: {v}");
+    }
+
+    // Seed primary repo: main commit, ref creation (persisting epoch.meta),
+    // open change via refs/for/main, lease, attestation, and CAS artifact.
+    let work = scratch.0.join("work-primary");
+    let base_oid = init_commit_repo(&work, "README.md", "dr base\n", "base");
+    let url1 = format!(
+        "http://{writer_tok}@127.0.0.1:{}/cap15/primary.git",
+        addr1.port()
+    );
+    git_ok(&["push", "-q", &url1, "main:main"], Some(&work));
+
+    let (ref_code, ref_val) = api_json(
+        addr1,
+        "POST",
+        "/api/v1/repos/cap15/primary/git/refs",
+        maint_tok,
+        &json!({"ref": "refs/heads/release-v1", "sha": base_oid}),
+    );
+    assert_eq!(ref_code, 201, "create release-v1 ref: {ref_val}");
+    let epoch_before = ref_val["fencing_epoch"].as_u64().expect("fencing_epoch");
+    assert!(epoch_before >= 2, "expected epoch >= 2, got {ref_val}");
+
+    let h1_epoch_path = h1_data.join("dp-repos/cap15/primary/epoch.meta");
+    assert!(h1_epoch_path.is_file(), "epoch.meta must exist on h1");
+
+    fs::write(work.join("feature.txt"), "dr feature\n").unwrap();
+    git_ok(&["add", "."], Some(&work));
+    git_ok(&["commit", "-qm", "feature"], Some(&work));
+    let feature_oid = git_ok(&["rev-parse", "HEAD"], Some(&work));
+    let push_for = git_cmd(&["push", &url1, "HEAD:refs/for/main"], Some(&work));
+    assert!(
+        !String::from_utf8_lossy(&push_for.stderr).contains("REJECT"),
+        "refs/for push failed: {push_for:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (code, changes) = http_call(
+            addr1,
+            "GET",
+            "/api/v1/repos/cap15/primary/changes",
+            Some(admin_tok),
+            &[],
+        )
+        .unwrap_or((0, Value::Null));
+        if code == 200 && changes.to_string().contains("head_oid") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "change not visible: {changes}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let (lease_code, lease_val) = api_json(
+        addr1,
+        "POST",
+        "/api/v1/repos/cap15/primary/leases",
+        writer_tok,
+        &json!({"scope_kind": "path_prefix", "scope_value": "feature.txt", "ttl_seconds": 3600}),
+    );
+    assert_eq!(lease_code, 201, "claim lease: {lease_val}");
+
+    let (att_code, att_val) = api_json(
+        addr1,
+        "POST",
+        "/api/v1/repos/cap15/primary/attestations",
+        maint_tok,
+        &json!({
+            "check_id": "cap15-dr-check",
+            "verdict": "pass",
+            "base_oid": base_oid,
+            "head_oid": feature_oid,
+            "policy_hash": "",
+        }),
+    );
+    assert_eq!(att_code, 201, "record attestation: {att_val}");
+
+    let artifact_bytes = b"cap15-dr-cas-artifact-payload\n";
+    let (art_code, art_raw) = http_call_raw(
+        addr1,
+        "POST",
+        "/api/v1/repos/cap15/primary/artifacts?name=build.log",
+        "application/octet-stream",
+        writer_tok,
+        artifact_bytes,
+    )
+    .expect("upload artifact");
+    assert_eq!(
+        art_code,
+        201,
+        "upload artifact: {}",
+        String::from_utf8_lossy(&art_raw)
+    );
+    let art_meta: Value = serde_json::from_slice(&art_raw).expect("artifact json");
+    let artifact_digest = art_meta["digest"].as_str().expect("digest").to_string();
+
+    // Seed shallow bare repo with a genuine truncated parent boundary.
+    let upstream = scratch.0.join("shallow-upstream");
+    init_commit_repo(&upstream, "s.txt", "v1\n", "c1");
+    fs::write(upstream.join("s.txt"), "v2\n").unwrap();
+    git_ok(&["add", "."], Some(&upstream));
+    git_ok(&["commit", "-qm", "c2"], Some(&upstream));
+    let shallow_bare = h1_data.join("dp-repos/cap15/shallow/repo.git");
+    let up_url = format!("file://{}", upstream.display());
+    git_ok(
+        &[
+            "--git-dir",
+            shallow_bare.to_str().unwrap(),
+            "fetch",
+            "--depth=1",
+            &up_url,
+            "refs/heads/main:refs/heads/main",
+        ],
+        None,
+    );
+    let h1_shallow_path = shallow_bare.join("shallow");
+    assert!(h1_shallow_path.is_file(), "shallow boundary must exist");
+    let h1_shallow = fs::read(&h1_shallow_path).unwrap();
+    assert!(!h1_shallow.is_empty());
+
+    // Capture baseline API state from graftd #1.
+    let snap_api = |addr: SocketAddr| -> Vec<Value> {
+        [
+            "/api/v1/repos",
+            "/api/v1/repos/cap15/primary/changes",
+            "/api/v1/repos/cap15/primary/leases",
+            "/api/v1/repos/cap15/primary/attestations",
+            "/api/v1/repos/cap15/primary/artifacts",
+        ]
+        .into_iter()
+        .map(|p| {
+            let (code, v) = http_call(addr, "GET", p, Some(admin_tok), &[]).expect("GET api");
+            assert_eq!(code, 200, "GET {p} -> {v}");
+            v
+        })
+        .collect()
+    };
+    let h1_epoch_meta = fs::read(&h1_epoch_path).unwrap();
+    let h1_epoch_json: Value = serde_json::from_slice(&h1_epoch_meta).unwrap();
+    let h1_epoch_final = h1_epoch_json["epoch"].as_u64().expect("h1 epoch");
+    assert!(
+        h1_epoch_final >= epoch_before,
+        "epoch must not regress during seeding: initial={epoch_before} final={h1_epoch_final}"
+    );
+    let baseline = snap_api(addr1);
+    let (dl_code, dl_bytes) = http_call_raw(
+        addr1,
+        "GET",
+        &format!("/api/v1/repos/cap15/primary/artifacts/{artifact_digest}"),
+        "application/octet-stream",
+        admin_tok,
+        &[],
+    )
+    .expect("download artifact");
+    assert_eq!(dl_code, 200);
+    assert_eq!(dl_bytes, artifact_bytes);
+
+    // Rolling retention (--keep 2) leaving unrelated dirs and invalid manifests alone.
+    let backups = scratch.0.join("backups");
+    let unrelated = backups.join("unrelated-dir");
+    let bad_manifest = backups.join("not-a-manifest");
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("keep-me.txt"), b"stay").unwrap();
+    fs::create_dir_all(&bad_manifest).unwrap();
+    fs::write(bad_manifest.join("backup-manifest.json"), b"{}").unwrap();
+
+    let run_snap = |name: &str, keep: Option<&str>| -> (Output, Value) {
+        let dir = backups.join(name);
+        let mut args = vec![
+            "backup",
+            "--home",
+            h1_home.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+            "--json",
+        ];
+        if let Some(k) = keep {
+            args.extend(["--keep", k]);
+        }
+        let out = run_graftd_cli(&args);
+        let v = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out, v)
+    };
+    let (b1, b1j) = run_snap("snap-1", None);
+    assert!(b1.status.success(), "snap-1: {b1:?}");
+    assert_eq!(b1j["ok"], true);
+    assert_eq!(b1j["pruned_backups"], 0);
+    std::thread::sleep(Duration::from_millis(5));
+
+    let (b2, b2j) = run_snap("snap-2", Some("2"));
+    assert!(b2.status.success(), "snap-2: {b2:?}");
+    assert_eq!(b2j["ok"], true);
+    assert_eq!(b2j["pruned_backups"], 0);
+    assert!(backups.join("snap-1").is_dir() && backups.join("snap-2").is_dir());
+    std::thread::sleep(Duration::from_millis(5));
+
+    let (b3, b3j) = run_snap("snap-3", Some("2"));
+    assert!(b3.status.success(), "snap-3: {b3:?}");
+    assert_eq!(b3j["ok"], true);
+    assert_eq!(b3j["pruned_backups"], 1);
+    assert!(!backups.join("snap-1").exists(), "snap-1 must be pruned");
+    assert!(backups.join("snap-2").is_dir());
+    assert!(backups.join("snap-3").is_dir());
+    assert!(unrelated.join("keep-me.txt").is_file());
+    assert!(bad_manifest.join("backup-manifest.json").is_file());
+
+    let bad_keep = run_graftd_cli(&[
+        "backup",
+        "--home",
+        h1_home.to_str().unwrap(),
+        "--out",
+        backups.join("snap-bad").to_str().unwrap(),
+        "--keep",
+        "0",
+    ]);
+    assert_eq!(bad_keep.status.code(), Some(1), "--keep 0 must fail");
+    assert!(backups.join("snap-2").is_dir() && backups.join("snap-3").is_dir());
+
+    let snap3 = backups.join("snap-3");
+    assert_no_secret_files(&snap3);
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(snap3.join("backup-manifest.json")).unwrap()).unwrap();
+    assert!(manifest["files"]["dp-repos/cap15/primary/epoch.meta"].is_string());
+    assert!(manifest["files"]["dp-repos/cap15/shallow/shallow"].is_string());
+    let art_rel = format!(
+        "dp-artifacts/cap15/primary/{}/{artifact_digest}",
+        &artifact_digest[..2]
+    );
+    assert!(
+        manifest["files"][&art_rel].is_string(),
+        "manifest missing CAS artifact {art_rel}: {manifest}"
+    );
+
+    // Fail-closed restore guards: tampered bundle, secret file, unknown --repos, non-empty target.
+    let tampered = scratch.0.join("tampered-bundle");
+    copy_dir_all(&snap3, &tampered);
+    let repo_bundle = all_files(&tampered)
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "bundle"))
+        .expect("repo bundle");
+    flip_byte(&repo_bundle, 12);
+    let untouched1 = scratch.0.join("untouched-1");
+    let rt = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        tampered.to_str().unwrap(),
+        "--home",
+        untouched1.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rt.status.code(), Some(1), "tampered restore must fail");
+    assert!(String::from_utf8_lossy(&rt.stderr).contains("checksum mismatch"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rt.stdout).unwrap()["ok"],
+        false
+    );
+    assert!(!untouched1.exists());
+
+    let secret_bundle = scratch.0.join("secret-bundle");
+    copy_dir_all(&snap3, &secret_bundle);
+    fs::write(secret_bundle.join("leaked.pem"), b"SECRET\n").unwrap();
+    let untouched2 = scratch.0.join("untouched-2");
+    let rs = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        secret_bundle.to_str().unwrap(),
+        "--home",
+        untouched2.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(rs.status.code(), Some(1), "secret bundle must fail");
+    assert!(!untouched2.exists());
+
+    let untouched3 = scratch.0.join("untouched-3");
+    let ru = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        snap3.to_str().unwrap(),
+        "--home",
+        untouched3.to_str().unwrap(),
+        "--repos",
+        "cap15/missing",
+        "--json",
+    ]);
+    assert_eq!(ru.status.code(), Some(1), "unknown --repos must fail");
+    assert!(!untouched3.exists());
+
+    let h2_home = scratch.0.join("h2_home");
+    fs::create_dir_all(h2_home.join("data")).unwrap();
+    fs::create_dir_all(h2_home.join("config")).unwrap();
+    fs::write(h2_home.join("data/existing.txt"), b"keep-until-force").unwrap();
+    fs::copy(
+        h1_cfg.join("tokens.json"),
+        h2_home.join("config/tokens.json"),
+    )
+    .unwrap();
+    let r_noforce = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        snap3.to_str().unwrap(),
+        "--home",
+        h2_home.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        r_noforce.status.code(),
+        Some(1),
+        "non-empty without --force must fail"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r_noforce.stdout).unwrap()["ok"],
+        false
+    );
+    assert!(h2_home.join("data/existing.txt").is_file());
+
+    // Filtered restore into fresh h3_home without --force.
+    let h3_home = scratch.0.join("h3_home");
+    let r_filt = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        snap3.to_str().unwrap(),
+        "--home",
+        h3_home.to_str().unwrap(),
+        "--repos",
+        "cap15/primary",
+        "--json",
+    ]);
+    assert_eq!(
+        r_filt.status.code(),
+        Some(0),
+        "filtered restore: {r_filt:?}"
+    );
+    let r_filtj: Value = serde_json::from_slice(&r_filt.stdout).unwrap();
+    assert_eq!(r_filtj["ok"], true);
+    assert_eq!(r_filtj["repos_restored"], 1);
+    assert!(
+        h3_home
+            .join("data/dp-repos/cap15/primary/repo.git")
+            .is_dir()
+    );
+    assert!(!h3_home.join("data/dp-repos/cap15/shallow").exists());
+
+    // Full restore into h2_home with --force.
+    let r_full = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        snap3.to_str().unwrap(),
+        "--home",
+        h2_home.to_str().unwrap(),
+        "--force",
+        "--json",
+    ]);
+    assert_eq!(
+        r_full.status.code(),
+        Some(0),
+        "restore --force failed: {}\n{}",
+        String::from_utf8_lossy(&r_full.stderr),
+        String::from_utf8_lossy(&r_full.stdout)
+    );
+    let r_fullj: Value = serde_json::from_slice(&r_full.stdout).unwrap();
+    assert_eq!(r_fullj["ok"], true);
+    assert_eq!(r_fullj["repos_restored"], 2);
+    assert!(r_fullj["refs_restored"].as_u64().unwrap() >= 3);
+    assert!(r_fullj["artifacts_restored"].as_u64().unwrap() >= 1);
+    assert_eq!(r_fullj["counts"], manifest["counts"]);
+
+    for sub in ["bin", "config", "logs", "tmp", "data"] {
+        assert!(h2_home.join(sub).is_dir(), "missing {sub} in h2_home");
+    }
+    assert!(h2_home.join("config/tokens.json").is_file());
+    assert!(!h2_home.join("data/existing.txt").exists());
+    for entry in fs::read_dir(&h2_home).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with(".graft-restore-stage-"));
+        assert!(!name.starts_with(".data-pre-restore-"));
+    }
+    assert_no_secret_files(&h2_home.join("data"));
+    assert_eq!(
+        fs::read(h2_home.join("data/dp-repos/cap15/primary/epoch.meta")).unwrap(),
+        h1_epoch_meta
+    );
+    assert_eq!(
+        fs::read(h2_home.join("data/dp-repos/cap15/shallow/repo.git/shallow")).unwrap(),
+        h1_shallow
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&h2_home.join("data/cp-state")), 0o700);
+        assert_eq!(mode(&h2_home.join("data").join(&art_rel)), 0o600);
+        assert_eq!(
+            mode(&h2_home.join("data/dp-repos/cap15/primary/epoch.meta")),
+            0o600
+        );
+    }
+
+    // Stop graftd #1 and boot real graftd #2 against restored h2_home.
+    drop(guard1);
+    let addr2 = free_addr();
+    let _guard2 = spawn_home_daemon(&h2_home, addr2, &scratch.0.join("graftd2.log"));
+
+    assert_eq!(snap_api(addr2), baseline);
+    let (dl2_code, dl2_bytes) = http_call_raw(
+        addr2,
+        "GET",
+        &format!("/api/v1/repos/cap15/primary/artifacts/{artifact_digest}"),
+        "application/octet-stream",
+        admin_tok,
+        &[],
+    )
+    .expect("download artifact from h2");
+    assert_eq!(dl2_code, 200);
+    assert_eq!(dl2_bytes, artifact_bytes);
+
+    // Clone both repos from graftd #2 and verify content.
+    let clone_primary = scratch.0.join("clone-primary");
+    let url2 = format!(
+        "http://{writer_tok}@127.0.0.1:{}/cap15/primary.git",
+        addr2.port()
+    );
+    git_ok(
+        &["clone", "-q", &url2, clone_primary.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        fs::read_to_string(clone_primary.join("README.md")).unwrap(),
+        "dr base\n"
+    );
+
+    let clone_shallow = scratch.0.join("clone-shallow");
+    let shallow_url2 = format!(
+        "http://{writer_tok}@127.0.0.1:{}/cap15/shallow.git",
+        addr2.port()
+    );
+    git_ok(
+        &[
+            "clone",
+            "-q",
+            &shallow_url2,
+            clone_shallow.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        fs::read_to_string(clone_shallow.join("s.txt")).unwrap(),
+        "v2\n"
+    );
+
+    // Push a fresh commit and advance FencingEpoch monotonically on graftd #2.
+    git_ok(
+        &["config", "user.email", "cap15@example.test"],
+        Some(&clone_primary),
+    );
+    git_ok(&["config", "user.name", "CAP15"], Some(&clone_primary));
+    fs::write(clone_primary.join("after-restore.txt"), "ok\n").unwrap();
+    git_ok(&["add", "."], Some(&clone_primary));
+    git_ok(&["commit", "-qm", "after restore"], Some(&clone_primary));
+    let after_oid = git_ok(&["rev-parse", "HEAD"], Some(&clone_primary));
+    git_ok(&["push", "-q", "origin", "main:main"], Some(&clone_primary));
+
+    let (post_code, post_val) = api_json(
+        addr2,
+        "POST",
+        "/api/v1/repos/cap15/primary/git/refs",
+        maint_tok,
+        &json!({"ref": "refs/heads/post-restore", "sha": after_oid}),
+    );
+    assert_eq!(post_code, 201, "create post-restore ref: {post_val}");
+    let epoch_after = post_val["fencing_epoch"].as_u64().expect("epoch_after");
+    assert!(
+        epoch_after > h1_epoch_final,
+        "fencing_epoch must advance monotonically across restore: before={h1_epoch_final} after={epoch_after}"
+    );
+    let h2_epoch_json: Value = serde_json::from_slice(
+        &fs::read(h2_home.join("data/dp-repos/cap15/primary/epoch.meta")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(h2_epoch_json["epoch"].as_u64(), Some(epoch_after));
+}
