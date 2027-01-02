@@ -3,15 +3,15 @@
   "backend": "clang-llvm",
   "compiler": "clang version 18.1.8",
   "sources": [
-    {"path": "reconcile_and_gates.ca", "sha256": "b71841dd287020519e4d003d80b02e061a41dcaa97c433bcd518a02eec8751bb"}
+    {"path": "reconcile_and_gates.ca", "sha256": "62d309d6a424cb9a4e9ca7b14c4d5011903bb9e7fd2c5d69ee9a3b0755cb339e"}
   ],
-  "canonical_ir_sha256": "820d0217e12e5f90ba139c17e032fb5bfd5f969b89491930ff7204e065f6d718",
-  "verify_llvm_ir_sha256": "7434fedc2a3f26af389c8efac5d492bfb065a4c87d5239f151cfd83d90dac96f",
-  "release_llvm_ir_sha256": "f09362cd11460c3daee1e263bec0c5c2e746d30e308debcb5091c11e9853ba06",
-  "header_sha256": "b6094801924ea71a3315026e027e60a1574fd9b8a1b0d5108c3e07945843710a",
-  "rust_sha256": "22ff6dd78eb576579f8d057d1663a4335f57fbda043e6d7141f2b785cc7fe87c",
-  "native_archive_sha256": "e1628868d6c7cbf684687c507b10f3fcd8877a57bca364e2b0f96ee4c61ae9e1",
-  "verified_cases": 65,
+  "canonical_ir_sha256": "771013f5fb8b536436e8b77ff2306e3e2fef467104bcddbd8029e9913e39950c",
+  "verify_llvm_ir_sha256": "ad59e0c90b79793571c9dbe6839a42845b9c1f733c5acdeff53f07800e5fa9f5",
+  "release_llvm_ir_sha256": "163b1d399dface891aca4830ad5a0f449734e8d4953e6e990c2161ad9ef5a1af",
+  "header_sha256": "461b4223810e40f74046d728b00368196807b780f2606a49c860270623d3b5d6",
+  "rust_sha256": "d1460529c653126e3c9a561f81919f915c14e2f5e474e6c4086ac08c6d397154",
+  "native_archive_sha256": "871485331d8bc0d8ce324763591e5ef81083c02579c31113bd4fbc0c319b08a6",
+  "verified_cases": 487,
   "extern_policy": "require_real",
   "extern_stubbed": [],
   "extern_bindings": []

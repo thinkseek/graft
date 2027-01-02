@@ -497,6 +497,17 @@ impl RepoModeKind {
     }
 }
 
+fn repo_mode_to_cairn(
+    mode: RepoModeKind,
+) -> crate::reconcile_gates_verified::GraftReconcileGatesRepoMode {
+    use crate::reconcile_gates_verified::GraftReconcileGatesRepoMode;
+    match mode {
+        RepoModeKind::Primary => GraftReconcileGatesRepoMode::Primary,
+        RepoModeKind::ShadowReadOnly => GraftReconcileGatesRepoMode::ShadowReadOnly,
+        RepoModeKind::ShadowWriteThrough => GraftReconcileGatesRepoMode::ShadowWriteThrough,
+    }
+}
+
 /// Validate a [`RepoModeKind`] transition given the upstream that will be
 /// effective after the patch.
 ///
@@ -505,27 +516,32 @@ impl RepoModeKind {
 /// This applies both when *transitioning into* a shadow mode and when *staying*
 /// in one (a PATCH may clear the upstream while leaving the mode untouched).
 /// [`RepoModeKind::Primary`] is always valid, with or without an upstream.
+///
+/// Delegates the allow/deny decision to the Cairn-verified
+/// `graft_reconcile_gates_decide_mode_transition` kernel.
 pub fn validate_repo_mode_transition(
     old: RepoModeKind,
     new: RepoModeKind,
     effective_upstream: &str,
 ) -> Result<(), String> {
-    let upstream = effective_upstream.trim();
-    match new {
-        RepoModeKind::Primary => Ok(()),
-        RepoModeKind::ShadowReadOnly | RepoModeKind::ShadowWriteThrough => {
-            if upstream.is_empty() {
-                Err(format!(
-                    "cannot {} repository in {} mode without a non-empty upstream_url \
-                     (current mode is {})",
-                    if old == new { "keep" } else { "transition to" },
-                    new.as_str(),
-                    old.as_str()
-                ))
-            } else {
-                Ok(())
-            }
-        }
+    use crate::reconcile_gates_verified::{
+        GraftReconcileGatesModeTransitionVerdict, graft_reconcile_gates_decide_mode_transition,
+    };
+
+    let has_upstream = !effective_upstream.trim().is_empty();
+    match graft_reconcile_gates_decide_mode_transition(
+        repo_mode_to_cairn(old),
+        repo_mode_to_cairn(new),
+        has_upstream,
+    ) {
+        GraftReconcileGatesModeTransitionVerdict::Allow => Ok(()),
+        GraftReconcileGatesModeTransitionVerdict::DenyShadowWithoutUpstream => Err(format!(
+            "cannot {} repository in {} mode without a non-empty upstream_url \
+             (current mode is {})",
+            if old == new { "keep" } else { "transition to" },
+            new.as_str(),
+            old.as_str()
+        )),
     }
 }
 

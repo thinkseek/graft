@@ -154,6 +154,133 @@ impl GraftReconcileGatesAttestationDecision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GraftReconcileGatesBatchExecuteVerdict {
+    ExecuteAtomic = 0,
+    RejectNonPrimary = 1,
+    RejectBaseDrift = 2,
+    RejectDigestMismatch = 3,
+    RejectUnmaterialized = 4,
+    RejectAttestationIncomplete = 5,
+    RejectConcurrentChange = 6,
+}
+
+impl GraftReconcileGatesBatchExecuteVerdict {
+    pub const fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::ExecuteAtomic),
+            1 => Some(Self::RejectNonPrimary),
+            2 => Some(Self::RejectBaseDrift),
+            3 => Some(Self::RejectDigestMismatch),
+            4 => Some(Self::RejectUnmaterialized),
+            5 => Some(Self::RejectAttestationIncomplete),
+            6 => Some(Self::RejectConcurrentChange),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GraftReconcileGatesSagaOutcome {
+    CommitOk = 0,
+    RollbackChanges = 1,
+    HaltBranchStillMoved = 2,
+}
+
+impl GraftReconcileGatesSagaOutcome {
+    pub const fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::CommitOk),
+            1 => Some(Self::RollbackChanges),
+            2 => Some(Self::HaltBranchStillMoved),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GraftReconcileGatesModeTransitionVerdict {
+    Allow = 0,
+    DenyShadowWithoutUpstream = 1,
+}
+
+impl GraftReconcileGatesModeTransitionVerdict {
+    pub const fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Allow),
+            1 => Some(Self::DenyShadowWithoutUpstream),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GraftReconcileGatesFailureBucket {
+    FailuresNone = 0,
+    FailuresLow = 1,
+    FailuresHigh = 2,
+}
+
+impl GraftReconcileGatesFailureBucket {
+    pub const fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::FailuresNone),
+            1 => Some(Self::FailuresLow),
+            2 => Some(Self::FailuresHigh),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GraftReconcileGatesPeerHealAction {
+    NoOp = 0,
+    AutoMergeDiverged = 1,
+    OpenDivergedChange = 2,
+    BackoffRetry = 3,
+    EscalateCircuitOpen = 4,
+    RejectNonPrimary = 5,
+}
+
+impl GraftReconcileGatesPeerHealAction {
+    pub const fn from_i32(v: i32) -> Option<Self> {
+        match v {
+            0 => Some(Self::NoOp),
+            1 => Some(Self::AutoMergeDiverged),
+            2 => Some(Self::OpenDivergedChange),
+            3 => Some(Self::BackoffRetry),
+            4 => Some(Self::EscalateCircuitOpen),
+            5 => Some(Self::RejectNonPrimary),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
 pub fn graft_reconcile_gates_decide_peer_reconcile(mode: GraftReconcileGatesRepoMode, relation: GraftReconcileGatesPeerRel) -> GraftReconcileGatesReconcileAction {
     if mode != GraftReconcileGatesRepoMode::Primary {
         return GraftReconcileGatesReconcileAction::RejectNonPrimary;
@@ -204,5 +331,66 @@ pub fn graft_reconcile_gates_decide_attestation_gate(has_required_checks: bool, 
         return GraftReconcileGatesAttestationDecision::Pass;
     }
     GraftReconcileGatesAttestationDecision::Hold
+}
+
+pub fn graft_reconcile_gates_decide_batch_execute(mode: GraftReconcileGatesRepoMode, base_matches: bool, digest_matches: bool, has_spec_commit: bool, att: GraftReconcileGatesAttestationDecision, changes_fresh: bool) -> GraftReconcileGatesBatchExecuteVerdict {
+    if mode != GraftReconcileGatesRepoMode::Primary {
+        return GraftReconcileGatesBatchExecuteVerdict::RejectNonPrimary;
+    }
+    if !base_matches {
+        return GraftReconcileGatesBatchExecuteVerdict::RejectBaseDrift;
+    }
+    if !digest_matches {
+        return GraftReconcileGatesBatchExecuteVerdict::RejectDigestMismatch;
+    }
+    if !has_spec_commit {
+        return GraftReconcileGatesBatchExecuteVerdict::RejectUnmaterialized;
+    }
+    if att != GraftReconcileGatesAttestationDecision::Pass {
+        return GraftReconcileGatesBatchExecuteVerdict::RejectAttestationIncomplete;
+    }
+    if !changes_fresh {
+        return GraftReconcileGatesBatchExecuteVerdict::RejectConcurrentChange;
+    }
+    GraftReconcileGatesBatchExecuteVerdict::ExecuteAtomic
+}
+
+pub fn graft_reconcile_gates_decide_batch_saga_rollback(guard_missed: bool, ref_reverted: bool, ref_at_base: bool) -> GraftReconcileGatesSagaOutcome {
+    if !guard_missed {
+        return GraftReconcileGatesSagaOutcome::CommitOk;
+    }
+    if ref_reverted || ref_at_base {
+        return GraftReconcileGatesSagaOutcome::RollbackChanges;
+    }
+    GraftReconcileGatesSagaOutcome::HaltBranchStillMoved
+}
+
+pub fn graft_reconcile_gates_decide_mode_transition(_old_mode: GraftReconcileGatesRepoMode, new_mode: GraftReconcileGatesRepoMode, has_upstream: bool) -> GraftReconcileGatesModeTransitionVerdict {
+    if new_mode == GraftReconcileGatesRepoMode::Primary {
+        return GraftReconcileGatesModeTransitionVerdict::Allow;
+    }
+    if !has_upstream {
+        return GraftReconcileGatesModeTransitionVerdict::DenyShadowWithoutUpstream;
+    }
+    GraftReconcileGatesModeTransitionVerdict::Allow
+}
+
+pub fn graft_reconcile_gates_decide_peer_self_heal(mode: GraftReconcileGatesRepoMode, relation: GraftReconcileGatesPeerRel, merge_clean: bool, auto_heal_enabled: bool, failures: GraftReconcileGatesFailureBucket) -> GraftReconcileGatesPeerHealAction {
+    if mode != GraftReconcileGatesRepoMode::Primary {
+        return GraftReconcileGatesPeerHealAction::RejectNonPrimary;
+    }
+    if failures == GraftReconcileGatesFailureBucket::FailuresHigh {
+        return GraftReconcileGatesPeerHealAction::EscalateCircuitOpen;
+    }
+    if relation == GraftReconcileGatesPeerRel::Diverged {
+        if auto_heal_enabled && merge_clean {
+            return GraftReconcileGatesPeerHealAction::AutoMergeDiverged;
+        }
+        return GraftReconcileGatesPeerHealAction::OpenDivergedChange;
+    }
+    if failures == GraftReconcileGatesFailureBucket::FailuresLow {
+        return GraftReconcileGatesPeerHealAction::BackoffRetry;
+    }
+    GraftReconcileGatesPeerHealAction::NoOp
 }
 

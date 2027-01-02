@@ -135,3 +135,159 @@ op decide_attestation_gate(
   }
   return AttestationDecision.Hold;
 }
+
+// Closed CAP-19 atomic batch train execution verdict.
+type BatchExecuteVerdict = ExecuteAtomic | RejectNonPrimary | RejectBaseDrift | RejectDigestMismatch | RejectUnmaterialized | RejectAttestationIncomplete | RejectConcurrentChange
+
+// Closed CAP-19 batch landing Saga rollback compensation outcome.
+type SagaOutcome = CommitOk | RollbackChanges | HaltBranchStillMoved
+
+// Closed RepoMode transition guard verdict.
+type ModeTransitionVerdict = Allow | DenyShadowWithoutUpstream
+
+// Closed consecutive-failure bucket for peer self-heal circuit breaker.
+type FailureBucket = FailuresNone | FailuresLow | FailuresHigh
+
+// Closed exhaustive action emitted by peer divergence self-heal/backoff.
+type PeerHealAction = NoOp | AutoMergeDiverged | OpenDivergedChange | BackoffRetry | EscalateCircuitOpen | RejectNonPrimary
+
+// CAP-19 fail-closed atomic batch train execution gate:
+// - `ExecuteAtomic` is returned iff `mode == Primary && base_matches &&
+//   digest_matches && has_spec_commit && att == Pass && changes_fresh`.
+// - Every failure condition yields its explicit reject variant in strict
+//   precedence: RejectNonPrimary > RejectBaseDrift > RejectDigestMismatch >
+//   RejectUnmaterialized > RejectAttestationIncomplete > RejectConcurrentChange.
+op decide_batch_execute(
+  mode: RepoMode,
+  base_matches: bool,
+  digest_matches: bool,
+  has_spec_commit: bool,
+  att: AttestationDecision,
+  changes_fresh: bool
+) -> BatchExecuteVerdict
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when mode != RepoMode.Primary => out == BatchExecuteVerdict.RejectNonPrimary
+  rule   when mode == RepoMode.Primary && !base_matches => out == BatchExecuteVerdict.RejectBaseDrift
+  rule   when mode == RepoMode.Primary && base_matches && !digest_matches => out == BatchExecuteVerdict.RejectDigestMismatch
+  rule   when mode == RepoMode.Primary && base_matches && digest_matches && !has_spec_commit => out == BatchExecuteVerdict.RejectUnmaterialized
+  rule   when mode == RepoMode.Primary && base_matches && digest_matches && has_spec_commit && att != AttestationDecision.Pass => out == BatchExecuteVerdict.RejectAttestationIncomplete
+  rule   when mode == RepoMode.Primary && base_matches && digest_matches && has_spec_commit && att == AttestationDecision.Pass && !changes_fresh => out == BatchExecuteVerdict.RejectConcurrentChange
+  rule   when mode == RepoMode.Primary && base_matches && digest_matches && has_spec_commit && att == AttestationDecision.Pass && changes_fresh => out == BatchExecuteVerdict.ExecuteAtomic
+  rule   when mode != RepoMode.Primary || !base_matches || !digest_matches || !has_spec_commit || att != AttestationDecision.Pass || !changes_fresh => out != BatchExecuteVerdict.ExecuteAtomic
+{
+  if mode != RepoMode.Primary {
+    return BatchExecuteVerdict.RejectNonPrimary;
+  }
+  if !base_matches {
+    return BatchExecuteVerdict.RejectBaseDrift;
+  }
+  if !digest_matches {
+    return BatchExecuteVerdict.RejectDigestMismatch;
+  }
+  if !has_spec_commit {
+    return BatchExecuteVerdict.RejectUnmaterialized;
+  }
+  if att != AttestationDecision.Pass {
+    return BatchExecuteVerdict.RejectAttestationIncomplete;
+  }
+  if !changes_fresh {
+    return BatchExecuteVerdict.RejectConcurrentChange;
+  }
+  return BatchExecuteVerdict.ExecuteAtomic;
+}
+
+// CAP-19 batch landing Saga rollback compensation guard:
+// - `!guard_missed` commits normally (`CommitOk`).
+// - `guard_missed` rolls back CP store changes only when DP branch ref is
+//   confirmed reverted or still at base (`RollbackChanges`).
+// - If the DP branch still points to the new commit (`!ref_reverted &&
+//   !ref_at_base`), halts without rolling back CP store (`HaltBranchStillMoved`).
+op decide_batch_saga_rollback(
+  guard_missed: bool,
+  ref_reverted: bool,
+  ref_at_base: bool
+) -> SagaOutcome
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when !guard_missed => out == SagaOutcome.CommitOk
+  rule   when guard_missed && (ref_reverted || ref_at_base) => out == SagaOutcome.RollbackChanges
+  rule   when guard_missed && !ref_reverted && !ref_at_base => out == SagaOutcome.HaltBranchStillMoved
+  rule   when guard_missed && !ref_reverted && !ref_at_base => out != SagaOutcome.RollbackChanges
+{
+  if !guard_missed {
+    return SagaOutcome.CommitOk;
+  }
+  if ref_reverted || ref_at_base {
+    return SagaOutcome.RollbackChanges;
+  }
+  return SagaOutcome.HaltBranchStillMoved;
+}
+
+// RepoMode transition guard:
+// - Transitioning to or staying in `Primary` is always allowed.
+// - Any shadow target (`ShadowReadOnly` / `ShadowWriteThrough`) requires a
+//   non-empty upstream; without one, returns `DenyShadowWithoutUpstream`.
+op decide_mode_transition(
+  old_mode: RepoMode,
+  new_mode: RepoMode,
+  has_upstream: bool
+) -> ModeTransitionVerdict
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when new_mode == RepoMode.Primary => out == ModeTransitionVerdict.Allow
+  rule   when (new_mode == RepoMode.ShadowReadOnly || new_mode == RepoMode.ShadowWriteThrough) && !has_upstream => out == ModeTransitionVerdict.DenyShadowWithoutUpstream
+  rule   when (new_mode == RepoMode.ShadowReadOnly || new_mode == RepoMode.ShadowWriteThrough) && has_upstream => out == ModeTransitionVerdict.Allow
+  rule   when !has_upstream && new_mode != RepoMode.Primary => out != ModeTransitionVerdict.Allow
+{
+  if new_mode == RepoMode.Primary {
+    return ModeTransitionVerdict.Allow;
+  }
+  if !has_upstream {
+    return ModeTransitionVerdict.DenyShadowWithoutUpstream;
+  }
+  return ModeTransitionVerdict.Allow;
+}
+
+// Peer divergence self-heal and circuit-breaker backoff kernel:
+// - Non-Primary modes always return `RejectNonPrimary`.
+// - `Primary` + `FailuresHigh` opens the circuit (`EscalateCircuitOpen`).
+// - `Primary` + `Diverged` (when not `FailuresHigh`) auto-merges iff
+//   `auto_heal_enabled && merge_clean`, otherwise opens a diverged change
+//   (`OpenDivergedChange`) — never auto-merges conflicts.
+// - `Primary` + non-diverged + `FailuresLow` backs off (`BackoffRetry`).
+// - `Primary` + non-diverged + `FailuresNone` is `NoOp`.
+op decide_peer_self_heal(
+  mode: RepoMode,
+  relation: PeerRel,
+  merge_clean: bool,
+  auto_heal_enabled: bool,
+  failures: FailureBucket
+) -> PeerHealAction
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when mode != RepoMode.Primary => out == PeerHealAction.RejectNonPrimary
+  rule   when mode == RepoMode.Primary && failures == FailureBucket.FailuresHigh => out == PeerHealAction.EscalateCircuitOpen
+  rule   when mode == RepoMode.Primary && failures != FailureBucket.FailuresHigh && relation == PeerRel.Diverged && auto_heal_enabled && merge_clean => out == PeerHealAction.AutoMergeDiverged
+  rule   when mode == RepoMode.Primary && failures != FailureBucket.FailuresHigh && relation == PeerRel.Diverged && (!merge_clean || !auto_heal_enabled) => out == PeerHealAction.OpenDivergedChange
+  rule   when !merge_clean || !auto_heal_enabled => out != PeerHealAction.AutoMergeDiverged
+  rule   when mode == RepoMode.Primary && relation != PeerRel.Diverged && failures == FailureBucket.FailuresLow => out == PeerHealAction.BackoffRetry
+  rule   when mode == RepoMode.Primary && relation != PeerRel.Diverged && failures == FailureBucket.FailuresNone => out == PeerHealAction.NoOp
+{
+  if mode != RepoMode.Primary {
+    return PeerHealAction.RejectNonPrimary;
+  }
+  if failures == FailureBucket.FailuresHigh {
+    return PeerHealAction.EscalateCircuitOpen;
+  }
+  if relation == PeerRel.Diverged {
+    if auto_heal_enabled && merge_clean {
+      return PeerHealAction.AutoMergeDiverged;
+    }
+    return PeerHealAction.OpenDivergedChange;
+  }
+  if failures == FailureBucket.FailuresLow {
+    return PeerHealAction.BackoffRetry;
+  }
+  return PeerHealAction.NoOp;
+}
