@@ -21,16 +21,16 @@ use graft_core::text::hex_encode;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
 use graft_core::wire::{
     AuthorizeGitRequest, AuthorizeGitResponse, BatchMergeTreeRequest, BatchMergeTreeResponse,
-    BatchReadBlobsRequest, BatchReadBlobsResponse, COBListRequest, COBListResponse,
-    COBWriteRequest, COBWriteResponse, ChainMergeTreeRequest, ChainMergeTreeResponse,
-    CommitInfoRequest, CommitMeta, CommitTreeRequest, CommitTreeResponse, DiffMode, DiffRequest,
-    DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse, HookRequest, HookResponse,
-    LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse, ListTreeRequest,
-    ListTreeResponse, MaintainRequest, MaintainResponse, MergeTreeJob, PatchDiffRequest,
-    PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest, PeerSyncResponse,
-    ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest, ReadBlobResponse, RepoKey,
-    ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse, ScanTreeRequest,
-    ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
+    BatchReadBlobsRequest, BatchReadBlobsResponse, BundleRefreshOutcome, COBListRequest,
+    COBListResponse, COBWriteRequest, COBWriteResponse, ChainMergeTreeRequest,
+    ChainMergeTreeResponse, CommitInfoRequest, CommitMeta, CommitTreeRequest, CommitTreeResponse,
+    DiffMode, DiffRequest, DiffResponse, EnsureRepoRequest, FailoverRequest, FailoverResponse,
+    HookRequest, HookResponse, LandRequest, LandResponse, ListCommitsRequest, ListCommitsResponse,
+    ListTreeRequest, ListTreeResponse, MaintainRequest, MaintainResponse, MergeTreeJob,
+    PatchDiffRequest, PatchDiffResponse, PeerProbeRequest, PeerProbeResponse, PeerSyncRequest,
+    PeerSyncResponse, ReadBlobPreviewRequest, ReadBlobPreviewResponse, ReadBlobRequest,
+    ReadBlobResponse, RepoKey, ResolveRefRequest, ResolveRefResponse, ScanRequest, ScanResponse,
+    ScanTreeRequest, ShadowFetchRequest, ShadowFetchResponse, SpawnBundleIngestDPRequest,
     SpawnBundleIngestDPResponse, TreeScanFinding, TreeScanOutcome, TreeScanReport, TreeScanScope,
     UpdateRefRequest, UpstreamPushRequest, UpstreamPushResponse,
 };
@@ -875,7 +875,7 @@ impl DataPlane {
         owner: &str,
         name: &str,
         branch: &str,
-    ) -> Result<(i64, String), String> {
+    ) -> Result<BundleRefreshOutcome, String> {
         self.refresh_static_bundle_with_limit(owner, name, branch, bundle_max_repo_bytes())
     }
 
@@ -885,7 +885,7 @@ impl DataPlane {
         name: &str,
         branch: &str,
         limit_bytes: i64,
-    ) -> Result<(i64, String), String> {
+    ) -> Result<BundleRefreshOutcome, String> {
         let bdir = self.bundles_dir(owner, name);
         let git_dir = self.git_dir(owner, name).display().to_string();
         let repo_bytes = gitexec::dir_disk_bytes(&git_dir);
@@ -898,7 +898,12 @@ impl DataPlane {
             log_runtime(&format!(
                 "graft-dp: refresh_static_bundle {owner}/{name} skipped: repo_bytes={repo_bytes} > limit_bytes={limit_bytes} reclaimed_files={reclaimed_files} reclaimed_bytes={reclaimed_bytes}"
             ));
-            return Ok((0, String::new()));
+            return Ok(BundleRefreshOutcome::SkippedBudget {
+                repo_bytes,
+                limit_bytes,
+                reclaimed_files,
+                reclaimed_bytes,
+            });
         }
 
         let branch = if branch.is_empty() { "main" } else { branch };
@@ -924,7 +929,10 @@ impl DataPlane {
                 .all(|inc| bdir.join(&inc.file).is_file())
         {
             prune_unreferenced_bundles(&bdir, m);
-            return Ok((m.total_bytes(), self.default_bundle_uri(owner, name)));
+            return Ok(BundleRefreshOutcome::Refreshed {
+                bundle_bytes: m.total_bytes(),
+                bundle_uri: self.default_bundle_uri(owner, name),
+            });
         }
 
         // Try incremental bundle when base is intact, chain is below count and
@@ -983,7 +991,10 @@ impl DataPlane {
         let manifest = next_manifest.expect("manifest constructed");
         write_bundle_list_and_manifest(&bdir, &manifest)?;
         prune_unreferenced_bundles(&bdir, &manifest);
-        Ok((manifest.total_bytes(), self.default_bundle_uri(owner, name)))
+        Ok(BundleRefreshOutcome::Refreshed {
+            bundle_bytes: manifest.total_bytes(),
+            bundle_uri: self.default_bundle_uri(owner, name),
+        })
     }
 }
 
@@ -1059,7 +1070,7 @@ fn is_reclaimable_bundle_artifact(name: &str) -> bool {
         || name.ends_with(".tmp.lock")
 }
 
-fn reclaim_stale_bundles(bdir: &Path) -> (usize, i64) {
+fn reclaim_stale_bundles(bdir: &Path) -> (u64, u64) {
     let Ok(dir_meta) = fs::symlink_metadata(bdir) else {
         return (0, 0);
     };
@@ -1069,7 +1080,7 @@ fn reclaim_stale_bundles(bdir: &Path) -> (usize, i64) {
     let Ok(rd) = fs::read_dir(bdir) else {
         return (0, 0);
     };
-    let mut victims: Vec<(String, PathBuf, i64)> = rd
+    let mut victims: Vec<(String, PathBuf, u64)> = rd
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
@@ -1078,16 +1089,13 @@ fn reclaim_stale_bundles(bdir: &Path) -> (usize, i64) {
                 return None;
             }
             let name = entry.file_name().to_str()?.to_string();
-            is_reclaimable_bundle_artifact(&name).then(|| {
-                let sz = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-                (name, path, sz)
-            })
+            is_reclaimable_bundle_artifact(&name).then_some((name, path, meta.len()))
         })
         .collect();
     victims.sort_by(|a, b| (a.0 != "list", &a.0).cmp(&(b.0 != "list", &b.0)));
 
-    let mut removed_files = 0usize;
-    let mut removed_bytes = 0i64;
+    let mut removed_files = 0u64;
+    let mut removed_bytes = 0u64;
     for (_, path, sz) in victims {
         if fs::remove_file(&path).is_ok() {
             removed_files += 1;
@@ -3129,22 +3137,33 @@ impl DataPlaneClient for DataPlane {
             (stats, before, after)
         };
 
-        let mut bundle_bytes = 0i64;
-        let mut bundle_uri = String::new();
-        if req.refresh_bundle {
+        let (bundle_bytes, bundle_uri, bundle_outcome) = if req.refresh_bundle {
             match self.refresh_static_bundle(&req.owner, &req.name, &req.default_branch) {
-                Ok((size, uri)) => {
-                    bundle_bytes = size;
-                    bundle_uri = uri;
-                }
+                Ok(outcome) => match &outcome {
+                    BundleRefreshOutcome::Refreshed {
+                        bundle_bytes,
+                        bundle_uri,
+                    } => (*bundle_bytes, bundle_uri.clone(), Some(outcome)),
+                    BundleRefreshOutcome::NotRequested {}
+                    | BundleRefreshOutcome::SkippedBudget { .. } => {
+                        (0, String::new(), Some(outcome))
+                    }
+                },
                 Err(e) => {
                     log_runtime(&format!(
                         "graft-dp: refresh_static_bundle {}/{} failed: {e}",
                         req.owner, req.name
                     ));
+                    (0, String::new(), None)
                 }
             }
-        }
+        } else {
+            (
+                0,
+                String::new(),
+                Some(BundleRefreshOutcome::NotRequested {}),
+            )
+        };
 
         let mut swept = 0i64;
         let mut swept_bytes = 0i64;
@@ -3169,6 +3188,7 @@ impl DataPlaneClient for DataPlane {
             commit_graph_written: stats.commit_graph_written,
             bundle_bytes,
             bundle_uri,
+            bundle_outcome,
             duration_ms: start.elapsed().as_millis() as i64,
         })
     }
@@ -3849,13 +3869,26 @@ mod tests {
         );
 
         // First call builds base.bundle + manifest.json.
-        let (b1, _) = dp.refresh_static_bundle("o", "r", "main").unwrap();
+        let BundleRefreshOutcome::Refreshed {
+            bundle_bytes: b1,
+            bundle_uri: u1,
+        } = dp.refresh_static_bundle("o", "r", "main").unwrap()
+        else {
+            panic!("expected Refreshed on initial bundle build");
+        };
         assert!(b1 > 0);
         let stale_lock = dp.bundles_dir("o", "r").join("base.bundle.tmp.lock");
         fs::write(&stale_lock, b"stale").unwrap();
         // Second call hits unchanged-tip fast path and must still remove stale lock.
-        let (b2, _) = dp.refresh_static_bundle("o", "r", "main").unwrap();
+        let BundleRefreshOutcome::Refreshed {
+            bundle_bytes: b2,
+            bundle_uri: u2,
+        } = dp.refresh_static_bundle("o", "r", "main").unwrap()
+        else {
+            panic!("expected Refreshed on fast path");
+        };
         assert_eq!(b1, b2);
+        assert_eq!(u1, u2);
         assert!(!stale_lock.exists(), "fast path must prune stale .tmp.lock");
         let _ = fs::remove_dir_all(&root);
     }
@@ -3941,9 +3974,15 @@ mod tests {
             &bare,
             &["fetch", work.to_str().unwrap(), "main:refs/heads/main"],
         );
-        let (b1, uri1) = dp
+        let BundleRefreshOutcome::Refreshed {
+            bundle_bytes: b1,
+            bundle_uri: uri1,
+        } = dp
             .refresh_static_bundle_with_limit("o", "r", "main", 0)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected Refreshed for initial bundle");
+        };
         assert!(b1 > 0 && uri1.ends_with("/o/r/bundles/list"));
 
         fs::write(work.join("inc.txt"), "inc\n").unwrap();
@@ -3953,34 +3992,59 @@ mod tests {
             &bare,
             &["fetch", work.to_str().unwrap(), "main:refs/heads/main"],
         );
-        let (b2, _) = dp
+        let BundleRefreshOutcome::Refreshed {
+            bundle_bytes: b2, ..
+        } = dp
             .refresh_static_bundle_with_limit("o", "r", "main", 0)
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected Refreshed for incremental bundle");
+        };
         assert!(b2 >= b1);
 
         let bdir = dp.bundles_dir("o", "r");
-        fs::write(bdir.join("base.bundle.tmp.lock"), b"stale").unwrap();
         let sentinel = dp.repo_dir("o", "r").join("keep.sentinel");
         fs::write(&sentinel, b"keep").unwrap();
         let repo_bytes = gitexec::dir_disk_bytes(&bare.display().to_string());
         assert!(repo_bytes > 1);
 
-        // Exact boundary remains within budget; 1 byte below skips even on unchanged tip.
-        let (exact, _) = dp
-            .refresh_static_bundle_with_limit("o", "r", "main", repo_bytes)
-            .unwrap();
-        assert!(exact > 0);
-        let (over, over_uri) = dp
-            .refresh_static_bundle_with_limit("o", "r", "main", repo_bytes - 1)
-            .unwrap();
-        assert_eq!((over, over_uri), (0, String::new()));
-        for stale in [
+        let stale_names = [
             "base.bundle",
             "inc-2.bundle",
             "list",
             "manifest.json",
             "base.bundle.tmp.lock",
-        ] {
+        ];
+
+        // Exact boundary remains within budget; 1 byte below skips even on unchanged tip.
+        let BundleRefreshOutcome::Refreshed {
+            bundle_bytes: exact,
+            ..
+        } = dp
+            .refresh_static_bundle_with_limit("o", "r", "main", repo_bytes)
+            .unwrap()
+        else {
+            panic!("expected Refreshed at exact budget boundary");
+        };
+        assert!(exact > 0);
+        fs::write(bdir.join("base.bundle.tmp.lock"), b"stale").unwrap();
+        let expected_reclaimed_bytes: u64 = stale_names
+            .iter()
+            .map(|n| fs::symlink_metadata(bdir.join(n)).unwrap().len())
+            .sum();
+        let over = dp
+            .refresh_static_bundle_with_limit("o", "r", "main", repo_bytes - 1)
+            .unwrap();
+        assert_eq!(
+            over,
+            BundleRefreshOutcome::SkippedBudget {
+                repo_bytes,
+                limit_bytes: repo_bytes - 1,
+                reclaimed_files: stale_names.len() as u64,
+                reclaimed_bytes: expected_reclaimed_bytes,
+            }
+        );
+        for stale in stale_names {
             assert!(
                 !bdir.join(stale).exists(),
                 "stale {stale} must be reclaimed"
@@ -3990,10 +4054,20 @@ mod tests {
         assert!(bare.join("HEAD").is_file() && sentinel.is_file());
 
         // Fresh repo over budget skips cleanly without creating bundles/.
-        let (fresh_b, fresh_uri) = dp
+        let fresh_repo_bytes =
+            gitexec::dir_disk_bytes(&dp.git_dir("o", "fresh").display().to_string());
+        let fresh = dp
             .refresh_static_bundle_with_limit("o", "fresh", "main", 1)
             .unwrap();
-        assert_eq!((fresh_b, fresh_uri), (0, String::new()));
+        assert_eq!(
+            fresh,
+            BundleRefreshOutcome::SkippedBudget {
+                repo_bytes: fresh_repo_bytes,
+                limit_bytes: 1,
+                reclaimed_files: 0,
+                reclaimed_bytes: 0,
+            }
+        );
         assert!(!dp.bundles_dir("o", "fresh").exists());
         let _ = fs::remove_dir_all(&root);
     }

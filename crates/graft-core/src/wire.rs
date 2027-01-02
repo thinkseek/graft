@@ -964,6 +964,24 @@ pub struct MaintainRequest {
     pub refresh_bundle: bool,
 }
 
+/// Closed sum reporting the bundle-refresh outcome during repository
+/// maintenance so API/CLI callers observe budget governance and reclamation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BundleRefreshOutcome {
+    NotRequested {},
+    Refreshed {
+        bundle_bytes: i64,
+        bundle_uri: String,
+    },
+    SkippedBudget {
+        repo_bytes: i64,
+        limit_bytes: i64,
+        reclaimed_files: u64,
+        reclaimed_bytes: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintainResponse {
     pub disk_bytes_before: i64,
@@ -983,6 +1001,8 @@ pub struct MaintainResponse {
     pub bundle_bytes: i64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bundle_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_outcome: Option<BundleRefreshOutcome>,
     pub duration_ms: i64,
 }
 
@@ -1557,5 +1577,53 @@ mod tests {
         );
         let roundtrip: PersonaPRStatus = serde_json::from_value(val).unwrap();
         assert_eq!(roundtrip, full);
+    }
+
+    #[test]
+    fn maintain_response_bundle_outcome_roundtrips_and_legacy_compat() {
+        let legacy_json = r#"{
+            "disk_bytes_before": 100,
+            "disk_bytes_after": 90,
+            "packs_before": 2,
+            "packs_after": 1,
+            "artifacts_swept": 0,
+            "artifacts_bytes_swept": 0,
+            "commit_graph_written": true,
+            "bundle_bytes": 42,
+            "bundle_uri": "http://127.0.0.1/o/r/bundles/list",
+            "duration_ms": 7
+        }"#;
+        let legacy: MaintainResponse = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.bundle_outcome.is_none());
+        let reencoded = serde_json::to_value(&legacy).unwrap();
+        assert!(reencoded.get("bundle_outcome").is_none());
+
+        for (outcome, expected_kind) in [
+            (BundleRefreshOutcome::NotRequested {}, "not_requested"),
+            (
+                BundleRefreshOutcome::Refreshed {
+                    bundle_bytes: 42,
+                    bundle_uri: "http://127.0.0.1/o/r/bundles/list".into(),
+                },
+                "refreshed",
+            ),
+            (
+                BundleRefreshOutcome::SkippedBudget {
+                    repo_bytes: 2048,
+                    limit_bytes: 1024,
+                    reclaimed_files: 5,
+                    reclaimed_bytes: 999,
+                },
+                "skipped_budget",
+            ),
+        ] {
+            let mut resp = legacy.clone();
+            resp.bundle_outcome = Some(outcome.clone());
+            let v = serde_json::to_value(&resp).unwrap();
+            assert_eq!(v["bundle_outcome"]["kind"], expected_kind);
+            let back: MaintainResponse = serde_json::from_value(v).unwrap();
+            assert_eq!(back, resp);
+            assert_eq!(back.bundle_outcome, Some(outcome));
+        }
     }
 }

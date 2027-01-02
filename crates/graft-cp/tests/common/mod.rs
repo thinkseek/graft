@@ -412,6 +412,7 @@ impl DataPlaneClient for MockDp {
             commit_graph_written: true,
             bundle_bytes: 50,
             bundle_uri: "bundle".to_string(),
+            bundle_outcome: None,
             duration_ms: 5,
         })
     }

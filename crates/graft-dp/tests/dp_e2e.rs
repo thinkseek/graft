@@ -1377,3 +1377,179 @@ fn shadow_fetch_combines_branch_and_pr_refs_and_falls_back_on_missing_pr() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn maintain_reports_bundle_refresh_outcome_and_reclamation_telemetry() {
+    use graft_core::wire::{BundleRefreshOutcome, MaintainRequest, MaintainResponse};
+
+    const BUDGET_LIMIT: i64 = 65_536;
+    if std::env::var("GRAFT_TEST_MAINTAIN_BUNDLE_OUTCOME_CHILD").as_deref() != Ok("1") {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "maintain_reports_bundle_refresh_outcome_and_reclamation_telemetry",
+                "--nocapture",
+            ])
+            .env("GRAFT_TEST_MAINTAIN_BUNDLE_OUTCOME_CHILD", "1")
+            .env("GRAFT_BUNDLE_MAX_REPO_BYTES", BUDGET_LIMIT.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let root = temp_root("maintain-outcome");
+    let dp = DataPlane::new(
+        &root,
+        "http://127.0.0.1:1".into(),
+        "t".into(),
+        None,
+        Some(PathBuf::from("/bin/true")),
+    )
+    .unwrap();
+    dp.ensure_repo(EnsureRepoRequest {
+        owner: "o".into(),
+        name: "budget".into(),
+        default_branch: "main".into(),
+        bundle_uri: String::new(),
+    })
+    .unwrap();
+
+    let bare = dp.git_dir("o", "budget");
+    let work = seed_work_repo(&root);
+    git(&work, &["push", &bare.display().to_string(), "main"]);
+
+    let req = |refresh_bundle| MaintainRequest {
+        owner: "o".into(),
+        name: "budget".into(),
+        default_branch: "main".into(),
+        artifact_max_age_seconds: 0,
+        refresh_bundle,
+    };
+
+    // 1) refresh_bundle = false -> NotRequested {}.
+    let not_req = dp.maintain(req(false)).unwrap();
+    assert_eq!(not_req.bundle_bytes, 0);
+    assert!(not_req.bundle_uri.is_empty());
+    assert_eq!(
+        not_req.bundle_outcome,
+        Some(BundleRefreshOutcome::NotRequested {})
+    );
+
+    // 2) Within budget -> Refreshed { .. } mirroring bundle_bytes and bundle_uri.
+    let refreshed = dp.maintain(req(true)).unwrap();
+    assert!(refreshed.bundle_bytes > 0);
+    assert!(refreshed.bundle_uri.ends_with("/o/budget/bundles/list"));
+    assert_eq!(
+        refreshed.bundle_outcome,
+        Some(BundleRefreshOutcome::Refreshed {
+            bundle_bytes: refreshed.bundle_bytes,
+            bundle_uri: refreshed.bundle_uri.clone(),
+        })
+    );
+
+    // Extend with an incremental bundle while still within budget.
+    std::fs::write(work.join("inc.txt"), "inc\n").unwrap();
+    git(&work, &["add", "inc.txt"]);
+    git(&work, &["commit", "-m", "inc commit"]);
+    git(&work, &["push", &bare.display().to_string(), "main"]);
+    let refreshed_inc = dp.maintain(req(true)).unwrap();
+    let bdir = dp.bundles_dir("o", "budget");
+    assert!(bdir.join("inc-2.bundle").is_file());
+    assert_eq!(
+        refreshed_inc.bundle_outcome,
+        Some(BundleRefreshOutcome::Refreshed {
+            bundle_bytes: refreshed_inc.bundle_bytes,
+            bundle_uri: refreshed_inc.bundle_uri.clone(),
+        })
+    );
+
+    // 3) Push 256 KiB uncompressible data so repo.git exceeds 65,536 bytes.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut payload = vec![0u8; 256 * 1024];
+    for word in payload.as_chunks_mut::<8>().0 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let x = state ^ (state >> 29);
+        *word = x.to_le_bytes();
+    }
+    std::fs::write(work.join("payload.bin"), &payload).unwrap();
+    git(&work, &["add", "payload.bin"]);
+    git(&work, &["commit", "-m", "over budget"]);
+    git(&work, &["push", &bare.display().to_string(), "main"]);
+
+    let (mut expected_files, mut expected_bytes) = (0u64, 0u64);
+    for entry in std::fs::read_dir(&bdir).unwrap().flatten() {
+        let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+        if meta.file_type().is_file() {
+            expected_files += 1;
+            expected_bytes += meta.len();
+        }
+    }
+    assert!(expected_files >= 4 && expected_bytes > 0);
+
+    let skipped = dp.maintain(req(true)).unwrap();
+    assert_eq!(skipped.bundle_bytes, 0);
+    assert!(skipped.bundle_uri.is_empty());
+    match &skipped.bundle_outcome {
+        Some(BundleRefreshOutcome::SkippedBudget {
+            repo_bytes,
+            limit_bytes,
+            reclaimed_files,
+            reclaimed_bytes,
+        }) => {
+            assert_eq!(*limit_bytes, BUDGET_LIMIT);
+            assert!(*repo_bytes > BUDGET_LIMIT);
+            assert_eq!(*repo_bytes, skipped.disk_bytes_after);
+            assert_eq!(*reclaimed_files, expected_files);
+            assert_eq!(*reclaimed_bytes, expected_bytes);
+        }
+        other => panic!("expected SkippedBudget, got {other:?}"),
+    }
+    for stale in ["base.bundle", "inc-2.bundle", "list", "manifest.json"] {
+        assert!(
+            !bdir.join(stale).exists(),
+            "stale {stale} must be reclaimed"
+        );
+    }
+
+    // Re-running while still over budget reports zero reclaimed files/bytes.
+    let skipped_again = dp.maintain(req(true)).unwrap();
+    assert_eq!(skipped_again.bundle_bytes, 0);
+    assert!(skipped_again.bundle_uri.is_empty());
+    match &skipped_again.bundle_outcome {
+        Some(BundleRefreshOutcome::SkippedBudget {
+            repo_bytes,
+            limit_bytes,
+            reclaimed_files,
+            reclaimed_bytes,
+        }) => {
+            assert_eq!(*limit_bytes, BUDGET_LIMIT);
+            assert!(*repo_bytes > BUDGET_LIMIT);
+            assert_eq!(*reclaimed_files, 0);
+            assert_eq!(*reclaimed_bytes, 0);
+        }
+        other => panic!("expected SkippedBudget with zero reclaimed, got {other:?}"),
+    }
+
+    // 4) JSON round-trip for all outcomes + legacy backward compatibility.
+    for resp in [&not_req, &refreshed, &skipped] {
+        let encoded = serde_json::to_value(resp).unwrap();
+        let decoded: MaintainResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(&decoded, resp);
+    }
+    let mut legacy_val = serde_json::to_value(&refreshed).unwrap();
+    legacy_val.as_object_mut().unwrap().remove("bundle_outcome");
+    let legacy: MaintainResponse = serde_json::from_value(legacy_val).unwrap();
+    assert!(legacy.bundle_outcome.is_none());
+    let reencoded = serde_json::to_value(&legacy).unwrap();
+    assert!(reencoded.get("bundle_outcome").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
