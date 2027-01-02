@@ -92,6 +92,10 @@ trap cleanup EXIT
 
 echo "==> [1/4] Building Rust Graft binaries (graftd, graft, graft-git)"
 mkdir -p "$WORK_DIR/bin" "$WORK_DIR/empty-mods"
+if [ -z "${GRAFT_BUILD_SHA:-}" ]; then
+  GRAFT_BUILD_SHA="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+fi
+export GRAFT_BUILD_SHA
 (
   cd "$REPO_ROOT"
   cargo build --release --workspace

@@ -7,11 +7,12 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use graft_core::model::{
-    Principal, PrincipalKind, RepoConfig, RepoModeKind, Role, Timestamp, TokenRecord, TokenStatus,
+    BundleAccess, Principal, PrincipalKind, RepoConfig, RepoModeKind, Role, Timestamp, TokenRecord,
+    TokenStatus,
 };
 use graft_cp::auth::{generate_raw_token, hash_token};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 pub(crate) const GRAFT_HOME_ENV: &str = "GRAFT_HOME";
@@ -64,7 +65,7 @@ pub(crate) struct GraftdFileConfig {
 }
 
 /// One repository entry in a declarative startup manifest (`graftd.json` or `--repos-file`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeclarativeRepoSpec {
     pub(crate) owner: String,
@@ -79,6 +80,18 @@ pub(crate) struct DeclarativeRepoSpec {
     pub(crate) mirror_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) data_plane_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bundle_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) scan_exclude_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) hide_ref_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) hotspot_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closed_change_retention_seconds: Option<u64>,
 }
 
 pub(crate) fn is_valid_slug(s: &str) -> bool {
@@ -91,6 +104,48 @@ pub(crate) fn is_valid_slug(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn has_ctrl(s: &str) -> bool {
+    s.contains('\0') || s.contains('\r') || s.contains('\n')
+}
+
+fn parse_bundle_access(raw: Option<&str>, coord: &str) -> Result<BundleAccess, String> {
+    let Some(raw) = raw else {
+        return Ok(BundleAccess::Authenticated {});
+    };
+    if has_ctrl(raw) {
+        return Err(format!(
+            "invalid bundle_access for {coord}: must not contain NUL, CR, or LF characters"
+        ));
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "authenticated_only" => Ok(BundleAccess::Authenticated {}),
+        "public_read" => Ok(BundleAccess::PublicRead {}),
+        _ => Err(format!(
+            "invalid bundle_access {raw:?} for {coord} (want authenticated_only|public_read)"
+        )),
+    }
+}
+
+fn normalize_policy_list(
+    entries: &[String],
+    field: &str,
+    coord: &str,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(entries.len());
+    for raw in entries {
+        if has_ctrl(raw) {
+            return Err(format!(
+                "invalid {field} entry for {coord}: must not contain NUL, CR, or LF characters"
+            ));
+        }
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
 impl DeclarativeRepoSpec {
     pub(crate) fn to_repo_config(&self) -> Result<RepoConfig, String> {
         let owner = self.owner.trim();
@@ -100,6 +155,7 @@ impl DeclarativeRepoSpec {
                 "invalid declarative repo coordinate {owner:?}/{name:?}"
             ));
         }
+        let coord = format!("{owner}/{name}");
         let default_branch = self
             .default_branch
             .as_deref()
@@ -109,9 +165,19 @@ impl DeclarativeRepoSpec {
             .to_string();
         let mode = match self.mode.as_deref() {
             Some(raw) if !raw.trim().is_empty() => RepoModeKind::from_wire(raw.trim())
-                .ok_or_else(|| format!("invalid mode {raw:?} for {owner}/{name}"))?,
+                .ok_or_else(|| format!("invalid mode {raw:?} for {coord}"))?,
             _ => RepoModeKind::Primary,
         };
+        let bundle_access = parse_bundle_access(self.bundle_access.as_deref(), &coord)?;
+        let required_checks =
+            normalize_policy_list(&self.required_checks, "required_checks", &coord)?;
+        let mut scan_exclude_globs =
+            normalize_policy_list(&self.scan_exclude_globs, "scan_exclude_globs", &coord)?;
+        scan_exclude_globs.sort();
+        scan_exclude_globs.dedup();
+        let hide_ref_prefixes =
+            normalize_policy_list(&self.hide_ref_prefixes, "hide_ref_prefixes", &coord)?;
+        let hotspot_paths = normalize_policy_list(&self.hotspot_paths, "hotspot_paths", &coord)?;
         graft_cp::compat::repo_config_from_value(json!({
             "owner": owner,
             "name": name,
@@ -120,8 +186,14 @@ impl DeclarativeRepoSpec {
             "upstream_url": self.upstream_url.as_deref().map(str::trim).unwrap_or(""),
             "mirror_url": self.mirror_url.as_deref().map(str::trim).unwrap_or(""),
             "data_plane_node_id": self.data_plane_node_id.as_deref().map(str::trim).unwrap_or(""),
+            "bundle_access": bundle_access,
+            "required_checks": required_checks,
+            "scan_exclude_globs": scan_exclude_globs,
+            "hide_ref_prefixes": hide_ref_prefixes,
+            "hotspot_paths": hotspot_paths,
+            "closed_change_retention_seconds": self.closed_change_retention_seconds.unwrap_or(0),
         }))
-        .map_err(|e| format!("invalid declarative repo {owner}/{name}: {e}"))
+        .map_err(|e| format!("invalid declarative repo {coord}: {e}"))
     }
 }
 
@@ -140,6 +212,65 @@ pub(crate) fn validate_declarative_repos(
         out.push(cfg);
     }
     Ok(out)
+}
+
+fn opt_str_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    path: &Path,
+    coord: &str,
+) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!(
+            "{}: repo {coord:?} field {key:?} must be a string",
+            path.display()
+        )),
+    }
+}
+
+fn opt_string_list(
+    obj: &Map<String, Value>,
+    key: &str,
+    path: &Path,
+    coord: &str,
+) -> Result<Vec<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    format!(
+                        "{}: repo {coord:?} field {key:?} entries must be strings",
+                        path.display()
+                    )
+                })
+            })
+            .collect(),
+        Some(_) => Err(format!(
+            "{}: repo {coord:?} field {key:?} must be an array of strings",
+            path.display()
+        )),
+    }
+}
+
+fn opt_u64_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    path: &Path,
+    coord: &str,
+) -> Result<Option<u64>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            format!(
+                "{}: repo {coord:?} field {key:?} must be a non-negative integer",
+                path.display()
+            )
+        }),
+    }
 }
 
 /// Load declarative repo specs from a JSON file supporting:
@@ -185,14 +316,11 @@ pub(crate) fn load_repos_file(path: &Path) -> Result<Vec<DeclarativeRepoSpec>, S
             DeclarativeRepoSpec {
                 owner: owner.to_string(),
                 name: name.to_string(),
-                default_branch: None,
                 mode: Some(mode_str.to_string()),
-                upstream_url: None,
-                mirror_url: None,
-                data_plane_node_id: None,
+                ..DeclarativeRepoSpec::default()
             }
         } else if let Some(obj) = entry.as_object() {
-            let mode = obj.get("mode").and_then(|v| v.as_str()).map(str::to_string);
+            let mode = opt_str_field(obj, "mode", path, coord)?;
             if mode
                 .as_deref()
                 .is_some_and(|m| m.trim().eq_ignore_ascii_case("off"))
@@ -202,23 +330,22 @@ pub(crate) fn load_repos_file(path: &Path) -> Result<Vec<DeclarativeRepoSpec>, S
             DeclarativeRepoSpec {
                 owner: owner.to_string(),
                 name: name.to_string(),
-                default_branch: obj
-                    .get("default_branch")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                default_branch: opt_str_field(obj, "default_branch", path, coord)?,
                 mode,
-                upstream_url: obj
-                    .get("upstream_url")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                mirror_url: obj
-                    .get("mirror_url")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
-                data_plane_node_id: obj
-                    .get("data_plane_node_id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string),
+                upstream_url: opt_str_field(obj, "upstream_url", path, coord)?,
+                mirror_url: opt_str_field(obj, "mirror_url", path, coord)?,
+                data_plane_node_id: opt_str_field(obj, "data_plane_node_id", path, coord)?,
+                bundle_access: opt_str_field(obj, "bundle_access", path, coord)?,
+                required_checks: opt_string_list(obj, "required_checks", path, coord)?,
+                scan_exclude_globs: opt_string_list(obj, "scan_exclude_globs", path, coord)?,
+                hide_ref_prefixes: opt_string_list(obj, "hide_ref_prefixes", path, coord)?,
+                hotspot_paths: opt_string_list(obj, "hotspot_paths", path, coord)?,
+                closed_change_retention_seconds: opt_u64_field(
+                    obj,
+                    "closed_change_retention_seconds",
+                    path,
+                    coord,
+                )?,
             }
         } else {
             return Err(format!(
@@ -482,4 +609,127 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     f.sync_all()
         .map_err(|e| format!("sync {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_tmp(tag: &str, body: serde_json::Value) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!(
+            "graftd-home-{tag}-{}-{nanos}.json",
+            std::process::id()
+        ));
+        fs::write(&p, serde_json::to_vec(&body).unwrap()).unwrap();
+        p
+    }
+
+    #[test]
+    fn declarative_policy_array_and_map_decoding_and_normalization() {
+        let arr_path = write_tmp(
+            "arr",
+            json!([{
+                "owner": "acme",
+                "name": "svc",
+                "bundle_access": " Public_Read ",
+                "required_checks": [" ci/unit ", "", "ci/lint"],
+                "scan_exclude_globs": ["tests/**", " fixtures/** ", "", "tests/**"],
+                "hide_ref_prefixes": [" refs/heads/tmp/ ", ""],
+                "hotspot_paths": [" docs/api/** ", "  "],
+                "closed_change_retention_seconds": 86400
+            }]),
+        );
+        let arr_cfgs = validate_declarative_repos(&load_repos_file(&arr_path).unwrap()).unwrap();
+        let _ = fs::remove_file(&arr_path);
+        assert_eq!(arr_cfgs.len(), 1);
+        let c = &arr_cfgs[0];
+        assert_eq!(c.bundle_access, BundleAccess::PublicRead {});
+        assert_eq!(c.required_checks, vec!["ci/unit", "ci/lint"]);
+        assert_eq!(c.scan_exclude_globs, vec!["fixtures/**", "tests/**"]);
+        assert_eq!(c.hide_ref_prefixes, vec!["refs/heads/tmp/"]);
+        assert_eq!(c.hotspot_paths, vec!["docs/api/**"]);
+        assert_eq!(c.closed_change_retention_seconds, 86400);
+
+        let map_path = write_tmp(
+            "map",
+            json!({
+                "repos": {
+                    "acme/plain": "primary",
+                    "acme/off": "off",
+                    "acme/policy": {
+                        "mode": "primary",
+                        "bundle_access": "AUTHENTICATED_ONLY",
+                        "required_checks": ["ci/e2e"],
+                        "scan_exclude_globs": ["vendor/**", "dist/**", "vendor/**"],
+                        "hide_ref_prefixes": ["refs/heads/scratch/"],
+                        "hotspot_paths": ["src/core/**"],
+                        "closed_change_retention_seconds": 3600
+                    }
+                }
+            }),
+        );
+        let map_cfgs = validate_declarative_repos(&load_repos_file(&map_path).unwrap()).unwrap();
+        let _ = fs::remove_file(&map_path);
+        assert_eq!(map_cfgs.len(), 2);
+        let pol = map_cfgs.iter().find(|r| r.name == "policy").unwrap();
+        assert_eq!(pol.bundle_access, BundleAccess::Authenticated {});
+        assert_eq!(pol.required_checks, vec!["ci/e2e"]);
+        assert_eq!(pol.scan_exclude_globs, vec!["dist/**", "vendor/**"]);
+        assert_eq!(pol.hide_ref_prefixes, vec!["refs/heads/scratch/"]);
+        assert_eq!(pol.hotspot_paths, vec!["src/core/**"]);
+        assert_eq!(pol.closed_change_retention_seconds, 3600);
+
+        let legacy: GraftdFileConfig =
+            serde_json::from_str(r#"{"repos":[{"owner":"acme","name":"old"}]}"#).unwrap();
+        let legacy_cfg = legacy.repos[0].to_repo_config().unwrap();
+        assert_eq!(legacy_cfg.bundle_access, BundleAccess::Authenticated {});
+        assert_eq!(legacy_cfg.closed_change_retention_seconds, 0);
+        assert!(
+            serde_json::from_str::<DeclarativeRepoSpec>(
+                r#"{"owner":"acme","name":"x","unknown":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn declarative_policy_rejects_invalid_bundle_access_and_control_chars() {
+        let base = DeclarativeRepoSpec {
+            owner: "acme".to_string(),
+            name: "svc".to_string(),
+            ..DeclarativeRepoSpec::default()
+        };
+        for bad in ["", "   ", "public", "authenticated", "public_read\n"] {
+            let mut spec = base.clone();
+            spec.bundle_access = Some(bad.to_string());
+            assert!(spec.to_repo_config().is_err(), "expected err for {bad:?}");
+        }
+        for ch in ["\0", "\r", "\n"] {
+            let entry = format!("ok{ch}");
+            for field in [0u8, 1, 2, 3] {
+                let mut spec = base.clone();
+                match field {
+                    0 => spec.required_checks = vec![entry.clone()],
+                    1 => spec.scan_exclude_globs = vec![entry.clone()],
+                    2 => spec.hide_ref_prefixes = vec![entry.clone()],
+                    _ => spec.hotspot_paths = vec![entry.clone()],
+                }
+                assert!(spec.to_repo_config().is_err(), "field={field} ch={ch:?}");
+            }
+        }
+        for bad_obj in [
+            json!({"repos": {"acme/r": {"required_checks": "ci/unit"}}}),
+            json!({"repos": {"acme/r": {"scan_exclude_globs": [123]}}}),
+            json!({"repos": {"acme/r": {"closed_change_retention_seconds": -1}}}),
+            json!({"repos": {"acme/r": {"bundle_access": true}}}),
+        ] {
+            let p = write_tmp("bad-map", bad_obj);
+            let res = load_repos_file(&p);
+            let _ = fs::remove_file(&p);
+            assert!(res.is_err(), "expected map decode error");
+        }
+    }
 }
