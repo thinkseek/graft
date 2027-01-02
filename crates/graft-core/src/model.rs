@@ -2247,6 +2247,8 @@ pub struct RepoPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_checks: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_exclude_globs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reject_ai_trailer: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_enforcement: Option<LeaseEnforcement>,
@@ -2274,6 +2276,7 @@ impl RepoPatch {
             && self.hide_ref_prefixes.is_none()
             && self.hotspot_paths.is_none()
             && self.required_checks.is_none()
+            && self.scan_exclude_globs.is_none()
             && self.reject_ai_trailer.is_none()
             && self.lease_enforcement.is_none()
             && self.data_plane_node_id.is_none()
@@ -3637,5 +3640,22 @@ mod tests {
         let mut unset = RepoConfig::new("o", "r", None);
         unset.github_repo.clear();
         assert!(unset.normalize().is_ok());
+    }
+
+    #[test]
+    fn repo_patch_scan_exclude_globs_is_empty_and_serde() {
+        let empty = RepoPatch::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+        for globs in [vec!["tests/**".to_string()], Vec::new()] {
+            let patch = RepoPatch {
+                scan_exclude_globs: Some(globs),
+                ..RepoPatch::default()
+            };
+            assert!(!patch.is_empty());
+            let json = serde_json::to_string(&patch).unwrap();
+            assert_eq!(serde_json::from_str::<RepoPatch>(&json).unwrap(), patch);
+        }
     }
 }

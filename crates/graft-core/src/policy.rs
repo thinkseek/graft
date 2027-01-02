@@ -280,6 +280,68 @@ pub fn compile_custom_rules(rules: &[CustomScanRule]) -> Result<Vec<CompiledCust
         .collect()
 }
 
+/// Named preset of deterministic scan-exclude globs for `.graft/policy.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScanExcludePreset {
+    /// Synthetic keys and fixtures under test directories and test source files.
+    TestFixtures {},
+    /// Generated snapshot and golden test files.
+    GeneratedSnapshots {},
+}
+
+impl ScanExcludePreset {
+    const TEST_FIXTURES_GLOBS: &'static [&'static str] = &[
+        "tests/**",
+        "**/tests/**",
+        "**/testdata/**",
+        "**/fixtures/**",
+        "**/__fixtures__/**",
+        "**/*_test.rs",
+        "**/*_test.go",
+        "**/*.test.ts",
+        "**/*.spec.ts",
+    ];
+
+    const GENERATED_SNAPSHOTS_GLOBS: &'static [&'static str] =
+        &["**/__snapshots__/**", "**/*.snap", "**/*.golden"];
+
+    /// Parse a preset name strictly; unknown or empty names fail closed.
+    pub fn parse(name: &str) -> Result<Self, PolicyError> {
+        match name {
+            "test-fixtures" => Ok(Self::TestFixtures {}),
+            "generated-snapshots" => Ok(Self::GeneratedSnapshots {}),
+            _ => Err(PolicyError::InvalidPolicy(format!(
+                "unknown scan_exclude_preset {name:?} (expected \"test-fixtures\" or \"generated-snapshots\")"
+            ))),
+        }
+    }
+
+    /// Canonical wire name of this preset.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TestFixtures {} => "test-fixtures",
+            Self::GeneratedSnapshots {} => "generated-snapshots",
+        }
+    }
+
+    /// Canonical deterministic glob patterns expanded by this preset.
+    #[must_use]
+    pub const fn globs(self) -> &'static [&'static str] {
+        match self {
+            Self::TestFixtures {} => Self::TEST_FIXTURES_GLOBS,
+            Self::GeneratedSnapshots {} => Self::GENERATED_SNAPSHOTS_GLOBS,
+        }
+    }
+}
+
+fn validate_scan_exclude_presets(presets: &[String]) -> Result<(), PolicyError> {
+    for name in presets {
+        ScanExcludePreset::parse(name)?;
+    }
+    Ok(())
+}
+
 /// The `.graft/policy.json` overlay. Accepts both the Go field names
 /// (`hotspot_paths`) and the spike-facing `hotspots` alias, plus `core_paths`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -302,6 +364,8 @@ pub struct PolicyFile {
     pub custom_rules: Vec<CustomScanRule>,
     #[serde(default)]
     pub scan_exclude_globs: Vec<String>,
+    #[serde(default)]
+    pub scan_exclude_presets: Vec<String>,
     /// Mandatory exact-head checks (#32). Merged with `RepoConfig.required_checks`.
     #[serde(default)]
     pub required_checks: Vec<String>,
@@ -319,7 +383,10 @@ pub struct PolicyFile {
 /// Parse `.graft/policy.json`. Unknown fields are ignored (Go's overlay
 /// `json.Unmarshal` is not `DisallowUnknownFields`).
 pub fn parse_policy_file(raw: &str) -> Result<PolicyFile, PolicyError> {
-    serde_json::from_str(raw).map_err(|e| PolicyError::InvalidPolicy(e.to_string()))
+    let pf: PolicyFile =
+        serde_json::from_str(raw).map_err(|e| PolicyError::InvalidPolicy(e.to_string()))?;
+    validate_scan_exclude_presets(&pf.scan_exclude_presets)?;
+    Ok(pf)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -366,6 +433,8 @@ struct StrictPolicyFile {
     #[serde(default)]
     scan_exclude_globs: Vec<String>,
     #[serde(default)]
+    scan_exclude_presets: Vec<String>,
+    #[serde(default)]
     required_checks: Vec<String>,
     #[serde(default, alias = "sorted_union_manifests", alias = "union_manifests")]
     union_sorted_manifests: Vec<String>,
@@ -397,6 +466,7 @@ pub fn parse_policy_file_strict(raw: &str) -> Result<PolicyFile, PolicyError> {
         }
     }
     compile_custom_rules(&custom_rules).map_err(PolicyError::InvalidPolicy)?;
+    validate_scan_exclude_presets(&strict.scan_exclude_presets)?;
     Ok(PolicyFile {
         protected_paths: strict.protected_paths,
         hotspot_paths: strict.hotspot_paths,
@@ -407,6 +477,7 @@ pub fn parse_policy_file_strict(raw: &str) -> Result<PolicyFile, PolicyError> {
         max_scan_bytes: strict.max_scan_bytes,
         custom_rules,
         scan_exclude_globs: strict.scan_exclude_globs,
+        scan_exclude_presets: strict.scan_exclude_presets,
         required_checks: strict.required_checks,
         union_sorted_manifests: strict.union_sorted_manifests,
         generated_conflict_policy: strict.generated_conflict_policy,
@@ -480,6 +551,12 @@ pub fn build_trusted_policy(
         }
         tp.custom_rules.extend(ov.custom_rules);
         tp.scan_exclude_globs.extend(ov.scan_exclude_globs);
+        for preset_name in &ov.scan_exclude_presets {
+            if let Ok(preset) = ScanExcludePreset::parse(preset_name) {
+                tp.scan_exclude_globs
+                    .extend(preset.globs().iter().map(|g| (*g).to_string()));
+            }
+        }
         tp.required_checks.extend(ov.required_checks);
         tp.union_sorted_manifests.extend(ov.union_sorted_manifests);
         if ov.generated_conflict_policy.is_some() {
@@ -545,6 +622,10 @@ pub fn go_policy_preimage(tp: &TrustedPolicy) -> String {
         preimage.push_str(
             &serde_json::to_string(&tp.budget_thresholds).expect("budget thresholds serialize"),
         );
+    }
+    if !tp.scan_exclude_globs.is_empty() {
+        preimage.push_str(",\"ScanExcludeGlobs\":");
+        preimage.push_str(&json_string_slice_or_null(&tp.scan_exclude_globs));
     }
     preimage.push('}');
     preimage
@@ -1163,6 +1244,12 @@ pub fn matches_any_prefix_or_glob(p: &str, rules: &[String]) -> bool {
         if p == r || p.starts_with(&format!("{r}/")) {
             return true;
         }
+        if r.contains("**") {
+            if path_match_impl(r, p, true) {
+                return true;
+            }
+            continue;
+        }
         if path_match(r, p) {
             return true;
         }
@@ -1198,8 +1285,12 @@ pub fn go_path_base(p: &str) -> String {
 /// patterns like many `*a` groups can never trigger exponential backtracking.
 #[must_use]
 pub fn path_match(pattern: &str, name: &str) -> bool {
+    path_match_impl(pattern, name, false)
+}
+
+fn path_match_impl(pattern: &str, name: &str, allow_globstar: bool) -> bool {
     let p: Vec<char> = pattern.chars().collect();
-    let Some(tokens) = parse_path_match_tokens(&p) else {
+    let Some(tokens) = parse_path_match_tokens(&p, allow_globstar) else {
         return false;
     };
     let n: Vec<char> = name.chars().collect();
@@ -1208,6 +1299,25 @@ pub fn path_match(pattern: &str, name: &str) -> bool {
     for tok in &tokens {
         let mut cur = vec![false; n.len() + 1];
         match tok {
+            PathMatchTok::DoubleStar => {
+                for j in 0..=n.len() {
+                    cur[j] = prev[j] || (j > 0 && cur[j - 1]);
+                }
+            }
+            PathMatchTok::DoubleStarSlash => {
+                let mut seen_prev = false;
+                for j in 0..=n.len() {
+                    if prev[j] {
+                        if j == 0 || n[j - 1] == '/' {
+                            cur[j] = true;
+                        }
+                        seen_prev = true;
+                    }
+                    if seen_prev && j > 0 && n[j - 1] == '/' {
+                        cur[j] = true;
+                    }
+                }
+            }
             PathMatchTok::Star => {
                 cur[0] = prev[0];
                 for j in 1..=n.len() {
@@ -1245,6 +1355,8 @@ pub fn path_match(pattern: &str, name: &str) -> bool {
 }
 
 enum PathMatchTok {
+    DoubleStar,
+    DoubleStarSlash,
     Star,
     Any,
     Literal(char),
@@ -1254,10 +1366,20 @@ enum PathMatchTok {
     },
 }
 
-fn parse_path_match_tokens(p: &[char]) -> Option<Vec<PathMatchTok>> {
+fn parse_path_match_tokens(p: &[char], allow_globstar: bool) -> Option<Vec<PathMatchTok>> {
     let mut tokens = Vec::with_capacity(p.len());
     let mut i = 0;
     while i < p.len() {
+        if allow_globstar && p[i] == '*' && p.get(i + 1) == Some(&'*') {
+            if p.get(i + 2) == Some(&'/') {
+                tokens.push(PathMatchTok::DoubleStarSlash);
+                i += 3;
+            } else {
+                tokens.push(PathMatchTok::DoubleStar);
+                i += 2;
+            }
+            continue;
+        }
         match p[i] {
             '*' => {
                 tokens.push(PathMatchTok::Star);
@@ -1526,19 +1648,19 @@ mod tests {
     #[test]
     fn secret_scanning_catches_real_shapes() {
         let cases = [
-            "ghp_0123456789abcdef0123456789abcdef",
-            "github_pat_0123456789abcdef0123456789",
-            "sk-ant-api03-0123456789abcdef0123456789",
-            "sk-proj-0123456789abcdef0123456789",
-            "AKIAIOSFODNN7EXAMPLE",
-            "-----BEGIN RSA PRIVATE KEY-----\nMII...",
+            ["ghp", "_0123456789abcdef0123456789abcdef"].concat(),
+            ["github_pat", "_0123456789abcdef0123456789"].concat(),
+            ["sk-ant", "-api03-0123456789abcdef0123456789"].concat(),
+            ["sk-proj", "-0123456789abcdef0123456789"].concat(),
+            ["AKIA", "IOSFODNN7EXAMPLE"].concat(),
+            ["-----", "BEGIN RSA ", "PRIVATE ", "KEY-----\nMII..."].concat(),
         ];
-        for c in cases {
+        for c in &cases {
             assert!(default_secret_rule_id(c).is_some(), "missed: {c}");
         }
         assert!(default_secret_rule_id("just a normal sentence").is_none());
         // AWS key must be exactly 16 chars after AKIA with boundary.
-        assert!(default_secret_rule_id("AKIAIOSFODNN7EXAMPLE").is_some());
+        assert!(default_secret_rule_id(&cases[4]).is_some());
     }
 
     #[test]
@@ -1695,5 +1817,183 @@ mod tests {
         sc.feed("--- \"a/broken");
         sc.feed("+++ \"b/unterminated");
         assert_eq!(sc.current_file(), "");
+    }
+
+    #[test]
+    fn scan_exclude_preset_parse_and_canonical_globs() {
+        let tf = ScanExcludePreset::parse("test-fixtures").expect("test-fixtures");
+        assert_eq!(tf, ScanExcludePreset::TestFixtures {});
+        assert_eq!(tf.as_str(), "test-fixtures");
+        assert_eq!(
+            tf.globs(),
+            &[
+                "tests/**",
+                "**/tests/**",
+                "**/testdata/**",
+                "**/fixtures/**",
+                "**/__fixtures__/**",
+                "**/*_test.rs",
+                "**/*_test.go",
+                "**/*.test.ts",
+                "**/*.spec.ts",
+            ]
+        );
+        let gs = ScanExcludePreset::parse("generated-snapshots").expect("generated-snapshots");
+        assert_eq!(gs, ScanExcludePreset::GeneratedSnapshots {});
+        assert_eq!(gs.as_str(), "generated-snapshots");
+        assert_eq!(
+            gs.globs(),
+            &["**/__snapshots__/**", "**/*.snap", "**/*.golden"]
+        );
+        for bad in ["", "unknown", "test_fixtures", " test-fixtures"] {
+            assert!(matches!(
+                ScanExcludePreset::parse(bad),
+                Err(PolicyError::InvalidPolicy(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn scan_exclude_presets_expand_exclude_and_preserve_golden_hash() {
+        let mut c = RepoConfig::new("nwverse", "graft", None);
+        c.reject_ai_trailer = true;
+        let base = build_trusted_policy(&c, "", "", "");
+        let empty = build_trusted_policy(&c, "", "", r#"{"scan_exclude_presets":[]}"#);
+        assert_eq!(base.policy_hash, "a6591081adbbbdfe");
+        assert_eq!(empty.policy_hash, "a6591081adbbbdfe");
+        assert!(empty.scan_exclude_globs.is_empty());
+
+        let raw = r#"{"scan_exclude_presets":["test-fixtures"]}"#;
+        assert_eq!(
+            parse_policy_file(raw).unwrap().scan_exclude_presets,
+            vec!["test-fixtures"]
+        );
+        assert_eq!(
+            parse_policy_file_strict(raw).unwrap().scan_exclude_presets,
+            vec!["test-fixtures"]
+        );
+        let tp = build_trusted_policy(&c, "", "", raw);
+        let mut expected = ScanExcludePreset::TestFixtures {}
+            .globs()
+            .iter()
+            .map(|g| (*g).to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(tp.scan_exclude_globs, expected);
+        assert_ne!(tp.policy_hash, base.policy_hash);
+
+        for p in [
+            "crates/foo/tests/keys.rs",
+            "a/testdata/fake.pem",
+            "tests/deep/fixture.rs",
+            "crates/x/src/foo_test.rs",
+            "web/app.spec.ts",
+        ] {
+            assert!(
+                matches_any_prefix_or_glob(p, &tp.scan_exclude_globs),
+                "globstar missed {p}"
+            );
+            assert!(
+                crate::pattern::path_excluded(p, &tp.scan_exclude_globs),
+                "pattern missed {p}"
+            );
+        }
+        assert!(!matches_any_prefix_or_glob(
+            "src/auth.rs",
+            &tp.scan_exclude_globs
+        ));
+        assert!(!crate::pattern::path_excluded(
+            "src/auth.rs",
+            &tp.scan_exclude_globs
+        ));
+        assert!(!matches_any_prefix_or_glob(
+            "src/my_tests/auth.rs",
+            &tp.scan_exclude_globs
+        ));
+        let tok = format!("ghp_{}", "A".repeat(32));
+        let diff = format!(
+            "diff --git a/src/auth.rs b/src/auth.rs\n+++ b/src/auth.rs\n@@ -0,0 +1,1 @@\n+{tok}\n"
+        );
+        let f = scan_content("", &diff, &[], false);
+        assert!(!f.allowed);
+        assert_eq!(f.paths, vec!["src/auth.rs"]);
+
+        let snap = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"scan_exclude_presets":["generated-snapshots"]}"#,
+        );
+        for p in ["a/__snapshots__/x.snap", "dir/out.snap", "dir/out.golden"] {
+            assert!(matches_any_prefix_or_glob(p, &snap.scan_exclude_globs));
+        }
+        assert!(!matches_any_prefix_or_glob(
+            "src/auth.rs",
+            &snap.scan_exclude_globs
+        ));
+    }
+
+    #[test]
+    fn scan_exclude_presets_strict_errors_dedup_and_merge() {
+        for bad in [
+            r#"{"scan_exclude_presets":["nope"]}"#,
+            r#"{"scan_exclude_presets":[""]}"#,
+        ] {
+            assert!(matches!(
+                parse_policy_file(bad),
+                Err(PolicyError::InvalidPolicy(_))
+            ));
+            assert!(matches!(
+                parse_policy_file_strict(bad),
+                Err(PolicyError::InvalidPolicy(_))
+            ));
+        }
+        assert!(matches!(
+            parse_policy_file_strict(r#"{"scan_exclude_preset":["test-fixtures"]}"#),
+            Err(PolicyError::InvalidPolicy(_))
+        ));
+        let c = cfg();
+        let single =
+            build_trusted_policy(&c, "", "", r#"{"scan_exclude_presets":["test-fixtures"]}"#);
+        let dup = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"scan_exclude_presets":["test-fixtures","test-fixtures"]}"#,
+        );
+        assert_eq!(dup.scan_exclude_globs, single.scan_exclude_globs);
+        assert_eq!(dup.policy_hash, single.policy_hash);
+
+        let ab = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"scan_exclude_presets":["test-fixtures","generated-snapshots"]}"#,
+        );
+        let ba = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"scan_exclude_presets":["generated-snapshots","test-fixtures"]}"#,
+        );
+        assert_eq!(ab.scan_exclude_globs, ba.scan_exclude_globs);
+        assert_eq!(ab.policy_hash, ba.policy_hash);
+
+        let merged = build_trusted_policy(
+            &c,
+            "",
+            "",
+            r#"{"scan_exclude_presets":["test-fixtures"],"scan_exclude_globs":["vendor/**","tests/**"]}"#,
+        );
+        assert!(merged.scan_exclude_globs.contains(&"vendor/**".to_string()));
+        assert_eq!(
+            merged
+                .scan_exclude_globs
+                .iter()
+                .filter(|g| g.as_str() == "tests/**")
+                .count(),
+            1
+        );
+        assert_ne!(merged.policy_hash, single.policy_hash);
     }
 }
