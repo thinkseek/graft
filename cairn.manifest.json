@@ -1,0 +1,21 @@
+{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "push_rbac",
+      "proof": "spec/cairn/push_rbac.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/graft-core/src/push_rbac_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "reconcile_and_gates",
+      "proof": "spec/cairn/reconcile_and_gates.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/graft-core/src/reconcile_gates_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    }
+  ]
+}

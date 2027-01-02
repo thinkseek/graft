@@ -26,6 +26,7 @@ op role_at_least(caller: GraftRole, required: GraftRole) -> bool
   rule   when required == GraftRole.Read => out == true
   rule   when caller == GraftRole.Write && required == GraftRole.Maintainer => out == false
   rule   when caller == GraftRole.Write && required == GraftRole.Admin => out == false
+  rule   when caller == GraftRole.Maintainer && required == GraftRole.Write => out == true
   rule   when caller == GraftRole.Maintainer && required == GraftRole.Admin => out == false
   rule   when caller == GraftRole.Read && required != GraftRole.Read => out == false
 {
