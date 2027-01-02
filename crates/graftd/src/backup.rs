@@ -9,6 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use graft_core::model::RepoModeKind;
 use graft_cp::error::CpResult;
 use graft_cp::store::Store;
 use serde::{Deserialize, Serialize};
@@ -132,13 +133,58 @@ impl Drop for StageDir {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackupRepoFilter {
+    All {},
+    PrimaryOnly {},
+    Explicit { repos: BTreeSet<String> },
+}
+
+impl Default for BackupRepoFilter {
+    fn default() -> Self {
+        Self::All {}
+    }
+}
+
+impl BackupRepoFilter {
+    fn explicit(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Explicit { repos } => Some(repos),
+            Self::All {} | Self::PrimaryOnly {} => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostBackupVerify {
+    Skip {},
+    RestoreDrill {},
+}
+
+impl Default for PostBackupVerify {
+    fn default() -> Self {
+        Self::Skip {}
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DrillSummary {
+    ok: bool,
+    verified_files: usize,
+    repos_verified: usize,
+    refs_verified: usize,
+    ancestor_checks: usize,
+    counts: StateCounts,
+}
+
 #[derive(Default)]
 struct Opts {
     home: Option<PathBuf>,
     out: Option<PathBuf>,
     bundle: Option<PathBuf>,
     live_home: Option<PathBuf>,
-    repos: Option<BTreeSet<String>>,
+    repo_filter: BackupRepoFilter,
+    post_verify: PostBackupVerify,
     keep: Option<usize>,
     target_policy: RestoreTargetPolicy,
     json: bool,
@@ -176,6 +222,19 @@ fn parse_opts(args: &[String], mode: BackupMode) -> Result<Opts, String> {
             i += 1;
             continue;
         }
+        if key == "primary-only" && inline.is_none() && matches!(mode, BackupMode::Backup {}) {
+            if matches!(o.repo_filter, BackupRepoFilter::Explicit { .. }) {
+                return Err("--primary-only cannot be combined with --repos".to_string());
+            }
+            o.repo_filter = BackupRepoFilter::PrimaryOnly {};
+            i += 1;
+            continue;
+        }
+        if key == "verify" && inline.is_none() && matches!(mode, BackupMode::Backup {}) {
+            o.post_verify = PostBackupVerify::RestoreDrill {};
+            i += 1;
+            continue;
+        }
         let val = |i: &mut usize| -> Result<String, String> {
             if let Some(v) = inline {
                 return Ok(v.to_string());
@@ -199,6 +258,9 @@ fn parse_opts(args: &[String], mode: BackupMode) -> Result<Opts, String> {
                 o.live_home = Some(PathBuf::from(val(&mut i)?));
             }
             "repos" if matches!(mode, BackupMode::Backup {} | BackupMode::Restore {}) => {
+                if matches!(o.repo_filter, BackupRepoFilter::PrimaryOnly {}) {
+                    return Err("--primary-only cannot be combined with --repos".to_string());
+                }
                 let mut set = BTreeSet::new();
                 for item in val(&mut i)?
                     .split(',')
@@ -213,7 +275,7 @@ fn parse_opts(args: &[String], mode: BackupMode) -> Result<Opts, String> {
                 if set.is_empty() {
                     return Err("--repos requires at least one owner/repo".to_string());
                 }
-                o.repos = Some(set);
+                o.repo_filter = BackupRepoFilter::Explicit { repos: set };
             }
             "keep" if matches!(mode, BackupMode::Backup {}) => {
                 let raw = val(&mut i)?;
@@ -551,6 +613,84 @@ fn store_counts(store: &Store) -> Result<StateCounts, String> {
     Ok(c)
 }
 
+fn inspect_staged_store(
+    out: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<(StateCounts, BTreeMap<String, RepoModeKind>), String> {
+    let scratch = ScratchDir::create("backup-counts")?;
+    let stage_data = scratch.0.join("data");
+    for rel in files
+        .keys()
+        .filter(|r| r.starts_with("cp-state/") || r.starts_with("cp-runtime/"))
+    {
+        copy_into(&out.join(rel), &stage_data.join(rel))?;
+    }
+    let store = Store::open(&stage_data).map_err(|e| format!("open staged CP store: {e}"))?;
+    let counts = store_counts(&store)?;
+    let repo_modes = store
+        .list_repos()
+        .into_iter()
+        .map(|r| (r.full_name(), r.mode))
+        .collect();
+    Ok((counts, repo_modes))
+}
+
+fn filter_bare_repos(
+    bare_repos: &mut BTreeMap<String, PathBuf>,
+    repo_filter: &BackupRepoFilter,
+    repo_modes: &BTreeMap<String, RepoModeKind>,
+) -> Result<usize, String> {
+    match repo_filter {
+        BackupRepoFilter::All {} => Ok(0),
+        BackupRepoFilter::Explicit { repos } => {
+            for full in repos {
+                if !bare_repos.contains_key(full) {
+                    return Err(format!("--repos requested repo with no bare ODB: {full}"));
+                }
+            }
+            bare_repos.retain(|k, _| repos.contains(k));
+            Ok(0)
+        }
+        BackupRepoFilter::PrimaryOnly {} => {
+            let mut skipped = 0usize;
+            bare_repos.retain(|full, _| match repo_modes.get(full) {
+                Some(RepoModeKind::Primary) => true,
+                Some(RepoModeKind::ShadowReadOnly | RepoModeKind::ShadowWriteThrough) => {
+                    skipped += 1;
+                    false
+                }
+                None => false,
+            });
+            Ok(skipped)
+        }
+    }
+}
+
+fn finalize_backup_retention(
+    out: &Path,
+    post_verify: PostBackupVerify,
+    keep: Option<usize>,
+) -> Result<(bool, usize), String> {
+    let verified = match post_verify {
+        PostBackupVerify::RestoreDrill {} => {
+            verify_restore_drill(out, None)
+                .map_err(|e| format!("post-backup --verify restore-drill failed: {e}"))?;
+            true
+        }
+        PostBackupVerify::Skip {} => false,
+    };
+    let pruned = if let Some(keep) = keep {
+        if !verified {
+            let written = read_and_validate_manifest(out)?;
+            verify_bundle_files(out, &written)?;
+        }
+        prune_old_backups(out, keep)?
+    } else {
+        0
+    };
+    Ok((verified, pruned))
+}
+
 pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
     let o = parse_opts(args, BackupMode::Backup {})?;
     let home_dir = o.home.ok_or("--home is required")?;
@@ -558,6 +698,14 @@ pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
     let data = home_dir.join("data");
     if !data.is_dir() {
         return Err(format!("home data dir missing: {}", data.display()));
+    }
+    let mut bare_repos = discover_bare_repos(&data);
+    if let BackupRepoFilter::Explicit { repos } = &o.repo_filter {
+        for full in repos {
+            if !bare_repos.contains_key(full) {
+                return Err(format!("--repos requested repo with no bare ODB: {full}"));
+            }
+        }
     }
     fs::create_dir_all(&out).map_err(|e| format!("mkdir {}: {e}", out.display()))?;
 
@@ -573,22 +721,15 @@ pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
         collect_files(&data, art, &[], false, &mut sources)?;
     }
 
-    let mut bare_repos = discover_bare_repos(&data);
-    if let Some(want) = &o.repos {
-        for full in want {
-            if !bare_repos.contains_key(full) {
-                return Err(format!("--repos requested repo with no bare ODB: {full}"));
-            }
-        }
-        bare_repos.retain(|k, _| want.contains(k));
-    }
-
     let mut files = BTreeMap::new();
     for (src, rel) in sources {
         let dst = out.join(&rel);
         copy_into(&src, &dst)?;
         files.insert(rel, sha256_file(&dst)?);
     }
+    let (counts, repo_modes) = inspect_staged_store(&out, &files)?;
+    let skipped_shadow_repos = filter_bare_repos(&mut bare_repos, &o.repo_filter, &repo_modes)?;
+
     for (full, bare) in &bare_repos {
         for (src, rel) in [
             (
@@ -635,18 +776,6 @@ pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
         });
     }
 
-    let scratch = ScratchDir::create("backup-counts")?;
-    let stage_data = scratch.0.join("data");
-    for rel in files
-        .keys()
-        .filter(|r| r.starts_with("cp-state/") || r.starts_with("cp-runtime/"))
-    {
-        copy_into(&out.join(rel), &stage_data.join(rel))?;
-    }
-    let store = Store::open(&stage_data).map_err(|e| format!("open staged CP store: {e}"))?;
-    let counts = store_counts(&store)?;
-    drop(store);
-
     let manifest = BackupManifest {
         schema_version: SCHEMA_VERSION,
         created_at: graft_cp::timex::now().to_rfc3339_nano_utc(),
@@ -656,16 +785,15 @@ pub(crate) fn run_backup(args: &[String]) -> Result<(), String> {
     };
     let body = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_atomic(&out.join(MANIFEST_NAME), &body)?;
-    let pruned_backups = if let Some(keep) = o.keep {
-        let written = read_and_validate_manifest(&out)?;
-        verify_bundle_files(&out, &written)?;
-        prune_old_backups(&out, keep)?
-    } else {
-        0
-    };
+    let (verified, pruned_backups) = finalize_backup_retention(&out, o.post_verify, o.keep)?;
     let summary = serde_json::json!({
-        "ok": true, "out": out, "repos": manifest.repos.len(),
-        "files": manifest.files.len(), "pruned_backups": pruned_backups,
+        "ok": true,
+        "out": out,
+        "repos": manifest.repos.len(),
+        "skipped_shadow_repos": skipped_shadow_repos,
+        "verified": verified,
+        "files": manifest.files.len(),
+        "pruned_backups": pruned_backups,
         "counts": manifest.counts,
     });
     let prefix = if o.json { "" } else { "backup ok: " };
@@ -693,7 +821,12 @@ pub(crate) fn run_restore(args: &[String]) -> i32 {
         }
         return 1;
     };
-    match run_restore_impl(&bundle, &home_dir, o.repos.as_ref(), o.target_policy) {
+    match run_restore_impl(
+        &bundle,
+        &home_dir,
+        o.repo_filter.explicit(),
+        o.target_policy,
+    ) {
         Ok(summary) => {
             let encoded = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
             let prefix = if o.json { "" } else { "restore ok: " };
@@ -722,10 +855,11 @@ pub(crate) fn run_restore_drill(args: &[String]) -> i32 {
         eprintln!("graftd restore-drill: --bundle is required");
         return 1;
     };
-    match run_drill(&bundle, o.live_home.as_deref()) {
+    match verify_restore_drill(&bundle, o.live_home.as_deref()) {
         Ok(summary) => {
+            let encoded = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
             let prefix = if o.json { "" } else { "restore-drill ok: " };
-            println!("{prefix}{summary}");
+            println!("{prefix}{encoded}");
             0
         }
         Err(e) => {
@@ -1059,7 +1193,7 @@ fn run_restore_impl(
     })
 }
 
-fn run_drill(bundle: &Path, live_home: Option<&Path>) -> Result<serde_json::Value, String> {
+fn verify_restore_drill(bundle: &Path, live_home: Option<&Path>) -> Result<DrillSummary, String> {
     let manifest = read_and_validate_manifest(bundle)?;
     verify_bundle_files(bundle, &manifest)?;
     validate_manifest_repos(&manifest)?;
@@ -1127,10 +1261,14 @@ fn run_drill(bundle: &Path, live_home: Option<&Path>) -> Result<serde_json::Valu
         }
     }
 
-    Ok(serde_json::json!({
-        "ok": true, "verified_files": manifest.files.len(), "repos_verified": bundles_verified,
-        "refs_verified": refs_verified, "ancestor_checks": ancestor_checks, "counts": counts,
-    }))
+    Ok(DrillSummary {
+        ok: true,
+        verified_files: manifest.files.len(),
+        repos_verified: bundles_verified,
+        refs_verified,
+        ancestor_checks,
+        counts,
+    })
 }
 
 #[cfg(test)]
@@ -1176,19 +1314,131 @@ mod tests {
         .unwrap();
         assert_eq!(r.target_policy, RestoreTargetPolicy::OverwriteExisting {});
         assert!(r.json);
-        assert_eq!(r.repos.unwrap().len(), 2);
+        assert_eq!(r.repo_filter.explicit().unwrap().len(), 2);
 
         let b = parse_opts(
-            &s(&["--home", "/h", "--out", "/o", "--keep", "3"]),
+            &s(&[
+                "--home",
+                "/h",
+                "--out",
+                "/o",
+                "--primary-only",
+                "--verify",
+                "--keep",
+                "3",
+            ]),
             BackupMode::Backup {},
         )
         .unwrap();
+        assert_eq!(b.repo_filter, BackupRepoFilter::PrimaryOnly {});
+        assert_eq!(b.post_verify, PostBackupVerify::RestoreDrill {});
         assert_eq!(b.keep, Some(3));
+        assert!(
+            parse_opts(
+                &s(&["--primary-only", "--repos", "org/a"]),
+                BackupMode::Backup {}
+            )
+            .is_err()
+        );
+        assert!(
+            parse_opts(
+                &s(&["--repos", "org/a", "--primary-only"]),
+                BackupMode::Backup {}
+            )
+            .is_err()
+        );
+        assert!(parse_opts(&s(&["--primary-only"]), BackupMode::Restore {}).is_err());
+        assert!(parse_opts(&s(&["--verify"]), BackupMode::RestoreDrill {}).is_err());
+        assert!(parse_opts(&s(&["--primary-only=true"]), BackupMode::Backup {}).is_err());
+        assert!(parse_opts(&s(&["--verify=true"]), BackupMode::Backup {}).is_err());
         assert!(parse_opts(&s(&["--keep", "0"]), BackupMode::Backup {}).is_err());
         assert!(parse_opts(&s(&["--keep", "2"]), BackupMode::Restore {}).is_err());
         assert!(parse_opts(&s(&["--force"]), BackupMode::Backup {}).is_err());
         assert!(parse_opts(&s(&["--repos", " , "]), BackupMode::Restore {}).is_err());
         assert!(parse_opts(&s(&["stray"]), BackupMode::Restore {}).is_err());
+    }
+
+    #[test]
+    fn filter_bare_repos_primary_only_skips_shadows_and_handles_zero_primary() {
+        let mut bare = BTreeMap::from([
+            ("org/prim".into(), PathBuf::from("p")),
+            ("org/sro".into(), PathBuf::from("r")),
+            ("org/swt".into(), PathBuf::from("w")),
+            ("org/unreg".into(), PathBuf::from("u")),
+        ]);
+        let modes = BTreeMap::from([
+            ("org/prim".into(), RepoModeKind::Primary),
+            ("org/sro".into(), RepoModeKind::ShadowReadOnly),
+            ("org/swt".into(), RepoModeKind::ShadowWriteThrough),
+        ]);
+        let skipped =
+            filter_bare_repos(&mut bare, &BackupRepoFilter::PrimaryOnly {}, &modes).unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(
+            bare.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["org/prim"]
+        );
+
+        let mut shadows = BTreeMap::from([("org/sro".into(), PathBuf::from("r"))]);
+        let skipped2 =
+            filter_bare_repos(&mut shadows, &BackupRepoFilter::PrimaryOnly {}, &modes).unwrap();
+        assert_eq!(skipped2, 1);
+        assert!(shadows.is_empty());
+    }
+
+    #[test]
+    fn finalize_backup_retention_verify_failure_never_prunes_older_snapshots() {
+        let root = ScratchDir::create("verify-guard").unwrap();
+        let snap1 = root.0.join("snap-1");
+        let snap2 = root.0.join("snap-2");
+        let snap3 = root.0.join("snap-3");
+        write_stub_manifest(&snap1, "2026-01-01T00:00:01Z");
+        write_stub_manifest(&snap2, "2026-01-01T00:00:02Z");
+
+        let rel = "bundles/org/app.bundle".to_string();
+        let bad_bundle = snap3.join(&rel);
+        fs::create_dir_all(bad_bundle.parent().unwrap()).unwrap();
+        fs::write(&bad_bundle, b"not-a-git-bundle").unwrap();
+        let bad_manifest = BackupManifest {
+            schema_version: SCHEMA_VERSION,
+            created_at: "2026-01-01T00:00:03Z".into(),
+            counts: StateCounts {
+                repos: 0,
+                changes: 0,
+                leases: 0,
+                attestations: 0,
+            },
+            repos: vec![RepoBackup {
+                full_name: "org/app".into(),
+                bundle_path: Some(rel.clone()),
+                refs: BTreeMap::new(),
+            }],
+            files: BTreeMap::from([(rel, sha256_file(&bad_bundle).unwrap())]),
+        };
+        fs::write(
+            snap3.join(MANIFEST_NAME),
+            serde_json::to_vec(&bad_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let err = finalize_backup_retention(&snap3, PostBackupVerify::RestoreDrill {}, Some(2))
+            .unwrap_err();
+        assert!(
+            err.contains("post-backup --verify restore-drill failed"),
+            "{err}"
+        );
+        assert!(
+            snap1.exists() && snap2.exists(),
+            "must never prune on failed verify"
+        );
+
+        let snap4 = root.0.join("snap-4");
+        write_stub_manifest(&snap4, "2026-01-01T00:00:04Z");
+        let (verified, pruned) =
+            finalize_backup_retention(&snap4, PostBackupVerify::RestoreDrill {}, Some(2)).unwrap();
+        assert!(verified);
+        assert_eq!(pruned, 2);
+        assert!(!snap1.exists() && !snap2.exists() && snap3.exists() && snap4.exists());
     }
 
     #[test]

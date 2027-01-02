@@ -169,24 +169,35 @@ fn write_token_file(path: &Path, admin: &str, writer: &str, maintainer: &str) {
 }
 
 fn spawn_home_daemon(home: &Path, addr: SocketAddr, log: &Path) -> DaemonGuard {
+    spawn_home_daemon_with_env(home, addr, log, &[])
+}
+
+fn spawn_home_daemon_with_env(
+    home: &Path,
+    addr: SocketAddr,
+    log: &Path,
+    envs: &[(&str, &str)],
+) -> DaemonGuard {
     let log_file = fs::File::create(log).expect("log file");
-    let child = Command::new(graftd_bin())
-        .args([
-            "--home",
-            home.to_str().unwrap(),
-            "--listen",
-            &addr.to_string(),
-            "--maintenance-interval",
-            "0",
-            "--shadow-interval",
-            "0",
-        ])
-        .env_remove("GRAFT_AUTH_MODE")
-        .env_remove("GRAFT_ADMIN_TOKEN")
-        .stdout(Stdio::from(log_file.try_clone().unwrap()))
-        .stderr(Stdio::from(log_file))
-        .spawn()
-        .expect("spawn graftd");
+    let mut cmd = Command::new(graftd_bin());
+    cmd.args([
+        "--home",
+        home.to_str().unwrap(),
+        "--listen",
+        &addr.to_string(),
+        "--maintenance-interval",
+        "0",
+        "--shadow-interval",
+        "0",
+    ])
+    .env_remove("GRAFT_AUTH_MODE")
+    .env_remove("GRAFT_ADMIN_TOKEN")
+    .stdout(Stdio::from(log_file.try_clone().unwrap()))
+    .stderr(Stdio::from(log_file));
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().expect("spawn graftd");
     let guard = DaemonGuard(child);
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -1259,4 +1270,303 @@ fn test_backup_restore_live_daemon_boot_and_retention() {
     )
     .unwrap();
     assert_eq!(h2_epoch_json["epoch"].as_u64(), Some(epoch_after));
+}
+
+#[test]
+fn test_backup_primary_only_and_pre_prune_verify_e2e() {
+    let scratch = Scratch::new();
+    let home = scratch.0.join("home");
+    let config_dir = home.join("config");
+    fs::create_dir_all(&config_dir).unwrap();
+    let admin_tok = "cap15-po-admin-secret-0001";
+    let writer_tok = "cap15-po-writer-secret-002";
+    write_token_file(
+        &config_dir.join("tokens.json"),
+        admin_tok,
+        writer_tok,
+        admin_tok,
+    );
+
+    let addr = free_addr();
+    let guard = spawn_home_daemon_with_env(
+        &home,
+        addr,
+        &scratch.0.join("graftd.log"),
+        &[("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")],
+    );
+
+    let (p_code, p_val) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        admin_tok,
+        &json!({
+            "owner": "cap15",
+            "name": "primary-app",
+            "default_branch": "main",
+            "mode": "primary",
+        }),
+    );
+    assert_eq!(p_code, 201, "create primary repo: {p_val}");
+    let work = scratch.0.join("work-primary-app");
+    init_commit_repo(&work, "README.md", "primary-app\n", "init primary");
+    let primary_url = format!(
+        "http://{writer_tok}@127.0.0.1:{}/cap15/primary-app.git",
+        addr.port()
+    );
+    git_ok(&["push", "-q", &primary_url, "main:main"], Some(&work));
+
+    let upstream = scratch.0.join("shadow-upstream.git");
+    git_ok(
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            upstream.to_str().unwrap(),
+        ],
+        None,
+    );
+    let up_work = scratch.0.join("work-upstream");
+    init_commit_repo(&up_work, "README.md", "upstream-shadow\n", "init upstream");
+    git_ok(
+        &["push", "-q", upstream.to_str().unwrap(), "main:main"],
+        Some(&up_work),
+    );
+    let (s_code, s_val) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        admin_tok,
+        &json!({
+            "owner": "cap15",
+            "name": "shadow-mirror",
+            "default_branch": "main",
+            "mode": "shadow_read_only",
+            "upstream_url": upstream.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(s_code, 201, "create shadow repo: {s_val}");
+    let (sync_code, sync_val) = api_json(
+        addr,
+        "POST",
+        "/api/v1/repos/cap15/shadow-mirror/shadow/sync",
+        writer_tok,
+        &json!({"skip_github_api": true, "max_prs": 5}),
+    );
+    assert_eq!(sync_code, 200, "shadow sync: {sync_val}");
+
+    let backups = scratch.0.join("backups");
+    let run_po_snap = |name: &str, keep: &str| -> (Output, Value) {
+        let dir = backups.join(name);
+        let out = run_graftd_cli(&[
+            "backup",
+            "--home",
+            home.to_str().unwrap(),
+            "--out",
+            dir.to_str().unwrap(),
+            "--primary-only",
+            "--verify",
+            "--keep",
+            keep,
+            "--json",
+        ]);
+        let v = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out, v)
+    };
+
+    // (a) Live home --primary-only --verify --keep 2 --json.
+    let (b1, b1j) = run_po_snap("snap-1", "2");
+    assert!(
+        b1.status.success(),
+        "snap-1 failed: {}\n{}",
+        String::from_utf8_lossy(&b1.stderr),
+        String::from_utf8_lossy(&b1.stdout)
+    );
+    assert_eq!(b1j["ok"], true);
+    assert_eq!(b1j["repos"], 1);
+    assert_eq!(b1j["skipped_shadow_repos"], 1);
+    assert_eq!(b1j["verified"], true);
+    assert_eq!(b1j["pruned_backups"], 0);
+    assert_eq!(b1j["counts"]["repos"], 2);
+
+    let snap1 = backups.join("snap-1");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(snap1.join("backup-manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["counts"]["repos"], 2);
+    let repos = manifest["repos"].as_array().unwrap();
+    assert_eq!(repos.len(), 1);
+    assert_eq!(repos[0]["full_name"], "cap15/primary-app");
+    assert!(snap1.join("bundles/cap15/primary-app.bundle").is_file());
+    assert!(!snap1.join("bundles/cap15/shadow-mirror.bundle").exists());
+    assert!(!snap1.join("dp-repos/cap15/shadow-mirror").exists());
+
+    let d1 = run_graftd_cli(&[
+        "restore-drill",
+        "--bundle",
+        snap1.to_str().unwrap(),
+        "--verify-against-home",
+        home.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(d1.status.code(), Some(0), "drill snap-1: {d1:?}");
+    let d1j: Value = serde_json::from_slice(&d1.stdout).unwrap();
+    assert_eq!(d1j["ok"], true);
+    assert_eq!(d1j["repos_verified"], 1);
+    assert_eq!(d1j["counts"], manifest["counts"]);
+
+    let restored_home = scratch.0.join("restored-home");
+    let r1 = run_graftd_cli(&[
+        "restore",
+        "--bundle",
+        snap1.to_str().unwrap(),
+        "--home",
+        restored_home.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(r1.status.code(), Some(0), "restore snap-1: {r1:?}");
+    let r1j: Value = serde_json::from_slice(&r1.stdout).unwrap();
+    assert_eq!(r1j["ok"], true);
+    assert_eq!(r1j["repos_restored"], 1);
+    assert_eq!(r1j["counts"], manifest["counts"]);
+
+    // (b) Fail-closed mutual exclusion & mode validation.
+    let bad1 = scratch.0.join("bad-1");
+    let e1 = run_graftd_cli(&[
+        "backup",
+        "--home",
+        home.to_str().unwrap(),
+        "--out",
+        bad1.to_str().unwrap(),
+        "--primary-only",
+        "--repos",
+        "cap15/primary-app",
+        "--json",
+    ]);
+    assert_ne!(e1.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&e1.stderr).contains("--primary-only"),
+        "stderr: {}",
+        String::from_utf8_lossy(&e1.stderr)
+    );
+    assert!(!bad1.exists());
+
+    let bad2 = scratch.0.join("bad-2");
+    let e2 = run_graftd_cli(&[
+        "backup",
+        "--home",
+        home.to_str().unwrap(),
+        "--out",
+        bad2.to_str().unwrap(),
+        "--repos",
+        "cap15/primary-app",
+        "--primary-only",
+        "--json",
+    ]);
+    assert_ne!(e2.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&e2.stderr).contains("--primary-only"),
+        "stderr: {}",
+        String::from_utf8_lossy(&e2.stderr)
+    );
+    assert!(!bad2.exists());
+
+    let bad3 = scratch.0.join("bad-3");
+    assert_ne!(
+        run_graftd_cli(&[
+            "restore",
+            "--bundle",
+            snap1.to_str().unwrap(),
+            "--home",
+            bad3.to_str().unwrap(),
+            "--primary-only",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_ne!(
+        run_graftd_cli(&[
+            "restore-drill",
+            "--bundle",
+            snap1.to_str().unwrap(),
+            "--verify",
+        ])
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // (c) Offline zero-HTTP rolling --keep 2 --verify.
+    drop(guard);
+    std::thread::sleep(Duration::from_millis(5));
+    let (b2, b2j) = run_po_snap("snap-2", "2");
+    assert!(b2.status.success(), "snap-2 offline: {b2:?}");
+    assert_eq!(b2j["verified"], true);
+    assert_eq!(b2j["skipped_shadow_repos"], 1);
+    assert_eq!(b2j["pruned_backups"], 0);
+    assert!(backups.join("snap-1").is_dir() && backups.join("snap-2").is_dir());
+
+    std::thread::sleep(Duration::from_millis(5));
+    let (b3, b3j) = run_po_snap("snap-3", "2");
+    assert!(b3.status.success(), "snap-3 offline: {b3:?}");
+    assert_eq!(b3j["verified"], true);
+    assert_eq!(b3j["skipped_shadow_repos"], 1);
+    assert_eq!(b3j["pruned_backups"], 1);
+    assert!(!backups.join("snap-1").exists(), "snap-1 must be pruned");
+    assert!(backups.join("snap-2").is_dir() && backups.join("snap-3").is_dir());
+
+    let d3 = run_graftd_cli(&[
+        "restore-drill",
+        "--bundle",
+        backups.join("snap-3").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(d3.status.code(), Some(0), "drill snap-3: {d3:?}");
+
+    // (d) Zero-primary home edge case & --help check.
+    let shadow_only_home = scratch.0.join("shadow-only-home");
+    copy_dir_all(&home.join("data"), &shadow_only_home.join("data"));
+    let _ = fs::remove_file(shadow_only_home.join("data/cp-state/cap15/primary-app.json"));
+    let _ = fs::remove_file(shadow_only_home.join("data/cp-state/cap15/primary-app.changes.jsonl"));
+    let _ = fs::remove_file(shadow_only_home.join("data/cp-runtime/cap15/primary-app.json"));
+    let _ = fs::remove_dir_all(shadow_only_home.join("data/dp-repos/cap15/primary-app"));
+
+    let snap_zero = scratch.0.join("snap-zero");
+    let bz = run_graftd_cli(&[
+        "backup",
+        "--home",
+        shadow_only_home.to_str().unwrap(),
+        "--out",
+        snap_zero.to_str().unwrap(),
+        "--primary-only",
+        "--verify",
+        "--json",
+    ]);
+    assert!(bz.status.success(), "zero-primary backup: {bz:?}");
+    let bzj: Value = serde_json::from_slice(&bz.stdout).unwrap();
+    assert_eq!(bzj["ok"], true);
+    assert_eq!(bzj["repos"], 0);
+    assert_eq!(bzj["skipped_shadow_repos"], 1);
+    assert_eq!(bzj["verified"], true);
+    assert_eq!(bzj["counts"]["repos"], 1);
+
+    let dz = run_graftd_cli(&[
+        "restore-drill",
+        "--bundle",
+        snap_zero.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(dz.status.code(), Some(0), "zero-primary drill: {dz:?}");
+    let dzj: Value = serde_json::from_slice(&dz.stdout).unwrap();
+    assert_eq!(dzj["ok"], true);
+    assert_eq!(dzj["repos_verified"], 0);
+
+    let help = run_graftd_cli(&["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--primary-only"), "help: {help_text}");
+    assert!(help_text.contains("--verify"), "help: {help_text}");
 }

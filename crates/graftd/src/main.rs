@@ -157,7 +157,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "Usage: graftd [init --home <dir> ... | backup --home <dir> --out <dir> [--repos o/r,...] [--keep <N>] [--json] | restore --bundle <dir> --home <dir> [--repos o/r,...] [--force] [--json] | restore-drill --bundle <dir> [--verify-against-home <dir>] [--json] | hook ... | ssh-serve ... | httpd-compat ... | --home <dir> ...]\n\
+        "Usage: graftd [init --home <dir> ... | backup --home <dir> --out <dir> [--primary-only | --repos o/r,...] [--verify] [--keep <N>] [--json] | restore --bundle <dir> --home <dir> [--repos o/r,...] [--force] [--json] | restore-drill --bundle <dir> [--verify-against-home <dir>] [--json] | hook ... | ssh-serve ... | httpd-compat ... | --home <dir> ...]\n\
          \nSSH Git transport (OpenSSH ForceCommand):\n\
          \x20 graftd ssh-serve [--home <dir> | --data-dir <dir>] [--cp-url <url>] \\\n\
          \x20   [--internal-token <tok>] [--auth-mode strict|dev-open] [--tokens-file <path>] \\\n\
