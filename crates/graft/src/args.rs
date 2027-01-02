@@ -348,6 +348,29 @@ pub struct DoctorArgs {
     pub global: GlobalOpts,
 }
 
+/// Closed sum describing a list-valued field update in `graft repo update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListPatch {
+    Unchanged {},
+    Replace { values: Vec<String> },
+}
+
+impl Default for ListPatch {
+    fn default() -> Self {
+        Self::Unchanged {}
+    }
+}
+
+impl ListPatch {
+    /// Convert into an optional wire replacement (`None` when unchanged).
+    pub fn to_option(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Unchanged {} => None,
+            Self::Replace { values } => Some(values.clone()),
+        }
+    }
+}
+
 /// `repo update` arguments (#21). Every patch field is optional; an empty
 /// string for an option that carries a value still serializes as present.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,10 +387,18 @@ pub struct RepoUpdateArgs {
     pub branch: Option<String>,
     /// New bundle URI.
     pub bundle_uri: Option<String>,
+    /// Bundle access policy (`authenticated_only` | `public_read`).
+    pub bundle_access: Option<String>,
     /// Lease enforcement token (`warn_only` / `enforce_on_push`).
     pub lease_enforcement: Option<String>,
     /// AI-trailer rejection flag (`--reject-ai-trailer[=bool]`).
     pub reject_ai_trailer: Option<bool>,
+    /// Replacement list for `required_checks` (`--required-check` / `--clear-required-checks`).
+    pub required_checks: ListPatch,
+    /// Replacement list for `hide_ref_prefixes` (`--hide-ref-prefix` / `--clear-hide-ref-prefixes`).
+    pub hide_ref_prefixes: ListPatch,
+    /// Closed/merged change retention window in seconds (`--closed-retention-secs`).
+    pub closed_retention_secs: Option<u64>,
 }
 
 /// `repo delete` arguments (Admin-only safe metadata unregister).
@@ -739,6 +770,12 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("org", ValueKind::String),
     ("baseline", ValueKind::String),
     ("write-baseline", ValueKind::String),
+    ("required-check", ValueKind::String),
+    ("clear-required-checks", ValueKind::Boolean),
+    ("hide-ref-prefix", ValueKind::String),
+    ("clear-hide-ref-prefixes", ValueKind::Boolean),
+    ("bundle-access", ValueKind::String),
+    ("closed-retention-secs", ValueKind::Integer),
 ];
 
 fn spec_for(raw_name: &str) -> Option<(&'static str, ValueKind)> {
@@ -759,27 +796,45 @@ enum FlagValue {
 
 #[derive(Debug, Default)]
 struct FlagBag {
-    values: HashMap<String, FlagValue>,
+    values: HashMap<String, Vec<FlagValue>>,
 }
 
 impl FlagBag {
     fn from_tokens(flags: Vec<(String, FlagValue)>) -> Self {
-        let mut values = HashMap::with_capacity(flags.len());
+        let mut values: HashMap<String, Vec<FlagValue>> = HashMap::with_capacity(flags.len());
         for (name, value) in flags {
-            values.insert(name, value);
+            values.entry(name).or_default().push(value);
         }
         Self { values }
     }
 
+    fn last(&self, name: &str) -> Option<&FlagValue> {
+        self.values.get(name).and_then(|v| v.last())
+    }
+
     fn string(&self, name: &str) -> Option<String> {
-        match self.values.get(name) {
+        match self.last(name) {
             Some(FlagValue::Text(v)) => Some(v.clone()),
             _ => None,
         }
     }
 
+    fn strings(&self, name: &str) -> Vec<String> {
+        self.values
+            .get(name)
+            .map(|vals| {
+                vals.iter()
+                    .filter_map(|v| match v {
+                        FlagValue::Text(s) => Some(s.clone()),
+                        FlagValue::Bare => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn integer(&self, name: &str, default: i64) -> Result<i64, ParseError> {
-        match self.values.get(name) {
+        match self.last(name) {
             Some(FlagValue::Text(v)) => v
                 .parse::<i64>()
                 .map_err(|_| ParseError::new(format!("invalid integer value {v:?} for --{name}"))),
@@ -789,7 +844,7 @@ impl FlagBag {
     }
 
     fn boolean(&self, name: &str, default: bool) -> Result<bool, ParseError> {
-        match self.values.get(name) {
+        match self.last(name) {
             Some(FlagValue::Bare) => Ok(true),
             Some(FlagValue::Text(v)) => parse_bool(v),
             None => Ok(default),
@@ -953,6 +1008,37 @@ fn common_args(
     })
 }
 
+fn parse_list_patch(
+    bag: &FlagBag,
+    item_flag: &str,
+    clear_flag: &str,
+) -> Result<ListPatch, ParseError> {
+    let items = bag.strings(item_flag);
+    let clear = bag.boolean(clear_flag, false)?;
+    if clear && !items.is_empty() {
+        return Err(ParseError::new(format!(
+            "cannot combine --{item_flag} and --{clear_flag}"
+        )));
+    }
+    if clear {
+        return Ok(ListPatch::Replace { values: Vec::new() });
+    }
+    if items.is_empty() {
+        return Ok(ListPatch::Unchanged {});
+    }
+    let mut values = Vec::with_capacity(items.len());
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ParseError::new(format!(
+                "--{item_flag} value must not be empty"
+            )));
+        }
+        values.push(trimmed.to_owned());
+    }
+    Ok(ListPatch::Replace { values })
+}
+
 fn parse_repo(
     global: &GlobalOpts,
     bag: &FlagBag,
@@ -981,11 +1067,30 @@ fn parse_repo(
         })),
         "update" => {
             let repo = resolve_repo(bag, rest, env)?;
-            let reject_ai_trailer = match bag.values.get("reject-ai-trailer") {
+            let reject_ai_trailer = match bag.last("reject-ai-trailer") {
                 Some(FlagValue::Bare) => Some(true),
                 Some(FlagValue::Text(v)) => Some(parse_bool(v)?),
                 None => None,
             };
+            let bundle_access = bag
+                .string("bundle-access")
+                .map(|raw| match raw.trim() {
+                    t @ ("authenticated_only" | "public_read") => Ok(t.to_owned()),
+                    _ => Err(ParseError::new(format!(
+                        "invalid --bundle-access {raw:?} (expected authenticated_only|public_read)"
+                    ))),
+                })
+                .transpose()?;
+            let closed_retention_secs = bag
+                .string("closed-retention-secs")
+                .map(|raw| {
+                    raw.trim().parse::<u64>().map_err(|_| {
+                        ParseError::new(format!(
+                            "invalid --closed-retention-secs {raw:?} (expected non-negative integer)"
+                        ))
+                    })
+                })
+                .transpose()?;
             Ok(Command::RepoUpdate(RepoUpdateArgs {
                 global: global.clone(),
                 repo,
@@ -993,8 +1098,16 @@ fn parse_repo(
                 upstream: bag.string("upstream"),
                 branch: bag.string("branch"),
                 bundle_uri: bag.string("bundle-uri"),
+                bundle_access,
                 lease_enforcement: bag.string("lease-enforcement"),
                 reject_ai_trailer,
+                required_checks: parse_list_patch(bag, "required-check", "clear-required-checks")?,
+                hide_ref_prefixes: parse_list_patch(
+                    bag,
+                    "hide-ref-prefix",
+                    "clear-hide-ref-prefixes",
+                )?,
+                closed_retention_secs,
             }))
         }
         "delete" => {
@@ -1757,7 +1870,7 @@ Commands:
   graft version | --version | -V
   graft repo create   --server URL --repo owner/name [--mode primary|shadow_read_only|shadow_write_through] [--upstream URL] [--branch main] [--reject-ai-trailer=true]
   graft repo list     [--server URL] [--format table|json]
-  graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool]
+  graft repo update   [owner/name] [--mode M] [--upstream URL] [--branch B] [--bundle-uri U] [--bundle-access authenticated_only|public_read] [--lease-enforcement warn_only|enforce_on_push] [--reject-ai-trailer=bool] [--required-check ID]... [--clear-required-checks] [--hide-ref-prefix PFX]... [--clear-hide-ref-prefixes] [--closed-retention-secs SECS]
   graft repo delete   [owner/name] [--server URL] [--token TOKEN]   (Admin only; removes CP state only, keeps the bare ODB)
   graft metrics       [--server URL] [--format table|json]
   graft changes       --server URL --repo owner/name [--state open|queued|merged|closed] [--limit N] [--offset N] [--compact]
@@ -2205,11 +2318,64 @@ mod tests {
                 assert_eq!(a.upstream.as_deref(), Some("https://e/r.git"));
                 assert_eq!(a.branch.as_deref(), Some("dev"));
                 assert_eq!(a.bundle_uri.as_deref(), Some("bundle://x"));
+                assert_eq!(a.bundle_access, None);
                 assert_eq!(a.lease_enforcement.as_deref(), Some("enforce_on_push"));
                 assert_eq!(a.reject_ai_trailer, Some(false));
+                assert_eq!(a.required_checks, ListPatch::Unchanged {});
+                assert_eq!(a.hide_ref_prefixes, ListPatch::Unchanged {});
+                assert_eq!(a.closed_retention_secs, None);
             }
             other => panic!("expected RepoUpdate, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn repo_update_parses_and_validates_policy_flags() {
+        let p = |s: &str| parse_str(&s.split_whitespace().collect::<Vec<_>>());
+        let rep = |v: &[&str]| ListPatch::Replace {
+            values: v.iter().map(|s| (*s).into()).collect(),
+        };
+        assert_eq!(ListPatch::default(), ListPatch::Unchanged {});
+        let Ok(Command::RepoUpdate(a)) = p(
+            "repo update o/r --required-check ci/unit --required-check ci/lint --hide-ref-prefix refs/heads/artifacts/ --hide-ref-prefix refs/tmp/ --bundle-access public_read --closed-retention-secs 86400",
+        ) else {
+            panic!("expected RepoUpdate");
+        };
+        assert_eq!(a.required_checks, rep(&["ci/unit", "ci/lint"]));
+        assert_eq!(
+            a.hide_ref_prefixes,
+            rep(&["refs/heads/artifacts/", "refs/tmp/"])
+        );
+        assert_eq!(a.bundle_access.as_deref(), Some("public_read"));
+        assert_eq!(a.closed_retention_secs, Some(86400));
+        let Ok(Command::RepoUpdate(c)) = p(
+            "repo update o/r --clear-required-checks --clear-hide-ref-prefixes --bundle-access authenticated_only --closed-retention-secs 0",
+        ) else {
+            panic!("expected RepoUpdate");
+        };
+        assert_eq!(
+            (c.required_checks, c.hide_ref_prefixes),
+            (rep(&[]), rep(&[]))
+        );
+        assert_eq!(c.bundle_access.as_deref(), Some("authenticated_only"));
+        assert_eq!(c.closed_retention_secs, Some(0));
+        for bad in [
+            "repo update o/r --required-check ci/a --clear-required-checks",
+            "repo update o/r --hide-ref-prefix refs/x/ --clear-hide-ref-prefixes",
+            "repo update o/r --required-check=",
+            "repo update o/r --bundle-access bogus",
+            "repo update o/r --bundle-access authenticated",
+            "repo update o/r --bundle-access=",
+            "repo update o/r --closed-retention-secs -1",
+            "repo update o/r --closed-retention-secs abc",
+            "repo update o/r --closed-retention-secs=",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        assert!(parse_str(&["repo", "update", "o/r", "--hide-ref-prefix", "   "]).is_err());
+        let h = usage();
+        let flags = "--required-check --clear-required-checks --hide-ref-prefix --clear-hide-ref-prefixes --bundle-access --closed-retention-secs";
+        assert!(flags.split_whitespace().all(|f| h.contains(f)));
     }
 
     #[test]

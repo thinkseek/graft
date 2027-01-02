@@ -244,6 +244,30 @@ fn render_repo_mutation(value: &Value, verb: &str) -> String {
         let _ = write!(out, " on {branch}");
     }
     out.push_str(".\n");
+    let bundle_access = tag_kind(value, "bundle_access");
+    if !bundle_access.is_empty() {
+        let _ = writeln!(out, "  bundle_access: {bundle_access}");
+    }
+    for (key, show) in [
+        ("required_checks", true),
+        ("hide_ref_prefixes", verb == "Updated"),
+    ] {
+        let items: Vec<&str> = as_array(value, key)
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if show && !items.is_empty() {
+            let _ = writeln!(out, "  {key}: {}", items.join(", "));
+        }
+    }
+    let ret = value
+        .get("closed_change_retention_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if ret > 0 {
+        let _ = writeln!(out, "  closed_retention_secs: {ret}");
+    }
     out
 }
 
@@ -1259,7 +1283,7 @@ fn render_doctor(value: &Value) -> String {
     let mut out = String::new();
     for check in as_array(value, "checks") {
         let label = if as_bool(check, "ok") { "PASS" } else { "FAIL" };
-        let _ = write!(out, "  [{label}] {}", as_str(check, "name"));
+        let _ = write!(out, "  [{label}] {:<11}", as_str(check, "name"));
         let detail = as_str(check, "detail");
         if !detail.is_empty() {
             let _ = write!(out, " — {detail}");
@@ -1361,13 +1385,39 @@ mod tests {
 
     #[test]
     fn render_doctor_lists_checks() {
-        let body = br#"{"healthy":true,"checks":[{"name":"graftd","ok":true,"detail":"role=all_in_one"},{"name":"git","ok":true,"detail":"git version 2.43"}]}"#;
+        let body = br#"{"healthy":true,"checks":[{"name":"graftd","ok":true,"detail":"role=all_in_one"},{"name":"readyz","ok":true,"detail":"ready (repos=1 store=ok data_plane=ok)"},{"name":"fleet_peers","ok":false,"detail":"total_repos=1 unhealthy_peers=1 diverged_peers=1 total_open_changes=1"},{"name":"git","ok":true,"detail":"git version 2.43"}]}"#;
         let cmd = Command::Doctor(DoctorArgs {
             global: global(false),
         });
         let out = render(&cmd, body, false);
         assert!(out.contains("[PASS] graftd"));
+        assert!(out.contains("[PASS] readyz"));
+        assert!(out.contains("[FAIL] fleet_peers"));
         assert!(out.contains("[PASS] git"));
+        let skipped = render(
+            &cmd,
+            br#"{"healthy":true,"checks":[{"name":"fleet_peers","ok":true,"detail":"skipped (insufficient fleet scope)"}]}"#,
+            false,
+        );
+        assert!(skipped.contains("[PASS] fleet_peers") && skipped.contains("skipped"));
+    }
+
+    #[test]
+    fn render_repo_mutation_includes_policy_fields_when_present() {
+        let body: Value = serde_json::from_str(r#"{"owner":"o","name":"r","mode":"primary","default_branch":"main","bundle_access":{"kind":"public_read"},"required_checks":["ci/unit","ci/lint"],"hide_ref_prefixes":["refs/heads/artifacts/"],"closed_change_retention_seconds":86400}"#).unwrap();
+        let out = render_repo_mutation(&body, "Updated");
+        assert!(
+            [
+                "Updated repository o/r (primary) on main.",
+                "bundle_access: public_read",
+                "required_checks: ci/unit, ci/lint",
+                "hide_ref_prefixes: refs/heads/artifacts/",
+                "closed_retention_secs: 86400",
+            ]
+            .iter()
+            .all(|n| out.contains(n)),
+            "{out}"
+        );
     }
 
     #[test]

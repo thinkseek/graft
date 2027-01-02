@@ -693,11 +693,14 @@ impl Api {
             "detail": server_detail,
         }));
 
-        // Verify auth against `/api/v1/auth/whoami` when the daemon is up so
-        // strict-mode misconfigurations surface immediately instead of false-green.
+        // Verify readiness and auth when the daemon is up so data-plane,
+        // strict-mode auth, and fleet peer issues surface instead of false-green.
         if server_ok {
+            checks.push(self.probe_readyz());
+            let mut auth_ok = false;
             match self.http.request("GET", "/api/v1/auth/whoami", None) {
                 Ok(resp) if resp.status == 200 => {
+                    auth_ok = true;
                     let who: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
                     let login = who.get("login").and_then(Value::as_str).unwrap_or("ok");
                     let role = who.get("role").and_then(Value::as_str).unwrap_or("");
@@ -721,6 +724,9 @@ impl Api {
                 Err(error) => {
                     checks.push(json!({"name": "auth", "ok": false, "detail": error.to_string()}));
                 }
+            }
+            if auth_ok {
+                checks.push(self.probe_fleet_peers());
             }
         }
 
@@ -783,19 +789,93 @@ impl Api {
         })
     }
 
+    fn probe_readyz(&self) -> Value {
+        let (ok, detail) = match self.http.request("GET", "/readyz", None) {
+            Ok(resp) => {
+                let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+                let ok = resp.status == 200 && v["ready"].as_bool() == Some(true);
+                let mut parts = Vec::new();
+                if let Some(n) = v["repos"].as_u64() {
+                    parts.push(format!("repos={n}"));
+                }
+                for (k, p) in [
+                    ("store", "/checks/store"),
+                    ("data_plane", "/checks/data_plane"),
+                ] {
+                    if let Some(s) = v.pointer(p).and_then(Value::as_str) {
+                        parts.push(format!("{k}={s}"));
+                    }
+                }
+                let head = if resp.status != 200 {
+                    format!("readyz returned HTTP {}", resp.status)
+                } else if ok {
+                    "ready".to_owned()
+                } else {
+                    "not ready".to_owned()
+                };
+                let d = if parts.is_empty() {
+                    head
+                } else {
+                    format!("{head} ({})", parts.join(" "))
+                };
+                (ok, d)
+            }
+            Err(err) => (false, err.to_string()),
+        };
+        json!({ "name": "readyz", "ok": ok, "detail": detail })
+    }
+
+    fn probe_fleet_peers(&self) -> Value {
+        let (ok, detail) = match self.http.request("GET", "/api/v1/fleet/train", None) {
+            Ok(resp) if resp.status == 200 => {
+                let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+                let get = |k| v.get(k).and_then(Value::as_u64);
+                match (
+                    get("total_repos"),
+                    get("unhealthy_peers"),
+                    get("diverged_peers"),
+                    get("total_open_changes"),
+                ) {
+                    (Some(repos), Some(unhealthy), Some(diverged), Some(open)) => (
+                        unhealthy == 0 && diverged == 0,
+                        format!(
+                            "total_repos={repos} unhealthy_peers={unhealthy} diverged_peers={diverged} total_open_changes={open}"
+                        ),
+                    ),
+                    _ => (false, "invalid fleet train JSON response".to_owned()),
+                }
+            }
+            Ok(resp) if resp.status == 403 => {
+                (true, "skipped (insufficient fleet scope)".to_owned())
+            }
+            Ok(resp) => (false, format!("fleet/train returned HTTP {}", resp.status)),
+            Err(err) => (false, err.to_string()),
+        };
+        json!({ "name": "fleet_peers", "ok": ok, "detail": detail })
+    }
+
     fn repo_update(
         &self,
         args: &RepoUpdateArgs,
         global: &GlobalOpts,
         command: &Command,
     ) -> Result<Outcome, CliError> {
+        let bundle_access = match args.bundle_access.as_deref() {
+            Some("public_read") => Some(graft_core::model::BundleAccess::PublicRead {}),
+            Some("authenticated_only") => Some(graft_core::model::BundleAccess::Authenticated {}),
+            _ => None,
+        };
         let patch = RepoPatchBody {
             mode: args.mode.clone(),
             upstream_url: args.upstream.clone(),
             default_branch: args.branch.clone(),
             bundle_uri: args.bundle_uri.clone(),
+            bundle_access,
             lease_enforcement: args.lease_enforcement.clone(),
             reject_ai_trailer: args.reject_ai_trailer,
+            required_checks: args.required_checks.to_option(),
+            hide_ref_prefixes: args.hide_ref_prefixes.to_option(),
+            closed_change_retention_seconds: args.closed_retention_secs,
         };
         let path = repo_suffix(&args.repo, "");
         self.send_json_and_render("PATCH", &path, &patch, command, global)
@@ -1201,9 +1281,17 @@ struct RepoPatchBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     bundle_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    bundle_access: Option<graft_core::model::BundleAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lease_enforcement: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reject_ai_trailer: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_checks: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hide_ref_prefixes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_change_retention_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1607,18 +1695,128 @@ mod tests {
     fn doctor_reports_healthy_against_mock_and_real_git() {
         let mock = MockServer::start(|req| match req.target.as_str() {
             "/healthz" => MockReply::json(200, r#"{"ok":true,"role":"all_in_one"}"#),
+            "/readyz" => MockReply::json(
+                200,
+                r#"{"ready":true,"repos":2,"checks":{"store":"ok","data_plane":"ok"}}"#,
+            ),
             "/api/v1/auth/whoami" => MockReply::json(
                 200,
                 r#"{"login":"dev","role":"admin","authenticated":true}"#,
             ),
+            "/api/v1/fleet/train" => MockReply::json(
+                200,
+                r#"{"total_repos":2,"unhealthy_peers":0,"diverged_peers":0,"total_open_changes":1}"#,
+            ),
             other => panic!("unexpected doctor target: {other}"),
         });
-        let command = parse_cmd(&["doctor"], &mock.base_url);
-        let outcome = api_for(&mock).execute(&command).unwrap();
-        assert!(outcome.ok);
-        assert!(outcome.text.contains("[PASS] graftd"));
-        assert!(outcome.text.contains("[PASS] auth"));
-        assert!(outcome.text.contains("[PASS] git"));
+        let outcome = api_for(&mock)
+            .execute(&parse_cmd(&["doctor"], &mock.base_url))
+            .unwrap();
+        assert!(outcome.ok, "{}", outcome.text);
+        assert!(
+            [
+                "[PASS] graftd",
+                "[PASS] readyz",
+                "repos=2 store=ok data_plane=ok",
+                "[PASS] auth",
+                "[PASS] fleet_peers",
+                "total_repos=2 unhealthy_peers=0 diverged_peers=0 total_open_changes=1",
+                "[PASS] git",
+            ]
+            .iter()
+            .all(|n| outcome.text.contains(n)),
+            "{}",
+            outcome.text
+        );
+    }
+
+    #[test]
+    fn doctor_surfaces_readiness_and_fleet_peer_failures() {
+        let r_ok = r#"{"ready":true,"repos":1}"#;
+        let f_ok =
+            r#"{"total_repos":1,"unhealthy_peers":0,"diverged_peers":0,"total_open_changes":0}"#;
+        let f_div =
+            r#"{"total_repos":1,"unhealthy_peers":0,"diverged_peers":1,"total_open_changes":1}"#;
+        let f_unh =
+            r#"{"total_repos":1,"unhealthy_peers":1,"diverged_peers":0,"total_open_changes":0}"#;
+        let chk = |rc, rb: &'static str, wc, fc, fb: &'static str, ok, needle| {
+            let mock = MockServer::start(move |req| match req.target.as_str() {
+                "/healthz" => MockReply::json(200, r#"{"ok":true,"role":"all_in_one"}"#),
+                "/readyz" => MockReply::json(rc, rb),
+                "/api/v1/auth/whoami" => MockReply::json(wc, r#"{"login":"dev","role":"read"}"#),
+                "/api/v1/fleet/train" => MockReply::json(fc, fb),
+                other => panic!("unexpected doctor target: {other}"),
+            });
+            let out = api_for(&mock)
+                .execute(&parse_cmd(&["doctor"], &mock.base_url))
+                .unwrap();
+            let hit = mock
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|q| q.target == "/api/v1/fleet/train");
+            assert!(
+                out.ok == ok && out.text.contains(needle) && hit == (wc == 200),
+                "{}",
+                out.text
+            );
+        };
+        chk(
+            503,
+            r#"{"ready":false,"checks":{"data_plane":"unhealthy"}}"#,
+            200,
+            200,
+            f_ok,
+            false,
+            "[FAIL] readyz",
+        );
+        chk(
+            200,
+            r#"{"ready":false,"checks":{"store":"unavailable"}}"#,
+            200,
+            200,
+            f_ok,
+            false,
+            "[FAIL] readyz",
+        );
+        chk(200, r_ok, 200, 200, f_div, false, "[FAIL] fleet_peers");
+        chk(200, r_ok, 200, 200, f_unh, false, "[FAIL] fleet_peers");
+        chk(200, r_ok, 200, 500, "{}", false, "[FAIL] fleet_peers");
+        chk(200, r_ok, 200, 200, "{}", false, "[FAIL] fleet_peers");
+        chk(
+            200,
+            r_ok,
+            200,
+            403,
+            "{}",
+            true,
+            "skipped (insufficient fleet scope)",
+        );
+        chk(200, r_ok, 401, 200, f_ok, false, "[FAIL] auth");
+    }
+
+    #[test]
+    fn repo_update_serializes_only_supplied_policy_fields() {
+        let mock = MockServer::start(|_| MockReply::json(200, r#"{"owner":"o","name":"r"}"#));
+        let api = api_for(&mock);
+        let cases = [
+            (
+                "repo update o/r --required-check ci/unit --required-check ci/lint --hide-ref-prefix refs/heads/artifacts/ --bundle-access public_read --closed-retention-secs 86400",
+                json!({"required_checks":["ci/unit","ci/lint"],"hide_ref_prefixes":["refs/heads/artifacts/"],"bundle_access":{"kind":"public_read"},"closed_change_retention_seconds":86400}),
+            ),
+            (
+                "repo update o/r --clear-required-checks --clear-hide-ref-prefixes --bundle-access authenticated_only",
+                json!({"required_checks":[],"hide_ref_prefixes":[],"bundle_access":{"kind":"authenticated"}}),
+            ),
+            ("repo update o/r --mode primary", json!({"mode":"primary"})),
+        ];
+        for (line, expected) in cases {
+            let argv: Vec<&str> = line.split_whitespace().collect();
+            assert!(api.execute(&parse_cmd(&argv, &mock.base_url)).unwrap().ok);
+            let idx = mock.requests.lock().unwrap().len() - 1;
+            assert_eq!(recorded_json(&mock, idx), expected);
+        }
     }
 
     #[test]

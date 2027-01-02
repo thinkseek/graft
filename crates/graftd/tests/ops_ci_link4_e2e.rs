@@ -2196,3 +2196,269 @@ fn test_wave10_cli_fleet_train_peer_heal_and_scan_baseline_e2e() {
     );
     assert!(!corrupt_b.status);
 }
+
+// ===========================================================================
+// Test 8 — Wave 11 Objective 014: repo policy flags & doctor fleet health
+// ===========================================================================
+
+fn doctor_check<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    doc["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("missing doctor check {name}: {doc}"))
+}
+
+#[test]
+fn test_wave11_cli_repo_policy_flags_and_doctor_fleet_health_e2e() {
+    let scratch = Scratch::new("wave11-cli");
+    let (addr, _guard, data_dir, token) = spawn_strict_local_upstream(&scratch);
+    let server = format!("http://{addr}");
+
+    let peer = scratch.path().join("peer.git");
+    git_run(
+        scratch.path(),
+        &["init", "--bare", "-q", peer.to_str().unwrap()],
+    );
+    git_run(&peer, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let (code, created) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &token,
+        Some(json!({
+            "owner": "acme",
+            "name": "policy",
+            "default_branch": "main",
+            "mode": "primary",
+            "upstream_url": peer.to_str().unwrap()
+        })),
+    );
+    assert_eq!(code, 201, "create acme/policy: {created}");
+
+    let url = format!("http://{token}@127.0.0.1:{}/acme/policy.git", addr.port());
+    let bare = data_dir.join("dp-repos/acme/policy/repo.git");
+    let base = scratch.path().join("work-base");
+    init_plain_work(&base);
+    commit_file(&base, "README.md", "base\n", "base readme");
+    git_run(&base, &["push", &url, "main"]);
+    git_run(&base, &["push", peer.to_str().unwrap(), "main"]);
+
+    let sync_ok = run_graft(
+        &["peer", "sync", "acme/policy", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(sync_ok.status, "sync ok: {}", sync_ok.stderr);
+    let sync_v: Value = serde_json::from_str(&sync_ok.stdout).unwrap();
+    assert_eq!(sync_v["state"]["kind"], "synced", "{sync_v}");
+
+    // (a) Update all four policy fields via CLI flags, clear required_checks, revert bundle_access.
+    let upd = run_graft(
+        &[
+            "repo",
+            "update",
+            "acme/policy",
+            "--required-check",
+            "ci/unit",
+            "--required-check",
+            "ci/lint",
+            "--bundle-access",
+            "public_read",
+            "--hide-ref-prefix",
+            "refs/heads/artifacts/",
+            "--closed-retention-secs",
+            "86400",
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(upd.status, "repo update: {}\n{}", upd.stderr, upd.stdout);
+    let upd_v: Value = serde_json::from_str(&upd.stdout).unwrap();
+    let (get_code, got_v) = api(addr, "GET", "/api/v1/repos/acme/policy", &token, None);
+    assert_eq!(get_code, 200);
+    for doc in [&upd_v, &got_v] {
+        assert_eq!(doc["required_checks"], json!(["ci/unit", "ci/lint"]));
+        assert_eq!(doc["bundle_access"]["kind"], "public_read");
+        assert_eq!(doc["hide_ref_prefixes"], json!(["refs/heads/artifacts/"]));
+        assert_eq!(doc["closed_change_retention_seconds"], 86400);
+    }
+
+    let clr = run_graft(
+        &[
+            "repo",
+            "update",
+            "acme/policy",
+            "--clear-required-checks",
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(clr.status, "clear checks: {}\n{}", clr.stderr, clr.stdout);
+    let clr_v: Value = serde_json::from_str(&clr.stdout).unwrap();
+    let (get_code2, got_v2) = api(addr, "GET", "/api/v1/repos/acme/policy", &token, None);
+    assert_eq!(get_code2, 200);
+    for doc in [&clr_v, &got_v2] {
+        assert!(
+            doc.get("required_checks").is_none() || doc["required_checks"] == json!([]),
+            "required_checks must be cleared: {doc}"
+        );
+        assert_eq!(doc["bundle_access"]["kind"], "public_read");
+        assert_eq!(doc["hide_ref_prefixes"], json!(["refs/heads/artifacts/"]));
+        assert_eq!(doc["closed_change_retention_seconds"], 86400);
+    }
+
+    let revert = run_graft(
+        &[
+            "repo",
+            "update",
+            "acme/policy",
+            "--bundle-access",
+            "authenticated_only",
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        revert.status,
+        "revert bundle access: {}\n{}",
+        revert.stderr, revert.stdout
+    );
+    let revert_v: Value = serde_json::from_str(&revert.stdout).unwrap();
+    assert!(
+        revert_v.get("bundle_access").is_none()
+            || revert_v["bundle_access"]["kind"] == "authenticated",
+        "bundle_access should revert to default: {revert_v}"
+    );
+
+    assert!(
+        !run_graft(
+            &[
+                "repo",
+                "update",
+                "acme/policy",
+                "--required-check",
+                "ci/unit",
+                "--clear-required-checks",
+            ],
+            &server,
+            &token,
+            &[],
+        )
+        .status
+    );
+    assert!(
+        !run_graft(
+            &["repo", "update", "acme/policy", "--bundle-access", "bogus"],
+            &server,
+            &token,
+            &[],
+        )
+        .status
+    );
+
+    // (b) Healthy daemon passes doctor with readyz and fleet_peers checks.
+    let doc_ok_j = run_graft(&["doctor", "--json"], &server, &token, &[]);
+    assert!(
+        doc_ok_j.status,
+        "healthy doctor json: {}\n{}",
+        doc_ok_j.stderr, doc_ok_j.stdout
+    );
+    let dv: Value = serde_json::from_str(&doc_ok_j.stdout).unwrap();
+    assert_eq!(dv["healthy"], true, "{dv}");
+    for key in [
+        "server",
+        "healthy",
+        "client_version",
+        "client_commit",
+        "server_version",
+        "server_commit",
+        "checks",
+    ] {
+        assert!(dv.get(key).is_some(), "missing doctor key {key}: {dv}");
+    }
+    let readyz = doctor_check(&dv, "readyz");
+    assert_eq!(readyz["ok"], true, "{readyz}");
+    let readyz_d = readyz["detail"].as_str().unwrap_or("");
+    for needle in ["repos=1", "store=ok", "data_plane=ok"] {
+        assert!(readyz_d.contains(needle), "missing {needle}: {readyz_d}");
+    }
+    let fleet = doctor_check(&dv, "fleet_peers");
+    assert_eq!(fleet["ok"], true, "{fleet}");
+    let fleet_d = fleet["detail"].as_str().unwrap_or("");
+    for needle in [
+        "total_repos=1",
+        "unhealthy_peers=0",
+        "diverged_peers=0",
+        "total_open_changes=0",
+    ] {
+        assert!(fleet_d.contains(needle), "missing {needle}: {fleet_d}");
+    }
+
+    let doc_ok_t = run_graft(&["doctor"], &server, &token, &[]);
+    assert!(doc_ok_t.status, "healthy doctor table: {}", doc_ok_t.stderr);
+    assert!(
+        doc_ok_t.stdout.contains("[PASS] readyz") && doc_ok_t.stdout.contains("[PASS] fleet_peers"),
+        "{}",
+        doc_ok_t.stdout
+    );
+
+    // (c) Diverged peer causes doctor to fail closed with fleet_peers ok == false.
+    let loc = scratch.path().join("work-loc");
+    clone_and_commit_file(&bare, &loc, "local.txt", "local\n", "local change");
+    git_run(&loc, &["push", &url, "main"]);
+    let remote_w = scratch.path().join("work-peer");
+    clone_and_commit_file(&peer, &remote_w, "peer.txt", "peer\n", "peer change");
+    git_run(&remote_w, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    let sync_div = run_graft(
+        &["peer", "sync", "acme/policy", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(sync_div.status, "sync div: {}", sync_div.stderr);
+    let sync_div_v: Value = serde_json::from_str(&sync_div.stdout).unwrap();
+    assert_eq!(sync_div_v["state"]["kind"], "diverged", "{sync_div_v}");
+
+    let doc_bad_j = run_graft(&["doctor", "--json"], &server, &token, &[]);
+    assert!(
+        !doc_bad_j.status,
+        "diverged doctor json must exit non-zero: {}",
+        doc_bad_j.stdout
+    );
+    let dbv: Value = serde_json::from_str(&doc_bad_j.stdout).unwrap();
+    assert_eq!(dbv["healthy"], false, "{dbv}");
+    assert_eq!(doctor_check(&dbv, "readyz")["ok"], true, "{dbv}");
+    let bad_fleet = doctor_check(&dbv, "fleet_peers");
+    assert_eq!(bad_fleet["ok"], false, "{bad_fleet}");
+    let bad_d = bad_fleet["detail"].as_str().unwrap_or("");
+    for needle in [
+        "total_repos=1",
+        "unhealthy_peers=1",
+        "diverged_peers=1",
+        "total_open_changes=1",
+    ] {
+        assert!(bad_d.contains(needle), "missing {needle}: {bad_d}");
+    }
+
+    let doc_bad_t = run_graft(&["doctor"], &server, &token, &[]);
+    assert!(
+        !doc_bad_t.status,
+        "diverged doctor table must exit non-zero"
+    );
+    assert!(
+        doc_bad_t.stdout.contains("[FAIL] fleet_peers")
+            && doc_bad_t.stdout.contains("diverged_peers=1"),
+        "{}",
+        doc_bad_t.stdout
+    );
+}
