@@ -252,11 +252,33 @@ fn p0_1_artifact_traversal_blocked_and_xss_headers_enforced() {
     let scratch = ScratchDir::new("p01");
     let data_dir = scratch.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
-    // Place secret at a short (<64 byte) path so we can pad leading slashes to
-    // construct an exact 64-byte path-traversal payload matching the pre-fix
-    // `digest.len() == 64` check.
-    let secret_path = std::env::temp_dir().join(format!("gsec-{}.tok", std::process::id()));
-    fs::write(&secret_path, "TOP_SECRET_ADMIN_TOKEN_DO_NOT_LEAK\n").unwrap();
+    // Place secret at a short (<64 byte) path when possible so we can pad leading
+    // slashes to construct an exact 64-byte path-traversal payload matching the
+    // pre-fix `digest.len() == 64` check. In bwrap sandboxes with a long TMPDIR
+    // and read-only `/tmp`, fall back to a short readable host file for the exact
+    // 64-byte probe while also testing the unpadded scratch secret path.
+    let secret_name = format!("gsec-{}.tok", std::process::id());
+    let short_secret_candidates = [
+        std::env::temp_dir().join(&secret_name),
+        PathBuf::from("/tmp").join(&secret_name),
+    ];
+    let mut created_short_secret: Option<PathBuf> = None;
+    for candidate in &short_secret_candidates {
+        if candidate.to_str().is_some_and(|s| s.len() < 64)
+            && fs::write(candidate, "TOP_SECRET_ADMIN_TOKEN_DO_NOT_LEAK\n").is_ok()
+        {
+            created_short_secret = Some(candidate.clone());
+            break;
+        }
+    }
+    let secret_path = match created_short_secret {
+        Some(path) => path,
+        None => {
+            let fallback = scratch.path().join(&secret_name);
+            fs::write(&fallback, "TOP_SECRET_ADMIN_TOKEN_DO_NOT_LEAK\n").unwrap();
+            fallback
+        }
+    };
     struct RemoveFileGuard(PathBuf);
     impl Drop for RemoveFileGuard {
         fn drop(&mut self) {
@@ -298,9 +320,37 @@ fn p0_1_artifact_traversal_blocked_and_xss_headers_enforced() {
 
     // Craft an exact 64-byte absolute path payload by padding leading slashes
     // (this bypassed the pre-fix `digest.len() != 64` check after `%2F` decode).
-    let raw_target = secret_path.to_str().unwrap();
-    assert!(raw_target.len() < 64, "scratch path unexpectedly long");
-    let padded_path = format!("{}{}", "/".repeat(64 - raw_target.len()), raw_target);
+    let raw_secret = secret_path.to_str().unwrap();
+    let (exact64_target, forbidden_needle) = if raw_secret.len() < 64 {
+        (raw_secret, "TOP_SECRET_ADMIN_TOKEN")
+    } else {
+        // Always test the unpadded secret path too when TMPDIR is >= 64 bytes.
+        let encoded_long = raw_secret.replace('/', "%2F");
+        let (code, _, body) = http_call(
+            addr,
+            "GET",
+            &format!("/api/v1/repos/org/app/artifacts/{encoded_long}"),
+            &[],
+            Some(&format!("Bearer {reader}")),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(code, 404, "long path traversal digest must return 404");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("TOP_SECRET_ADMIN_TOKEN"),
+            "secret file leaked via artifact endpoint!"
+        );
+        ("/etc/hosts", "localhost")
+    };
+    assert!(
+        exact64_target.len() < 64,
+        "exact-64 probe path unexpectedly long"
+    );
+    let padded_path = format!(
+        "{}{}",
+        "/".repeat(64 - exact64_target.len()),
+        exact64_target
+    );
     assert_eq!(padded_path.len(), 64);
     let encoded_traversal = padded_path.replace('/', "%2F");
 
@@ -315,7 +365,7 @@ fn p0_1_artifact_traversal_blocked_and_xss_headers_enforced() {
     .unwrap();
     assert_eq!(code, 404, "path traversal digest must return 404");
     assert!(
-        !String::from_utf8_lossy(&body).contains("TOP_SECRET_ADMIN_TOKEN"),
+        !String::from_utf8_lossy(&body).contains(forbidden_needle),
         "secret file leaked via artifact endpoint!"
     );
 
