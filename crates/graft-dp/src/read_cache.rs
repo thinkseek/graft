@@ -341,3 +341,108 @@ pub(crate) type OdbReadCache = BoundedCache<OdbKey, Arc<dyn Any + Send + Sync>>;
 pub(crate) fn new_odb_cache() -> OdbReadCache {
     BoundedCache::new(2_048, 32 * 1024 * 1024, 2 * 1024 * 1024)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::BoundedCache;
+
+    fn total_bytes<K, V>(cache: &BoundedCache<K, V>) -> usize {
+        cache.state.read().unwrap().1
+    }
+
+    #[test]
+    fn bounded_cache_rejects_entry_exceeding_max_entry_bytes() {
+        let cache = BoundedCache::new(4, 100, 32);
+        cache.put("ok", 1, 16);
+        cache.put("oversize", 99, 33);
+
+        assert_eq!(cache.get(&"oversize"), None);
+        assert_eq!(cache.get(&"ok"), Some(1));
+        assert_eq!(total_bytes(&cache), 16);
+
+        // Exact max_entry_bytes boundary is accepted.
+        cache.put("exact", 2, 32);
+        assert_eq!(cache.get(&"exact"), Some(2));
+        assert_eq!(total_bytes(&cache), 48);
+
+        // Oversized overwrite does not clobber or corrupt an existing key.
+        cache.put("ok", 77, 33);
+        assert_eq!(cache.get(&"ok"), Some(1));
+        assert_eq!(total_bytes(&cache), 48);
+    }
+
+    #[test]
+    fn bounded_cache_overwrite_reclaims_old_bytes_without_drift() {
+        let cache = BoundedCache::new(4, 100, 100);
+        cache.put("a", 1, 60);
+        cache.put("b", 2, 30);
+        assert_eq!(total_bytes(&cache), 90);
+
+        // Shrinking overwrite decrements old 60-byte cost to 20.
+        cache.put("a", 10, 20);
+        assert_eq!(cache.get(&"a"), Some(10));
+        assert_eq!(cache.get(&"b"), Some(2));
+        assert_eq!(total_bytes(&cache), 50);
+
+        // Remaining 50 bytes allow inserting "c" without evicting "a" or "b".
+        cache.put("c", 3, 50);
+        assert_eq!(cache.get(&"a"), Some(10));
+        assert_eq!(cache.get(&"b"), Some(2));
+        assert_eq!(cache.get(&"c"), Some(3));
+        assert_eq!(total_bytes(&cache), 100);
+
+        // Growing overwrite decrements old cost (50) first before checking max_bytes.
+        // Total drops to 50 ("a"=20, "b"=30); 50 + 60 > 100 evicts colder "a" (20), leaving 30 + 60 = 90.
+        cache.put("c", 30, 60);
+        assert_eq!(cache.get(&"c"), Some(30));
+        assert_eq!(cache.get(&"a"), None);
+        assert_eq!(cache.get(&"b"), Some(2));
+        assert_eq!(total_bytes(&cache), 90);
+    }
+
+    #[test]
+    fn bounded_cache_lru_eviction_honors_get_recency_for_entries_and_bytes() {
+        // Under max_entries: touching A via get() makes B the eviction victim.
+        let by_entries = BoundedCache::new(2, 1_000, 100);
+        by_entries.put("a", 1, 10);
+        by_entries.put("b", 2, 10);
+        assert_eq!(by_entries.get(&"a"), Some(1));
+        by_entries.put("c", 3, 10);
+
+        assert_eq!(by_entries.get(&"b"), None);
+        assert_eq!(by_entries.get(&"a"), Some(1));
+        assert_eq!(by_entries.get(&"c"), Some(3));
+        assert_eq!(total_bytes(&by_entries), 20);
+
+        // Under max_bytes: touching A via get() makes B the eviction victim.
+        let by_bytes = BoundedCache::new(10, 100, 100);
+        by_bytes.put("a", 1, 40);
+        by_bytes.put("b", 2, 40);
+        assert_eq!(by_bytes.get(&"a"), Some(1));
+        by_bytes.put("c", 3, 40);
+
+        assert_eq!(by_bytes.get(&"b"), None);
+        assert_eq!(by_bytes.get(&"a"), Some(1));
+        assert_eq!(by_bytes.get(&"c"), Some(3));
+        assert_eq!(total_bytes(&by_bytes), 80);
+    }
+
+    #[test]
+    fn bounded_cache_retain_reclaims_bytes_preventing_false_eviction() {
+        let cache = BoundedCache::new(4, 100, 100);
+        cache.put("keep-1", 1, 40);
+        cache.put("drop-1", 2, 50);
+        assert_eq!(total_bytes(&cache), 90);
+
+        cache.retain(|k| k.starts_with("keep"));
+        assert_eq!(cache.get(&"drop-1"), None);
+        assert_eq!(cache.get(&"keep-1"), Some(1));
+        assert_eq!(total_bytes(&cache), 40);
+
+        // 40 + 60 == 100 fits cleanly without falsely evicting "keep-1".
+        cache.put("keep-2", 3, 60);
+        assert_eq!(cache.get(&"keep-1"), Some(1));
+        assert_eq!(cache.get(&"keep-2"), Some(3));
+        assert_eq!(total_bytes(&cache), 100);
+    }
+}
