@@ -3,9 +3,9 @@
   "backend": "clang-llvm",
   "compiler": "clang version 18.1.8",
   "sources": [
-    {"path": "push_rbac.ca", "sha256": "3ee4b63e23e0621e1d0d5cd83d3642ae33f6bf36e7b4cd85fdf82d0ad5f6578d"}
+    {"path": "push_rbac.ca", "sha256": "3a373e5d1231d92221465a3f7d426294f3519ae0df173c1d7a15c54fa338a2b1"}
   ],
-  "canonical_ir_sha256": "0f08ebf41933d2c6dfa62cfd40a512092c92e716954bb96cc0341f908dcd162d",
+  "canonical_ir_sha256": "69372bc0f3998f4d105ab1d6122cf58509c298496c95399238450fff0132b048",
   "verify_llvm_ir_sha256": "c6e995fc674f1f7f22572736b4afe8c88a0ca4fc9f4789cc79c5a7870a79b7f7",
   "release_llvm_ir_sha256": "4030c76ad75961121e32fe9d4d72c6a82f16add25842b065e32987f70671b878",
   "header_sha256": "f1475fd5041002cd852a5e0397a4d73be7d327de31b0dcf64c17c53882eb2c3c",

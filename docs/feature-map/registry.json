@@ -431,6 +431,7 @@
         "Cargo.toml",
         "README.md",
         "README.zh-CN.md",
+        "cairn.manifest.json",
         "docs/BACKLOG.tree.md",
         "docs/BENCHMARK.tree.md",
         "docs/CHAIN-SPEC.tree.md",
