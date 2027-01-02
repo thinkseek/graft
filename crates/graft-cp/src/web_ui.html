@@ -399,7 +399,7 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .diff-line .code{padding-right:18px; white-space:pre; padding-left:4px}
 .diff-line.add{background:rgba(121,210,159,.10)} .diff-line.add .sign,.diff-line.add .code{color:var(--accent)}
 .diff-line.del{background:rgba(239,111,108,.10)} .diff-line.del .sign,.diff-line.del .code{color:var(--red)}
-.diff-line.hunk{background:var(--blue-soft); color:var(--blue)} .diff-line.hunk .code{color:var(--blue)}
+.diff-line.hunk{background:var(--surface-2); color:var(--muted); border-top:1px solid var(--code-border); border-bottom:1px solid var(--code-border)} .diff-line.hunk .old,.diff-line.hunk .new{background:var(--surface-2)} .diff-line.hunk .code{color:var(--muted)}
 .diff-line.meta{color:var(--faint)}
 .diff-line.nonl{color:var(--faint); font-style:italic}
 
@@ -577,8 +577,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 @media (max-width:720px){
   .wrap{padding:0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left))}
   main{padding:18px 0 calc(54px + env(safe-area-inset-bottom))}
-  .tabs{flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; gap:2px; scrollbar-width:none; padding-right:28px;
-    -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}
+  .tabs{flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; gap:2px; scrollbar-width:none; padding-right:44px;
+    -webkit-mask-image:linear-gradient(to right,#000 calc(100% - 44px),transparent); mask-image:linear-gradient(to right,#000 calc(100% - 44px),transparent)}
   .tab{padding:9px 12px; font-size:13.5px; flex:0 0 auto; white-space:nowrap}
   .grid-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .page-title{font-size:21px}
