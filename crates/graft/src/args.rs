@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use graft_core::valid_segment;
 
@@ -117,6 +118,20 @@ pub struct CommonArgs {
     pub repo: RepoRef,
 }
 
+/// `graft fleet` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetAction {
+    Train {},
+}
+
+/// `graft fleet train [--org <org>]` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetArgs {
+    pub global: GlobalOpts,
+    pub action: FleetAction,
+    pub org: Option<String>,
+}
+
 /// `graft peer` subcommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerAction {
@@ -124,6 +139,8 @@ pub enum PeerAction {
     Status,
     /// `graft peer sync` — run one reconciliation pass.
     Sync,
+    /// `graft peer heal` — attempt lossless peer divergence self-heal.
+    Heal,
 }
 
 /// `peer status|sync` arguments.
@@ -177,6 +194,14 @@ pub enum TrainAction {
     },
 }
 
+/// Closed baseline mode for `graft scan` CI diffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanBaselineMode {
+    Off {},
+    Diff { path: PathBuf },
+    Write { path: PathBuf },
+}
+
 /// `graft scan` arguments (zero-checkout bare-ODB content-addressed scanner).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanArgs {
@@ -186,6 +211,7 @@ pub struct ScanArgs {
     pub binary_mode: graft_core::wire::TreeScanBinaryMode,
     pub max_blob_bytes: u64,
     pub max_findings: usize,
+    pub baseline: ScanBaselineMode,
 }
 
 /// `train [materialize|execute]` arguments.
@@ -556,7 +582,9 @@ pub enum Command {
     ShadowStatus(CommonArgs),
     /// `graft shadow report ...`
     ShadowReport(CommonArgs),
-    /// `graft peer status|sync ...`
+    /// `graft fleet train [--org <org>]`
+    Fleet(FleetArgs),
+    /// `graft peer status|sync|heal ...`
     Peer(PeerArgs),
     /// `graft maintain ...`
     Maintain(MaintainArgs),
@@ -602,6 +630,7 @@ impl Command {
             Command::ShadowSync(a) => Some(&a.global),
             Command::ShadowStatus(a) => Some(&a.global),
             Command::ShadowReport(a) => Some(&a.global),
+            Command::Fleet(a) => Some(&a.global),
             Command::Peer(a) => Some(&a.global),
             Command::Maintain(a) => Some(&a.global),
             Command::Doctor(a) => Some(&a.global),
@@ -707,6 +736,9 @@ const FLAG_SPECS: &[(&str, ValueKind)] = &[
     ("prev-base", ValueKind::String),
     ("batch-digest", ValueKind::String),
     ("base-oid", ValueKind::String),
+    ("org", ValueKind::String),
+    ("baseline", ValueKind::String),
+    ("write-baseline", ValueKind::String),
 ];
 
 fn spec_for(raw_name: &str) -> Option<(&'static str, ValueKind)> {
@@ -1009,23 +1041,55 @@ fn parse_shadow(
     }
 }
 
+fn parse_fleet(
+    global: &GlobalOpts,
+    bag: &FlagBag,
+    positionals: &[String],
+) -> Result<Command, ParseError> {
+    match positionals {
+        [s] if s == "train" => {}
+        // `main.rs` matches `"train"` as repo-scoped and appends an inferred `owner/name`
+        // when invoked inside a git clone; tolerate that single valid repo coordinate.
+        [s, r] if s == "train" && split_repo(r).is_ok() => {}
+        _ => {
+            return Err(ParseError::new(
+                "usage: graft fleet train [--org ORG] [flags]",
+            ));
+        }
+    }
+    let org = bag
+        .string("org")
+        .map(|raw| {
+            let t = raw.trim();
+            (!t.is_empty() && valid_segment(t))
+                .then(|| t.to_owned())
+                .ok_or_else(|| ParseError::new(format!("invalid --org {raw:?}")))
+        })
+        .transpose()?;
+    Ok(Command::Fleet(FleetArgs {
+        global: global.clone(),
+        action: FleetAction::Train {},
+        org,
+    }))
+}
+
 fn parse_peer(
     global: &GlobalOpts,
     bag: &FlagBag,
     positionals: &[String],
     env: &Env,
 ) -> Result<Command, ParseError> {
-    let sub = positionals
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| ParseError::new("usage: graft peer status|sync [owner/name] [flags]"))?;
+    let sub = positionals.first().map(String::as_str).ok_or_else(|| {
+        ParseError::new("usage: graft peer status|sync|heal [owner/name] [flags]")
+    })?;
     let rest = &positionals[1..];
     let action = match sub {
         "status" => PeerAction::Status,
         "sync" => PeerAction::Sync,
+        "heal" => PeerAction::Heal,
         other => {
             return Err(ParseError::new(format!(
-                "unknown peer subcommand {other:?} (expected status|sync)"
+                "unknown peer subcommand {other:?} (expected status|sync|heal)"
             )));
         }
     };
@@ -1362,6 +1426,23 @@ fn parse_scan(
     } else {
         graft_core::wire::TreeScanBinaryMode::ScanRaw {}
     };
+    let baseline = match (bag.string("baseline"), bag.string("write-baseline")) {
+        (Some(_), Some(_)) => {
+            return Err(ParseError::new(
+                "scan accepts either --baseline OR --write-baseline, not both",
+            ));
+        }
+        (Some(p), None) if !p.trim().is_empty() => ScanBaselineMode::Diff {
+            path: p.trim().into(),
+        },
+        (None, Some(p)) if !p.trim().is_empty() => ScanBaselineMode::Write {
+            path: p.trim().into(),
+        },
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(ParseError::new("scan baseline path must not be empty"));
+        }
+        (None, None) => ScanBaselineMode::Off {},
+    };
     Ok(Command::Scan(ScanArgs {
         global: global.clone(),
         repo: resolve_repo(bag, positionals, env)?,
@@ -1369,6 +1450,7 @@ fn parse_scan(
         binary_mode,
         max_blob_bytes: max_blob as u64,
         max_findings: max_findings as usize,
+        baseline,
     }))
 }
 
@@ -1602,6 +1684,7 @@ pub fn parse(args: &[String], env: Env) -> Result<Command, ParseError> {
         "version" => Command::Version,
         "repo" => parse_repo(&global, &bag, rest, &env)?,
         "shadow" => parse_shadow(&global, &bag, rest, &env)?,
+        "fleet" => parse_fleet(&global, &bag, rest)?,
         "peer" => parse_peer(&global, &bag, rest, &env)?,
         "lease" => parse_lease(&global, &bag, rest, &env)?,
         "check" => parse_check(&global, &bag, rest, &env)?,
@@ -1686,7 +1769,8 @@ Commands:
   graft review comment <num> [owner/name] --body T [--path P] [--line N] [--commit SHA]
   graft approval create [owner/name] --ref REF --head OID [--ttl SECS] [--reason T]
   graft radar         --server URL --repo owner/name
-  graft scan          [owner/name] [--rev REF | --base BASE --head HEAD] [--skip-binary] [--max-blob-bytes N] [--max-findings N]
+  graft scan          [owner/name] [--rev REF | --base BASE --head HEAD] [--skip-binary] [--max-blob-bytes N] [--max-findings N] [--baseline FILE | --write-baseline FILE]
+  graft fleet train   [--org ORG] [--server URL] [--format table|json]
   graft train [materialize|execute] [owner/name]
   graft train plan    [owner/name] [--changes N1,N2,...] [--max-batch N] [--materialize] [--prev-base OID]
   graft train bisect  [owner/name] --changes N1,N2,... [--materialize]
@@ -1708,6 +1792,7 @@ Commands:
   graft shadow report --server URL --repo owner/name
   graft peer status   [owner/name] [--server URL] [--repo owner/name] [--format table|json]
   graft peer sync     [owner/name] [--server URL] [--repo owner/name] [--format table|json]
+  graft peer heal     [owner/name] [--server URL] [--repo owner/name] [--format table|json]
   graft maintain      --server URL --repo owner/name [--artifact-max-age SECONDS] [--refresh-bundle]
   graft doctor        [--server URL]
 
@@ -2273,5 +2358,60 @@ mod tests {
         ] {
             assert!(p(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn parses_fleet_peer_heal_and_scan_baseline() {
+        let p = |s: &str| parse_str(&s.split_whitespace().collect::<Vec<_>>());
+        assert!(
+            matches!(p("fleet train").unwrap(), Command::Fleet(a) if a.action == FleetAction::Train {} && a.org.is_none() && !a.global.json)
+        );
+        assert!(
+            matches!(p("fleet train o/r").unwrap(), Command::Fleet(a) if a.action == FleetAction::Train {})
+        );
+        assert!(
+            matches!(p("fleet train --org acme --json").unwrap(), Command::Fleet(a) if a.org.as_deref() == Some("acme") && a.global.json)
+        );
+        assert!(
+            matches!(p("fleet train --format json").unwrap(), Command::Fleet(a) if a.global.json)
+        );
+        assert!(
+            matches!(p("peer heal o/r").unwrap(), Command::Peer(a) if a.action == PeerAction::Heal && a.repo.full_name() == "o/r")
+        );
+        assert!(
+            matches!(p("peer heal --repo o/r --json").unwrap(), Command::Peer(a) if a.action == PeerAction::Heal && a.global.json)
+        );
+        assert!(
+            matches!(p("scan o/r").unwrap(), Command::Scan(a) if a.baseline == ScanBaselineMode::Off {})
+        );
+        assert!(
+            matches!(p("scan o/r --baseline b.json").unwrap(), Command::Scan(a) if a.baseline == ScanBaselineMode::Diff { path: "b.json".into() })
+        );
+        assert!(
+            matches!(p("scan o/r --write-baseline w.json").unwrap(), Command::Scan(a) if a.baseline == ScanBaselineMode::Write { path: "w.json".into() })
+        );
+        for bad in [
+            "fleet",
+            "fleet bad",
+            "fleet train extra",
+            "fleet train o/r a/b",
+            "fleet train --org ../x",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            &["fleet", "train", "--org", ""][..],
+            &["scan", "o/r", "--baseline", "a", "--write-baseline", "b"],
+            &["scan", "o/r", "--baseline", "  "],
+            &["scan", "o/r", "--write-baseline", ""],
+        ] {
+            assert!(parse_str(bad).is_err(), "{bad:?}");
+        }
+        let h = usage();
+        assert!(
+            ["fleet train", "peer heal", "--baseline", "--write-baseline"]
+                .iter()
+                .all(|n| h.contains(n))
+        );
     }
 }

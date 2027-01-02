@@ -1,19 +1,21 @@
 //! Command execution: maps parsed [`Command`]s to graftd HTTP calls and turns
 //! responses into rendered stdout.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::path::Path;
 use std::process::Command as ProcessCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::args::{
     ApprovalCreateArgs, ArtifactGetArgs, ArtifactListArgs, ArtifactMigrateRefsArgs,
     ArtifactPutArgs, ChangeCreateArgs, CheckListArgs, CheckRecordArgs, Command, DoctorArgs,
-    EventsWatchArgs, GlobalOpts, LeaseClaimArgs, LeaseRenewArgs, MaintainArgs, PeerAction,
-    PeerArgs, RepoCreateArgs, RepoUpdateArgs, ReviewAction, ReviewArgs, ScanArgs, ShadowSyncArgs,
-    TrainAction,
+    EventsWatchArgs, FleetAction, FleetArgs, GlobalOpts, LeaseClaimArgs, LeaseRenewArgs,
+    MaintainArgs, PeerAction, PeerArgs, RepoCreateArgs, RepoUpdateArgs, ReviewAction, ReviewArgs,
+    ScanArgs, ScanBaselineMode, ShadowSyncArgs, TrainAction,
 };
 use crate::httpclient::{HttpClient, HttpError, Response};
 use crate::render;
@@ -68,6 +70,8 @@ pub enum CliError {
         /// Trimmed response body.
         body: String,
     },
+    /// Local scan baseline validation or truncation refusal.
+    Baseline(String),
 }
 
 impl std::fmt::Display for CliError {
@@ -75,6 +79,7 @@ impl std::fmt::Display for CliError {
         match self {
             CliError::Transport(err) => write!(f, "request failed: {err}"),
             CliError::Status { code, body } => write!(f, "HTTP {code}: {body}"),
+            CliError::Baseline(msg) => f.write_str(msg),
         }
     }
 }
@@ -277,6 +282,7 @@ impl Api {
                 command,
                 global,
             ),
+            Command::Fleet(args) => self.fleet(args, global, command),
             Command::Peer(args) => self.peer(args, global, command),
             Command::Maintain(args) => self.maintain(args, global, command),
             Command::Doctor(args) => self.doctor(args),
@@ -317,6 +323,10 @@ impl Api {
         global: &GlobalOpts,
         command: &Command,
     ) -> Result<Outcome, CliError> {
+        let baseline_set = match &args.baseline {
+            ScanBaselineMode::Diff { path } => Some(load_scan_baseline(path)?),
+            ScanBaselineMode::Off {} | ScanBaselineMode::Write { .. } => None,
+        };
         let payload = graft_core::wire::TreeScanRequest {
             scope: args.scope.clone(),
             binary_mode: args.binary_mode,
@@ -325,18 +335,80 @@ impl Api {
         };
         let bytes = serde_json::to_vec(&payload).expect("scan request serializes");
         let body = self.send("POST", &repo_suffix(&args.repo, "/scan"), Some(&bytes))?;
-        let clean = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.get("outcome")
-                    .and_then(|o| o.get("kind"))
-                    .and_then(Value::as_str)
-                    .map(|k| k == "clean")
-            })
-            .unwrap_or(false);
+        let (out_body, ok) = match &args.baseline {
+            ScanBaselineMode::Off {} => {
+                let ok = parse_scan_report(&body).is_ok_and(|r| {
+                    matches!(r.outcome, graft_core::wire::TreeScanOutcome::Clean {})
+                });
+                (body, ok)
+            }
+            ScanBaselineMode::Write { path } => {
+                let r = parse_scan_report(&body)?;
+                if let graft_core::wire::TreeScanOutcome::Truncated { reason } = &r.outcome {
+                    return Err(CliError::Baseline(format!(
+                        "refusing to write baseline for truncated scan: {reason}"
+                    )));
+                }
+                let entries: Vec<_> = r
+                    .findings
+                    .iter()
+                    .map(to_entry)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let count = entries.len();
+                let doc = ScanBaselineFile {
+                    schema_version: 1,
+                    entries,
+                };
+                let enc = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&doc)
+                        .map_err(|e| CliError::Baseline(e.to_string()))?
+                );
+                write_file_atomic(path, enc.as_bytes())?;
+                (
+                    enrich_json(
+                        &body,
+                        &[
+                            ("baseline_written", json!(path)),
+                            ("baseline_entries", json!(count)),
+                        ],
+                    ),
+                    true,
+                )
+            }
+            ScanBaselineMode::Diff { path } => {
+                let r = parse_scan_report(&body)?;
+                let base = baseline_set.expect("loaded above");
+                let (mut kept, mut added) = (0usize, Vec::new());
+                for f in &r.findings {
+                    if base.contains(&to_entry(f)) {
+                        kept += 1;
+                    } else {
+                        added.push(f.clone());
+                    }
+                }
+                let ok = !matches!(
+                    r.outcome,
+                    graft_core::wire::TreeScanOutcome::Truncated { .. }
+                ) && added.is_empty();
+                (
+                    enrich_json(
+                        &body,
+                        &[
+                            ("baseline_path", json!(path)),
+                            ("baselined_count", json!(kept)),
+                            ("new_findings", json!(added)),
+                        ],
+                    ),
+                    ok,
+                )
+            }
+        };
         Ok(Outcome {
-            text: render::render(command, &body, global.json),
-            ok: clean,
+            text: render::render(command, &out_body, global.json),
+            ok,
             raw: None,
         })
     }
@@ -514,17 +586,50 @@ impl Api {
         self.send_json_and_render("POST", &path, &payload, command, global)
     }
 
+    fn fleet(
+        &self,
+        args: &FleetArgs,
+        global: &GlobalOpts,
+        command: &Command,
+    ) -> Result<Outcome, CliError> {
+        let path = match (&args.action, args.org.as_deref()) {
+            (FleetAction::Train {}, Some(org)) => format!("/api/v1/orgs/{org}/train"),
+            (FleetAction::Train {}, None) => "/api/v1/fleet/train".to_owned(),
+        };
+        self.send_and_render("GET", &path, None, command, global)
+    }
+
     fn peer(
         &self,
         args: &PeerArgs,
         global: &GlobalOpts,
         command: &Command,
     ) -> Result<Outcome, CliError> {
-        let (method, path) = match args.action {
-            PeerAction::Status => ("GET", repo_suffix(&args.repo, "/peer")),
-            PeerAction::Sync => ("POST", repo_suffix(&args.repo, "/peer/sync")),
+        let (method, suffix, body) = match args.action {
+            PeerAction::Status => ("GET", "/peer", None),
+            PeerAction::Sync => ("POST", "/peer/sync", None),
+            PeerAction::Heal => ("POST", "/peer/heal", Some(&b"{}"[..])),
         };
-        self.send_and_render(method, &path, None, command, global)
+        let path = repo_suffix(&args.repo, suffix);
+        if args.action != PeerAction::Heal {
+            return self.send_and_render(method, &path, body, command, global);
+        }
+        let resp = self.http.request(method, &path, body)?;
+        let val: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
+        let kind = val.pointer("/outcome/kind").and_then(Value::as_str);
+        let (out_body, ok) = if resp.status == 409
+            && (kind == Some("conflict_manual_required")
+                || val.get("conflict_paths").is_some_and(Value::is_array))
+        {
+            (resp.body, false)
+        } else {
+            (check_status(resp)?, kind == Some("healed_synced"))
+        };
+        Ok(Outcome {
+            text: render::render(command, &out_body, global.json),
+            ok,
+            raw: None,
+        })
     }
 
     fn maintain(
@@ -903,7 +1008,7 @@ impl Api {
         let encoded = serde_json::to_vec_pretty(&report)
             .map_err(|e| CliError::Transport(HttpError::Io(e.to_string())))?;
         if !args.out.is_empty() {
-            write_file_atomic(&args.out, &encoded)?;
+            write_file_atomic(Path::new(&args.out), &encoded)?;
         }
         if global.json {
             return Ok(Outcome::text(render::pretty_json(&encoded)));
@@ -1186,16 +1291,81 @@ fn list_tree_blobs(git_dir: &str, commit_oid: &str) -> Result<Vec<(String, Strin
     Ok(blobs)
 }
 
-/// Write `bytes` to `dest` via a sibling temp file + atomic rename.
-fn write_file_atomic(dest: &str, bytes: &[u8]) -> Result<(), CliError> {
-    let target = std::path::Path::new(dest);
-    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| CliError::Transport(HttpError::Io(e.to_string())))?;
-    if let Err(err) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(CliError::Transport(HttpError::Io(err.to_string())));
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanBaselineEntry {
+    pub path: String,
+    pub rule_id: String,
+    pub code: String,
+}
+
+fn to_entry(f: &graft_core::wire::TreeScanFinding) -> ScanBaselineEntry {
+    ScanBaselineEntry {
+        path: f.path.clone(),
+        rule_id: f.rule_id.clone(),
+        code: f.code.clone(),
     }
-    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScanBaselineFile {
+    schema_version: u32,
+    entries: Vec<ScanBaselineEntry>,
+}
+
+fn enrich_json(body: &[u8], extra: &[(&str, Value)]) -> Vec<u8> {
+    let mut val = serde_json::from_slice::<Value>(body).unwrap_or_else(|_| json!({}));
+    for (k, v) in extra {
+        val[*k] = v.clone();
+    }
+    serde_json::to_vec(&val).unwrap_or_else(|_| body.to_vec())
+}
+
+fn load_scan_baseline(path: &Path) -> Result<BTreeSet<ScanBaselineEntry>, CliError> {
+    let raw = std::fs::read(path)
+        .map_err(|e| CliError::Baseline(format!("read {}: {e}", path.display())))?;
+    let p: ScanBaselineFile = serde_json::from_slice(&raw)
+        .map_err(|e| CliError::Baseline(format!("parse {}: {e}", path.display())))?;
+    if p.schema_version != 1 {
+        return Err(CliError::Baseline(format!(
+            "unsupported baseline schema_version {}",
+            p.schema_version
+        )));
+    }
+    if p.entries
+        .iter()
+        .any(|e| e.path.is_empty() || e.rule_id.is_empty() || e.code.is_empty())
+    {
+        return Err(CliError::Baseline("empty baseline entry".into()));
+    }
+    Ok(p.entries.into_iter().collect())
+}
+
+fn parse_scan_report(body: &[u8]) -> Result<graft_core::wire::TreeScanReport, CliError> {
+    serde_json::from_slice(body)
+        .map_err(|e| CliError::Transport(HttpError::BadResponse(format!("invalid scan JSON: {e}"))))
+}
+
+/// Write `bytes` to `target` via a unique sibling temp file + atomic rename.
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let io_err = |e: std::io::Error| CliError::Transport(HttpError::Io(e.to_string()));
+    if let Some(p) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(p).map_err(io_err)?;
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(io_err)?;
+    std::fs::rename(&tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io_err(e)
+    })
 }
 
 #[cfg(test)]
@@ -1816,5 +1986,61 @@ mod tests {
                 "expected parse error for {owned:?}"
             );
         }
+    }
+
+    #[test]
+    fn scan_baseline_write_diff_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "graft-b-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (bp, tp) = (dir.join("b.json"), dir.join("t.json"));
+        let rep = |o: &str, f: &str| {
+            format!(
+                r#"{{"outcome":{o},"repo":"o/r","policy_base_oid":"1","policy_hash":"a","rev_oid":"2","total_entries":2,"unique_blobs":2,"scanned_blobs":2,"cached_blobs":0,"excluded_paths":0,"oversized_blobs":0,"binary_blobs":0,"scanned_bytes":8,"duration_ms":1,"findings":[{f}]}}"#
+            )
+        };
+        let (old, new) = (
+            r#"{"path":"b","blob_oid":"1","code":"p","rule_id":"r1"}"#,
+            r#"{"path":"a","blob_oid":"2","code":"p","rule_id":"r2"}"#,
+        );
+        let mock = MockServer::start(move |r| match String::from_utf8_lossy(&r.body).as_ref() {
+            b if b.contains("\"trunc\"") => {
+                MockReply::json(200, &rep(r#"{"kind":"truncated","reason":"cap"}"#, old))
+            }
+            b if b.contains("\"new\"") => {
+                MockReply::json(200, &rep(r#"{"kind":"findings"}"#, &format!("{old},{new}")))
+            }
+            _ => MockReply::json(200, &rep(r#"{"kind":"findings"}"#, &format!("{old},{old}"))),
+        });
+        let api = api_for(&mock);
+        let run = |a: &[&str]| api.execute(&parse_cmd(a, &mock.base_url));
+        let (bs, ts) = (bp.to_str().unwrap(), tp.to_str().unwrap());
+        assert!(run(&["scan", "o/r", "--write-baseline", bs]).unwrap().ok);
+        assert_eq!(load_scan_baseline(&bp).unwrap().len(), 1);
+        assert!(
+            run(&["scan", "o/r", "--rev", "trunc", "--write-baseline", ts]).is_err()
+                && !tp.exists()
+        );
+        assert!(
+            run(&["scan", "o/r", "--baseline", bs, "--json"])
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !run(&["scan", "o/r", "--rev", "new", "--baseline", bs])
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !run(&["scan", "o/r", "--rev", "trunc", "--baseline", bs])
+                .unwrap()
+                .ok
+        );
+        assert!(load_scan_baseline(&tp).is_err());
+        std::fs::write(&tp, r#"{"schema_version":2,"entries":[]}"#).unwrap();
+        assert!(load_scan_baseline(&tp).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

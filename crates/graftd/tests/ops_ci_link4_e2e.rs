@@ -1696,3 +1696,503 @@ assert "jobs" in doc and "v0-check" in doc["jobs"] and "v1-git-httpd-suite" in d
         String::from_utf8_lossy(&py.stderr)
     );
 }
+
+// ===========================================================================
+// Test 7 — Wave 10 Objective 010: CLI fleet train, peer heal, scan --baseline
+// ===========================================================================
+
+fn spawn_strict_local_upstream(scratch: &Scratch) -> (SocketAddr, DaemonGuard, PathBuf, String) {
+    let addr = free_addr();
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let token = "link4-admin-token-0123456789abcdef";
+    let tokens = write_admin_tokens(scratch.path(), token);
+    let log_file = fs::File::create(scratch.path().join("graftd.log")).expect("log");
+    let child = Command::new(graftd_bin())
+        .args([
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--tokens-file",
+            tokens.to_str().unwrap(),
+            "--auth-mode",
+            "strict",
+            "--maintenance-interval",
+            "0",
+            "--shadow-interval",
+            "0",
+        ])
+        .env_remove("GRAFT_AUTH_MODE")
+        .env_remove("GRAFT_ADMIN_TOKEN")
+        .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .expect("spawn graftd");
+    let guard = DaemonGuard { child };
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if let Ok((200, _)) = http_get_status(addr, "/healthz") {
+            return (addr, guard, data, token.to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("graftd did not become healthy on {addr}");
+}
+
+fn git_run(dir: &Path, args: &[&str]) -> String {
+    let out = sandbox_git(dir, args);
+    assert!(out.status, "git {args:?} failed: {}", out.stderr);
+    out.stdout.trim().to_owned()
+}
+
+fn commit_file(dir: &Path, rel: &str, contents: &str, msg: &str) -> String {
+    let full = dir.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&full, contents).unwrap();
+    git_run(dir, &["add", rel]);
+    git_run(dir, &["commit", "-q", "-m", msg]);
+    git_run(dir, &["rev-parse", "HEAD"])
+}
+
+fn init_plain_work(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git_run(dir, &["init", "-q"]);
+    git_run(dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_run(dir, &["config", "user.email", "wave10@example.invalid"]);
+    git_run(dir, &["config", "user.name", "Wave10 E2E"]);
+}
+
+fn clone_and_commit_file(remote: &Path, dir: &Path, rel: &str, contents: &str, msg: &str) {
+    git_run(
+        remote.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            dir.to_str().unwrap(),
+        ],
+    );
+    git_run(dir, &["config", "user.email", "wave10@example.invalid"]);
+    git_run(dir, &["config", "user.name", "Wave10 E2E"]);
+    commit_file(dir, rel, contents, msg);
+}
+
+#[test]
+fn test_wave10_cli_fleet_train_peer_heal_and_scan_baseline_e2e() {
+    let scratch = Scratch::new("wave10-cli");
+    let (addr, _guard, data_dir, token) = spawn_strict_local_upstream(&scratch);
+    let server = format!("http://{addr}");
+
+    // Seed org-a/alpha with a bare local peer repo and disjoint divergence.
+    let peer_a = scratch.path().join("peer-a.git");
+    git_run(
+        scratch.path(),
+        &["init", "--bare", "-q", peer_a.to_str().unwrap()],
+    );
+    git_run(&peer_a, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let (c_a, body_a) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &token,
+        Some(json!({
+            "owner": "org-a",
+            "name": "alpha",
+            "default_branch": "main",
+            "mode": "primary",
+            "upstream_url": peer_a.to_str().unwrap()
+        })),
+    );
+    assert_eq!(c_a, 201, "create org-a/alpha: {body_a}");
+    let url_a = format!("http://{token}@127.0.0.1:{}/org-a/alpha.git", addr.port());
+    let graft_a = data_dir.join("dp-repos/org-a/alpha/repo.git");
+    let base_a = scratch.path().join("work-a-base");
+    init_plain_work(&base_a);
+    commit_file(&base_a, "README.md", "base\n", "base readme");
+    commit_file(&base_a, "shared.txt", "line1\n", "base shared");
+    git_run(&base_a, &["push", &url_a, "main"]);
+    git_run(&base_a, &["push", peer_a.to_str().unwrap(), "main"]);
+
+    let loc_a1 = scratch.path().join("work-a-loc1");
+    clone_and_commit_file(&graft_a, &loc_a1, "local-only.txt", "L\n", "local A");
+    git_run(&loc_a1, &["push", &url_a, "main"]);
+    let peer_a1 = scratch.path().join("work-a-peer1");
+    clone_and_commit_file(&peer_a, &peer_a1, "peer-only.txt", "P\n", "peer B");
+    git_run(&peer_a1, &["push", "origin", "HEAD:refs/heads/main"]);
+
+    let sync_a1 = run_graft(
+        &["peer", "sync", "org-a/alpha", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        sync_a1.status,
+        "peer sync: {}\n{}",
+        sync_a1.stderr, sync_a1.stdout
+    );
+    let sync_a1_v: Value = serde_json::from_str(&sync_a1.stdout).unwrap();
+    assert_eq!(sync_a1_v["state"]["kind"], "diverged", "{sync_a1_v}");
+
+    // Seed org-b/beta with a historical fixture secret imported directly into bare ODB.
+    let (c_b, body_b) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &token,
+        Some(json!({
+            "owner": "org-b",
+            "name": "beta",
+            "default_branch": "main",
+            "mode": "primary"
+        })),
+    );
+    assert_eq!(c_b, 201, "create org-b/beta: {body_b}");
+    let graft_b = data_dir.join("dp-repos/org-b/beta/repo.git");
+    let work_b = scratch.path().join("work-b");
+    init_plain_work(&work_b);
+    let legacy_tok = format!("{}_{}", "ghp", "Legacy012345678901234567890123456789");
+    commit_file(
+        &work_b,
+        "fixtures/legacy_secret.txt",
+        &format!("token={legacy_tok}\n"),
+        "historical fixture",
+    );
+    git_run(
+        &graft_b,
+        &[
+            "fetch",
+            work_b.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+        ],
+    );
+
+    // (a) `graft fleet train` without GRAFT_REPO (JSON, table, and --org filter),
+    // both from inside the git workspace (default cwd) and outside any git repo.
+    let fleet_j = run_graft(&["fleet", "train", "--json"], &server, &token, &[]);
+    assert!(
+        fleet_j.status,
+        "fleet train json: {}\n{}",
+        fleet_j.stderr, fleet_j.stdout
+    );
+    let fv: Value = serde_json::from_str(&fleet_j.stdout).unwrap();
+    assert_eq!(fv["total_repos"], 2, "{fv}");
+    let fleet_outside = Command::new(graft_bin())
+        .args([
+            "fleet", "train", "--json", "--server", &server, "--token", &token,
+        ])
+        .current_dir(scratch.path())
+        .env_remove("GRAFT_REPO")
+        .env_remove("GRAFT_SERVER")
+        .env_remove("GRAFT_TOKEN")
+        .output()
+        .expect("run graft fleet train outside git");
+    assert!(
+        fleet_outside.status.success(),
+        "fleet train outside git: {}",
+        String::from_utf8_lossy(&fleet_outside.stderr)
+    );
+    let fvo: Value = serde_json::from_slice(&fleet_outside.stdout).unwrap();
+    assert_eq!(fvo["total_repos"], 2, "{fvo}");
+    assert_eq!(fv["diverged_peers"], 1, "{fv}");
+    assert_eq!(fv["unhealthy_peers"], 1, "{fv}");
+    assert_eq!(fv["total_open_changes"], 1, "{fv}");
+    assert_eq!(fv["total_clean"], 1, "{fv}");
+    assert_eq!(fv["total_blocked"], 0, "{fv}");
+
+    let fleet_t = run_graft(&["fleet", "train"], &server, &token, &[]);
+    assert!(fleet_t.status, "fleet train table: {}", fleet_t.stderr);
+    for needle in ["total_repos=2", "diverged=1", "org-a/alpha", "org-b/beta"] {
+        assert!(
+            fleet_t.stdout.contains(needle),
+            "missing {needle}: {}",
+            fleet_t.stdout
+        );
+    }
+
+    let org_j = run_graft(
+        &["fleet", "train", "--org", "org-a", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(org_j.status, "org train json: {}", org_j.stderr);
+    let ov: Value = serde_json::from_str(&org_j.stdout).unwrap();
+    assert_eq!(ov["org"], "org-a");
+    assert_eq!(ov["total_repos"], 1);
+    assert_eq!(ov["repos"][0]["repo"], "org-a/alpha");
+
+    let org_t = run_graft(&["fleet", "train", "--org", "org-a"], &server, &token, &[]);
+    assert!(
+        org_t.status
+            && org_t.stdout.contains("org-a/alpha")
+            && !org_t.stdout.contains("org-b/beta")
+    );
+
+    // (b) `graft peer heal` clean heal + conflict fail-closed (HTTP 409).
+    let heal_ok = run_graft(
+        &["peer", "heal", "org-a/alpha", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        heal_ok.status,
+        "peer heal ok: {}\n{}",
+        heal_ok.stderr, heal_ok.stdout
+    );
+    let hv: Value = serde_json::from_str(&heal_ok.stdout).unwrap();
+    assert_eq!(hv["repo"], "org-a/alpha");
+    assert_eq!(hv["outcome"]["kind"], "healed_synced");
+    assert!(hv["change_number"].as_i64().is_some_and(|n| n >= 1));
+    assert_eq!(hv["merged_commit_oid"].as_str().map(str::len), Some(40));
+    assert_eq!(hv["peer_status"]["state"]["kind"], "synced");
+
+    let post_heal_j = run_graft(
+        &["fleet", "train", "--org", "org-a", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    let phv: Value = serde_json::from_str(&post_heal_j.stdout).unwrap();
+    assert_eq!(phv["diverged_peers"], 0, "{phv}");
+
+    let loc_a2 = scratch.path().join("work-a-loc2");
+    clone_and_commit_file(&graft_a, &loc_a2, "shared.txt", "local-edit\n", "local C");
+    git_run(&loc_a2, &["push", &url_a, "main"]);
+    let peer_a2 = scratch.path().join("work-a-peer2");
+    clone_and_commit_file(&peer_a, &peer_a2, "shared.txt", "peer-edit\n", "peer C");
+    git_run(&peer_a2, &["push", "origin", "HEAD:refs/heads/main"]);
+    let sync_a2 = run_graft(
+        &["peer", "sync", "org-a/alpha", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(sync_a2.status);
+    let sync_a2_v: Value = serde_json::from_str(&sync_a2.stdout).unwrap();
+    assert_eq!(sync_a2_v["state"]["kind"], "diverged", "{sync_a2_v}");
+
+    let heal_cj = run_graft(
+        &["peer", "heal", "org-a/alpha", "--json"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(!heal_cj.status, "conflict heal json must exit non-zero");
+    let hcv: Value = serde_json::from_str(&heal_cj.stdout).unwrap();
+    assert_eq!(hcv["outcome"]["kind"], "conflict_manual_required", "{hcv}");
+    assert!(
+        hcv["conflict_paths"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|p| p == "shared.txt")),
+        "{hcv}"
+    );
+    let heal_ct = run_graft(&["peer", "heal", "org-a/alpha"], &server, &token, &[]);
+    assert!(
+        !heal_ct.status && heal_ct.stdout.contains("shared.txt"),
+        "{}",
+        heal_ct.stdout
+    );
+
+    // (c) `graft scan --write-baseline` -> `--baseline` (0) -> new secret -> `--baseline` (non-0) + truncated.
+    let unbaselined = run_graft(
+        &["scan", "org-b/beta", "--rev", "main"],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(!unbaselined.status && unbaselined.stdout.contains("fixtures/legacy_secret.txt"));
+
+    let baseline = scratch.path().join("scan-baseline.json");
+    let bp = baseline.to_str().unwrap();
+    let wrote = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--write-baseline",
+            bp,
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        wrote.status,
+        "write-baseline: {}\n{}",
+        wrote.stderr, wrote.stdout
+    );
+    let bdoc: Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+    assert_eq!(bdoc["schema_version"], 1);
+    assert_eq!(bdoc["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(bdoc["entries"][0]["path"], "fixtures/legacy_secret.txt");
+    assert_eq!(bdoc["entries"][0]["rule_id"], "github-pat");
+
+    let diff_clean_j = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--baseline",
+            bp,
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        diff_clean_j.status,
+        "baseline clean json: {}\n{}",
+        diff_clean_j.stderr, diff_clean_j.stdout
+    );
+    let dcv: Value = serde_json::from_str(&diff_clean_j.stdout).unwrap();
+    assert_eq!(dcv["baselined_count"], 1);
+    assert_eq!(dcv["new_findings"], json!([]));
+
+    let diff_clean_t = run_graft(
+        &["scan", "org-b/beta", "--rev", "main", "--baseline", bp],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        diff_clean_t.status
+            && diff_clean_t.stdout.contains("baselined=1")
+            && !diff_clean_t.stdout.contains("fixtures/legacy_secret.txt"),
+        "{}",
+        diff_clean_t.stdout
+    );
+
+    let new_tok = format!("{}_{}", "ghp", "NewLeak01234567890123456789012345678");
+    commit_file(
+        &work_b,
+        "src/new_leak.txt",
+        &format!("token={new_tok}\n"),
+        "introduce new leak",
+    );
+    git_run(
+        &graft_b,
+        &[
+            "fetch",
+            work_b.to_str().unwrap(),
+            "refs/heads/main:refs/heads/main",
+        ],
+    );
+
+    let diff_dirty_j = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--baseline",
+            bp,
+            "--json",
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(!diff_dirty_j.status, "new finding must exit non-zero");
+    let ddv: Value = serde_json::from_str(&diff_dirty_j.stdout).unwrap();
+    assert_eq!(ddv["baselined_count"], 1, "{ddv}");
+    assert_eq!(ddv["new_findings"].as_array().unwrap().len(), 1, "{ddv}");
+    assert_eq!(ddv["new_findings"][0]["path"], "src/new_leak.txt");
+
+    let diff_dirty_t = run_graft(
+        &["scan", "org-b/beta", "--rev", "main", "--baseline", bp],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        !diff_dirty_t.status
+            && diff_dirty_t.stdout.contains("src/new_leak.txt")
+            && !diff_dirty_t.stdout.contains("fixtures/legacy_secret.txt"),
+        "{}",
+        diff_dirty_t.stdout
+    );
+
+    let trunc_path = scratch.path().join("trunc-baseline.json");
+    let trunc_w = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--max-findings",
+            "1",
+            "--write-baseline",
+            trunc_path.to_str().unwrap(),
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        !trunc_w.status && !trunc_path.exists(),
+        "truncated write must fail closed"
+    );
+
+    let trunc_d = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--max-findings",
+            "1",
+            "--baseline",
+            bp,
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(
+        !trunc_d.status,
+        "truncated diff must fail closed: {}",
+        trunc_d.stdout
+    );
+
+    let missing_b = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--baseline",
+            scratch.path().join("missing.json").to_str().unwrap(),
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(!missing_b.status);
+    let corrupt = scratch.path().join("corrupt.json");
+    fs::write(&corrupt, "{bad json").unwrap();
+    let corrupt_b = run_graft(
+        &[
+            "scan",
+            "org-b/beta",
+            "--rev",
+            "main",
+            "--baseline",
+            corrupt.to_str().unwrap(),
+        ],
+        &server,
+        &token,
+        &[],
+    );
+    assert!(!corrupt_b.status);
+}

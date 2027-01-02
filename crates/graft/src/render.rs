@@ -138,6 +138,8 @@ pub fn render(command: &Command, body: &[u8], as_json: bool) -> String {
         Command::EventsWatch(_) => String::new(),
         Command::ShadowSync(_) | Command::ShadowStatus(_) => render_shadow_status(&value),
         Command::ShadowReport(_) => render_shadow_report(&value),
+        Command::Fleet(_) => render_fleet_train(&value),
+        Command::Peer(a) if a.action == crate::args::PeerAction::Heal => render_peer_heal(&value),
         Command::Peer(_) => render_peer_status(&value),
         Command::Maintain(_) => render_maintain(&value),
         Command::Doctor(_) => render_doctor(&value),
@@ -510,15 +512,20 @@ fn render_train(value: &Value) -> String {
 fn render_scan(value: &Value) -> String {
     let mut out = String::new();
     let outcome = value.get("outcome").unwrap_or(&Value::Null);
-    let kind = as_str(outcome, "kind");
-    let reason = as_str(outcome, "reason");
-    let label = kind.to_ascii_uppercase();
-    if reason.is_empty() {
-        let _ = writeln!(out, "Scan {}: {label}", as_str(value, "repo"));
-    } else {
-        let _ = writeln!(out, "Scan {}: {label} ({reason})", as_str(value, "repo"));
+    let (kind, reason) = (as_str(outcome, "kind"), as_str(outcome, "reason"));
+    let has_diff = value.get("new_findings").is_some();
+    let findings = as_array(value, if has_diff { "new_findings" } else { "findings" });
+    let label = match (kind, has_diff, findings.is_empty()) {
+        ("truncated", _, _) => "TRUNCATED".to_owned(),
+        (_, true, true) => "CLEAN".to_owned(),
+        (_, true, false) => "FINDINGS".to_owned(),
+        _ => kind.to_ascii_uppercase(),
+    };
+    let _ = write!(out, "Scan {}: {label}", as_str(value, "repo"));
+    if !reason.is_empty() {
+        let _ = write!(out, " ({reason})");
     }
-    let _ = write!(out, "  rev: {}", short_oid(as_str(value, "rev_oid")));
+    let _ = write!(out, "\n  rev: {}", short_oid(as_str(value, "rev_oid")));
     let mb = as_str(value, "merge_base_oid");
     if !mb.is_empty() {
         let _ = write!(out, "  merge-base: {}", short_oid(mb));
@@ -527,10 +534,9 @@ fn render_scan(value: &Value) -> String {
     if !pol.is_empty() {
         let _ = write!(out, "  policy: {}", short_oid(pol));
     }
-    out.push('\n');
     let _ = writeln!(
         out,
-        "  entries: {}  unique: {} (scanned={}, cached={})  excluded: {}  oversized: {}  binary: {}  bytes: {}  {}ms",
+        "\n  entries: {}  unique: {} (scanned={}, cached={})  excluded: {}  oversized: {}  binary: {}  bytes: {}  {}ms",
         as_i64(value, "total_entries"),
         as_i64(value, "unique_blobs"),
         as_i64(value, "scanned_blobs"),
@@ -541,7 +547,25 @@ fn render_scan(value: &Value) -> String {
         as_i64(value, "scanned_bytes"),
         as_i64(value, "duration_ms"),
     );
-    for f in as_array(value, "findings") {
+    let (bp, bw) = (
+        as_str(value, "baseline_path"),
+        as_str(value, "baseline_written"),
+    );
+    if has_diff {
+        let _ = writeln!(
+            out,
+            "  baseline: {bp} (baselined={}, new={})",
+            as_i64(value, "baselined_count"),
+            findings.len()
+        );
+    } else if !bw.is_empty() {
+        let _ = writeln!(
+            out,
+            "  baseline written: {bw} ({} entries)",
+            as_i64(value, "baseline_entries")
+        );
+    }
+    for f in findings {
         let _ = writeln!(
             out,
             "  - [{}/{}] {} ({})",
@@ -964,6 +988,89 @@ fn render_metrics(value: &Value) -> String {
         let _ = writeln!(out, "\nUnhealthy peers: {}", names.join(", "));
     }
     out
+}
+
+fn render_fleet_train(v: &Value) -> String {
+    let (org, n) = (as_str(v, "org"), as_i64);
+    let hdr = if org.is_empty() {
+        "Fleet train".into()
+    } else {
+        format!("Fleet train (org={org})")
+    };
+    let mut out = format!(
+        "{hdr}\nTotals: total_repos={} open={} clean={} blocked={} unhealthy={} diverged={}\n",
+        n(v, "total_repos"),
+        n(v, "total_open_changes"),
+        n(v, "total_clean"),
+        n(v, "total_blocked"),
+        n(v, "unhealthy_peers"),
+        n(v, "diverged_peers")
+    );
+    let repos = as_array(v, "repos");
+    if repos.is_empty() {
+        return format!("{out}No repositories.\n");
+    }
+    out.push_str("REPO                     MODE       BRANCH     BASE         OPEN CLEAN BLOCK LEASE PEER       FAILS\n");
+    for r in repos {
+        let (b, s) = (as_str(r, "base_oid"), |k| as_str(r, k));
+        let base = if b.is_empty() {
+            "-".into()
+        } else {
+            short_oid(b)
+        };
+        let (rp, md, br, pr) = (
+            truncate(s("repo"), 24),
+            truncate(s("mode"), 10),
+            truncate(s("default_branch"), 10),
+            truncate(s("peer_state"), 10),
+        );
+        let _ = writeln!(
+            out,
+            "{rp:<24} {md:<10} {br:<10} {base:<12} {:>4} {:>5} {:>5} {:>5} {pr:<10} {:>5}",
+            n(r, "open_changes"),
+            n(r, "clean_count"),
+            n(r, "blocked_count"),
+            n(r, "active_leases"),
+            n(r, "peer_consecutive_failures")
+        );
+    }
+    out
+}
+
+fn render_peer_heal(v: &Value) -> String {
+    let (repo, num) = (as_str(v, "repo"), as_i64(v, "change_number"));
+    let ps = v
+        .get("peer_status")
+        .map(|p| tag_kind(p, "state"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-");
+    let conflicts: Vec<&str> = v
+        .get("conflict_paths")
+        .or_else(|| v.pointer("/outcome/conflict_paths"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if tag_kind(v, "outcome") == "conflict_manual_required" || !conflicts.is_empty() {
+        let mut out = format!(
+            "Peer heal conflict for {repo} (change #{num})\n  outcome: conflict_manual_required\n  peer_state: {ps}\n"
+        );
+        if !conflicts.is_empty() {
+            let _ = writeln!(out, "  conflicts: {}", conflicts.join(", "));
+        }
+        if !as_str(v, "error").is_empty() {
+            let _ = writeln!(out, "  error: {}", as_str(v, "error"));
+        }
+        return out;
+    }
+    let m = as_str(v, "merged_commit_oid");
+    let merged = if m.is_empty() {
+        "-".into()
+    } else {
+        short_oid(m)
+    };
+    format!(
+        "Peer healed {repo} (change #{num})\n  merged_commit_oid: {merged}\n  peer_state: {ps}\n"
+    )
 }
 
 /// Compact human table for a [`PeerStatus`](graft_core::model::PeerStatus).
@@ -1429,5 +1536,57 @@ mod tests {
         assert!(obj.contains("\"error\": \"unexpected\""));
         assert!(obj.contains("\"code\": 500"));
         assert!(obj.ends_with('\n'));
+    }
+
+    #[test]
+    fn render_fleet_train_and_peer_heal_tables() {
+        let v = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+        let out = render_fleet_train(&v(
+            r#"{"org":"acme","total_repos":1,"total_open_changes":2,"total_clean":1,"total_blocked":1,"unhealthy_peers":1,"diverged_peers":1,"repos":[{"repo":"acme/web","mode":"primary","default_branch":"main","base_oid":"aaaaaaaaaaaaaaaaaaaa","open_changes":2,"clean_count":1,"blocked_count":1,"active_leases":3,"peer_state":"diverged","peer_consecutive_failures":2}]}"#,
+        ));
+        assert!(
+            out.contains("org=acme")
+                && out.contains("total_repos=1 open=2 clean=1 blocked=1 unhealthy=1 diverged=1")
+                && out.contains("acme/web")
+        );
+        assert!(
+            render_fleet_train(&v(r#"{"total_repos":0,"repos":[]}"#)).contains("No repositories.")
+        );
+        let h = render_peer_heal(&v(
+            r#"{"repo":"a/b","change_number":5,"merged_commit_oid":"bbbbbbbbbbbbbbbb","outcome":{"kind":"healed_synced"},"peer_status":{"state":{"kind":"synced"}}}"#,
+        ));
+        assert!(h.contains("#5") && h.contains("bbbbbbbbbbbb") && h.contains("synced"));
+        let c = render_peer_heal(&v(
+            r#"{"repo":"a/b","change_number":6,"conflict_paths":["x","y"],"outcome":{"kind":"conflict_manual_required"},"peer_status":{"state":{"kind":"diverged"}}}"#,
+        ));
+        assert!(
+            c.contains("conflict_manual_required") && c.contains("x, y") && c.contains("diverged")
+        );
+    }
+
+    #[test]
+    fn render_scan_baseline_and_write_modes() {
+        let b = |o: &str, nf: &str| {
+            serde_json::from_str::<Value>(&format!(r#"{{"outcome":{o},"repo":"o/r","rev_oid":"1111","baseline_path":"b.json","baselined_count":1,"new_findings":[{nf}],"findings":[{{"path":"old.txt","blob_oid":"3333","code":"p","rule_id":"r1"}}]}}"#)).unwrap()
+        };
+        let clean = render_scan(&b(r#"{"kind":"findings"}"#, ""));
+        assert!(
+            clean.contains("CLEAN")
+                && clean.contains("baselined=1, new=0")
+                && !clean.contains("old.txt")
+        );
+        let dirty = render_scan(&b(
+            r#"{"kind":"findings"}"#,
+            r#"{"path":"new.txt","blob_oid":"4444","code":"p","rule_id":"r2"}"#,
+        ));
+        assert!(
+            dirty.contains("FINDINGS") && dirty.contains("new.txt") && !dirty.contains("old.txt")
+        );
+        assert!(
+            render_scan(&b(r#"{"kind":"truncated","reason":"cap"}"#, ""))
+                .contains("TRUNCATED (cap)")
+        );
+        let w = render_scan(&serde_json::from_str(r#"{"outcome":{"kind":"findings"},"repo":"o/r","rev_oid":"1111","baseline_written":"out.json","baseline_entries":3}"#).unwrap());
+        assert!(w.contains("out.json (3 entries)"));
     }
 }
