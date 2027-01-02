@@ -397,8 +397,8 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .diff-line .old,.diff-line .new{user-select:none; text-align:right; padding-right:12px; color:var(--faint); background:var(--code-bg)}
 .diff-line .sign{text-align:center; color:var(--faint); user-select:none}
 .diff-line .code{padding-right:18px; white-space:pre; padding-left:4px}
-.diff-line.add{background:rgba(121,210,159,.10)} .diff-line.add .sign,.diff-line.add .code{color:var(--accent)}
-.diff-line.del{background:rgba(239,111,108,.10)} .diff-line.del .sign,.diff-line.del .code{color:var(--red)}
+.diff-line.add{background:rgba(121,210,159,.11)} .diff-line.add .sign{color:var(--accent)} .diff-line.add .code{color:var(--ink)}
+.diff-line.del{background:rgba(239,111,108,.11)} .diff-line.del .sign{color:var(--red)} .diff-line.del .code{color:var(--ink)}
 .diff-line.hunk{background:var(--surface-2); color:var(--muted); border-top:1px solid var(--code-border); border-bottom:1px solid var(--code-border)} .diff-line.hunk .old,.diff-line.hunk .new{background:var(--surface-2)} .diff-line.hunk .code{color:var(--muted)}
 .diff-line.meta{color:var(--faint)}
 .diff-line.nonl{color:var(--faint); font-style:italic}
@@ -417,7 +417,8 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .state-merged .state-dot{background:var(--accent)} .state-closed .state-dot{background:var(--faint)}
 .change-title{font-weight:660; font-size:15px}
 .change-title a{color:var(--ink)} .change-title a:hover{color:var(--accent)}
-.change-meta{font-size:12.5px; color:var(--muted); margin-top:5px; display:flex; gap:12px; flex-wrap:wrap}
+.change-meta{font-size:12.5px; color:var(--muted); margin-top:5px; display:flex; gap:4px 8px; flex-wrap:wrap; align-items:center}
+.change-meta>span+span::before{content:"·"; margin-right:8px; color:var(--faint)}
 .state-badge{font-size:11px;font-weight:700;text-transform:uppercase;padding:2px 9px;border-radius:999px}
 .state-open{color:var(--blue);background:var(--blue-soft)} .state-queued{color:var(--amber);background:var(--amber-soft)}
 .state-merged{color:var(--accent);background:var(--accent-soft)} .state-closed{color:var(--muted);background:var(--surface-2)}
@@ -468,9 +469,9 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 @keyframes pulse{50%{opacity:.45}}
 
 /* toast + modal */
-.toast-host{position:fixed; right:calc(20px + env(safe-area-inset-right)); bottom:calc(20px + env(safe-area-inset-bottom)); z-index:80; display:flex; flex-direction:column; gap:10px; max-width:min(380px,calc(100vw - 40px)); pointer-events:none}
+.toast-host{position:fixed; top:calc(10px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%); z-index:85; display:flex; flex-direction:column; align-items:center; gap:8px; max-width:min(460px,calc(100vw - 360px)); pointer-events:none}
 .toast{background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--accent);
-  border-radius:11px; padding:12px 15px; font-size:13.5px; box-shadow:var(--shadow); animation:whisper-enter var(--dur-enter) var(--ease-out-expo) both; pointer-events:auto; cursor:pointer}
+  border-radius:10px; padding:8px 14px; font-size:13px; line-height:1.4; box-shadow:var(--shadow); animation:whisper-drop var(--dur-enter) var(--ease-out-expo) both; pointer-events:auto; cursor:pointer}
 .toast.error{border-left-color:var(--red)} .toast.warn{border-left-color:var(--amber)}
 @keyframes view-lift{from{transform:translateY(4px)}to{transform:none}}
 @keyframes whisper-enter{from{opacity:0; transform:translateY(4px)}to{opacity:1;transform:none}}
@@ -538,9 +539,7 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .plan-meta{display:flex;flex-direction:column;gap:7px;margin-bottom:4px}
 .plan-meta-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;font-size:12.5px}
 .plan-meta-row .k{color:var(--faint);font-weight:600;min-width:78px}
-.plan-digest{display:inline-flex;align-items:center;font-family:var(--mono);font-size:12px;padding:3px 9px;border-radius:7px;
-  background:var(--surface-2);border:1px solid var(--border);color:var(--ink);cursor:pointer;max-width:100%;overflow-wrap:anywhere;text-align:left}
-.plan-digest:hover,.plan-digest:focus-visible{border-color:var(--accent);color:var(--accent)}
+.plan-digest{max-width:100%;overflow-wrap:anywhere;text-align:left}
 .plan-excluded{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;min-width:0;font-size:12.5px}
 .plan-excluded-title{min-width:0;overflow-wrap:anywhere}
 .bisect-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:8px}
@@ -612,8 +611,9 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .repo-stats{gap:14px}
   .repo-actions{width:100%}
   .repo-actions .btn{flex:1}
-  .kv{grid-template-columns:minmax(0,1fr); gap:4px}
-  .kv .k{margin-top:8px}
+  .kv{grid-template-columns:minmax(96px,auto) minmax(0,1fr); gap:6px 12px}
+  .kv .kv-wide-k,.kv .kv-wide-v{grid-column:1 / -1}
+  .kv .kv-wide-k{margin-top:2px}
   .meta-grid{grid-template-columns:1fr; gap:2px}
   .meta-grid .k{margin-top:8px}
   .topbar-inner{gap:10px; height:56px}
@@ -630,14 +630,16 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .clone-box code{font-size:12px}
   .bisect-grid{grid-template-columns:minmax(0,1fr)}
   .scan-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .scan-metric{padding:8px 9px}
+  .scan-metric .v{font-size:13px}
   .plan-meta-row .k{min-width:0}
   .readiness-actions{margin-left:0; width:100%}
   .lease-form .input{font-size:16px; min-height:44px}
   .lease-form .lease-val{flex:1 1 100%}
   .lease-ttl-field{min-height:44px}
   .lease-ttl-field .input.lease-ttl{min-height:42px; width:74px; font-size:16px}
-  .toast-host{top:calc(62px + env(safe-area-inset-top)); bottom:auto; left:auto; right:max(12px,env(safe-area-inset-right)); max-width:calc(100vw - 24px); gap:6px; align-items:flex-end}
-  .toast{padding:8px 12px; font-size:12.5px}
+  .toast-host{top:calc(8px + env(safe-area-inset-top)); bottom:auto; left:12px; right:12px; transform:none; max-width:none; gap:6px; align-items:stretch}
+  .toast{padding:8px 12px; font-size:12.5px; width:100%}
 }
 @media (max-width:440px){
   .tabs{padding-right:0; -webkit-mask-image:none; mask-image:none; gap:0}
@@ -754,9 +756,9 @@ function fmtUptime(sec){
 }
 function fmtBytes(n){
   n=Number(n)||0;
-  if(n<1024) return n+" B";
-  if(n<1024*1024) return (n/1024).toFixed(1)+" KiB";
-  return (n/1024/1024).toFixed(2)+" MiB";
+  if(n<1024) return n+"\u00a0B";
+  if(n<1024*1024) return (n/1024).toFixed(1)+"\u00a0KiB";
+  return (n/1024/1024).toFixed(2)+"\u00a0MiB";
 }
 function kindOf(v){
   if(!v) return "";
@@ -2493,7 +2495,7 @@ function renderReviewsCard(ctx){
       "</div>"+
       (rv.body?'<div class="comment-body">'+esc(rv.body)+"</div>":"")+
     "</div>";
-  }).join("") : '<div class="muted" style="font-size:13.5px">No reviews submitted yet.</div>';
+  }).join("") : (canReview ? "" : '<div class="muted" style="font-size:13.5px">No reviews submitted yet.</div>');
 
   var formHtml = canReview ?
     '<form class="inline-form" id="reviewForm" novalidate>'+
@@ -2501,13 +2503,13 @@ function renderReviewsCard(ctx){
       '<textarea class="input" id="reviewBody" rows="3" maxlength="65536" placeholder="Leave a review note (required for Request Changes or Comment)…"></textarea>'+
       '<div class="field-err" id="reviewFormErr" role="alert" hidden></div>'+
       '<div class="form-actions">'+
-        '<button class="btn btn-sm btn-primary" type="button" data-act="submit-review" data-event="approve">Approve</button>'+
+        '<button class="btn btn-sm" type="button" data-act="submit-review" data-event="approve">Approve</button>'+
         '<button class="btn btn-sm btn-danger" type="button" data-act="submit-review" data-event="request_changes">Request Changes</button>'+
         '<button class="btn btn-sm" type="button" data-act="submit-review" data-event="comment">Comment</button>'+
       "</div>"+
     "</form>" : "";
 
-  return '<div class="section-title">Reviews ('+reviews.length+")</div>"+listHtml+formHtml;
+  return '<div class="section-title">Reviews'+(reviews.length?' ('+reviews.length+')':'')+"</div>"+listHtml+formHtml;
 }
 
 function renderCommentsCard(ctx, shownInlineIds){
@@ -2516,24 +2518,25 @@ function renderCommentsCard(ctx, shownInlineIds){
   var unshownInline=comments.filter(function(cm){ return cm.path && !(shownInlineIds && cm.id && shownInlineIds[cm.id]); });
   var inlineCount=comments.length - conv.length;
   var opts={canMaintain:ctx.canMaintain, canWrite:ctx.canWrite, readOnly:ctx.readOnly};
+  var canComment=ctx.canWrite && !ctx.readOnly;
   var listHtml=conv.length
     ? conv.map(function(cm){ return renderCommentItemHtml(cm, opts, false); }).join("")
-    : '<div class="muted" style="font-size:13.5px">No conversation comments yet.</div>';
+    : (canComment ? "" : '<div class="muted" style="font-size:13.5px">No conversation comments yet.</div>');
   var extraHtml=unshownInline.length
     ? '<div class="radar-subhead">Diff Comments ('+unshownInline.length+')</div>'+
       unshownInline.map(function(cm){ return renderCommentItemHtml(cm, opts, true); }).join("")
     : "";
-  var formHtml=(ctx.canWrite && !ctx.readOnly) ?
+  var formHtml=canComment ?
     '<form class="inline-form" id="commentForm" novalidate>'+
       '<label for="commentBody" class="sr-only">Conversation comment</label>'+
       '<textarea class="input" id="commentBody" rows="3" maxlength="65536" placeholder="Add a conversation comment…"></textarea>'+
       '<div class="field-err" id="commentFormErr" role="alert" hidden></div>'+
       '<div class="form-actions">'+
-        '<button class="btn btn-sm btn-primary" type="button" data-act="submit-comment">Post Comment</button>'+
+        '<button class="btn btn-sm" type="button" data-act="submit-comment">Post Comment</button>'+
       "</div>"+
     "</form>" : "";
 
-  var title="Conversation ("+conv.length+(inlineCount?" · "+inlineCount+" inline":"")+")";
+  var title="Conversation"+((conv.length||inlineCount)?" ("+conv.length+(inlineCount?" · "+inlineCount+" inline":"")+")":"");
   return '<div class="section-title">'+title+"</div>"+listHtml+extraHtml+formHtml;
 }
 
@@ -2755,7 +2758,7 @@ async function renderRadarTrain(view,o,r,cfg,gen){
         '<div class="scan-form">'+
           '<input class="input" id="scanRefInput" type="text" value="'+esc(defaultRef)+'" placeholder="HEAD or branch" aria-label="Scan revision" spellcheck="false" autocapitalize="off">'+
           '<label class="scan-check"><input type="checkbox" id="scanSkipBinary"> Skip binary</label>'+
-          '<button class="btn btn-sm btn-primary" type="button" data-act="run-scan" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Scan</button>'+
+          '<button class="btn btn-sm" type="button" data-act="run-scan" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Scan</button>'+
         "</div>"+
         '<div id="odbScanBody"><div class="muted" style="font-size:13px">Scan a tree or delta directly from the bare ODB — no worktree checkout.</div></div>'+
       "</section>"+
@@ -2830,24 +2833,29 @@ async function loadPeer(o,r,gen){
     var stagedRow = p.staged_oid
       ? kv("Staged OID", '<span class="mono">'+esc(p.staged_oid)+"</span>"+(p.staged_at?' <span class="faint">since '+esc(fmtTime(p.staged_at))+"</span>":""))
       : "";
+    var hasSyncAt = Boolean(p.last_sync_at && !isZeroTime(p.last_sync_at));
+    var isLocalEmpty = !p.peer_url && !p.local_oid && !p.peer_oid && !p.last_synced_oid && !hasSyncAt && !(p.consecutive_failures > 0) && !p.last_error && !p.staged_oid && !(p.diverged_change_number > 0);
+    var relRaw = kindOf(p.relation)||p.relation||"";
+    var relLabel = relRaw==="empty_both" ? "in sync (empty)" : relRaw;
+    var kvRows = isLocalEmpty
+      ? kv("Mode", "Local-only primary") + kv("Peer", '<span class="muted">Not configured</span>')
+      : kv("State", kindOf(p.state)||p.state||"—")+
+        (relLabel ? kv("Relation", esc(relLabel)) : "")+
+        divRow+
+        stagedRow+
+        (p.local_oid ? kv("Local OID", '<span class="mono">'+esc(p.local_oid)+"</span>") : "")+
+        (p.peer_oid ? kv("Peer OID", '<span class="mono">'+esc(p.peer_oid)+"</span>") : "")+
+        (p.last_synced_oid ? kv("Last synced", '<span class="mono">'+esc(p.last_synced_oid)+"</span>") : "")+
+        (hasSyncAt ? kv("Last attempt", esc(fmtTime(p.last_sync_at))) : "")+
+        ((p.consecutive_failures||0) > 0 ? kv("Failures", '<span style="color:var(--red)">'+esc(String(p.consecutive_failures))+"</span>") : "")+
+        (p.last_error ? kv("Last error", esc(p.last_error)) : "")+
+        (p.peer_url ? kv("Peer URL", esc(p.peer_url)) : "");
     host.innerHTML=
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
         '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
         (canWrite?'<button class="btn btn-sm'+(p.peer_url?' btn-primary':'')+'" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>':"")+
       "</div>"+
-      '<div class="kv">'+
-        kv("State", kindOf(p.state)||p.state||"—")+
-        kv("Relation", kindOf(p.relation)||p.relation||"—")+
-        divRow+
-        stagedRow+
-        kv("Local OID", p.local_oid?('<span class="mono">'+esc(p.local_oid)+"</span>"):"—")+
-        kv("Peer OID", p.peer_oid?('<span class="mono">'+esc(p.peer_oid)+"</span>"):"—")+
-        kv("Last synced", p.last_synced_oid?('<span class="mono">'+esc(p.last_synced_oid)+"</span>"):"—")+
-        kv("Last attempt", p.last_sync_at?esc(fmtTime(p.last_sync_at)):"—")+
-        kv("Failures", String(p.consecutive_failures||0))+
-        (p.last_error?kv("Last error",esc(p.last_error)):"")+
-        kv("Peer URL", p.peer_url?esc(p.peer_url):"—")+
-      "</div>";
+      '<div class="kv">'+kvRows+"</div>";
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 function kv(k,v){ return '<span class="k">'+esc(k)+'</span><span class="v">'+v+"</span>"; }
@@ -2923,10 +2931,10 @@ async function loadRadar(o,r,gen){
     var html='<div class="kv">'+
       kv("Active changes",String(rep.active_changes||0))+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+
-      kv("Overlapping pairs",String(overlaps.length)+(conflictsCount?' (<span style="color:var(--red)">'+conflictsCount+" conflicts</span>)":""))+
-      kv("Dangling deletions",dangling.length?('<span style="color:var(--red)">'+dangling.length+"</span>"):"0")+
-      kv("Budget alerts",budgets.length?('<span style="color:var(--amber)">'+budgets.length+"</span>"):"0")+
-      kv("Hotspot contention",String(hot.length))+"</div>";
+      (overlaps.length ? kv("Overlapping pairs",String(overlaps.length)+(conflictsCount?' (<span style="color:var(--red)">'+conflictsCount+" conflicts</span>)":"")) : "")+
+      (dangling.length ? kv("Dangling deletions",'<span style="color:var(--red)">'+dangling.length+"</span>") : "")+
+      (budgets.length ? kv("Budget alerts",'<span style="color:var(--amber)">'+budgets.length+"</span>") : "")+
+      (hot.length ? kv("Hotspot contention",String(hot.length)) : "")+"</div>";
 
     if(overlaps.length){
       html+='<div class="radar-subhead">Pairwise Overlaps</div>'+overlaps.slice(0,10).map(function(p){
@@ -3013,7 +3021,8 @@ async function loadTrain(o,r,gen){
       (canMaintain ? '<button class="btn btn-sm btn-primary" type="button" data-act="train-execute" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Execute Train</button>' : "")+
     "</div>" : "")+
     '<div class="kv">'+
-      kv("Clean",String(rep.clean_count||0))+kv("Blocked",String(rep.blocked_count||0))+
+      kv("Clean",String(rep.clean_count||0))+
+      ((rep.blocked_count||0)>0 ? kv("Blocked",String(rep.blocked_count)) : "")+
       kv("Base",'<span class="mono">'+esc(shortOid(rep.base_oid))+"</span>")+"</div>";
     if(entries.length){
       html+='<div style="margin-top:10px">'+entries.map(function(e){
@@ -3110,24 +3119,24 @@ function paintPlanner(o,r){
       "</label>";
     }).join("")+"</div>";
     var count=selectedPlannerNums(ps).length;
-    var hasPlanExec=Boolean(ps.plan && Array.isArray(ps.plan.included) && ps.plan.included.length>0 && ps.plan.batch_digest);
     html+='<div class="planner-toolbar">'+
-      '<button class="btn btn-sm'+(hasPlanExec?'':' btn-primary')+'" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
+      '<button class="btn btn-sm" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":'Plan Batch <span class="num" id="planSelectedCount">('+count+")</span>")+"</button>"+
       '<label class="scan-check"><input type="checkbox" id="planMaterialize" data-act="plan-materialize"'+(ps.materialize?" checked":"")+(ps.busy?" disabled":"")+'> Materialize speculative commit</label>'+
-      '<span class="muted" id="planSelectedCount" style="font-size:12px">'+count+' selected</span>'+
     "</div>";
   }
   html+='<div id="plannerResult">'+renderPlanResult(o,r,ps)+"</div>";
   host.innerHTML=html;
+  var trainExec=$('[data-act="train-execute"]');
+  if(trainExec) trainExec.classList.toggle("btn-primary", !$("#execBatchBtn"));
 }
 function planDigestHtml(digest){
   if(!digest) return '<span class="muted" style="font-size:12px">no digest</span>';
   var shown=String(digest).length>16?String(digest).slice(0,16):String(digest);
-  return '<button class="plan-digest" type="button" data-act="copy" data-copy="'+esc(digest)+'" title="Copy batch digest: '+esc(digest)+'">'+esc(shown)+"</button>";
+  return '<button class="sha-chip plan-digest" type="button" data-act="copy" data-copy="'+esc(digest)+'" title="Copy batch digest: '+esc(digest)+'">'+esc(shown)+"</button>";
 }
 function planTreeHtml(oid){
   if(!oid) return '<span class="faint">—</span>';
-  return '<span class="mono" title="'+esc(oid)+'">'+esc(shortOid(oid))+"</span>";
+  return '<button class="sha-chip" type="button" data-act="copy" data-copy="'+esc(oid)+'" title="Copy final tree OID: '+esc(oid)+'">'+esc(shortOid(oid))+"</button>";
 }
 function driftVerdictHtml(v){
   if(!v) return '<span class="pill">not checked</span>';
@@ -3318,21 +3327,18 @@ function renderReadiness(o,r,cfg){
         '<button class="btn btn-sm" id="runMaintainBtn" type="button" data-act="run-maintain" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Maintenance</button>'+
       '</div>'
     : "";
+  var rows =
+    (cfg.bundle_uri ? kv("Bundle URI", '<span class="mono">'+esc(cfg.bundle_uri)+"</span>") : "")+
+    (cfg.upstream_url ? kv("Upstream", '<span class="mono">'+esc(cfg.upstream_url)+"</span>") : "")+
+    (cfg.mirror_url ? kv("Mirror", '<span class="mono">'+esc(cfg.mirror_url)+"</span>") : "")+
+    (hidden.length ? '<div class="k kv-wide-k">Hidden ref prefixes</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "");
   return '<div class="readiness-head">'+
       '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+
       '<span class="pill '+(shadow?"info":"")+'">'+esc(modeKind)+"</span>"+
       '<span class="pill '+(shadow?"ok":"")+'">read-through '+(shadow?"enabled":"off")+"</span>"+
       maintBtns+
     "</div>"+
-    '<div class="kv">'+
-      kv("Bundle access", esc(access))+
-      kv("Bundle URI", cfg.bundle_uri?'<span class="mono">'+esc(cfg.bundle_uri)+"</span>":'<span class="faint">not configured</span>')+
-      kv("Mode", esc(modeKind))+
-      kv("Read-through", shadow?"pull-on-miss (shadow)":"disabled (primary)")+
-      kv("Upstream", cfg.upstream_url?'<span class="mono">'+esc(cfg.upstream_url)+"</span>":'<span class="faint">none</span>')+
-      kv("Mirror", cfg.mirror_url?'<span class="mono">'+esc(cfg.mirror_url)+"</span>":'<span class="faint">none</span>')+
-      kv("Hidden ref prefixes", hidden.length?'<div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div>":'<span class="faint">none</span>')+
-    "</div>";
+    (rows ? '<div class="kv">'+rows+"</div>" : '<div class="muted" style="font-size:13px">Default primary storage — no bundle URI or mirror configured.</div>');
 }
 function renderMaintainResult(res){
   res=res||{};
@@ -3979,7 +3985,7 @@ document.addEventListener("change", function(e){
     var ps=plannerState(po,pr);
     ps.selected[planChk.dataset.num]=planChk.checked;
     var count=selectedPlannerNums(ps).length;
-    var cntEl=$("#planSelectedCount"); if(cntEl) cntEl.textContent=count+" selected";
+    var cntEl=$("#planSelectedCount"); if(cntEl) cntEl.textContent="("+count+")";
     var planBtn=$("#planBatchBtn"); if(planBtn) planBtn.disabled=ps.busy||!count;
     return;
   }
