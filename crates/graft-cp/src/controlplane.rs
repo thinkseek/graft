@@ -30,10 +30,14 @@ use graft_core::push_rbac_verified::{
     graft_push_rbac_role_at_least,
 };
 use graft_core::reconcile_gates_verified::{
-    GraftReconcileGatesAttestationDecision, GraftReconcileGatesDriftClass,
-    GraftReconcileGatesPeerRel, GraftReconcileGatesReconcileAction, GraftReconcileGatesRepoMode,
-    graft_reconcile_gates_decide_attestation_gate, graft_reconcile_gates_decide_main_drift,
-    graft_reconcile_gates_decide_peer_reconcile,
+    GraftReconcileGatesAttestationDecision, GraftReconcileGatesBatchExecuteVerdict,
+    GraftReconcileGatesDriftClass, GraftReconcileGatesFailureBucket,
+    GraftReconcileGatesPeerHealAction, GraftReconcileGatesPeerRel,
+    GraftReconcileGatesReconcileAction, GraftReconcileGatesRepoMode,
+    GraftReconcileGatesSagaOutcome, graft_reconcile_gates_decide_attestation_gate,
+    graft_reconcile_gates_decide_batch_execute, graft_reconcile_gates_decide_batch_saga_rollback,
+    graft_reconcile_gates_decide_main_drift, graft_reconcile_gates_decide_peer_reconcile,
+    graft_reconcile_gates_decide_peer_self_heal,
 };
 use graft_core::text::short_oid;
 use graft_core::traits::{ControlPlaneClient, DataPlaneClient, RpcError};
@@ -3412,7 +3416,15 @@ impl ControlPlane {
         let mutation_lock = self.repo_mutation_lock(owner, name);
         let _mutation_guard = mutation_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = self.store.get_repo(owner, name)?;
-        if cfg.mode != graft_core::model::RepoModeKind::Primary {
+        if cairn_batch_execute_verdict(
+            cfg.mode,
+            true,
+            true,
+            true,
+            GraftReconcileGatesAttestationDecision::Pass,
+            true,
+        ) != GraftReconcileGatesBatchExecuteVerdict::ExecuteAtomic
+        {
             return Err(CpError::invalid(format!(
                 "repository {} is in {} mode; batch train execute requires mode=primary",
                 cfg.full_name(),
@@ -3433,7 +3445,16 @@ impl ControlPlane {
         }
         let base_oid = base_res.oid;
         let pinned_base = req.base_oid.trim();
-        if !pinned_base.is_empty() && pinned_base != base_oid {
+        let base_matches = pinned_base.is_empty() || pinned_base == base_oid;
+        if cairn_batch_execute_verdict(
+            cfg.mode,
+            base_matches,
+            true,
+            true,
+            GraftReconcileGatesAttestationDecision::Pass,
+            true,
+        ) != GraftReconcileGatesBatchExecuteVerdict::ExecuteAtomic
+        {
             return Err(CpError::conflict(format!(
                 "base_oid mismatch for {}/{}: supplied {pinned_base} but live {} is {base_oid}",
                 cfg.owner, cfg.name, cfg.default_branch
@@ -3448,7 +3469,16 @@ impl ControlPlane {
         };
         let mut plan = self.plan_train_batch_core(&cfg, &base_oid, &tp, &plan_req)?;
         let supplied_digest = req.batch_digest.trim();
-        if plan.batch_digest.is_empty() || plan.batch_digest != supplied_digest {
+        let digest_matches = !plan.batch_digest.is_empty() && plan.batch_digest == supplied_digest;
+        if cairn_batch_execute_verdict(
+            cfg.mode,
+            base_matches,
+            digest_matches,
+            true,
+            GraftReconcileGatesAttestationDecision::Pass,
+            true,
+        ) != GraftReconcileGatesBatchExecuteVerdict::ExecuteAtomic
+        {
             return Err(CpError::conflict(format!(
                 "batch_digest mismatch for {}/{}: supplied {supplied_digest:?} but live batch digest is {:?}",
                 cfg.owner, cfg.name, plan.batch_digest
@@ -3456,62 +3486,106 @@ impl ControlPlane {
         }
         self.materialize_batch_plan_locked(owner, name, &mut plan, actor)?;
         let speculative_commit_oid = plan.speculative_commit_oid.clone();
-        if plan.included.is_empty() || speculative_commit_oid.is_empty() {
-            return Err(CpError::conflict(format!(
-                "batch for {}/{} has no materialized speculative commit",
-                cfg.owner, cfg.name
-            )));
-        }
-        let exact = self.store.latest_attestations_exact(
-            owner,
-            name,
-            &speculative_commit_oid,
-            &base_oid,
-            &plan.policy_hash,
-        )?;
-        if !slot_passes(&tp.required_checks, &exact) {
-            let detail = match evaluate_required_gate(&tp.required_checks, &exact) {
-                RequiredGate::Passed {} => "no passing attestation".to_string(),
-                RequiredGate::Failed { missing, failed } => {
-                    let mut parts = Vec::new();
-                    if !missing.is_empty() {
-                        parts.push(format!("missing=[{}]", missing.join(",")));
-                    }
-                    if !failed.is_empty() {
-                        let names = failed
-                            .iter()
-                            .map(|f| f.check.clone())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        parts.push(format!("failed=[{names}]"));
-                    }
-                    parts.join("; ")
-                }
-            };
-            return Err(CpError::conflict(format!(
-                "batch attestations incomplete for {}/{} speculative commit {}: {detail}; required_checks=[{}] expected=(base_oid={base_oid},head_oid={speculative_commit_oid},policy_hash={})",
-                cfg.owner,
-                cfg.name,
-                speculative_commit_oid,
-                tp.required_checks.join(","),
-                plan.policy_hash
-            )));
-        }
+        let has_spec_commit = !plan.included.is_empty() && !speculative_commit_oid.is_empty();
+        let (exact, att_decision) = if has_spec_commit {
+            let exact = self.store.latest_attestations_exact(
+                owner,
+                name,
+                &speculative_commit_oid,
+                &base_oid,
+                &plan.policy_hash,
+            )?;
+            let decision = attestation_gate_decision(&tp.required_checks, &exact);
+            (exact, decision)
+        } else {
+            (Vec::new(), GraftReconcileGatesAttestationDecision::Hold)
+        };
         let included = plan.included.clone();
         let mut prev_changes: Vec<Change> = Vec::with_capacity(included.len());
-        for e in &included {
-            let latest = self.store.get_change(owner, name, e.change_number)?;
-            if !matches!(
-                latest.state,
-                ChangeStateKind::Open | ChangeStateKind::Queued
-            ) || latest.head_oid != e.head_oid
-            {
-                return Err(CpError::conflict(format!(
-                    "batch change #{} changed concurrently; re-plan and re-attest",
-                    e.change_number
+        let mut stale_change: Option<i64> = None;
+        if has_spec_commit && att_decision == GraftReconcileGatesAttestationDecision::Pass {
+            for e in &included {
+                let latest = self.store.get_change(owner, name, e.change_number)?;
+                if !matches!(
+                    latest.state,
+                    ChangeStateKind::Open | ChangeStateKind::Queued
+                ) || latest.head_oid != e.head_oid
+                {
+                    stale_change = Some(e.change_number);
+                    break;
+                }
+                prev_changes.push(latest);
+            }
+        }
+        let changes_fresh = stale_change.is_none();
+        match cairn_batch_execute_verdict(
+            cfg.mode,
+            base_matches,
+            digest_matches,
+            has_spec_commit,
+            att_decision,
+            changes_fresh,
+        ) {
+            GraftReconcileGatesBatchExecuteVerdict::ExecuteAtomic => {}
+            GraftReconcileGatesBatchExecuteVerdict::RejectNonPrimary => {
+                return Err(CpError::invalid(format!(
+                    "repository {} is in {} mode; batch train execute requires mode=primary",
+                    cfg.full_name(),
+                    cfg.mode.as_str()
                 )));
             }
-            prev_changes.push(latest);
+            GraftReconcileGatesBatchExecuteVerdict::RejectBaseDrift => {
+                return Err(CpError::conflict(format!(
+                    "base_oid mismatch for {}/{}: supplied {pinned_base} but live {} is {base_oid}",
+                    cfg.owner, cfg.name, cfg.default_branch
+                )));
+            }
+            GraftReconcileGatesBatchExecuteVerdict::RejectDigestMismatch => {
+                return Err(CpError::conflict(format!(
+                    "batch_digest mismatch for {}/{}: supplied {supplied_digest:?} but live batch digest is {:?}",
+                    cfg.owner, cfg.name, plan.batch_digest
+                )));
+            }
+            GraftReconcileGatesBatchExecuteVerdict::RejectUnmaterialized => {
+                return Err(CpError::conflict(format!(
+                    "batch for {}/{} has no materialized speculative commit",
+                    cfg.owner, cfg.name
+                )));
+            }
+            GraftReconcileGatesBatchExecuteVerdict::RejectAttestationIncomplete => {
+                let detail = match evaluate_required_gate(&tp.required_checks, &exact) {
+                    RequiredGate::Passed {} => "no passing attestation".to_string(),
+                    RequiredGate::Failed { missing, failed } => {
+                        let mut parts = Vec::new();
+                        if !missing.is_empty() {
+                            parts.push(format!("missing=[{}]", missing.join(",")));
+                        }
+                        if !failed.is_empty() {
+                            let names = failed
+                                .iter()
+                                .map(|f| f.check.clone())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            parts.push(format!("failed=[{names}]"));
+                        }
+                        parts.join("; ")
+                    }
+                };
+                return Err(CpError::conflict(format!(
+                    "batch attestations incomplete for {}/{} speculative commit {}: {detail}; required_checks=[{}] expected=(base_oid={base_oid},head_oid={speculative_commit_oid},policy_hash={})",
+                    cfg.owner,
+                    cfg.name,
+                    speculative_commit_oid,
+                    tp.required_checks.join(","),
+                    plan.policy_hash
+                )));
+            }
+            GraftReconcileGatesBatchExecuteVerdict::RejectConcurrentChange => {
+                return Err(CpError::conflict(format!(
+                    "batch change #{} changed concurrently; re-plan and re-attest",
+                    stale_change.unwrap_or(0)
+                )));
+            }
         }
         let branch_ref = format!("refs/heads/{}", cfg.default_branch);
         self.run_fenced_epoch(owner, name, |epoch| {
@@ -3558,7 +3632,7 @@ impl ControlPlane {
                 }
             }
         }
-        if guard_missed {
+        let (ref_reverted, ref_at_base) = if guard_missed {
             let revert = self.run_fenced_epoch(owner, name, |epoch| {
                 self.dp.update_ref(UpdateRefRequest {
                     owner: owner.to_string(),
@@ -3569,10 +3643,11 @@ impl ControlPlane {
                     fencing_epoch: epoch,
                 })
             });
-            let branch_at_base = match revert {
-                Ok(()) => true,
-                Err(_) => self
-                    .dp
+            let reverted = revert.is_ok();
+            let at_base = if reverted {
+                true
+            } else {
+                self.dp
                     .resolve_ref(ResolveRefRequest {
                         owner: owner.to_string(),
                         name: name.to_string(),
@@ -3580,9 +3655,15 @@ impl ControlPlane {
                         git_env: Vec::new(),
                     })
                     .map(|r| r.found && r.oid == base_oid)
-                    .unwrap_or(false),
+                    .unwrap_or(false)
             };
-            if branch_at_base {
+            (reverted, at_base)
+        } else {
+            (false, false)
+        };
+        match cairn_batch_saga_outcome(guard_missed, ref_reverted, ref_at_base) {
+            GraftReconcileGatesSagaOutcome::CommitOk => {}
+            GraftReconcileGatesSagaOutcome::RollbackChanges => {
                 for (prev, saved) in saved_changes.iter().rev() {
                     let _ = self.store.update_change_if(
                         owner,
@@ -3595,11 +3676,22 @@ impl ControlPlane {
                         |c| *c = prev.clone(),
                     );
                 }
+                return Err(CpError::Storage(format!(
+                    "batch landing compensation for {owner}/{name}: branch {} reverted=true",
+                    cfg.default_branch
+                )));
             }
-            return Err(CpError::Storage(format!(
-                "batch landing compensation for {owner}/{name}: branch {} reverted={branch_at_base}",
-                cfg.default_branch
-            )));
+            GraftReconcileGatesSagaOutcome::HaltBranchStillMoved => {
+                timex::log_line(format!(
+                    "ReconcileRequired: batch landing compensation for {owner}/{name} halted because branch {} could not be confirmed at base {}",
+                    cfg.default_branch,
+                    short_oid(&base_oid)
+                ));
+                return Err(CpError::Storage(format!(
+                    "batch landing compensation for {owner}/{name}: branch {} reverted=false (ReconcileRequired)",
+                    cfg.default_branch
+                )));
+            }
         }
         let mut released_leases = 0usize;
         let mut landed_changes: Vec<i64> = Vec::with_capacity(saved_changes.len());
@@ -5488,7 +5580,9 @@ impl ControlPlane {
         actor: &str,
     ) -> CpResult<PeerHealReport> {
         let cfg = self.store.get_repo(owner, name)?;
-        if cfg.mode != graft_core::model::RepoModeKind::Primary {
+        if cairn_peer_self_heal_action(cfg.mode, &PeerRelation::Equal {}, false, true, 0)
+            == GraftReconcileGatesPeerHealAction::RejectNonPrimary
+        {
             return Err(CpError::invalid(format!(
                 "peer heal requires mode=primary (got {}) for {}",
                 cfg.mode.as_str(),
@@ -5506,12 +5600,35 @@ impl ControlPlane {
             .store
             .get_peer_status(owner, name)?
             .ok_or_else(|| CpError::conflict(format!("peer status missing for {repo_key}")))?;
-        if !matches!(status.state, PeerSyncState::Diverged {}) || status.diverged_change_number <= 0
-        {
-            return Err(CpError::conflict(format!(
-                "repository {repo_key} is not in diverged state (state={})",
-                status.state.kind_str()
-            )));
+        let effective_rel = effective_peer_heal_relation(&status);
+        match cairn_peer_self_heal_action(
+            cfg.mode,
+            &effective_rel,
+            true,
+            true,
+            status.consecutive_failures,
+        ) {
+            GraftReconcileGatesPeerHealAction::AutoMergeDiverged => {}
+            GraftReconcileGatesPeerHealAction::RejectNonPrimary => {
+                return Err(CpError::invalid(format!(
+                    "peer heal requires mode=primary (got {}) for {repo_key}",
+                    cfg.mode.as_str()
+                )));
+            }
+            GraftReconcileGatesPeerHealAction::EscalateCircuitOpen => {
+                return Err(CpError::conflict(format!(
+                    "peer heal circuit open for {repo_key}: {} consecutive failures",
+                    status.consecutive_failures
+                )));
+            }
+            GraftReconcileGatesPeerHealAction::NoOp
+            | GraftReconcileGatesPeerHealAction::BackoffRetry
+            | GraftReconcileGatesPeerHealAction::OpenDivergedChange => {
+                return Err(CpError::conflict(format!(
+                    "repository {repo_key} is not in diverged state (state={})",
+                    status.state.kind_str()
+                )));
+            }
         }
         let change_num = status.diverged_change_number;
         let change = self
@@ -5534,10 +5651,26 @@ impl ControlPlane {
             )));
         }
         let (evaluated, _tp) = self.evaluate_change(owner, name, &[], change)?;
-        match evaluated.mergeability.kind {
-            MergeabilityKind::Clean => {}
-            MergeabilityKind::Conflict if evaluated.mergeability.mechanical_only => {}
-            MergeabilityKind::Conflict => {
+        let merge_clean = match evaluated.mergeability.kind {
+            MergeabilityKind::Clean => true,
+            MergeabilityKind::Conflict => evaluated.mergeability.mechanical_only,
+            MergeabilityKind::Unchecked => false,
+        };
+        match cairn_peer_self_heal_action(
+            cfg.mode,
+            &effective_rel,
+            merge_clean,
+            true,
+            status.consecutive_failures,
+        ) {
+            GraftReconcileGatesPeerHealAction::AutoMergeDiverged => {}
+            GraftReconcileGatesPeerHealAction::OpenDivergedChange => {
+                if evaluated.mergeability.kind == MergeabilityKind::Unchecked {
+                    return Err(CpError::conflict(format!(
+                        "unable to verify mergeability for diverged change #{change_num}: {}",
+                        evaluated.mergeability.reason
+                    )));
+                }
                 return Ok(PeerHealReport {
                     repo: repo_key,
                     change_number: change_num,
@@ -5548,10 +5681,23 @@ impl ControlPlane {
                     peer_status: status,
                 });
             }
-            MergeabilityKind::Unchecked => {
+            GraftReconcileGatesPeerHealAction::RejectNonPrimary => {
+                return Err(CpError::invalid(format!(
+                    "peer heal requires mode=primary (got {}) for {repo_key}",
+                    cfg.mode.as_str()
+                )));
+            }
+            GraftReconcileGatesPeerHealAction::EscalateCircuitOpen => {
                 return Err(CpError::conflict(format!(
-                    "unable to verify mergeability for diverged change #{change_num}: {}",
-                    evaluated.mergeability.reason
+                    "peer heal circuit open for {repo_key}: {} consecutive failures",
+                    status.consecutive_failures
+                )));
+            }
+            GraftReconcileGatesPeerHealAction::NoOp
+            | GraftReconcileGatesPeerHealAction::BackoffRetry => {
+                return Err(CpError::conflict(format!(
+                    "repository {repo_key} is not in diverged state (state={})",
+                    status.state.kind_str()
                 )));
             }
         }
@@ -5603,6 +5749,38 @@ impl ControlPlane {
             outcome: PeerHealOutcome::HealedSynced {},
             peer_status,
         })
+    }
+
+    /// Opt-in automatic lossless peer-divergence heal gated by the
+    /// Cairn-verified `decide_peer_self_heal` kernel.
+    pub fn maybe_auto_heal_diverged_peer(
+        &self,
+        owner: &str,
+        name: &str,
+        actor: &str,
+        auto_heal_enabled: bool,
+    ) -> CpResult<Option<PeerHealReport>> {
+        let cfg = self.store.get_repo(owner, name)?;
+        let Some(status) = self.store.get_peer_status(owner, name)? else {
+            return Ok(None);
+        };
+        let effective_rel = effective_peer_heal_relation(&status);
+        match cairn_peer_self_heal_action(
+            cfg.mode,
+            &effective_rel,
+            true,
+            auto_heal_enabled,
+            status.consecutive_failures,
+        ) {
+            GraftReconcileGatesPeerHealAction::AutoMergeDiverged => {
+                self.try_heal_diverged_peer(owner, name, actor).map(Some)
+            }
+            GraftReconcileGatesPeerHealAction::RejectNonPrimary
+            | GraftReconcileGatesPeerHealAction::EscalateCircuitOpen
+            | GraftReconcileGatesPeerHealAction::OpenDivergedChange
+            | GraftReconcileGatesPeerHealAction::BackoffRetry
+            | GraftReconcileGatesPeerHealAction::NoOp => Ok(None),
+        }
     }
 
     /// Losslessly heal a diverged peer tip, returning `CpError::Conflict` when
@@ -9129,13 +9307,12 @@ fn first_eviction_failure(required: &[String], exact: &[Attestation]) -> Option<
     None
 }
 
-/// Classify a peer-reconciliation action through the Cairn-verified kernel.
-#[must_use]
-pub fn peer_reconcile_action(
-    mode: graft_core::model::RepoModeKind,
-    relation: &PeerRelation,
-) -> GraftReconcileGatesReconcileAction {
-    let cairn_mode = match mode {
+/// Failure count at which peer self-heal transitions from `FailuresLow` to
+/// `FailuresHigh` (aligning with the 600s backoff ceiling).
+pub const PEER_FAILURE_HIGH_THRESHOLD: u32 = 5;
+
+fn cairn_repo_mode(mode: graft_core::model::RepoModeKind) -> GraftReconcileGatesRepoMode {
+    match mode {
         graft_core::model::RepoModeKind::Primary => GraftReconcileGatesRepoMode::Primary,
         graft_core::model::RepoModeKind::ShadowReadOnly => {
             GraftReconcileGatesRepoMode::ShadowReadOnly
@@ -9143,8 +9320,11 @@ pub fn peer_reconcile_action(
         graft_core::model::RepoModeKind::ShadowWriteThrough => {
             GraftReconcileGatesRepoMode::ShadowWriteThrough
         }
-    };
-    let cairn_rel = match relation {
+    }
+}
+
+fn cairn_peer_rel(relation: &PeerRelation) -> GraftReconcileGatesPeerRel {
+    match relation {
         PeerRelation::EmptyBoth {} => GraftReconcileGatesPeerRel::EmptyBoth,
         PeerRelation::LocalOnly {} => GraftReconcileGatesPeerRel::LocalOnly,
         PeerRelation::PeerOnly {} => GraftReconcileGatesPeerRel::PeerOnly,
@@ -9152,8 +9332,90 @@ pub fn peer_reconcile_action(
         PeerRelation::LocalAhead {} => GraftReconcileGatesPeerRel::LocalAhead,
         PeerRelation::PeerAhead {} => GraftReconcileGatesPeerRel::PeerAhead,
         PeerRelation::Diverged { .. } => GraftReconcileGatesPeerRel::Diverged,
-    };
-    graft_reconcile_gates_decide_peer_reconcile(cairn_mode, cairn_rel)
+    }
+}
+
+/// Map consecutive peer failures into the Cairn-verified failure bucket.
+#[must_use]
+pub fn cairn_peer_failure_bucket(consecutive_failures: u32) -> GraftReconcileGatesFailureBucket {
+    match consecutive_failures {
+        0 => GraftReconcileGatesFailureBucket::FailuresNone,
+        1..PEER_FAILURE_HIGH_THRESHOLD => GraftReconcileGatesFailureBucket::FailuresLow,
+        _ => GraftReconcileGatesFailureBucket::FailuresHigh,
+    }
+}
+
+/// Evaluate CAP-19 batch train execution through the Cairn-verified kernel.
+#[must_use]
+pub fn cairn_batch_execute_verdict(
+    mode: graft_core::model::RepoModeKind,
+    base_matches: bool,
+    digest_matches: bool,
+    has_spec_commit: bool,
+    att: GraftReconcileGatesAttestationDecision,
+    changes_fresh: bool,
+) -> GraftReconcileGatesBatchExecuteVerdict {
+    graft_reconcile_gates_decide_batch_execute(
+        cairn_repo_mode(mode),
+        base_matches,
+        digest_matches,
+        has_spec_commit,
+        att,
+        changes_fresh,
+    )
+}
+
+/// Evaluate CAP-19 post-CAS saga rollback compensation via the Cairn kernel.
+#[must_use]
+pub fn cairn_batch_saga_outcome(
+    guard_missed: bool,
+    ref_reverted: bool,
+    ref_at_base: bool,
+) -> GraftReconcileGatesSagaOutcome {
+    graft_reconcile_gates_decide_batch_saga_rollback(guard_missed, ref_reverted, ref_at_base)
+}
+
+/// Evaluate peer divergence self-heal and circuit-breaker action via Cairn.
+#[must_use]
+pub fn cairn_peer_self_heal_action(
+    mode: graft_core::model::RepoModeKind,
+    relation: &PeerRelation,
+    merge_clean: bool,
+    auto_heal_enabled: bool,
+    consecutive_failures: u32,
+) -> GraftReconcileGatesPeerHealAction {
+    graft_reconcile_gates_decide_peer_self_heal(
+        cairn_repo_mode(mode),
+        cairn_peer_rel(relation),
+        merge_clean,
+        auto_heal_enabled,
+        cairn_peer_failure_bucket(consecutive_failures),
+    )
+}
+
+fn effective_peer_heal_relation(status: &PeerStatus) -> PeerRelation {
+    if matches!(status.state, PeerSyncState::Diverged {}) && status.diverged_change_number > 0 {
+        if matches!(status.relation, PeerRelation::Diverged { .. }) {
+            status.relation.clone()
+        } else {
+            PeerRelation::Diverged {
+                merge_base: String::new(),
+            }
+        }
+    } else if matches!(status.relation, PeerRelation::Diverged { .. }) {
+        PeerRelation::Equal {}
+    } else {
+        status.relation.clone()
+    }
+}
+
+/// Classify a peer-reconciliation action through the Cairn-verified kernel.
+#[must_use]
+pub fn peer_reconcile_action(
+    mode: graft_core::model::RepoModeKind,
+    relation: &PeerRelation,
+) -> GraftReconcileGatesReconcileAction {
+    graft_reconcile_gates_decide_peer_reconcile(cairn_repo_mode(mode), cairn_peer_rel(relation))
 }
 
 /// Build a [`graft_core::model::MainDriftVerdict`] through the Cairn-verified kernel.
@@ -9491,8 +9753,14 @@ fn peer_stage_grace_secs() -> i64 {
 }
 
 fn peer_failed_backoff(consecutive_failures: u32) -> Duration {
-    let shift = consecutive_failures.saturating_sub(1).min(4);
-    Duration::from_secs(60u64.saturating_mul(1u64 << shift).min(600))
+    match cairn_peer_failure_bucket(consecutive_failures) {
+        GraftReconcileGatesFailureBucket::FailuresNone => Duration::from_secs(60),
+        GraftReconcileGatesFailureBucket::FailuresLow => {
+            let shift = consecutive_failures.saturating_sub(1).min(3);
+            Duration::from_secs(60u64.saturating_mul(1u64 << shift))
+        }
+        GraftReconcileGatesFailureBucket::FailuresHigh => Duration::from_secs(600),
+    }
 }
 
 fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
@@ -9521,7 +9789,18 @@ fn peer_poll_interval(cp: &ControlPlane, base_interval: Duration) -> Duration {
                     };
                     staged.min(base_interval)
                 }
-                PeerSyncState::Failed {} => peer_failed_backoff(st.consecutive_failures),
+                PeerSyncState::Failed {} => match cairn_peer_self_heal_action(
+                    cfg.mode,
+                    &st.relation,
+                    false,
+                    false,
+                    st.consecutive_failures,
+                ) {
+                    GraftReconcileGatesPeerHealAction::EscalateCircuitOpen => {
+                        Duration::from_secs(600)
+                    }
+                    _ => peer_failed_backoff(st.consecutive_failures),
+                },
                 _ => base_interval,
             },
             _ => base_interval,
