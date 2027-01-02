@@ -1,0 +1,27 @@
+{
+  "id": 18,
+  "title": "Graft Wave 12 018 [graft-cli]: Add graft repo get & Complete Policy Flags (--scan-exclude-glob/--hotspot-path)",
+  "feature": "cap-graft-daemon-and-cli",
+  "files": [
+    "crates/graft/src/args.rs",
+    "crates/graft/src/commands.rs",
+    "crates/graft/src/render.rs",
+    "crates/graftd/tests/ops_ci_link4_e2e.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Close the final CLI-to-controlplane policy gap after Wave 11 013/014: add `graft repo get [owner/name]` (`GET /api/v1/repos/{o}/{r}`) with structured table and JSON rendering of all repository policy fields, and extend `graft repo update` with `--scan-exclude-glob` / `--clear-scan-exclude-globs` and `--hotspot-path` / `--clear-hotspot-paths` using the existing closed Sum `ListPatch` enum.",
+    "types": [
+      "RepoAction = Create { .. } | List { .. } | Get(RepoGetArgs) | Update(RepoUpdateArgs) | Delete { .. }",
+      "ListPatch = Unchanged {} | Replace { values: Vec<String> }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY crates/graft/src/args.rs, crates/graft/src/commands.rs, crates/graft/src/render.rs, and crates/graftd/tests/ops_ci_link4_e2e.rs",
+      "Zero bool Cartesian structs (`scripts/check-adt.py` 0 violations; reuse closed Sum `ListPatch`), zero `#[allow(...)]`, zero `unsafe`, net formatted prod LOC <= +350 (`scripts/check-pr-bloat.py`)",
+      "`graft repo get [owner/name]` resolves repo via positional arg / `--repo` / `GRAFT_REPO` / git origin, calls `GET /api/v1/repos/{owner}/{name}`, and renders full policy summary in table mode or raw JSON under `--json`",
+      "`graft repo update` rejects conflicting `--scan-exclude-glob` + `--clear-scan-exclude-globs` (and `--hotspot-path` + `--clear-hotspot-paths`) fail-closed and sends `scan_exclude_globs` / `hotspot_paths` only when supplied",
+      "`rsi/scenarios/check-graft.sh`, `cargo test --offline -p graft`, and `cargo test --offline -p graftd --test ops_ci_link4_e2e` pass 100%"
+    ]
+  },
+  "prompt": "Wave 12 Objective 018 (`cap-graft-daemon-and-cli`) — Add `graft repo get` and close CLI policy flag parity for `scan_exclude_globs` and `hotspot_paths`.\n\n**Strict Scope**: Edit ONLY `crates/graft/src/args.rs`, `crates/graft/src/commands.rs`, `crates/graft/src/render.rs`, and `crates/graftd/tests/ops_ci_link4_e2e.rs`.\n\n**Real Operator Gaps Verified at `HEAD` (`0842e6545c3d`)**:\n1. Wave 11 `013` wired server persistence for `RepoPatch.scan_exclude_globs` (`crates/graft-cp/src/store.rs:3945`) and `RepoPatch.hotspot_paths` is already supported, yet `graft repo update` (`crates/graft/src/args.rs:377`) cannot set or clear either field.\n2. `graft repo` only has `create`, `list`, `update`, and `delete` — there is no `graft repo get [owner/name]` command to inspect a single repository's effective configuration and policy without grepping `graft repo list --json`.\n\n**Required Product Changes**:\n1. **Add `graft repo get [owner/name]` (`crates/graft/src/args.rs`, `commands.rs`, `render.rs`)**:\n   - Add `RepoGetArgs { pub global: GlobalOpts, pub repo: RepoRef }` and `Command::RepoGet(RepoGetArgs)` (matching existing `repo list` / `repo update` / `repo delete` style).\n   - Parse `graft repo get [owner/name]` using standard repo resolution (`positional > --repo > GRAFT_REPO > git origin`).\n   - Execute `GET /api/v1/repos/{owner}/{name}` and render a crisp table in `render.rs` showing `repo`, `mode`, `default_branch`, `upstream_url`, `bundle_access`, `lease_enforcement`, `reject_ai_trailer`, `closed_change_retention_seconds`, `required_checks`, `hide_ref_prefixes`, `scan_exclude_globs`, and `hotspot_paths` (and raw JSON under `--json`).\n2. **Extend `graft repo update` with `scan_exclude_globs` & `hotspot_paths` (`crates/graft/src/args.rs`, `commands.rs`)**:\n   - Reuse existing `ListPatch` on `RepoUpdateArgs`:\n     - `scan_exclude_globs: ListPatch` (`--scan-exclude-glob <glob>` repeatable, or `--clear-scan-exclude-globs`; reject combining both fail-closed)\n     - `hotspot_paths: ListPatch` (`--hotspot-path <path>` repeatable, or `--clear-hotspot-paths`; reject combining both fail-closed)\n   - Register all four flags in `FLAG_SPECS`, update `--help` usage text, serialize `scan_exclude_globs` / `hotspot_paths` into the `PATCH /api/v1/repos/{o}/{r}` body only when `ListPatch::Replace { .. }`, and add unit tests in `args.rs`.\n3. **Real-Binary E2E Proof (`crates/graftd/tests/ops_ci_link4_e2e.rs`)**:\n   - Add real `graftd` + `graft` binary E2E coverage verifying: (a) `graft repo update --scan-exclude-glob 'fixtures/**' --scan-exclude-glob 'tests/**' --hotspot-path 'docs/api/**' --json` persists both fields, (b) `graft repo get <o/r>` (both table and `--json`) displays the exact persisted policy fields, and (c) `--clear-scan-exclude-globs` and `--clear-hotspot-paths` clear them cleanly, while conflicting set+clear flags exit non-zero fail-closed.\n   - Keep test literals free of raw PEM header strings.\n4. **Verify**: Run `scripts/check-adt.py`, `scripts/check-pr-bloat.py --base HEAD`, `cargo test --offline -p graft`, `cargo test --offline -p graftd --test ops_ci_link4_e2e`, and `rsi/scenarios/check-graft.sh`."
+}
