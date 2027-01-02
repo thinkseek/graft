@@ -128,7 +128,7 @@ input::placeholder,textarea::placeholder{color:var(--muted); opacity:1}
 .acct-toggle:hover{border-color:var(--faint)} .acct-toggle:active{transform:scale(.985)}
 .acct-toggle .acct-name{font-family:var(--mono); font-weight:620; max-width:14ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .acct-toggle .acct-caret{color:var(--faint); font-size:10px; line-height:1}
-.acct-avatar{width:24px; height:24px; border-radius:999px; background:var(--accent-soft); color:var(--accent);
+.acct-avatar{width:24px; height:24px; border-radius:999px; background:var(--accent); color:var(--accent-ink);
   font:700 12px/1 var(--mono); display:grid; place-items:center; flex:none}
 .who-identity{display:none; position:absolute; top:calc(100% + 8px); right:0; z-index:60; min-width:224px;
   padding:12px; border-radius:12px; background:var(--surface); border:1px solid var(--border); box-shadow:var(--shadow);
@@ -549,11 +549,16 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .scan-metric .v{font-size:16px;font-weight:720;margin-top:2px;overflow-wrap:anywhere}
 .findings-table td{overflow-wrap:anywhere}
 .readiness-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.readiness-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}
 .lease-form{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px solid var(--border)}
 .lease-form .input{padding:8px 10px;font-size:13px;width:auto;min-width:0}
 .lease-form .lease-kind{flex:0 0 auto}
 .lease-form .lease-val{flex:1 1 150px}
-.lease-form .lease-ttl{width:92px;flex:0 0 auto}
+.lease-ttl-field{display:inline-flex;align-items:center;gap:4px;padding:0 9px;border-radius:9px;border:1px solid var(--border);background:var(--surface-2);color:var(--muted);font-size:12px;flex:0 0 auto}
+.lease-ttl-field:focus-within{border-color:var(--accent)}
+.lease-ttl-field .lease-unit{font-weight:600;letter-spacing:.02em;user-select:none}
+.lease-ttl-field .input.lease-ttl{width:52px;padding:7px 1px;border:0;background:transparent;text-align:right;font-variant-numeric:tabular-nums;box-shadow:none}
+.lease-ttl-field .input.lease-ttl:focus{outline:none;box-shadow:none}
 
 footer.site{border-top:1px solid var(--border); padding:22px 0 calc(22px + env(safe-area-inset-bottom)); color:var(--faint); font-size:12.5px}
 footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap}
@@ -565,8 +570,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
 }
 @media (max-width:720px), (pointer:coarse){
   .health summary{min-height:44px; padding:11px 0}
-  .tab{display:inline-flex; align-items:center; justify-content:center; min-height:44px}
-  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px; padding:12px 11px; line-height:1.45; box-sizing:border-box}
+  .tab{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px}
+  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:45px; min-width:44px; padding:9px 13px; line-height:1.35; box-sizing:border-box}
   .icon-btn{min-width:44px; min-height:44px; width:44px; height:44px}
   .filter-chip{display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 16px}
   .ref-select,.search-input,.input{min-height:44px; font-size:16px}
@@ -612,14 +617,21 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .land-group .btn{flex:1}
   .login-card{padding:30px 24px 26px}
   .clone-box{flex:1 1 0; min-width:0; min-height:44px; padding:2px 2px 2px 10px; gap:6px}
-  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:44px; min-width:44px; padding:12px 11px; line-height:1.45; box-sizing:border-box}
+  .btn,.btn-sm{display:inline-flex; align-items:center; justify-content:center; min-height:45px; min-width:44px; padding:9px 13px; line-height:1.35; box-sizing:border-box}
   .clone-box .btn-sm{min-width:44px; min-height:44px; padding:0 10px; box-sizing:border-box}
   .clone-box code{font-size:12px}
   .bisect-grid{grid-template-columns:minmax(0,1fr)}
   .scan-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
   .plan-meta-row .k{min-width:0}
+  .readiness-actions{margin-left:0; width:100%}
   .lease-form .input{font-size:16px; min-height:44px}
   .lease-form .lease-val{flex:1 1 100%}
+  .lease-ttl-field{min-height:44px}
+  .lease-ttl-field .input.lease-ttl{min-height:42px; width:74px; font-size:16px}
+}
+@media (max-width:440px){
+  .tabs{padding-right:0; -webkit-mask-image:none; mask-image:none; gap:0}
+  .tab{padding:9px 8px; font-size:13px}
 }
 @media (max-width:640px){
   .repo-card{padding:16px}
@@ -2281,7 +2293,7 @@ function renderDiff(diffText, truncatedAt, opts){
     f.lines.forEach(function(line){
       var hm=/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if(hm){ oldN=Number(hm[1]); newN=Number(hm[2]); rows.push(diffRow("hunk","","",line,label,false)); return; }
-      if(line.indexOf("+++ ")===0 || line.indexOf("--- ")===0){ rows.push(diffRow("meta","","",line,label,false)); return; }
+      if(line.indexOf("+++ ")===0 || line.indexOf("--- ")===0 || line.indexOf("index ")===0){ return; }
       if(line.indexOf("\\ No newline")===0){ rows.push(diffRow("nonl","","",line,label,false)); return; }
       if(line.charAt(0)==="+"){
         var curNew=newN;
@@ -2751,8 +2763,8 @@ async function renderOps(view,o,r,cfg,gen){
           '<option value="path_prefix" selected>path_prefix</option>'+
           '<option value="issue">issue</option>'+
         '</select>'+
-        '<input class="input lease-val" id="leaseScopeValue" type="text" placeholder="src/ or issue #123" aria-label="Lease scope value" spellcheck="false" autocomplete="off">'+
-        '<input class="input lease-ttl" id="leaseTtlSeconds" type="number" min="60" max="86400" value="1800" aria-label="Lease TTL seconds">'+
+        '<input class="input lease-val" id="leaseScopeValue" type="text" placeholder="src/ or #123" aria-label="Lease scope value" spellcheck="false" autocomplete="off">'+
+        '<label class="lease-ttl-field" for="leaseTtlSeconds"><span class="lease-unit">TTL</span><input class="input lease-ttl" id="leaseTtlSeconds" type="number" min="60" max="86400" value="1800" aria-label="Lease TTL seconds"><span class="lease-unit">s</span></label>'+
         '<button class="btn btn-sm btn-primary" id="claimLeaseBtn" type="button" data-act="claim-lease" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Acquire Lease</button>'+
       '</form>'+
       '<div class="field-err" id="leaseFormErr" role="alert" hidden style="margin-top:6px"></div>'
@@ -2803,9 +2815,9 @@ async function loadPeer(o,r,gen){
       ? kv("Staged OID", '<span class="mono">'+esc(p.staged_oid)+"</span>"+(p.staged_at?' <span class="faint">since '+esc(fmtTime(p.staged_at))+"</span>":""))
       : "";
     host.innerHTML=
-      '<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
         '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
-        (canWrite?'<button class="btn btn-sm btn-primary" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>':"")+
+        (canWrite?'<button class="btn btn-sm'+(p.peer_url?' btn-primary':'')+'" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>':"")+
       "</div>"+
       '<div class="kv">'+
         kv("State", kindOf(p.state)||p.state||"—")+
@@ -2988,7 +3000,7 @@ async function loadTrain(o,r,gen){
         var conflictPaths=Array.isArray(e.conflict_paths)?e.conflict_paths:[];
         return '<div class="train-entry">'+
           '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13.5px">'+
-            '<span class="mono faint">'+(e.position>0?("#"+e.position):"—")+"</span>"+
+            '<span class="mono faint">'+(e.position>0?(e.position+"."):"—")+"</span>"+
             '<a style="font-weight:650" href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+e.change_number+" "+esc(e.title||"(untitled)")+"</a>"+
             '<span class="pill '+cls+'" style="font-size:11px;padding:1px 8px;margin-left:auto">'+esc(st)+"</span>"+
             (e.mechanical_only?'<span class="pill warn" style="font-size:11px;padding:1px 8px">mechanical</span>':"")+
@@ -3073,8 +3085,9 @@ function paintPlanner(o,r){
       "</label>";
     }).join("")+"</div>";
     var count=selectedPlannerNums(ps).length;
+    var hasPlanExec=Boolean(ps.plan && Array.isArray(ps.plan.included) && ps.plan.included.length>0 && ps.plan.batch_digest);
     html+='<div class="planner-toolbar">'+
-      '<button class="btn btn-sm btn-primary" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
+      '<button class="btn btn-sm'+(hasPlanExec?'':' btn-primary')+'" id="planBatchBtn" type="button" data-act="plan-batch" data-o="'+esc(o)+'" data-r="'+esc(r)+'"'+(ps.busy||!count?" disabled":"")+'>'+(ps.busy?"Planning…":"Plan Batch")+"</button>"+
       '<label class="scan-check"><input type="checkbox" id="planMaterialize" data-act="plan-materialize"'+(ps.materialize?" checked":"")+(ps.busy?" disabled":"")+'> Materialize speculative commit</label>'+
       '<span class="muted" id="planSelectedCount" style="font-size:12px">'+count+' selected</span>'+
     "</div>";
@@ -3275,8 +3288,10 @@ function renderReadiness(o,r,cfg){
   var nextAccess=isPublic?"authenticated":"public_read";
   var toggleLabel=isPublic?"Restrict to AuthenticatedOnly":"Enable PublicRead Bundles";
   var maintBtns=canMaintain
-    ? '<button class="btn btn-sm" id="toggleBundleAccessBtn" type="button" data-act="toggle-bundle-access" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-next="'+esc(nextAccess)+'">'+esc(toggleLabel)+'</button>'+
-      '<button class="btn btn-sm btn-primary" id="runMaintainBtn" type="button" data-act="run-maintain" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Maintenance</button>'
+    ? '<div class="readiness-actions">'+
+        '<button class="btn btn-sm" id="toggleBundleAccessBtn" type="button" data-act="toggle-bundle-access" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-next="'+esc(nextAccess)+'">'+esc(toggleLabel)+'</button>'+
+        '<button class="btn btn-sm" id="runMaintainBtn" type="button" data-act="run-maintain" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Run Maintenance</button>'+
+      '</div>'
     : "";
   return '<div class="readiness-head">'+
       '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+

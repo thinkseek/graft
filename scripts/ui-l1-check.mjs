@@ -159,7 +159,7 @@ async function main() {
   const chromeErr = () => chromeStderr.trim().replace(/\s+/g, ' ');
   try {
     await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/healthz`)).ok, 'graftd /healthz');
-    const cr = await fetch(`http://127.0.0.1:${port}/api/v1/repos`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ owner: 'uiowner', name: 'webdemo', default_branch: 'main', mode: 'primary' }) });
+    const cr = await fetch(`http://127.0.0.1:${port}/api/v1/repos`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ owner: 'uiowner', name: 'webdemo', default_branch: 'main', mode: 'primary', required_checks: ['ci/l1'] }) });
     if (!cr.ok) throw new Error(`create repo failed: ${cr.status}`);
     fs.mkdirSync(path.join(seedDir, 'src'));
     fs.mkdirSync(path.join(seedDir, '.graft'));
@@ -391,11 +391,6 @@ async function main() {
 
     // CAP-19: materialize speculative batch commit, verify fail-closed attestation
     // error, attest exact triple, then execute verified batch atomically.
-    const rcPatch = await fetch(`http://127.0.0.1:${port}/api/v1/repos/uiowner/webdemo`, {
-      method: 'PATCH', headers: authJson,
-      body: JSON.stringify({ required_checks: ['ci/l1'] }),
-    });
-    if (!rcPatch.ok) throw new Error(`patch required_checks failed: ${rcPatch.status}`);
     await evalJs(`location.hash='#/repo/uiowner/webdemo/radar';`);
     await waitJs('!!document.querySelector("#planMaterialize") && !!document.querySelector("#plannerBody .plan-candidate input:checked")', 'planner ready for CAP-19');
     await evalJs('if (!document.querySelector("#planMaterialize").checked) document.querySelector("#planMaterialize").click(); document.querySelector("[data-act=\'plan-batch\']").click();');
