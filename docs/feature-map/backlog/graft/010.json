@@ -1,0 +1,31 @@
+{
+  "id": 10,
+  "title": "Graft Wave 10 010 [graft-cli]: Add `graft fleet train`, `graft peer heal`, and `graft scan --baseline` CI Diff Mode",
+  "feature": "cap-graft-daemon-and-cli",
+  "files": [
+    "crates/graft/src/args.rs",
+    "crates/graft/src/commands.rs",
+    "crates/graft/src/render.rs",
+    "crates/graftd/tests/ops_ci_link4_e2e.rs"
+  ],
+  "after": [],
+  "adt_contract": {
+    "summary": "Expose Wave 9's fleet merge-train aggregator and lossless peer self-heal APIs directly in the `graft` CLI (`graft fleet train [--org <org>]`, `graft peer heal [owner/name]`) and add deterministic client-side baseline diffing to `graft scan` (`--baseline <path>` / `--write-baseline <path>`) so CI and Spawn gates can adopt zero-checkout ODB scanning without legacy false-positive churn while failing closed on any newly introduced finding.",
+    "types": [
+      "FleetAction = Train {}",
+      "FleetArgs = { action: FleetAction, org: Option<String> }",
+      "PeerAction = Status | Sync | Heal",
+      "ScanBaselineMode = Off {} | Diff { path: PathBuf } | Write { path: PathBuf }",
+      "ScanBaselineEntry = { path: String, rule_id: String, code: String }"
+    ],
+    "invariants": [
+      "Edits strictly ONLY crates/graft/src/args.rs, crates/graft/src/commands.rs, crates/graft/src/render.rs, and crates/graftd/tests/ops_ci_link4_e2e.rs",
+      "Zero bool Cartesian structs (`scripts/check-adt.py` 0 violations; represent baseline mode as a closed Sum enum rather than paired booleans), zero `#[allow(...)]`, net formatted prod LOC <= +500",
+      "`graft fleet train` calls `GET /api/v1/fleet/train` (or `GET /api/v1/orgs/{org}/train` when `--org` is supplied) without requiring `GRAFT_REPO`",
+      "`graft peer heal [owner/name]` calls `POST /api/v1/repos/{owner}/{repo}/peer/heal`, exits 0 on `HealedSynced`, and exits non-zero displaying conflict paths on HTTP 409",
+      "`graft scan --baseline <file>` fails closed (non-zero exit) on any finding whose `(path, rule_id, code)` is absent from the baseline OR when scan outcome is `truncated`, and exits 0 when all findings are pre-existing in the baseline; `--write-baseline <file>` writes a deterministic sorted JSON baseline",
+      "`rsi/scenarios/check-graft.sh` and `cargo test --offline -p graftd --test ops_ci_link4_e2e` pass 100%"
+    ]
+  },
+  "prompt": "Wave 10 Objective 010 (`cap-graft-daemon-and-cli`) — Ship CLI operator & CI workflows for Wave 9 APIs (`graft fleet train`, `graft peer heal`) and `graft scan --baseline`.\n\n**Strict Scope**: Edit ONLY `crates/graft/src/args.rs`, `crates/graft/src/commands.rs`, `crates/graft/src/render.rs`, and `crates/graftd/tests/ops_ci_link4_e2e.rs`.\n\n**Real Product Gaps Verified on Live `N252` & `desktop` (20 repos)**:\n- Wave 9 `007` shipped `GET /api/v1/fleet/train`, `GET /api/v1/orgs/{org}/train`, and `POST /api/v1/repos/{owner}/{repo}/peer/heal`, but the `graft` CLI still lacks subcommands for them, forcing operators to hand-craft `curl` calls.\n- `graft scan` fails on any historical test-fixture finding in existing repos (`thinkseek/graft`, `nwverse/persona`), blocking CI rollout because there is no `--baseline <file>` incremental diff workflow.\n\n**Required Product Changes**:\n1. **`graft fleet train [--org <org>]` (`args.rs`, `commands.rs`, `render.rs`)**:\n   - Add `Command::Fleet(FleetArgs)` with `FleetAction::Train {}` and optional `--org <org>` (plus global `--server`, `--token`, `--format table|json`, `--json`). Does NOT require `--repo`/`GRAFT_REPO`.\n   - Call `GET /api/v1/fleet/train` or `GET /api/v1/orgs/{org}/train` and render both JSON (`--json`) and a concise table showing fleet totals (`total_repos`, `open`, `clean`, `blocked`, `unhealthy`, `diverged`) plus per-repo rows.\n2. **`graft peer heal [owner/name]` (`args.rs`, `commands.rs`, `render.rs`)**:\n   - Extend `PeerAction` with `Heal` calling `POST /api/v1/repos/{owner}/{repo}/peer/heal` with `{}`.\n   - Render healed summary (`repo`, `change_number`, `merged_commit_oid`, `peer_state`) in table & JSON modes, and surface HTTP 409 conflict details cleanly with non-zero exit.\n3. **`graft scan --baseline <file>` & `--write-baseline <file>` (`args.rs`, `commands.rs`, `render.rs`)**:\n   - Model baseline behavior as a closed Sum enum `ScanBaselineMode` (reject supplying both `--baseline` and `--write-baseline` in `parse_scan`).\n   - Baseline JSON schema: `{\"schema_version\": 1, \"entries\": [{\"path\": \"...\", \"rule_id\": \"...\", \"code\": \"...\"}]}` sorted and deduplicated.\n   - With `--write-baseline <file>`: run `/scan`, refuse to write if outcome is `truncated`, otherwise atomically write sorted baseline JSON and exit 0.\n   - With `--baseline <file>`: load and validate baseline JSON (fail closed on missing/corrupt file); run `/scan`; if outcome is `truncated`, ALWAYS exit non-zero (fail closed); otherwise filter findings to `new_findings` absent from baseline, report `baselined_count` + `new_findings` in both JSON & table output, and exit 0 iff `new_findings.is_empty()`.\n   - Update CLI help text and unit tests in `args.rs` and `render.rs`.\n4. **Real-Binary E2E Proof (`crates/graftd/tests/ops_ci_link4_e2e.rs`)**:\n   - Add an E2E test spawning real `graftd` and executing real `graft` CLI binary for: (a) `graft fleet train --json` and `graft fleet train --org <org>`, (b) `graft peer heal <owner/repo> --json` against a real diverged local+bare-upstream repo, and (c) `graft scan --write-baseline` -> `graft scan --baseline` (exits 0 on unchanged findings) -> push new secret commit -> `graft scan --baseline` (exits non-zero reporting only the new finding).\n5. **Verify**: Run `scripts/check-adt.py`, `scripts/check-pr-bloat.py --base HEAD`, `cargo test --offline -p graft`, `cargo test --offline -p graftd --test ops_ci_link4_e2e`, and `rsi/scenarios/check-graft.sh`."
+}
