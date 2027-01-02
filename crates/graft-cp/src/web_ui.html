@@ -428,7 +428,7 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .ops-grid>.card{min-width:0}
 .kv{display:grid; grid-template-columns:150px minmax(0,1fr); gap:9px 14px; font-size:13.5px}
 .kv>*{min-width:0}
-.kv .k{color:var(--faint); font-weight:600} .kv .v{min-width:0; word-break:break-all}
+.kv .k{color:var(--faint); font-weight:600} .kv .v{min-width:0; overflow-wrap:anywhere; word-break:normal}
 .kv .v.mono{font-size:12.5px}
 .log-box{background:var(--code-bg); border:1px solid var(--code-border); border-radius:11px; height:300px; overflow-y:auto;
   padding:12px 14px; font-family:var(--mono); font-size:12px; line-height:1.7}
@@ -437,6 +437,14 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 .log-line.ev-info{color:var(--blue)} .log-line.ev-warn{color:var(--amber)} .log-line.ev-error{color:var(--red)}
 .lease-item{padding:11px 0; border-bottom:1px solid var(--border); font-size:13px}
 .lease-item:last-child{border-bottom:0}
+.lease-head{display:flex; align-items:center; justify-content:space-between; gap:8px 10px; flex-wrap:wrap}
+.lease-meta{display:flex; align-items:baseline; gap:4px 8px; flex-wrap:wrap; margin-top:6px; font-size:12.5px}
+.lease-id{font-size:11.5px; overflow-wrap:anywhere}
+.nowrap{white-space:nowrap}
+.train-entry-head{display:flex; align-items:flex-start; gap:8px; font-size:13.5px}
+.train-pos{flex:none; min-width:1.6em; padding-top:1px}
+.train-title{flex:1 1 0; min-width:0; font-weight:650; overflow-wrap:anywhere}
+.train-pills{flex:none; display:inline-flex; align-items:center; gap:6px; margin-left:auto}
 .table-wrap{overflow-x:auto}
 .data-table{width:100%; border-collapse:collapse; font-size:13.5px; min-width:480px}
 .data-table th{text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--faint);
@@ -460,9 +468,9 @@ html[data-theme="light"] .tok-f{color:var(--blue)} html[data-theme="light"] .tok
 @keyframes pulse{50%{opacity:.45}}
 
 /* toast + modal */
-.toast-host{position:fixed; right:calc(20px + env(safe-area-inset-right)); bottom:calc(20px + env(safe-area-inset-bottom)); z-index:80; display:flex; flex-direction:column; gap:10px; max-width:min(380px,calc(100vw - 40px))}
+.toast-host{position:fixed; right:calc(20px + env(safe-area-inset-right)); bottom:calc(20px + env(safe-area-inset-bottom)); z-index:80; display:flex; flex-direction:column; gap:10px; max-width:min(380px,calc(100vw - 40px)); pointer-events:none}
 .toast{background:var(--surface); border:1px solid var(--border); border-left:3px solid var(--accent);
-  border-radius:11px; padding:12px 15px; font-size:13.5px; box-shadow:var(--shadow); animation:whisper-enter var(--dur-enter) var(--ease-out-expo) both}
+  border-radius:11px; padding:12px 15px; font-size:13.5px; box-shadow:var(--shadow); animation:whisper-enter var(--dur-enter) var(--ease-out-expo) both; pointer-events:auto; cursor:pointer}
 .toast.error{border-left-color:var(--red)} .toast.warn{border-left-color:var(--amber)}
 @keyframes view-lift{from{transform:translateY(4px)}to{transform:none}}
 @keyframes whisper-enter{from{opacity:0; transform:translateY(4px)}to{opacity:1;transform:none}}
@@ -628,6 +636,8 @@ footer.site .wrap{display:flex; justify-content:space-between; gap:12px; flex-wr
   .lease-form .lease-val{flex:1 1 100%}
   .lease-ttl-field{min-height:44px}
   .lease-ttl-field .input.lease-ttl{min-height:42px; width:74px; font-size:16px}
+  .toast-host{top:calc(62px + env(safe-area-inset-top)); bottom:auto; left:auto; right:max(12px,env(safe-area-inset-right)); max-width:calc(100vw - 24px); gap:6px; align-items:flex-end}
+  .toast{padding:8px 12px; font-size:12.5px}
 }
 @media (max-width:440px){
   .tabs{padding-right:0; -webkit-mask-image:none; mask-image:none; gap:0}
@@ -766,9 +776,14 @@ function roleRank(r){ return {read:1,write:2,maintainer:3,admin:4}[r]||0; }
 function atLeast(role, need){ return roleRank(role) >= roleRank(need); }
 
 function toast(msg, kind){
+  var host=$("#toastHost"); if(!host) return;
+  var max=window.innerWidth<=720?1:2;
+  while(host.childNodes.length>=max) host.removeChild(host.firstChild);
   var t=el("div","toast"+(kind?" "+kind:""));
   t.textContent=msg;
-  $("#toastHost").appendChild(t);
+  t.title="Click to dismiss";
+  t.addEventListener("click",function(){ t.remove(); });
+  host.appendChild(t);
   setTimeout(function(){ t.style.opacity="0"; t.style.transition="opacity .25s"; setTimeout(function(){ t.remove(); },260); },3200);
 }
 
@@ -1242,6 +1257,7 @@ window.addEventListener("hashchange", route);
 function route(){
   if(!state.me) return; // login gate handles boot
   if(state.sse){ try{ state.sse.abort(); }catch(e){} state.sse=null; }
+  var th=$("#toastHost"); if(th) th.innerHTML="";
   state.changeCtx=null;
   state.routeGen++;
   var gen=state.routeGen;
@@ -2855,12 +2871,19 @@ async function loadLeases(o,r,gen){
       var lid=l.id||l.lease_id||"lease";
       var scopeKind=kindOf(l.scope_kind)||l.scope_kind||"scope";
       var scopeVal=l.scope_value||"";
-      return '<div class="lease-item" style="display:flex;align-items:flex-start;gap:10px">'+
-        '<div style="flex:1;min-width:0">'+
-          '<div><span class="path-chip info">'+esc(scopeKind)+': '+esc(scopeVal)+'</span> <span class="mono faint" style="font-size:11.5px">'+esc(lid)+"</span></div>"+
-          '<div class="muted" style="font-size:12.5px;margin-top:4px">'+esc(formatHolder(l.holder))+" · expires "+esc(fmtTime(l.expires_at))+"</div>"+
-        "</div>"+
-        (canWrite?'<button class="btn btn-sm btn-danger" type="button" data-act="release-lease" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-id="'+esc(lid)+'">Release</button>':"")+
+      var fullExp=fmtTime(l.expires_at);
+      var shortExp=fullExp.replace(/:\d\d UTC$/," UTC");
+      return '<div class="lease-item">'+
+        '<div class="lease-head">'+
+          '<span class="path-chip info">'+esc(scopeKind)+': '+esc(scopeVal)+'</span>'+
+          (canWrite?'<button class="btn btn-sm btn-danger" type="button" data-act="release-lease" data-o="'+esc(o)+'" data-r="'+esc(r)+'" data-id="'+esc(lid)+'">Release</button>':"")+
+        '</div>'+
+        '<div class="lease-meta muted">'+
+          '<span>'+esc(formatHolder(l.holder))+'</span>'+
+          '<span aria-hidden="true">·</span>'+
+          '<span class="nowrap" title="'+esc(fullExp)+'">expires '+esc(shortExp)+'</span>'+
+          '<span class="mono faint lease-id" title="'+esc(lid)+'">'+esc(lid)+'</span>'+
+        '</div>'+
       "</div>";
     }).join("");
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
@@ -2999,11 +3022,13 @@ async function loadTrain(o,r,gen){
         var autoPaths=Array.isArray(e.auto_resolved_paths)?e.auto_resolved_paths:[];
         var conflictPaths=Array.isArray(e.conflict_paths)?e.conflict_paths:[];
         return '<div class="train-entry">'+
-          '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13.5px">'+
-            '<span class="mono faint">'+(e.position>0?(e.position+"."):"—")+"</span>"+
-            '<a style="font-weight:650" href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+e.change_number+" "+esc(e.title||"(untitled)")+"</a>"+
-            '<span class="pill '+cls+'" style="font-size:11px;padding:1px 8px;margin-left:auto">'+esc(st)+"</span>"+
-            (e.mechanical_only?'<span class="pill warn" style="font-size:11px;padding:1px 8px">mechanical</span>':"")+
+          '<div class="train-entry-head">'+
+            '<span class="mono faint train-pos">'+(e.position>0?(e.position+"."):"—")+"</span>"+
+            '<a class="train-title" href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+e.change_number+'">#'+e.change_number+" "+esc(e.title||"(untitled)")+"</a>"+
+            '<span class="train-pills">'+
+              '<span class="pill '+cls+'" style="font-size:11px;padding:1px 8px">'+esc(st)+"</span>"+
+              (e.mechanical_only?'<span class="pill warn" style="font-size:11px;padding:1px 8px">mechanical</span>':"")+
+            "</span>"+
           "</div>"+
           (e.reason?'<div class="muted" style="font-size:12.5px;margin-top:5px">'+esc(e.reason)+"</div>":"")+
           (autoPaths.length?'<div class="pill-row"><span class="muted" style="font-size:12px">Auto-resolved:</span>'+renderPathChips(autoPaths,"ok",6)+"</div>":"")+
@@ -3306,7 +3331,7 @@ function renderReadiness(o,r,cfg){
       kv("Read-through", shadow?"pull-on-miss (shadow)":"disabled (primary)")+
       kv("Upstream", cfg.upstream_url?'<span class="mono">'+esc(cfg.upstream_url)+"</span>":'<span class="faint">none</span>')+
       kv("Mirror", cfg.mirror_url?'<span class="mono">'+esc(cfg.mirror_url)+"</span>":'<span class="faint">none</span>')+
-      kv("Hidden ref prefixes", hidden.length?'<span class="mono">'+esc(hidden.join(", "))+"</span>":'<span class="faint">none</span>')+
+      kv("Hidden ref prefixes", hidden.length?'<div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div>":'<span class="faint">none</span>')+
     "</div>";
 }
 function renderMaintainResult(res){
@@ -3428,9 +3453,9 @@ function connectEvents(o,r,gen,opts){
                 .map(function(l){return l.slice(5).trim();});
               if(dataLines.length){
                 var raw=dataLines.join(" ");
-                appendLog(raw);
-                var evType=evName;
-                try{ var parsed=JSON.parse(raw); if(parsed && typeof parsed.type==="string") evType=parsed.type; }catch(_){}
+                var evType=evName, parsed=null;
+                try{ parsed=JSON.parse(raw); if(parsed && typeof parsed.type==="string") evType=parsed.type; }catch(_){}
+                appendLog(formatEventLog(parsed, evType, raw), "", raw);
                 scheduleFilteredRefresh(evType);
               }
             });
@@ -3448,10 +3473,32 @@ function connectEvents(o,r,gen,opts){
   }
   openStream();
 }
-function appendLog(msg,kind){
+function formatEventLog(parsed, evType, raw){
+  if(!parsed || typeof parsed!=="object") return raw;
+  var head=(parsed.seq!==undefined && parsed.seq!==null ? "#"+parsed.seq+" " : "")+(evType||parsed.type||"event");
+  var d=(parsed.data && typeof parsed.data==="object") ? parsed.data : parsed;
+  var parts=[];
+  if(d.scope_kind && d.scope_value) parts.push((kindOf(d.scope_kind)||d.scope_kind)+": "+d.scope_value);
+  if(d.change_number || d.number) parts.push("#"+(d.change_number||d.number)+(d.title?" "+d.title:""));
+  if(d.check_id) parts.push(d.check_id+(d.verdict?"="+(kindOf(d.verdict)||d.verdict):""));
+  if(d.ref_name || d.ref) parts.push(d.ref_name||d.ref);
+  if(d.holder) parts.push(formatHolder(d.holder));
+  else if(d.actor) parts.push(formatHolder(d.actor));
+  if(d.state) parts.push(kindOf(d.state)||d.state);
+  if(!parts.length && d && typeof d==="object"){
+    Object.keys(d).forEach(function(k){
+      if(k==="seq"||k==="type"||k==="repo"||k==="at"||parts.length>=3) return;
+      var v=d[k];
+      if(typeof v==="string"||typeof v==="number"||typeof v==="boolean") parts.push(k+"="+String(v).slice(0,40));
+    });
+  }
+  return parts.length ? (head+" · "+parts.join(" · ")) : head;
+}
+function appendLog(msg,kind,rawTitle){
   var log=$("#eventLog"); if(!log) return;
   var nearBottom=(log.scrollHeight - log.scrollTop - log.clientHeight) < 40;
   var line=el("div","log-line"+(kind?" ev-"+kind:""));
+  if(rawTitle) line.title=rawTitle;
   var t=new Date().toISOString().slice(11,19);
   line.innerHTML='<span class="t">'+t+"</span>"+esc(msg);
   log.appendChild(line);
