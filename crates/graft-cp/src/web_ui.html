@@ -762,6 +762,20 @@ function fmtUptime(sec){
   if(m) return m+"m";
   return sec+"s";
 }
+function fmtDuration(sec){
+  sec=Math.floor(Number(sec)||0);
+  if(sec<=0) return "0s";
+  if(sec%86400===0) return (sec/86400)+"d";
+  if(sec%3600===0) return (sec/3600)+"h";
+  if(sec%60===0) return (sec/60)+"m";
+  var d=Math.floor(sec/86400), h=Math.floor(sec%86400/3600), m=Math.floor(sec%3600/60), s=sec%60;
+  var parts=[];
+  if(d) parts.push(d+"d");
+  if(h) parts.push(h+"h");
+  if(m) parts.push(m+"m");
+  if(s) parts.push(s+"s");
+  return parts.join(" ");
+}
 function fmtBytes(n){
   n=Number(n)||0;
   if(n<1024) return n+"\u00a0B";
@@ -1121,7 +1135,12 @@ try{
     || null;
 }catch(e){}
 
-function ApiError(status, message){ this.status=status; this.message=message||("HTTP "+status); }
+function ApiError(status, message, data){
+  this.status=status;
+  this.message=message||("HTTP "+status);
+  this.data=data===undefined?null:data;
+  this.body=this.data;
+}
 ApiError.prototype=Object.create(Error.prototype);
 
 function authHeaders(extra){
@@ -1144,7 +1163,7 @@ async function api(path, opts){
   else { data=await res.text(); }
   if(!res.ok){
     var msg=(data&&data.error)?data.error:(typeof data==="string"&&data?data:("HTTP "+res.status));
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, data);
   }
   return data;
 }
@@ -2848,6 +2867,8 @@ async function loadPeer(o,r,gen){
     var cfg=state.configs[o+"/"+r];
     var pill=peerPill(p, cfg);
     var canWrite=atLeast(state.me&&state.me.role,"write") && !isShadowReadOnly(cfg);
+    var isDiverged=(kindOf(p.state)||p.state)==="diverged";
+    var canHeal=isDiverged && atLeast(state.me&&state.me.role,"maintainer") && !isShadowReadOnly(cfg);
     var divRow = (p.diverged_change_number>0)
       ? kv("Diverged PR", '<a href="#/repo/'+enc(o)+"/"+enc(r)+"/change/"+p.diverged_change_number+'">#'+p.diverged_change_number+"</a>"+(p.diverged_archive_ref?' <span class="mono faint">'+esc(p.diverged_archive_ref)+"</span>":""))
       : "";
@@ -2871,12 +2892,22 @@ async function loadPeer(o,r,gen){
         ((p.consecutive_failures||0) > 0 ? kv("Failures", '<span style="color:var(--red)">'+esc(String(p.consecutive_failures))+"</span>") : "")+
         (p.last_error ? kv("Last error", esc(p.last_error)) : "")+
         (p.peer_url ? kv("Peer URL", esc(p.peer_url)) : "");
+    var syncBtn=canWrite
+      ? '<button class="btn btn-sm'+(p.peer_url&&!canHeal?' btn-primary':'')+'" type="button" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>'
+      : "";
+    var healBtn=canHeal
+      ? '<button class="btn btn-sm btn-primary" id="healPeerBtn" type="button" data-act="heal-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Heal Diverged Peer</button>'
+      : "";
+    var peerActions=(healBtn && syncBtn)
+      ? '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+healBtn+syncBtn+"</div>"
+      : (healBtn || syncBtn);
     host.innerHTML=
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap">'+
         '<span class="pill '+pill.cls+'"><span class="dot"></span>'+esc(pill.text)+"</span>"+
-        (canWrite?'<button class="btn btn-sm'+(p.peer_url?' btn-primary':'')+'" data-act="sync-peer" data-o="'+esc(o)+'" data-r="'+esc(r)+'">Sync Peer Now</button>':"")+
+        peerActions+
       "</div>"+
-      '<div class="kv">'+kvRows+"</div>";
+      '<div class="kv">'+kvRows+"</div>"+
+      (canHeal?'<div id="peerHealResult"></div>':"");
   }catch(e){ if(gen===undefined||gen===state.routeGen) host.innerHTML='<div class="empty">'+esc(e.message)+"</div>"; }
 }
 function kv(k,v){ return '<span class="k">'+esc(k)+'</span><span class="v">'+v+"</span>"; }
@@ -3339,6 +3370,9 @@ function renderReadiness(o,r,cfg){
   var modeKind=kindOf(cfg.mode)||cfg.mode||"primary";
   var shadow=isShadowMode(cfg);
   var hidden=Array.isArray(cfg.hide_ref_prefixes)?cfg.hide_ref_prefixes:[];
+  var reqChecks=Array.isArray(cfg.required_checks)?cfg.required_checks.filter(Boolean):[];
+  var scanExcludes=Array.isArray(cfg.scan_exclude_globs)?cfg.scan_exclude_globs.filter(Boolean):[];
+  var retentionSec=Math.floor(Number(cfg.closed_change_retention_seconds)||0);
   var canMaintain=atLeast(state.me&&state.me.role,"maintainer");
   var nextAccess=isPublic?"authenticated":"public_read";
   var toggleLabel=isPublic?"Restrict to AuthenticatedOnly":"Enable PublicRead Bundles";
@@ -3352,7 +3386,10 @@ function renderReadiness(o,r,cfg){
     (cfg.bundle_uri ? kv("Bundle URI", '<span class="mono">'+esc(cfg.bundle_uri)+"</span>") : "")+
     (cfg.upstream_url ? kv("Upstream", '<span class="mono">'+esc(cfg.upstream_url)+"</span>") : "")+
     (cfg.mirror_url ? kv("Mirror", '<span class="mono">'+esc(cfg.mirror_url)+"</span>") : "")+
-    (hidden.length ? '<div class="k kv-wide-k">Hidden ref prefixes</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "");
+    (hidden.length ? '<div class="k kv-wide-k">Hidden ref prefixes</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+hidden.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
+    (reqChecks.length ? '<div class="k kv-wide-k">Required checks</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+reqChecks.map(function(x){ return '<span class="path-chip info">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
+    (scanExcludes.length ? '<div class="k kv-wide-k">Scan exclude globs</div><div class="v kv-wide-v"><div class="pill-row" style="margin-top:0">'+scanExcludes.map(function(x){ return '<span class="path-chip">'+esc(x)+"</span>"; }).join("")+"</div></div>" : "")+
+    (retentionSec>0 ? kv("Closed retention", '<span class="mono num" title="'+esc(String(retentionSec))+'s">'+esc(fmtDuration(retentionSec))+"</span>") : "");
   return '<div class="readiness-head">'+
       '<span class="pill '+accessCls+'"><span class="dot"></span>'+esc(access)+"</span>"+
       '<span class="pill '+(shadow?"info":"")+'">'+esc(modeKind)+"</span>"+
@@ -3836,6 +3873,44 @@ document.addEventListener("click", async function(e){
       toast("Peer sync complete: "+(kindOf(p.state)||kindOf(p.relation)||"ok"));
       await loadPeer(o,rr);
     }catch(err){ toast("Sync failed: "+err.message,"error"); actEl.disabled=false; actEl.textContent="Sync Peer Now"; }
+  }
+  else if(act==="heal-peer"){
+    var ho=actEl.dataset.o, hr=actEl.dataset.r;
+    var healGen=state.routeGen;
+    var hres=$("#peerHealResult");
+    if(hres) hres.innerHTML="";
+    actEl.disabled=true; actEl.textContent="Healing…";
+    try{
+      var hrep=await api("/api/v1/repos/"+enc(ho)+"/"+enc(hr)+"/peer/heal",{method:"POST", json:{}});
+      invalidateRefs(ho,hr);
+      var hsha=hrep&&hrep.merged_commit_oid?shortOid(hrep.merged_commit_oid):"";
+      toast(hsha?("Diverged peer healed ("+hsha+")"):"Diverged peer healed");
+      if(healGen===state.routeGen) await loadPeer(ho,hr,healGen);
+    }catch(err){
+      var ed=(err&&(err.data||err.body))||null;
+      var cpaths=[];
+      if(ed&&typeof ed==="object"){
+        if(Array.isArray(ed.conflict_paths)) cpaths=ed.conflict_paths;
+        else if(ed.outcome&&Array.isArray(ed.outcome.conflict_paths)) cpaths=ed.outcome.conflict_paths;
+      }
+      hres=$("#peerHealResult");
+      if(err&&err.status===409&&cpaths.length){
+        if(hres&&hres.isConnected){
+          hres.innerHTML=
+            '<div class="banner bad" role="alert" style="margin-top:12px;border-radius:10px;border:1px solid color-mix(in srgb,var(--red) 35%,transparent);flex-direction:column;gap:8px;overflow-wrap:anywhere">'+
+              '<div><strong>Manual conflict resolution required:</strong> '+esc(err.message||"Semantic conflicts prevent automatic peer heal.")+'</div>'+
+              '<div class="pill-row" style="margin-top:0">'+cpaths.map(function(cp){ return '<span class="path-chip">'+esc(cp)+"</span>"; }).join("")+"</div>"+
+            "</div>";
+        }
+        toast("Peer heal conflict: "+cpaths.slice(0,4).join(", ")+(cpaths.length>4?"…":""),"error");
+      }else{
+        if(hres&&hres.isConnected){
+          hres.innerHTML='<div class="banner bad" role="alert" style="margin-top:12px;border-radius:10px;border:1px solid color-mix(in srgb,var(--red) 35%,transparent);overflow-wrap:anywhere">'+esc((err&&err.message)||"Peer heal failed")+"</div>";
+        }
+        toast("Peer heal failed: "+((err&&err.message)||"unknown error"),"error");
+      }
+      if(actEl.isConnected){ actEl.disabled=false; actEl.textContent="Heal Diverged Peer"; }
+    }
   }
   else if(act==="patch-change"){
     var po=actEl.dataset.o, pr=actEl.dataset.r, pn=actEl.dataset.n;

@@ -254,6 +254,75 @@ fn kind_str(v: &Value) -> String {
     String::new()
 }
 
+fn assert_html_scripts_valid_with_node(html: &str, scratch: &Path) {
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<script") {
+        let tag_start = cursor + rel_start;
+        let after_name = tag_start + "<script".len();
+        if let Some(next_ch) = html[after_name..].chars().next()
+            && !next_ch.is_ascii_whitespace()
+            && next_ch != '>'
+        {
+            cursor = after_name;
+            continue;
+        }
+        let open_end = html[after_name..]
+            .find('>')
+            .map(|i| after_name + i + 1)
+            .expect("unterminated <script> opening tag");
+        let close_start = lower[open_end..]
+            .find("</script")
+            .map(|i| open_end + i)
+            .expect("unterminated <script> block");
+        let close_end = html[close_start..]
+            .find('>')
+            .map(|i| close_start + i + 1)
+            .expect("unterminated </script> closing tag");
+        let body = &html[open_end..close_start];
+        let js_path = scratch.join(format!("web_ui_script_{count}.js"));
+        fs::write(&js_path, body).expect("write extracted script");
+        let out = Command::new("node")
+            .args(["--check", js_path.to_str().expect("utf8 script path")])
+            .output()
+            .expect("run node --check");
+        assert!(
+            out.status.success(),
+            "node --check failed on script #{count}:\n{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        count += 1;
+        cursor = close_end;
+    }
+    assert!(count > 0, "served HTML must contain at least one <script>");
+}
+
+fn clone_and_commit_file(src: &Path, dst: &Path, file: &str, content: &str, msg: &str) -> String {
+    let clone = Command::new("git")
+        .args(["clone", src.to_str().unwrap(), dst.to_str().unwrap()])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .output()
+        .expect("run git clone");
+    assert!(
+        clone.status.success(),
+        "clone {}: {}",
+        src.display(),
+        String::from_utf8_lossy(&clone.stderr)
+    );
+    git_ok(dst, &["config", "user.name", "WebUI E2E"]);
+    git_ok(dst, &["config", "user.email", "webui@localhost"]);
+    fs::write(dst.join(file), content).expect("write commit file");
+    git_ok(dst, &["add", file]);
+    git_ok(dst, &["commit", "-m", msg]);
+    git_ok(dst, &["rev-parse", "HEAD"])
+}
+
 const OWNER: &str = "uiowner";
 const REPO: &str = "webdemo";
 const TOKEN: &str = "webui-admin-token-0001";
@@ -504,6 +573,27 @@ fn web_ui_shell_and_browse_e2e() {
             "web_ui.html must include Wave 9 Ops symbol {needle:?}"
         );
     }
+    // Wave 12 017: maintainer-gated Heal Diverged Peer action & persisted policy summary.
+    for needle in [
+        "data-act=\"heal-peer\"",
+        "id=\"healPeerBtn\"",
+        "id=\"peerHealResult\"",
+        "/peer/heal",
+        "merged_commit_oid",
+        "conflict_paths",
+        "Scan exclude globs",
+        "Required checks",
+        "Closed retention",
+        "scan_exclude_globs",
+        "required_checks",
+        "closed_change_retention_seconds",
+    ] {
+        assert!(
+            html.contains(needle),
+            "web_ui.html must include Wave 12 Ops symbol {needle:?}"
+        );
+    }
+    assert_html_scripts_valid_with_node(&html, scratch.path());
     let mobile_block = html
         .split("@media (max-width:720px){")
         .nth(1)
@@ -2079,4 +2169,320 @@ fn web_ui_cap19_batch_execute_and_ops_closed_loop_e2e() {
     );
     assert_eq!(code, 200, "shadow status: {sstat}");
     assert_eq!(sstat["base_oid"], up_oid);
+}
+
+#[test]
+fn web_ui_wave12_peer_heal_and_policy_readiness_e2e() {
+    let scratch = ScratchDir::new("wave12-ops");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let write_token = "webui-write-token-0012";
+    let now = "2026-01-01T00:00:00Z";
+    let rec = |id: &str, raw: &str, login: &str, role: &str| {
+        json!({
+            "id": id,
+            "token_sha256": sha256_hex(raw),
+            "principal": {"kind": "human", "login": login, "role": role},
+            "role": role,
+            "repos": [],
+            "status": "active",
+            "created_at": now,
+        })
+    };
+    let tokens = scratch.path().join("tokens.json");
+    fs::write(
+        &tokens,
+        serde_json::to_vec_pretty(&json!([
+            rec("tok-admin", TOKEN, "webui-admin", "admin"),
+            rec(
+                "tok-maint",
+                MAINTAINER_TOKEN,
+                "webui-maintainer",
+                "maintainer"
+            ),
+            rec("tok-write", write_token, "webui-write", "write"),
+            rec("tok-read", READ_TOKEN, "webui-read", "read"),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let log = scratch.path().join("graftd.log");
+    let addr = free_addr();
+    let log_file = fs::File::create(&log).expect("create daemon log");
+    let child = Command::new(graftd_bin())
+        .args([
+            "--role",
+            "all-in-one",
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--tokens-file",
+            tokens.to_str().unwrap(),
+            "--auth-mode",
+            "strict",
+            "--maintenance-interval",
+            "0",
+            "--shadow-interval",
+            "0",
+        ])
+        .env("GRAFT_ALLOW_LOCAL_UPSTREAM", "1")
+        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .expect("spawn graftd");
+    let _daemon = Daemon { child };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok((200, _, _)) = http_call(addr, "GET", "/healthz", &[], None, &[]) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. Persisted policy summary UI data contract via PATCH + GET /api/v1/repos/{o}/{r}.
+    let policy_repo = "policydemo";
+    let policy_url = format!("/api/v1/repos/{OWNER}/{policy_repo}");
+    let (code, created_pol) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": policy_repo,
+            "default_branch": "main",
+            "mode": "primary",
+        })),
+    );
+    assert_eq!(code, 201, "create policydemo: {created_pol}");
+    let (code, default_cfg) = api(addr, "GET", &policy_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "get default policy cfg: {default_cfg}");
+    assert!(
+        default_cfg["required_checks"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "default required_checks must be empty/omitted: {default_cfg}"
+    );
+    assert!(
+        default_cfg["scan_exclude_globs"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "default scan_exclude_globs must be empty/omitted: {default_cfg}"
+    );
+    assert_eq!(
+        default_cfg
+            .get("closed_change_retention_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        0,
+        "default closed_change_retention_seconds must be 0/omitted: {default_cfg}"
+    );
+
+    let policy_patch = json!({
+        "required_checks": ["ci/unit", "ci/lint"],
+        "scan_exclude_globs": ["fixtures/**", "testdata/*.bin"],
+        "closed_change_retention_seconds": 86400,
+    });
+    let (code, denied) = api(
+        addr,
+        "PATCH",
+        &policy_url,
+        Some(write_token),
+        Some(&policy_patch),
+    );
+    assert_eq!(code, 403, "write role cannot patch policy: {denied}");
+
+    let (code, patched_pol) = api(
+        addr,
+        "PATCH",
+        &policy_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&policy_patch),
+    );
+    assert_eq!(code, 200, "patch policy: {patched_pol}");
+    let (code, fetched_pol) = api(addr, "GET", &policy_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "get patched policy: {fetched_pol}");
+    for resp in [&patched_pol, &fetched_pol] {
+        assert_eq!(resp["required_checks"], json!(["ci/unit", "ci/lint"]));
+        assert_eq!(
+            resp["scan_exclude_globs"],
+            json!(["fixtures/**", "testdata/*.bin"])
+        );
+        assert_eq!(resp["closed_change_retention_seconds"], json!(86400));
+    }
+
+    let (code, cleared_pol) = api(
+        addr,
+        "PATCH",
+        &policy_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({
+            "required_checks": [],
+            "scan_exclude_globs": [],
+            "closed_change_retention_seconds": 0,
+        })),
+    );
+    assert_eq!(code, 200, "clear policy: {cleared_pol}");
+    let (code, fetched_cleared) = api(addr, "GET", &policy_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "get cleared policy: {fetched_cleared}");
+    assert!(
+        fetched_cleared["required_checks"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "cleared required_checks must be empty/omitted: {fetched_cleared}"
+    );
+    assert!(
+        fetched_cleared["scan_exclude_globs"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "cleared scan_exclude_globs must be empty/omitted: {fetched_cleared}"
+    );
+    assert_eq!(
+        fetched_cleared
+            .get("closed_change_retention_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        0,
+        "cleared closed_change_retention_seconds must be 0/omitted: {fetched_cleared}"
+    );
+
+    // 2. Peer heal UI data contract: diverged state, RBAC 403, 200 heal, 409 conflict_paths.
+    let heal_repo = "healdemo";
+    let peer = scratch.path().join("peer.git");
+    fs::create_dir_all(&peer).unwrap();
+    git_ok(&peer, &["init", "--bare", "-b", "main"]);
+    let (code, created_heal) = api(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        Some(TOKEN),
+        Some(&json!({
+            "owner": OWNER,
+            "name": heal_repo,
+            "default_branch": "main",
+            "mode": "primary",
+            "upstream_url": peer.to_str().unwrap(),
+        })),
+    );
+    assert_eq!(code, 201, "create healdemo: {created_heal}");
+
+    let base_work = scratch.path().join("heal-base");
+    fs::create_dir_all(&base_work).unwrap();
+    fs::write(base_work.join("README.md"), "base\n").unwrap();
+    fs::write(base_work.join("shared.txt"), "base-shared\n").unwrap();
+    git_ok(&base_work, &["init", "-b", "main"]);
+    git_ok(&base_work, &["config", "user.name", "WebUI E2E"]);
+    git_ok(&base_work, &["config", "user.email", "webui@localhost"]);
+    git_ok(&base_work, &["add", "."]);
+    git_ok(&base_work, &["commit", "-m", "shared base"]);
+    let graft_url = format!(
+        "http://{TOKEN}@127.0.0.1:{}/{OWNER}/{heal_repo}.git",
+        addr.port()
+    );
+    git_ok(&base_work, &["push", graft_url.as_str(), "main"]);
+    git_ok(&base_work, &["push", peer.to_str().unwrap(), "main"]);
+
+    let graft_bare = data
+        .join("dp-repos")
+        .join(OWNER)
+        .join(heal_repo)
+        .join("repo.git");
+    let graft_w1 = scratch.path().join("heal-local-w1");
+    let _local_a =
+        clone_and_commit_file(&graft_bare, &graft_w1, "local_only.txt", "L\n", "local A");
+    git_ok(&graft_w1, &["push", graft_url.as_str(), "main"]);
+    let peer_w1 = scratch.path().join("heal-peer-w1");
+    let _peer_b = clone_and_commit_file(&peer, &peer_w1, "peer_only.txt", "P\n", "peer B");
+    git_ok(&peer_w1, &["push", "origin", "main"]);
+
+    let peer_url = format!("/api/v1/repos/{OWNER}/{heal_repo}/peer");
+    let sync_url = format!("{peer_url}/sync");
+    let heal_url = format!("{peer_url}/heal");
+
+    let (code, synced_div) = api(addr, "POST", &sync_url, Some(write_token), None);
+    assert_eq!(code, 200, "sync diverge: {synced_div}");
+    assert_eq!(synced_div["state"]["kind"], "diverged");
+    assert!(
+        synced_div["diverged_change_number"]
+            .as_i64()
+            .is_some_and(|n| n > 0),
+        "diverged_change_number missing: {synced_div}"
+    );
+    let (code, get_div) = api(addr, "GET", &peer_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "get diverged peer: {get_div}");
+    assert_eq!(get_div["state"]["kind"], "diverged");
+
+    let (code, denied_heal) = api(addr, "POST", &heal_url, Some(write_token), Some(&json!({})));
+    assert_eq!(code, 403, "write role must not heal peer: {denied_heal}");
+
+    let (code, healed) = api(
+        addr,
+        "POST",
+        &heal_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 200, "clean peer heal: {healed}");
+    assert_eq!(healed["outcome"]["kind"], "healed_synced");
+    assert!(
+        healed["merged_commit_oid"]
+            .as_str()
+            .is_some_and(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())),
+        "merged_commit_oid must be 40-hex: {healed}"
+    );
+    assert_eq!(healed["peer_status"]["state"]["kind"], "synced");
+    let (code, get_synced) = api(addr, "GET", &peer_url, Some(READ_TOKEN), None);
+    assert_eq!(code, 200, "get synced peer: {get_synced}");
+    assert_eq!(get_synced["state"]["kind"], "synced");
+
+    // Conflicting divergence returns 409 with structured conflict_paths.
+    let graft_w2 = scratch.path().join("heal-local-w2");
+    let _local_c = clone_and_commit_file(
+        &graft_bare,
+        &graft_w2,
+        "shared.txt",
+        "local-conflict\n",
+        "local conflict",
+    );
+    git_ok(&graft_w2, &["push", graft_url.as_str(), "main"]);
+    let peer_w2 = scratch.path().join("heal-peer-w2");
+    let _peer_c = clone_and_commit_file(
+        &peer,
+        &peer_w2,
+        "shared.txt",
+        "peer-conflict\n",
+        "peer conflict",
+    );
+    git_ok(&peer_w2, &["push", "origin", "main"]);
+
+    let (code, sync_conflict) = api(addr, "POST", &sync_url, Some(write_token), None);
+    assert_eq!(code, 200, "sync conflict: {sync_conflict}");
+    assert_eq!(sync_conflict["state"]["kind"], "diverged");
+
+    let (code, conflict_body) = api(
+        addr,
+        "POST",
+        &heal_url,
+        Some(MAINTAINER_TOKEN),
+        Some(&json!({})),
+    );
+    assert_eq!(code, 409, "conflict peer heal must be 409: {conflict_body}");
+    assert_eq!(conflict_body["outcome"]["kind"], "conflict_manual_required");
+    let conflict_paths: Vec<&str> = conflict_body["conflict_paths"]
+        .as_array()
+        .expect("conflict_paths array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        conflict_paths.contains(&"shared.txt"),
+        "expected shared.txt in conflict_paths: {conflict_paths:?}"
+    );
+    assert!(
+        conflict_body["error"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "409 response must carry non-empty error: {conflict_body}"
+    );
 }
